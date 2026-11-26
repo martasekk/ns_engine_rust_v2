@@ -98,11 +98,9 @@ impl Measured {
         // would drag the median under the floor for free.
         if manifest.facts_chars != 0 || manifest.summary_chars != 0 || manifest.window_chars != 0 {
             let stable = manifest.facts_chars + manifest.summary_chars;
-            match usage.role.as_str() {
-                "emitter" => self
-                    .emitter_prefix
-                    .push(nscore::estimate_tokens(stable + manifest.window_chars)),
-                _ => {}
+            if usage.role.as_str() == "emitter" {
+                self.emitter_prefix
+                    .push(nscore::estimate_tokens(stable + manifest.window_chars));
             }
         }
     }
