@@ -11,8 +11,10 @@
 //! not public.
 
 mod memory;
+mod prestashop;
 
 pub use memory::MemorySource;
+pub use prestashop::{ConditionGrade, OrderLines, PrestaShopSettings};
 
 use crate::contract::{Product, ProductId, Quantity, UnixSeconds};
 use crate::error::DatastoreError;

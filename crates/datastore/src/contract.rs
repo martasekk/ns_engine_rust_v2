@@ -18,16 +18,16 @@ use std::collections::BTreeMap;
 pub const CONTRACT_VERSION: u32 = 1;
 
 const ID_MAX_BYTES: usize = 511;
-const NAME_MAX: usize = 200;
-const DESCRIPTION_MAX: usize = 4_000;
+pub(crate) const NAME_MAX: usize = 200;
+pub(crate) const DESCRIPTION_MAX: usize = 4_000;
 const REFERENCE_MAX: usize = 64;
 /// A manufacturer, a condition grade, one category segment or a feature name.
-const LABEL_MAX: usize = 100;
+pub(crate) const LABEL_MAX: usize = 100;
 const CATEGORY_MAX_DEPTH: usize = 8;
-const FEATURES_MAX: usize = 80;
-const FEATURE_VALUE_MAX: usize = 200;
+pub(crate) const FEATURES_MAX: usize = 80;
+pub(crate) const FEATURE_VALUE_MAX: usize = 200;
 const URL_MAX_BYTES: usize = 2_000;
-const WARRANTY_MAX_MONTHS: u16 = 240;
+pub(crate) const WARRANTY_MAX_MONTHS: u16 = 240;
 const INFO_TEXT_MAX: usize = 8_000;
 /// 10^15 minor units. No price is near it, and every integer up to it is
 /// exact in the 64-bit floats a JSON reader or a search index may use.
