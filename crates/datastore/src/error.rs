@@ -62,4 +62,8 @@ pub enum DatastoreError {
     /// holds the file's content, which can be a key.
     #[error("{path}: {reason}")]
     File { path: String, reason: String },
+    /// Another process holds this company's writer lock: one writer per
+    /// company.
+    #[error("{path}: the lock is held by another ns-datastore run for this company")]
+    LockHeld { path: String },
 }

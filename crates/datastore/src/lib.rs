@@ -15,13 +15,16 @@
 //!   the keys it names.
 //! - `info`: info documents read from a folder of Markdown files.
 //!
-//! The importer's binary is `src/bin/ns-datastore.rs`; `watch` and the tools
-//! arrive in the later steps of `docs/plans/2026-11-26-public-datastore.md`.
+//! - `lock`: one writer per company, a lock file beside the config.
+//!
+//! The importer's binary is `src/bin/ns-datastore.rs`, `watch` included; the
+//! tools arrive in a later step of `docs/plans/2026-11-26-public-datastore.md`.
 
 mod config;
 mod contract;
 mod error;
 mod info;
+mod lock;
 mod meili;
 mod shop;
 mod sync;
@@ -37,6 +40,7 @@ pub use contract::{
 };
 pub use error::DatastoreError;
 pub use info::{parse_info, read_info_dir};
+pub use lock::{lock_path, WriterLock, LOCK_SUFFIX};
 pub use meili::{
     CreatedKey, DocumentPage, Excerpt, Filter, Hit, IndexPattern, IndexSettings, IndexUid,
     KeyAction, KeyUid, MeiliClient, Order, SearchPage, SearchQuery, Sort, TaskUid,
@@ -54,6 +58,7 @@ pub use sync::{
     CompareReport, CursorUse, FullReport, Importer, InfoReport, InitReport, Leftover, Outcome,
     QuickReport, RefusalText, StatusReport, SyncState,
 };
+pub use sync::{LastRuns, Layer, Next, Schedule, Watch};
 pub use transport::{
     ApiKey, AuthScheme, Method, Request, ReqwestTransport, Response, ScriptedTransport,
     SearchTransport, SentRequest, TransportFailure,

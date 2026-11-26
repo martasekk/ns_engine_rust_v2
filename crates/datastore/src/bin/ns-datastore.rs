@@ -5,17 +5,23 @@
 //! ns-datastore sync [--full | --compare] [--force] --tenant <id> --config <file>
 //! ns-datastore sync-info --dir <folder>  --tenant <id> --config <file>
 //! ns-datastore status                    --tenant <id> --config <file>
+//! ns-datastore watch                     --tenant <id> --config <file>
 //! ```
 //!
 //! Exit codes: 0 done, 1 refused or failed, 2 usage. Flags choose only the
 //! command and the company; everything else is the `[datastore]` section.
 //! Arguments are parsed by hand, as `app/src/cli.rs` does. No key is ever
 //! printed: `init` prints the names of the variables it wrote.
+//!
+//! Every command but `status` writes, and takes the company's writer lock
+//! (`<prefix>.datastore.lock` beside the config) before it reads a key or
+//! sends a request; a second one exits 1 and says the lock is held. `watch`
+//! runs until the process is ended, which is safe at any moment.
 
 use nsdatastore::{
-    env_file, read_info_dir, DatastoreConfig, DatastoreError, EnvName, Force, Importer,
-    MeiliClient, Outcome, PrestaShopSource, RefusalText, ReqwestTransport, Secrets, ShopSource,
-    SourceConfig, TenantId, UnixSeconds,
+    env_file, lock_path, read_info_dir, DatastoreConfig, DatastoreError, EnvName, Force, Importer,
+    MeiliClient, Outcome, PrestaShopSource, RefusalText, ReqwestTransport, Schedule, Secrets,
+    ShopSource, SourceConfig, TenantId, UnixSeconds, Watch, WriterLock,
 };
 use std::fmt::Display;
 use std::path::PathBuf;
@@ -25,7 +31,7 @@ use std::sync::Arc;
 /// Read from the environment of the one `init` run, never from `.env`.
 const MASTER_KEY_ENV: &str = "NS_MEILI_MASTER_KEY";
 
-const USAGE: &str = "usage: ns-datastore <init | sync [--full | --compare] [--force] | sync-info --dir <folder> | status> --tenant <id> --config <file>";
+const USAGE: &str = "usage: ns-datastore <init | sync [--full | --compare] [--force] | sync-info --dir <folder> | status | watch> --tenant <id> --config <file>";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SyncKind {
@@ -40,6 +46,7 @@ enum Command {
     Sync(SyncKind, Force),
     SyncInfo(PathBuf),
     Status,
+    Watch,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,16 +95,17 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     let config = PathBuf::from(config.ok_or_else(|| usage("--config is required"))?);
     let sync_flags = full || compare || force;
     let command = match name.as_str() {
-        "init" | "status" | "sync-info" if sync_flags => {
+        "init" | "status" | "sync-info" | "watch" if sync_flags => {
             return Err(usage(format!(
                 "{name} takes no --full, --compare or --force"
             )))
         }
-        "init" | "status" | "sync" if dir.is_some() => {
+        "init" | "status" | "sync" | "watch" if dir.is_some() => {
             return Err(usage("--dir belongs to sync-info"))
         }
         "init" => Command::Init,
         "status" => Command::Status,
+        "watch" => Command::Watch,
         "sync-info" => Command::SyncInfo(PathBuf::from(
             dir.ok_or_else(|| usage("sync-info needs --dir <folder>"))?,
         )),
@@ -170,6 +178,15 @@ async fn run(args: Args) -> Result<Ended, DatastoreError> {
     let tenant = TenantId::parse(&args.tenant)?;
     let cfg = DatastoreConfig::load(&args.config, &tenant)?;
     let names = cfg.indexes()?;
+    // Before any key is read or request sent, so that a second writer is
+    // refused for the lock and for nothing else. Held until `run` returns.
+    let _lock = match args.command {
+        Command::Status => None,
+        _ => Some(WriterLock::acquire(&lock_path(
+            &args.config,
+            &cfg.index_prefix,
+        ))?),
+    };
     let env_path = env_file(&args.config);
     let secrets = Secrets::from_process(&env_path)?;
     let transport = Arc::new(ReqwestTransport::new(&cfg.url)?);
@@ -196,6 +213,22 @@ async fn run(args: Args) -> Result<Ended, DatastoreError> {
         Command::SyncInfo(dir) => {
             let docs = read_info_dir(&dir, clock()?)?;
             Ok(report(importer.sync_info(&docs).await?))
+        }
+        Command::Watch => {
+            let source = shop(&cfg, &secrets)?;
+            println!(
+                "watch: {}, quick sync every {}s, comparison every {}s, full sync daily at {:02}:{:02} UTC",
+                names.prefix.as_str(),
+                cfg.quick_every.as_secs(),
+                cfg.compare_every.as_secs(),
+                cfg.full_sync_at.minutes() / 60,
+                cfg.full_sync_at.minutes() % 60
+            );
+            let watch = Watch::new(&importer, source.as_ref(), Schedule::from_config(&cfg));
+            match watch.run(&clock).await {
+                Ok(never) => match never {},
+                Err(e) => Err(e),
+            }
         }
         Command::Sync(kind, force) => {
             let source = shop(&cfg, &secrets)?;
@@ -269,12 +302,25 @@ mod tests {
     }
 
     #[test]
+    fn watch_parses_and_takes_no_flags() {
+        assert_eq!(command(&format!("watch {CO}")), Ok(Command::Watch));
+        for bad in [
+            format!("watch --compare {CO}"),
+            format!("watch --force {CO}"),
+            format!("watch --dir x {CO}"),
+        ] {
+            let err = parse_args(&args(&bad)).unwrap_err();
+            assert!(err.contains("usage:"), "{bad:?}: {err}");
+        }
+    }
+
+    #[test]
     fn usage_mistakes_are_refused() {
         for bad in [
             String::new(),
             "sync --config c.toml".into(),
             "sync --tenant acme".into(),
-            format!("watch {CO}"),
+            format!("watch --full {CO}"),
             format!("sync --full --compare {CO}"),
             format!("sync --force {CO}"),
             format!("init --force {CO}"),

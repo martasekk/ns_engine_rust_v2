@@ -619,6 +619,12 @@ impl<'a> Importer<'a> {
         })
     }
 
+    /// The importer's state document alone (empty when none is stored):
+    /// what `watch` seeds its schedule from.
+    pub async fn state(&self) -> Result<SyncState, DatastoreError> {
+        self.read_state().await
+    }
+
     /// Every document of `index`, read a page at a time. A document that does
     /// not read as a `T` fails the read.
     async fn read_all<T: DeserializeOwned>(
