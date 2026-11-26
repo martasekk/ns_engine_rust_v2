@@ -17,6 +17,11 @@
 //! in memory and seeded from the state document at start. The stored times
 //! move only on success; fed those, a failing quick sync would be due again
 //! the moment it failed and the loop would ask the shop without pause.
+//!
+//! A last start later than `now` (the clock was stepped back, or the state
+//! document was written by a clock that ran fast) is taken as `now` and kept
+//! so, [`LastRuns::not_after`]: the layer is due one interval (the full sync,
+//! one slot) after the step was noticed, and not when the clock catches up.
 
 use super::decide::{Force, ViewOutcome};
 use super::run::{Importer, Outcome, RefusalText, SyncState};
@@ -71,6 +76,19 @@ impl LastRuns {
     /// A run of `layer` started at `started`, whatever became of it.
     pub fn record(&mut self, layer: Layer, started: UnixSeconds) {
         *self.slot(layer) = Some(started);
+    }
+
+    /// Moves every last start later than `now` back to `now`. Called with
+    /// each `now` before the schedule is asked, so that the corrected time is
+    /// kept: corrected afresh on every call instead, the due time would slide
+    /// forward with `now` and the layer would not run until the clock caught up.
+    pub fn not_after(&mut self, now: UnixSeconds) {
+        for layer in [Layer::Full, Layer::Compare, Layer::Quick] {
+            let slot = self.slot(layer);
+            if slot.is_some_and(|at| at > now) {
+                *slot = Some(now);
+            }
+        }
     }
 
     fn get(&self, layer: Layer) -> Option<UnixSeconds> {
@@ -218,49 +236,83 @@ impl<'a> Watch<'a> {
         let mut waiting_for = None;
         loop {
             let now = clock()?;
-            let layer = match self.schedule.next(&last, now) {
-                Next::Run(layer) => layer,
-                Next::Wait { layer, until } => {
-                    if waiting_for != Some((layer, until)) {
-                        println!(
-                            "[{}] next: {layer} at {}",
-                            clock_text(now),
-                            clock_text(until)
-                        );
-                        waiting_for = Some((layer, until));
-                    }
-                    // A wait of a minute at most, so that a clock set
-                    // forward or back is noticed within one.
-                    let pause = until.get().saturating_sub(now.get()).clamp(1, 60);
-                    tokio::time::sleep(Duration::from_secs(pause)).await;
-                    continue;
-                }
-            };
-            waiting_for = None;
-            last.record(layer, now);
-            let started = Instant::now();
-            let tail = match layer {
-                Layer::Quick => match self.importer.quick(self.source, now).await {
-                    Ok(Outcome::Done(report)) => {
-                        format!("done ({} view): {report}", view_text(report.view))
-                    }
-                    other => ended(other),
-                },
-                Layer::Compare => ended(self.importer.compare(self.source, now, Force::No).await),
-                Layer::Full => ended(self.importer.full_sync(self.source, now, Force::No).await),
-            };
-            println!(
-                "[{}] {layer} in {} ms, {tail}",
-                clock_text(now),
-                started.elapsed().as_millis()
-            );
+            match self.turn(now, &mut last, &mut waiting_for).await {
+                Turn::Ran(line) => println!("{line}"),
+                Turn::Wait(pause) => tokio::time::sleep(pause).await,
+            }
         }
     }
+
+    /// One turn of the loop at `now`: runs the layer that is due and records
+    /// its start whatever became of it, or says how long to wait. A run that
+    /// failed or was refused is a line of the log, never an error. `waiting_for`
+    /// is the wait last written to the log, so that it is written once.
+    async fn turn(
+        &self,
+        now: UnixSeconds,
+        last: &mut LastRuns,
+        waiting_for: &mut Option<(Layer, UnixSeconds)>,
+    ) -> Turn {
+        last.not_after(now);
+        let layer = match self.schedule.next(last, now) {
+            Next::Run(layer) => layer,
+            Next::Wait { layer, until } => {
+                if *waiting_for != Some((layer, until)) {
+                    println!(
+                        "[{}] next: {layer} at {}",
+                        clock_text(now),
+                        clock_text(until)
+                    );
+                    *waiting_for = Some((layer, until));
+                }
+                // A wait of a minute at most, so that a clock set forward is
+                // noticed within one. One set back is noticed at the next
+                // turn too: a last start after `now` is moved back to `now`,
+                // and the layer is due one interval after that.
+                let pause = until.get().saturating_sub(now.get()).clamp(1, 60);
+                return Turn::Wait(Duration::from_secs(pause));
+            }
+        };
+        *waiting_for = None;
+        last.record(layer, now);
+        let started = Instant::now();
+        let tail = match layer {
+            Layer::Quick => match self.importer.quick(self.source, now).await {
+                Ok(Outcome::Done(report)) => {
+                    format!("done ({} view): {report}", view_text(report.view))
+                }
+                other => ended(other),
+            },
+            Layer::Compare => ended(self.importer.compare(self.source, now, Force::No).await),
+            Layer::Full => ended(self.importer.full_sync(self.source, now, Force::No).await),
+        };
+        Turn::Ran(format!(
+            "[{}] {layer} in {} ms, {tail}",
+            clock_text(now),
+            started.elapsed().as_millis()
+        ))
+    }
+}
+
+/// What one turn of `watch`'s loop did.
+#[derive(Debug)]
+enum Turn {
+    /// Ran a layer; the line for the log, which `run` writes.
+    Ran(String),
+    /// Nothing was due: the loop sleeps this long before its next turn.
+    Wait(Duration),
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sync::decide::KeepSold;
+    use crate::sync::run::tests::{
+        call, calls, names, shop, sold, stock, Script, PRODUCTS_READ, STORE, SYNC_READ,
+    };
+    use crate::transport::{Method, ScriptedTransport};
+    use serde_json::{json, Value};
+    use std::cell::Cell;
 
     /// 2026-11-26 00:00:00 UTC.
     const MIDNIGHT: u64 = 1_795_651_200;
@@ -514,5 +566,242 @@ mod tests {
         );
         assert_eq!(s.due_at(Layer::Quick, &last(NOON, 0, 0)), at(NOON + 1));
         assert_eq!(s.due_at(Layer::Compare, &last(0, NOON, 0)), at(NOON + 90));
+    }
+
+    /// The due times of the three layers.
+    fn dues(s: &Schedule, runs: &LastRuns) -> [UnixSeconds; 3] {
+        [Layer::Quick, Layer::Compare, Layer::Full].map(|layer| s.due_at(layer, runs))
+    }
+
+    #[test]
+    fn a_last_start_after_now_is_taken_as_now_and_kept() {
+        let s = schedule();
+        // The clock was stepped back an hour after every layer last started.
+        let mut runs = last(NOON + HOUR, NOON + HOUR, NOON + HOUR);
+        runs.not_after(at(NOON));
+        assert_eq!(runs, last(NOON, NOON, NOON));
+        let due = [at(NOON + MINUTE), at(NOON + 30 * MINUTE), at(TONIGHT + DAY)];
+        assert_eq!(dues(&s, &runs), due);
+        // Asked again a few seconds later the due times stay: the corrected
+        // start was kept, so they do not slide forward with `now`.
+        runs.not_after(at(NOON + 5));
+        assert_eq!(dues(&s, &runs), due);
+        assert_eq!(
+            s.next(&runs, at(NOON + 5)),
+            Next::Wait {
+                layer: Layer::Quick,
+                until: at(NOON + MINUTE)
+            }
+        );
+        // A start in the past, and one that never was, are left as they are.
+        let mut runs = LastRuns {
+            quick: Some(at(NOON - 1)),
+            compare: None,
+            full: Some(at(NOON)),
+        };
+        let before = runs;
+        runs.not_after(at(NOON));
+        assert_eq!(runs, before);
+    }
+
+    // `Watch`'s loop, over the scripted transport and the in-memory shop of
+    // the runs' tests.
+
+    /// A state document holding these last runs.
+    fn seeded(quick: u64, compare: u64, full: u64) -> Value {
+        json!({
+            "id": "state", "cursor": "seq:0", "skipped_ids": [], "skips": {},
+            "last_quick": quick, "last_compare": compare, "last_full": full,
+        })
+    }
+
+    fn stopped() -> DatastoreError {
+        DatastoreError::Unavailable {
+            reason: "the test clock stopped".into(),
+        }
+    }
+
+    /// `run` with a clock that reads `times` one after the other and then
+    /// fails; what `run` returned and how often the clock was read.
+    async fn run_until_stopped(
+        importer: &Importer<'_>,
+        times: &[u64],
+    ) -> (Result<Infallible, DatastoreError>, usize) {
+        let source = shop(&[("A", 1)]);
+        let watch = Watch::new(importer, &source, schedule());
+        let asked = Cell::new(0);
+        let clock = || {
+            let i = asked.get();
+            asked.set(i + 1);
+            times.get(i).map(|&t| at(t)).ok_or_else(stopped)
+        };
+        let result = watch.run(&clock).await;
+        (result, asked.get())
+    }
+
+    async fn turn(
+        watch: &Watch<'_>,
+        now: u64,
+        runs: &mut LastRuns,
+        waiting_for: &mut Option<(Layer, UnixSeconds)>,
+    ) -> Turn {
+        watch.turn(at(now), runs, waiting_for).await
+    }
+
+    fn sent(transport: &ScriptedTransport) -> usize {
+        transport.sent().len()
+    }
+
+    #[tokio::test]
+    async fn a_failed_quick_sync_is_recorded_and_the_next_turn_waits_without_a_request() {
+        // The quick sync last ran ten minutes ago; the others are not due.
+        // Its state read gets no answer: the run fails.
+        let (client, transport) = Script::new()
+            .docs(vec![seeded(NOON - 10 * MINUTE, NOON - MINUTE, TONIGHT)])
+            .client();
+        let names = names();
+        let importer = Importer::new(&client, &names, KeepSold::days(7));
+        let source = shop(&[("A", 1)]);
+        let watch = Watch::new(&importer, &source, schedule());
+        let mut runs = LastRuns::from_state(&importer.state().await.unwrap());
+        let mut waiting_for = None;
+
+        let ran = turn(&watch, NOON, &mut runs, &mut waiting_for).await;
+        assert!(
+            matches!(&ran, Turn::Ran(line) if line.contains("quick sync") && line.contains("failed:")),
+            "{ran:?}"
+        );
+        assert_eq!(
+            runs.quick,
+            Some(at(NOON)),
+            "the start is recorded, not the due time"
+        );
+        assert_eq!(
+            calls(&transport),
+            [call(Method::Post, SYNC_READ), call(Method::Post, SYNC_READ)]
+        );
+        // A second later: a wait for the rest of the interval, and no request.
+        let next = turn(&watch, NOON + 1, &mut runs, &mut waiting_for).await;
+        assert!(
+            matches!(next, Turn::Wait(pause) if pause == Duration::from_secs(MINUTE - 1)),
+            "{next:?}"
+        );
+        assert_eq!(sent(&transport), 2);
+    }
+
+    #[tokio::test]
+    async fn a_failed_run_does_not_end_the_loop() {
+        let (client, transport) = Script::new()
+            .docs(vec![seeded(NOON - 10 * MINUTE, NOON - MINUTE, TONIGHT)])
+            .client();
+        let names = names();
+        let importer = Importer::new(&client, &names, KeepSold::days(7));
+        // The quick sync at NOON fails; the loop reads the clock again, and
+        // only the clock's failure ends `run`.
+        let (result, asked) = run_until_stopped(&importer, &[NOON]).await;
+        assert_eq!(result.err(), Some(stopped()));
+        assert_eq!(asked, 2);
+        assert_eq!(
+            calls(&transport),
+            [call(Method::Post, SYNC_READ), call(Method::Post, SYNC_READ)]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_run_is_logged_and_the_loop_goes_on() {
+        // Only the comparison is due, and the index has three on offer of
+        // which the shop lists one: refused.
+        let state = seeded(NOON - 30, NOON - 31 * MINUTE, TONIGHT);
+        let (client, transport) = Script::new()
+            .docs(vec![state.clone()])
+            .docs(vec![state])
+            .docs(vec![
+                stock("A", 1),
+                stock("B", 1),
+                stock("C", 1),
+                sold("D", NOON - 8 * DAY),
+            ])
+            .client();
+        let names = names();
+        let importer = Importer::new(&client, &names, KeepSold::days(7));
+        let source = shop(&[("A", 1)]);
+        let watch = Watch::new(&importer, &source, schedule());
+        let mut runs = LastRuns::from_state(&importer.state().await.unwrap());
+        let mut waiting_for = None;
+
+        let ran = turn(&watch, NOON, &mut runs, &mut waiting_for).await;
+        assert!(
+            matches!(&ran, Turn::Ran(line) if line.contains("comparison") && line.contains("refused: it would mark 2 of 3")),
+            "{ran:?}"
+        );
+        assert_eq!(runs.compare, Some(at(NOON)));
+        // The loop goes on: the quick sync is next, 30 s on, and the refused
+        // comparison is not asked again; nothing was stored.
+        let next = turn(&watch, NOON + 1, &mut runs, &mut waiting_for).await;
+        assert!(
+            matches!(next, Turn::Wait(pause) if pause == Duration::from_secs(29)),
+            "{next:?}"
+        );
+        assert_eq!(waiting_for, Some((Layer::Quick, at(NOON + 30))));
+        let calls = calls(&transport);
+        assert_eq!(
+            calls,
+            [
+                call(Method::Post, SYNC_READ),
+                call(Method::Post, SYNC_READ),
+                call(Method::Post, PRODUCTS_READ),
+            ]
+        );
+        assert!(!calls.contains(&call(Method::Post, STORE)), "{calls:?}");
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_state_document_stops_run_before_anything_else() {
+        let (client, transport) = Script::new()
+            .docs(vec![json!({ "id": "state", "last_quick": "yesterday" })])
+            .client();
+        let names = names();
+        let importer = Importer::new(&client, &names, KeepSold::days(7));
+        let (result, asked) = run_until_stopped(&importer, &[NOON]).await;
+        let err = result.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                DatastoreError::Invalid {
+                    field: "index state",
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        assert_eq!(asked, 0, "the clock is not read");
+        assert_eq!(sent(&transport), 1);
+    }
+
+    #[tokio::test]
+    async fn a_last_start_after_now_in_the_state_is_due_one_interval_after_the_turn_that_saw_it() {
+        // The state document was written by a clock an hour fast.
+        let (client, transport) = Script::new()
+            .docs(vec![seeded(NOON + HOUR, NOON + HOUR, NOON + HOUR)])
+            .client();
+        let names = names();
+        let importer = Importer::new(&client, &names, KeepSold::days(7));
+        let source = shop(&[("A", 1)]);
+        let watch = Watch::new(&importer, &source, schedule());
+        let mut runs = LastRuns::from_state(&importer.state().await.unwrap());
+        let mut waiting_for = None;
+        let first = turn(&watch, NOON, &mut runs, &mut waiting_for).await;
+        assert!(
+            matches!(first, Turn::Wait(pause) if pause == Duration::from_secs(MINUTE)),
+            "{first:?}"
+        );
+        // Five seconds on the wait is shorter by five: the due time held.
+        let next = turn(&watch, NOON + 5, &mut runs, &mut waiting_for).await;
+        assert!(
+            matches!(next, Turn::Wait(pause) if pause == Duration::from_secs(MINUTE - 5)),
+            "{next:?}"
+        );
+        assert_eq!(waiting_for, Some((Layer::Quick, at(NOON + MINUTE))));
+        assert_eq!(sent(&transport), 1);
     }
 }

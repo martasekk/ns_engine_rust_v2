@@ -431,7 +431,7 @@ impl<'a> Importer<'a> {
                 Err(e) => return Err(e),
             },
         };
-        self.create(&n.products_next).await?;
+        self.create_next(&n.products_next).await?;
         // The marker of the swap: a task of this run's `_next`, waited to
         // success, that reads under the live name once the swap has happened.
         let marker = self
@@ -604,7 +604,7 @@ impl<'a> Importer<'a> {
         }
         let n = self.names;
         let leftover = self.drop_index(&n.info_next).await?;
-        self.create(&n.info_next).await?;
+        self.create_next(&n.info_next).await?;
         let marker = self.settings(&n.info_next, &IndexSettings::INFO).await?;
         self.write(&n.info_next, docs).await?;
         let swap = self.index.swap_indexes(&n.info, &n.info_next).await?;
@@ -780,6 +780,15 @@ impl<'a> Importer<'a> {
         }
     }
 
+    /// Creates a `_next` index right after `drop_index` deleted it. That it
+    /// exists already is the `TaskFailed` with code `index_already_exists`:
+    /// directly after a confirmed deletion it means another writer is building
+    /// in the same index, and going on would mix two builds and swap the mix in.
+    async fn create_next(&self, index: &IndexUid) -> Result<(), DatastoreError> {
+        let task = self.index.create_index(index).await?;
+        self.index.wait_task(task, TASK_WAIT).await
+    }
+
     /// Creates an index; one that exists already is no error.
     async fn create(&self, index: &IndexUid) -> Result<(), DatastoreError> {
         let task = self.index.create_index(index).await?;
@@ -809,4 +818,4 @@ impl<'a> Importer<'a> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

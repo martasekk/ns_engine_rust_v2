@@ -19,11 +19,11 @@ const DAY: u64 = 86_400;
 const EXPIRED: u64 = NOW - 8 * DAY;
 const RECENT: u64 = NOW - DAY;
 
-const SYNC_READ: &str = "/indexes/acme_sync/documents/fetch";
-const PRODUCTS_READ: &str = "/indexes/acme_products/documents/fetch";
+pub(crate) const SYNC_READ: &str = "/indexes/acme_sync/documents/fetch";
+pub(crate) const PRODUCTS_READ: &str = "/indexes/acme_products/documents/fetch";
 const PRODUCTS: &str = "/indexes/acme_products/documents";
 const DELETE: &str = "/indexes/acme_products/documents/delete-batch";
-const STORE: &str = "/indexes/acme_sync/documents";
+pub(crate) const STORE: &str = "/indexes/acme_sync/documents";
 
 fn now() -> UnixSeconds {
     UnixSeconds::new(NOW)
@@ -49,11 +49,11 @@ fn product(id: &str, pieces: u32) -> Product {
     serde_json::from_value(product_json(id, pieces)).unwrap()
 }
 
-fn stock(id: &str, pieces: u32) -> Value {
+pub(crate) fn stock(id: &str, pieces: u32) -> Value {
     json!({ "id": id, "availability": "in_stock", "quantity": pieces, "gone_at": null })
 }
 
-fn sold(id: &str, gone_at: u64) -> Value {
+pub(crate) fn sold(id: &str, gone_at: u64) -> Value {
     json!({ "id": id, "availability": "sold_out", "quantity": 0, "gone_at": gone_at })
 }
 
@@ -61,26 +61,26 @@ fn state_doc(cursor: &str) -> Value {
     json!({ "id": "state", "cursor": cursor, "skipped_ids": [], "skips": {} })
 }
 
-fn names() -> IndexNames {
+pub(crate) fn names() -> IndexNames {
     IndexNames::new(&IndexUid::parse("acme").unwrap()).unwrap()
 }
 
 /// The replies the index gives, in order. Every write is answered `202` and
 /// then, on its task's first poll, `succeeded`.
-struct Script {
+pub(crate) struct Script {
     replies: Vec<Reply>,
     task: u64,
 }
 
 impl Script {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             replies: Vec::new(),
             task: 0,
         }
     }
 
-    fn docs(mut self, results: Vec<Value>) -> Self {
+    pub(crate) fn docs(mut self, results: Vec<Value>) -> Self {
         let total = results.len();
         self.replies.push(ScriptedTransport::reply(
             200,
@@ -134,7 +134,7 @@ impl Script {
         self
     }
 
-    fn client(self) -> (MeiliClient, Arc<ScriptedTransport>) {
+    pub(crate) fn client(self) -> (MeiliClient, Arc<ScriptedTransport>) {
         let transport = Arc::new(ScriptedTransport::new(self.replies));
         let key = ApiKey::new("import-key").unwrap();
         (MeiliClient::new(transport.clone(), key), transport)
@@ -142,7 +142,7 @@ impl Script {
 }
 
 /// Every request but the task polls, as (method, path).
-fn calls(transport: &ScriptedTransport) -> Vec<(Method, String)> {
+pub(crate) fn calls(transport: &ScriptedTransport) -> Vec<(Method, String)> {
     transport
         .sent()
         .into_iter()
@@ -151,7 +151,7 @@ fn calls(transport: &ScriptedTransport) -> Vec<(Method, String)> {
         .collect()
 }
 
-fn call(method: Method, path: &str) -> (Method, String) {
+pub(crate) fn call(method: Method, path: &str) -> (Method, String) {
     (method, path.to_string())
 }
 
@@ -176,7 +176,7 @@ fn ids_of(documents: &Value) -> Vec<String> {
         .collect()
 }
 
-fn shop(products: &[(&str, u32)]) -> MemorySource {
+pub(crate) fn shop(products: &[(&str, u32)]) -> MemorySource {
     MemorySource::new(products.iter().map(|(i, n)| product(i, *n)).collect()).unwrap()
 }
 
@@ -1231,4 +1231,57 @@ async fn sync_info_whose_swap_is_not_seen_in_time_deletes_nothing() {
         })
     );
     assert_eq!(after_swap(&transport), [call(Method::Get, "/tasks/2")]);
+}
+
+fn already_exists(result: &Result<impl fmt::Debug, DatastoreError>) -> bool {
+    matches!(result, Err(DatastoreError::TaskFailed { code, .. }) if code == "index_already_exists")
+}
+
+/// `_products_next` deleted and then found to exist again: another writer
+/// builds in it. The run stops there: no settings, no documents, no swap.
+#[tokio::test]
+async fn a_full_sync_whose_next_exists_right_after_its_deletion_fails_before_writing() {
+    let source = shop(&[("A", 1)]);
+    let (client, transport) = Script::new()
+        .docs(vec![state_doc("seq:0")])
+        .task() // the leftover products_next is deleted
+        .failed("index_already_exists") // and is there again
+        .client();
+    let names = names();
+    let importer = Importer::new(&client, &names, KeepSold::days(7));
+    let result = importer.full_sync(&source, now(), Force::No).await;
+    assert!(already_exists(&result), "{result:?}");
+    assert_eq!(
+        calls(&transport),
+        [
+            call(Method::Post, SYNC_READ),
+            call(Method::Delete, "/indexes/acme_products_next"),
+            call(Method::Post, "/indexes"),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn sync_info_whose_next_exists_right_after_its_deletion_fails_before_writing() {
+    let doc = crate::info::parse_info(
+        "doruceni",
+        "---\nkind: faq\ntitle: Doručení\n---\nDo dvou dnů.",
+        now(),
+    )
+    .unwrap();
+    let (client, transport) = Script::new()
+        .task() // the leftover info_next is deleted
+        .failed("index_already_exists") // and is there again
+        .client();
+    let names = names();
+    let importer = Importer::new(&client, &names, KeepSold::days(7));
+    let result = importer.sync_info(&[doc]).await;
+    assert!(already_exists(&result), "{result:?}");
+    assert_eq!(
+        calls(&transport),
+        [
+            call(Method::Delete, "/indexes/acme_info_next"),
+            call(Method::Post, "/indexes"),
+        ]
+    );
 }
