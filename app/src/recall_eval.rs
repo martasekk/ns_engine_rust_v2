@@ -880,6 +880,12 @@ pub enum Fallback {
     /// and returned the lexical list before dialling (`stored.is_empty()`),
     /// or no hybrid search ran.
     NoSearch,
+    /// The turn sent fewer queries to `/embed` than it makes hybrid fact
+    /// searches ([`SEARCHES_PER_TURN`]): at least one search returned the
+    /// lexical list before dialling, as `hybrid_fact_hits` does when its read
+    /// of the vectors or facts fails, and the one that was seen may not be
+    /// the one the prompt was built from.
+    MissedSearch,
     /// An `/embed` or `/rerank` call failed (a refusal, the 2 s request
     /// timeout, or the client out of service). The run stops on it, so a
     /// ledger row never holds this; it keeps [`classify`] total.
@@ -905,6 +911,7 @@ impl Fallback {
         match self {
             Fallback::FactsWithoutVector => "facts-without-vector",
             Fallback::NoSearch => "no-search",
+            Fallback::MissedSearch => "missed-search",
             Fallback::EncoderFailed => "encoder-failed",
             Fallback::StoppedAfterEmbed => "stopped-after-embed",
             Fallback::RerankUnusable => "rerank-unusable",
@@ -980,6 +987,21 @@ fn classify(
     out.sort();
     out.dedup();
     out
+}
+
+/// The hybrid fact searches one question's turn makes on this arm (a Task
+/// turn whose scripted emitter answers with `respond_directly`): one for the
+/// emitter's prompt (`select_facts` in `crates/engine/src/turn/prompt.rs`)
+/// and one for the reply (`crates/engine/src/turn/reply.rs`). Pinned by
+/// `a_hybrid_turn_makes_the_expected_searches`.
+const SEARCHES_PER_TURN: usize = 2;
+
+/// [`Fallback::MissedSearch`] when the turn's calls hold some query embeds
+/// but fewer than [`SEARCHES_PER_TURN`]. None at all is [`classify`]'s
+/// [`Fallback::NoSearch`].
+fn missed_search(calls: &[Call]) -> Option<Fallback> {
+    let queries = calls.iter().filter(|c| c.op == Op::EmbedQuery).count();
+    (queries > 0 && queries < SEARCHES_PER_TURN).then_some(Fallback::MissedSearch)
 }
 
 fn seed_fact(seed: &SeedFact, scope: &str, at: Timestamp) -> Fact {
@@ -1214,7 +1236,10 @@ async fn probe_hybrid(
     let closed = Instant::now();
     observed.failure_since(from, during)?;
     let budget = Duration::from_millis(setup.config.recall.rerank_budget_ms);
-    let fallbacks = classify(&observed.since(mark), (opened, closed), budget, missing);
+    let calls = observed.since(mark);
+    let mut fallbacks = classify(&calls, (opened, closed), budget, missing);
+    fallbacks.extend(missed_search(&calls));
+    fallbacks.sort();
     let probe = read_probe(&store, &session, before, question).await?;
     Ok(HybridMeasured {
         id: question.id.clone(),
@@ -1786,10 +1811,20 @@ fn diff_lines(previous: Option<&Row>, current: &Row) -> String {
     for old in &prev.arms {
         if !current.arms.iter().any(|a| a.arm == old.arm) {
             let (shown, n) = old.totals();
+            // No column of this output marks the old number, so the line
+            // carries the mark and the count itself.
+            let fell_back = match &old.hybrid {
+                Some(h) if !h.fell_back.is_empty() => format!(
+                    ", {} of {} questions fell back",
+                    h.fell_back.len(),
+                    prev.questions
+                ),
+                _ => String::new(),
+            };
             let _ = writeln!(
                 s,
-                "  arm {}: no longer in the row (was {shown}/{n}).",
-                old.arm.label()
+                "  arm {}: no longer in the row (was {shown}/{n}{fell_back}).",
+                column_head(old)
             );
         }
     }
@@ -2919,6 +2954,90 @@ text = "What is my password?"
         assert!(times.contains("hybrid run: "), "{times}");
     }
 
+    /// A normal question turn on the hybrid arm, through the fake encoder,
+    /// sends exactly [`SEARCHES_PER_TURN`] queries to `/embed`, each with its
+    /// `/rerank`. An engine change that adds or drops a fact search fails
+    /// here instead of flagging every question `missed-search`.
+    #[tokio::test]
+    async fn a_hybrid_turn_makes_the_expected_searches() {
+        let fixture = with_paraphrase();
+        let q = fixture
+            .questions
+            .iter()
+            .find(|q| q.id == "paraphrase")
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let observed = Arc::new(Observed::new(Arc::new(FakeEncoder(FakeMode::Working))));
+        let encoder: Arc<dyn TextEncoder> = observed.clone();
+        let store = Arc::new(
+            hybrid_store(
+                &dir.path().join("turn.sqlite"),
+                encoder,
+                &LocalConfig::shipped(),
+            )
+            .unwrap(),
+        );
+        let session = SessionId(SESSION.into());
+        let scope = (EngineConfig::default().scope_for)(&session);
+        let at = Timestamp(nscore::now_ms());
+        for seed in fixture.distractors.iter().chain(&q.facts) {
+            store.put_fact(seed_fact(seed, &scope, at)).await.unwrap();
+        }
+        let mark = observed.mark();
+        turn(&store, Arm::Hybrid, &session, &q.id, &q.text)
+            .await
+            .unwrap();
+        let calls = observed.since(mark);
+        let ops: Vec<Op> = calls.iter().map(|c| c.op).collect();
+        let queries = ops.iter().filter(|op| **op == Op::EmbedQuery).count();
+        let reranks = ops.iter().filter(|op| **op == Op::Rerank).count();
+        assert_eq!(queries, SEARCHES_PER_TURN, "{ops:?}");
+        assert_eq!(reranks, SEARCHES_PER_TURN, "{ops:?}");
+        assert_eq!(missed_search(&calls), None);
+    }
+
+    /// A turn whose calls show one search fewer than the turn makes is
+    /// reported, though the search that was seen is clean: the case of a
+    /// store read error on the emitter's search and a clean reply search.
+    #[test]
+    fn a_turn_with_a_search_missing_is_reported() {
+        let t0 = Instant::now();
+        let embed = |a, b| call(Op::EmbedQuery, a, b, Answer::Vectors { empty: 0 }, t0);
+        let ranked = |a, b| {
+            call(
+                Op::Rerank,
+                a,
+                b,
+                Answer::Ranked {
+                    len: 3,
+                    in_range: true,
+                },
+                t0,
+            )
+        };
+        let one = [embed(10, 20), ranked(20, 30)];
+        assert_eq!(
+            classify(
+                &one,
+                (t0, t0 + Duration::from_millis(40)),
+                Duration::from_millis(800),
+                0
+            ),
+            vec![]
+        );
+        assert_eq!(SEARCHES_PER_TURN, 2);
+        assert_eq!(missed_search(&one), Some(Fallback::MissedSearch));
+        let two = [embed(10, 20), ranked(20, 30), embed(40, 50), ranked(50, 60)];
+        assert_eq!(missed_search(&two), None);
+        // None at all is classify's `no-search`, not a second label.
+        assert_eq!(missed_search(&[]), None);
+        assert_eq!(Fallback::MissedSearch.label(), "missed-search");
+        assert_eq!(
+            serde_json::to_string(&Fallback::MissedSearch).unwrap(),
+            "\"missed-search\""
+        );
+    }
+
     /// A rerank past the budget: the store returns the lexical list, the
     /// run counts every question as fallen back, and the table says so
     /// beside the column. The paraphrase is then not shown, which is the
@@ -3099,6 +3218,48 @@ text = "What is my password?"
         );
     }
 
+    /// The window opens at the turn's start (or the end of the call before
+    /// the embed), not at the embed's own start: the store's clock runs
+    /// through its reads before it dials. 150 ms of store work, a 300 ms
+    /// embed and a 400 ms rerank are 850 ms against an 800 ms budget.
+    #[test]
+    fn the_budget_window_opens_before_the_embed() {
+        let t0 = Instant::now();
+        let budget = Duration::from_millis(800);
+        let calls = [
+            call(Op::EmbedQuery, 150, 450, Answer::Vectors { empty: 0 }, t0),
+            call(
+                Op::Rerank,
+                450,
+                850,
+                Answer::Ranked {
+                    len: 3,
+                    in_range: true,
+                },
+                t0,
+            ),
+        ];
+        assert_eq!(
+            classify(&calls, (t0, t0 + Duration::from_millis(850)), budget, 0),
+            vec![Fallback::OverBudget]
+        );
+        // After a passage embed the window opens at that call's end.
+        let after_passage = [
+            call(Op::EmbedPassage, 0, 100, Answer::Vectors { empty: 0 }, t0),
+            calls[0].clone(),
+            calls[1].clone(),
+        ];
+        assert_eq!(
+            classify(
+                &after_passage,
+                (t0, t0 + Duration::from_millis(850)),
+                budget,
+                0
+            ),
+            vec![]
+        );
+    }
+
     /// `--local` with nothing listening: refused before any question, exit
     /// 2, no ledger created and an existing one left byte for byte.
     #[tokio::test]
@@ -3213,6 +3374,59 @@ text = "What is my password?"
             "{diff}"
         );
         assert!(diff.contains("hybrid: no longer shown: m2"), "{diff}");
+    }
+
+    /// A hybrid arm that fell back and is gone from the next row: its old
+    /// count carries the mark and the fallback count, as no column of the
+    /// new output marks it. Back to a clean hybrid arm, the fallback line
+    /// stands beside the old counts.
+    #[test]
+    fn a_gone_hybrid_arm_that_fell_back_is_marked() {
+        let results = [
+            measured("m1", Kind::Direct, true, true, Tier::Chat),
+            measured("m2", Kind::WordForm, false, false, Tier::Chat),
+        ];
+        let hm = |id: &str, kind, shown, fallbacks: Vec<Fallback>| HybridMeasured {
+            id: id.into(),
+            kind,
+            probe: Probe {
+                fact_keys: vec![],
+                tier: Some(Tier::Task),
+                model_calls: 1,
+            },
+            shown,
+            fallbacks,
+            facts_without_vector: 0,
+            elapsed: Duration::from_millis(5),
+        };
+        let mut h = HybridRun {
+            measured: vec![
+                hm("m1", Kind::Direct, true, vec![]),
+                hm("m2", Kind::WordForm, false, vec![Fallback::MissedSearch]),
+            ],
+            encoder: "bge-m3".into(),
+            base_url: "http://127.0.0.1:7374".into(),
+            dim: 1024,
+            rerank_budget_ms: 800,
+            pool_facts: 3,
+            pool_facts_without_vector: 0,
+            pool_seed: Duration::from_millis(1),
+            total: Duration::from_millis(12),
+        };
+        let fell = build_row_with("f", &results, Some(&h), 1);
+        let two = build_row("f", &results, 2);
+        assert_eq!(
+            diff_lines(Some(&fell), &two),
+            "  arm hybrid*: no longer in the row (was 1/2, 1 of 2 questions fell back).\n"
+        );
+        h.measured[1] = hm("m2", Kind::WordForm, true, vec![]);
+        let clean = build_row_with("f", &results, Some(&h), 3);
+        let diff = diff_lines(Some(&fell), &clean);
+        assert!(
+            diff.contains("hybrid: questions that fell back: 1 -> 0"),
+            "{diff}"
+        );
+        assert!(diff.contains("hybrid · word-form: 0/1 -> 1/1"), "{diff}");
     }
 
     /// The three arms against the real service, on the small fixture.
