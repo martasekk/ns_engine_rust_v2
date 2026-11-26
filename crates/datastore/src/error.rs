@@ -53,4 +53,13 @@ pub enum DatastoreError {
     /// shop's own error text, which can show server paths.
     #[error("the shop is unavailable: {reason}")]
     ShopUnavailable { reason: String },
+    /// A key the configuration names is set nowhere: not in the process
+    /// environment and not in the `.env` beside the configuration. Names
+    /// the variable, never a value.
+    #[error("the key variable {variable} is set neither in the environment nor in the .env beside the config")]
+    MissingKey { variable: String },
+    /// A file the importer reads or writes: which, and what went wrong. Never
+    /// holds the file's content, which can be a key.
+    #[error("{path}: {reason}")]
+    File { path: String, reason: String },
 }

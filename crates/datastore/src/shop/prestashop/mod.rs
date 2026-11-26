@@ -37,7 +37,7 @@ fn invalid(field: &'static str, reason: impl Into<String>) -> DatastoreError {
 /// An address the source builds on: `http(s)://` and something after it, no
 /// query, no fragment, no white space. A trailing `/` is dropped, so that the
 /// paths appended to it start with one.
-fn check_address(field: &'static str, s: &str) -> Result<String, DatastoreError> {
+pub(crate) fn check_address(field: &'static str, s: &str) -> Result<String, DatastoreError> {
     let s = s.trim_end_matches('/');
     let rest = s
         .strip_prefix("https://")
@@ -61,6 +61,28 @@ fn check_address(field: &'static str, s: &str) -> Result<String, DatastoreError>
         ));
     }
     Ok(s.to_string())
+}
+
+/// A name an environment variable can have: A-Z, 0-9 and '_', not starting
+/// with a digit, at most 100. A key is always named by such a variable,
+/// never written into a configuration.
+pub(crate) fn check_env_name(field: &'static str, name: &str) -> Result<(), DatastoreError> {
+    let ok = !name.is_empty()
+        && name.len() <= KEY_ENV_MAX
+        && !name.starts_with(|c: char| c.is_ascii_digit())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
+    if ok {
+        Ok(())
+    } else {
+        Err(invalid(
+            field,
+            format!(
+                "is not an environment variable name (A-Z, 0-9 and '_', not starting with a digit, at most {KEY_ENV_MAX})"
+            ),
+        ))
+    }
 }
 
 /// What the shop calls one of its condition values, and the warranty that
@@ -147,20 +169,7 @@ impl PrestaShopSettings {
     ) -> Result<Self, DatastoreError> {
         let url = check_address("url", url)?;
         let page_url = check_address("page_url", page_url)?;
-        let key_ok = !key_env.is_empty()
-            && key_env.len() <= KEY_ENV_MAX
-            && !key_env.starts_with(|c: char| c.is_ascii_digit())
-            && key_env
-                .bytes()
-                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
-        if !key_ok {
-            return Err(invalid(
-                "key_env",
-                format!(
-                    "is not an environment variable name (A-Z, 0-9 and '_', not starting with a digit, at most {KEY_ENV_MAX})"
-                ),
-            ));
-        }
+        check_env_name("key_env", key_env)?;
         Ok(Self {
             url,
             key_env: key_env.to_string(),

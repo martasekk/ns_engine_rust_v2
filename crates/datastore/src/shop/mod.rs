@@ -14,6 +14,7 @@ mod memory;
 mod prestashop;
 
 pub use memory::MemorySource;
+pub(crate) use prestashop::{check_address, check_env_name};
 pub use prestashop::{ConditionGrade, OrderLines, PrestaShopSettings, PrestaShopSource};
 
 use crate::contract::{Product, ProductId, Quantity, UnixSeconds};

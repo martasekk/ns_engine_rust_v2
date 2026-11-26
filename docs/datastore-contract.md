@@ -58,6 +58,33 @@ collection for a number of days the company sets, so that a question about it ca
 | `url` | string or null | as a product url |
 | `updated_at` | integer | Unix seconds of the write |
 
+## Index settings
+
+Set by the importer's `init`, and on every new `<prefix>_products_next` and `<prefix>_info_next` before it is
+swapped in (a swap carries the settings with the documents). Both indexes have the primary key `id`.
+
+| Index | Searchable, in order of importance | Filterable | Sortable |
+|---|---|---|---|
+| `<prefix>_products` | `name`, `reference`, `manufacturer`, `category`, `features_text`, `description` | `price_minor`, `availability`, `category`, `manufacturer`, `condition`, `gone_at` | `price_minor` |
+| `<prefix>_info` | `title`, `text` | `kind` | none |
+
+Typo tolerance stays at the service's defaults. A reader may filter and sort only on the fields above.
+
+## Keys
+
+- **Search key**, for the chatbot: the action `search` on `<prefix>_products` and `<prefix>_info` only. It reads
+  neither the importer's own `<prefix>_sync` nor `<prefix>_products_next`, and it cannot write.
+- **Import key**, for the importer: document, index, settings, swap and task actions on the company's own indexes
+  only. `init` names them exactly (`<prefix>_products`, `<prefix>_products_next`, `<prefix>_info`,
+  `<prefix>_info_next`, `<prefix>_sync`) rather than as the pattern `<prefix>_*`, which would also match the
+  indexes of a company whose prefix is this one followed by `_` and more.
+- Both are made by `init` with the master key, which `init` reads from `NS_MEILI_MASTER_KEY` in the environment of
+  that one run and which is never stored. `init` writes the two values into the gitignored `.env` beside the
+  configuration under the variable names the `[datastore]` section gives (`key_env`, default `NS_DATASTORE_KEY`;
+  `import_key_env`, default `NS_DATASTORE_IMPORT_KEY`), refuses to replace a variable that is already set, and
+  prints only the names.
+- The shop key is the shop's own and GET-only; the contract does not depend on it.
+
 ## Example
 
 ```json

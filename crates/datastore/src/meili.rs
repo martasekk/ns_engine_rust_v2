@@ -15,7 +15,7 @@
 //! Shapes and status codes were checked against a local v1.58.0 on 2026-11-26
 //! (the plan's log has the probe). `tests/live_meili.rs` repeats that check.
 
-use crate::contract::StockPatch;
+use crate::contract::{ProductId, StockPatch};
 use crate::error::DatastoreError;
 use crate::transport::{
     ApiKey, AuthScheme, Method, Request, Response, SearchTransport, TransportFailure,
@@ -289,8 +289,8 @@ impl KeyAction {
     }
 }
 
-/// The indexes a key applies to: one by name, or every index whose name
-/// starts with a given index name (`acme_` gives `acme_*`).
+/// The indexes a key applies to: one by name, or every index of one company
+/// (`acme` gives `acme_*`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct IndexPattern(String);
 
@@ -299,8 +299,13 @@ impl IndexPattern {
         Self(index.as_str().to_string())
     }
 
-    pub fn starting_with(prefix: &IndexUid) -> Self {
-        Self(format!("{}*", prefix.as_str()))
+    /// Every index of one company: the bare prefix `acme` gives `acme_*`.
+    /// The `_` is appended here, so that no caller can make `acme*`, which
+    /// would also match the indexes of a company called `acme2`. It still
+    /// matches those of a company whose prefix is `acme_` followed by more
+    /// (`acme_2`); `init` therefore names its indexes exactly.
+    pub fn of_company(prefix: &IndexUid) -> Self {
+        Self(format!("{}_*", prefix.as_str()))
     }
 
     pub fn as_str(&self) -> &str {
@@ -453,6 +458,28 @@ impl MeiliClient {
         let body = json!({ "filter": filter.to_json() });
         self.submit(Method::Post, &path, Some(&body), Some(index))
             .await
+    }
+
+    /// Deletes the documents with these ids, and nothing else. An id the
+    /// index does not hold is no error. One task per 1,000; none for no ids.
+    /// The importer deletes expired sold items this way rather than by a
+    /// filter on `gone_at`, which would also match an expired item that the
+    /// same run is about to write whole again.
+    pub async fn delete_documents(
+        &self,
+        index: &IndexUid,
+        ids: &[ProductId],
+    ) -> Result<Vec<TaskUid>, DatastoreError> {
+        let path = format!("/indexes/{}/documents/delete-batch", index.as_str());
+        let mut tasks = Vec::with_capacity(ids.len().div_ceil(BATCH));
+        for batch in ids.chunks(BATCH) {
+            let body = json!(batch.iter().map(ProductId::as_str).collect::<Vec<_>>());
+            tasks.push(
+                self.submit(Method::Post, &path, Some(&body), Some(index))
+                    .await?,
+            );
+        }
+        Ok(tasks)
     }
 
     /// Exchanges the contents of two indexes in one step.
@@ -722,7 +749,7 @@ fn classify(response: &Response, index: Option<&IndexUid>) -> DatastoreError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::contract::{Availability, Product, ProductId, Quantity, UnixSeconds};
+    use crate::contract::{Availability, Product, Quantity, UnixSeconds};
     use crate::transport::{ScriptedTransport, SentRequest};
     use serde::Deserialize;
 
@@ -931,6 +958,27 @@ mod tests {
             sent.body,
             Some(json!({"filter": ["availability = \"sold_out\"", "gone_at < 100"]}))
         );
+    }
+
+    #[tokio::test]
+    async fn delete_documents_names_the_ids_and_sends_nothing_for_none() {
+        let (client, transport) = client(vec![accepted(7)]);
+        assert!(client
+            .delete_documents(&index(), &[])
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(transport.sent().is_empty(), "nothing may be sent");
+        let ids = [
+            ProductId::parse("1").unwrap(),
+            ProductId::parse("2").unwrap(),
+        ];
+        let tasks = client.delete_documents(&index(), &ids).await.unwrap();
+        assert_eq!(tasks.iter().map(|t| t.get()).collect::<Vec<_>>(), [7]);
+        let sent = only(&transport);
+        assert_eq!(sent.method, Method::Post);
+        assert_eq!(sent.path, "/indexes/acme_products/documents/delete-batch");
+        assert_eq!(sent.body, Some(json!(["1", "2"])));
     }
 
     #[tokio::test]
@@ -1455,7 +1503,9 @@ mod tests {
                 "updatedAt": "2026-11-26T12:00:00Z",
             }),
         )]);
-        let prefix = IndexUid::parse("acme_").unwrap();
+        let prefix = IndexUid::parse("acme").unwrap();
+        assert_eq!(IndexPattern::of_company(&prefix).as_str(), "acme_*");
+        assert_ne!(IndexPattern::of_company(&prefix).as_str(), "acme*");
         let made = client
             .create_key(
                 "acme-import",
@@ -1468,7 +1518,7 @@ mod tests {
                     KeyAction::Tasks,
                 ],
                 &[
-                    IndexPattern::starting_with(&prefix),
+                    IndexPattern::of_company(&prefix),
                     IndexPattern::exact(&index()),
                 ],
             )

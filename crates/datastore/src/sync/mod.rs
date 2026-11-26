@@ -4,10 +4,16 @@
 //! - `decide`: the four decisions, as pure functions over the index's state
 //!   and a source's answer. Nothing in it calls a source or the index; the
 //!   importer reads both, hands them in, and writes what comes out.
+//! - `run`: the importer's one-shot runs, which do that reading and writing.
 
 mod decide;
+mod run;
 
 pub use decide::{
     compare, merge, quick, swap_guard, Comparison, ComparisonDiff, Force, IndexState, IndexedStock,
     KeepSold, MergeCounts, Merged, QuickWrites, Refusal, Verdict, ViewOutcome, STATE_FIELDS,
+};
+pub use run::{
+    CompareReport, CursorUse, FullReport, Importer, InfoReport, InitReport, Leftover, Outcome,
+    QuickReport, RefusalText, StatusReport, SyncState,
 };

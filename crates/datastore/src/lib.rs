@@ -11,21 +11,32 @@
 //! - `sync`: the decisions of a sync (swap guard, full-sync merge, comparison
 //!   and quick diff) as pure functions over the index's state.
 //!
-//! The importer's commands and the tools arrive in the later steps of
-//! `docs/plans/2026-11-26-public-datastore.md`.
+//! - `config`: the `[datastore]` section of a company's configuration and
+//!   the keys it names.
+//! - `info`: info documents read from a folder of Markdown files.
+//!
+//! The importer's binary is `src/bin/ns-datastore.rs`; `watch` and the tools
+//! arrive in the later steps of `docs/plans/2026-11-26-public-datastore.md`.
 
+mod config;
 mod contract;
 mod error;
+mod info;
 mod meili;
 mod shop;
 mod sync;
 mod transport;
 
+pub use config::{
+    append_env, config_dir, env_file, DatastoreConfig, EnvName, IndexNames, InfoIndex,
+    LiveStockConfig, Secrets, SourceConfig, SourceKind, TenantId, TimeOfDay, ENV_FILE, TENANT_DIR,
+};
 pub use contract::{
     Availability, Currency, InfoDoc, InfoId, InfoKind, Money, Product, ProductId, Quantity,
     StockPatch, UnixSeconds, CONTRACT_VERSION,
 };
 pub use error::DatastoreError;
+pub use info::{parse_info, read_info_dir};
 pub use meili::{
     CreatedKey, DocumentPage, Excerpt, Filter, Hit, IndexPattern, IndexSettings, IndexUid,
     KeyAction, KeyUid, MeiliClient, Order, SearchPage, SearchQuery, Sort, TaskUid,
@@ -38,6 +49,10 @@ pub use shop::{
 pub use sync::{
     compare, merge, quick, swap_guard, Comparison, ComparisonDiff, Force, IndexState, IndexedStock,
     KeepSold, MergeCounts, Merged, QuickWrites, Refusal, Verdict, ViewOutcome, STATE_FIELDS,
+};
+pub use sync::{
+    CompareReport, CursorUse, FullReport, Importer, InfoReport, InitReport, Leftover, Outcome,
+    QuickReport, RefusalText, StatusReport, SyncState,
 };
 pub use transport::{
     ApiKey, AuthScheme, Method, Request, ReqwestTransport, Response, ScriptedTransport,
