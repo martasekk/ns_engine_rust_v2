@@ -1,0 +1,1887 @@
+# Retrieval split eval, question set (plan 2026-11-26-retrieval-split-eval.md, RQ-1).
+#
+# Everything here is invented (decision D3): one made-up customer of a made-up shop selling refurbished
+# electronics and tools ("Arvel" and "Kovar" are made-up brands, "Vzorov" a made-up town, "DoDveří",
+# "Doruč-To", "Balíkobus" and "Rychlo Expres" made-up carriers). No real person, company, address,
+# e-mail or phone.
+#
+# Each question's facts are seeded on top of the shared [[distractor]] pool; no key is in both.
+# The pool holds near-misses (neighbouring order and return numbers, other devices of the same brands,
+# shop policies) and never holds a fact that answers a question or contains one of its answers.
+#
+# The question set is fixed before any run (D7); changes go into the plan's Log with the date.
+# Kinds are measured against the lexical fact path (nscore::lexical_rank): see the tests in
+# app/src/recall_eval.rs, which pin the property of each kind.
+version = 1
+
+[[distractor]]
+key = "order.2220.status"
+value = "čeká na platbu"
+
+[[distractor]]
+key = "order.2220.total"
+value = "celkem 2 687 Kč"
+
+[[distractor]]
+key = "order.2220.tracking"
+value = "sledovací číslo ZK47407900"
+
+[[distractor]]
+key = "order.2220.items"
+value = "vodováha Kovar 60 cm"
+
+[[distractor]]
+key = "order.2222.status"
+value = "předáno dopravci 15. 2."
+
+[[distractor]]
+key = "order.2222.total"
+value = "celkem 4 288 Kč"
+
+[[distractor]]
+key = "order.2224.status"
+value = "odesláno 19. 6. přes Balíkobus"
+
+[[distractor]]
+key = "order.2224.total"
+value = "celkem 6 700 Kč"
+
+[[distractor]]
+key = "order.2226.status"
+value = "čeká na platbu"
+
+[[distractor]]
+key = "order.2226.total"
+value = "celkem 3 312 Kč"
+
+[[distractor]]
+key = "order.2226.tracking"
+value = "sledovací číslo ZK44821680"
+
+[[distractor]]
+key = "order.2228.status"
+value = "odesláno 3. 5. přes Rychlo Expres"
+
+[[distractor]]
+key = "order.2228.total"
+value = "celkem 8 923 Kč"
+
+[[distractor]]
+key = "order.2230.status"
+value = "čeká na platbu"
+
+[[distractor]]
+key = "order.2230.total"
+value = "celkem 1 859 Kč"
+
+[[distractor]]
+key = "order.2230.tracking"
+value = "sledovací číslo ZK47545283"
+
+[[distractor]]
+key = "order.2230.items"
+value = "úhloměr Kovar U-1"
+
+[[distractor]]
+key = "order.2232.status"
+value = "odesláno 2. 11. přes Doruč-To"
+
+[[distractor]]
+key = "order.2232.total"
+value = "celkem 7 421 Kč"
+
+[[distractor]]
+key = "order.2232.tracking"
+value = "sledovací číslo ZK45124555"
+
+[[distractor]]
+key = "order.2234.status"
+value = "doručeno 23. 2."
+
+[[distractor]]
+key = "order.2234.total"
+value = "celkem 4 666 Kč"
+
+[[distractor]]
+key = "order.2235.status"
+value = "předáno dopravci 26. 4."
+
+[[distractor]]
+key = "order.2235.total"
+value = "celkem 6 144 Kč"
+
+[[distractor]]
+key = "order.2235.tracking"
+value = "sledovací číslo ZK42375577"
+
+[[distractor]]
+key = "order.2235.items"
+value = "sluchátka Arvel H2"
+
+[[distractor]]
+key = "order.2237.status"
+value = "zrušeno zákazníkem"
+
+[[distractor]]
+key = "order.2237.total"
+value = "celkem 8 108 Kč"
+
+[[distractor]]
+key = "order.2237.tracking"
+value = "sledovací číslo ZK42925930"
+
+[[distractor]]
+key = "order.2238.status"
+value = "doručeno 4. 5."
+
+[[distractor]]
+key = "order.2238.total"
+value = "celkem 5 941 Kč"
+
+[[distractor]]
+key = "order.2238.tracking"
+value = "sledovací číslo ZK49804525"
+
+[[distractor]]
+key = "order.2240.status"
+value = "doručeno 11. 6."
+
+[[distractor]]
+key = "order.2240.total"
+value = "celkem 7 745 Kč"
+
+[[distractor]]
+key = "order.2240.items"
+value = "sluchátka Arvel H2"
+
+[[distractor]]
+key = "order.2242.status"
+value = "doručeno 16. 2."
+
+[[distractor]]
+key = "order.2242.total"
+value = "celkem 8 346 Kč"
+
+[[distractor]]
+key = "order.2244.status"
+value = "odesláno 5. 5. přes Balíkobus"
+
+[[distractor]]
+key = "order.2244.total"
+value = "celkem 4 275 Kč"
+
+[[distractor]]
+key = "order.2244.tracking"
+value = "sledovací číslo ZK48183956"
+
+[[distractor]]
+key = "order.2246.status"
+value = "zrušeno zákazníkem"
+
+[[distractor]]
+key = "order.2246.total"
+value = "celkem 9 796 Kč"
+
+[[distractor]]
+key = "order.2246.tracking"
+value = "sledovací číslo ZK49366328"
+
+[[distractor]]
+key = "order.2248.status"
+value = "čeká na platbu"
+
+[[distractor]]
+key = "order.2248.total"
+value = "celkem 5 636 Kč"
+
+[[distractor]]
+key = "order.2250.status"
+value = "doručeno 4. 5."
+
+[[distractor]]
+key = "order.2250.total"
+value = "celkem 2 800 Kč"
+
+[[distractor]]
+key = "order.2250.tracking"
+value = "sledovací číslo ZK47666453"
+
+[[distractor]]
+key = "order.2250.items"
+value = "aku vrtačka Kovar V-14"
+
+[[distractor]]
+key = "order.2252.status"
+value = "předáno dopravci 7. 7."
+
+[[distractor]]
+key = "order.2252.total"
+value = "celkem 5 521 Kč"
+
+[[distractor]]
+key = "order.2254.status"
+value = "doručeno 23. 2."
+
+[[distractor]]
+key = "order.2254.total"
+value = "celkem 4 389 Kč"
+
+[[distractor]]
+key = "order.2256.status"
+value = "předáno dopravci 5. 2."
+
+[[distractor]]
+key = "order.2256.total"
+value = "celkem 4 862 Kč"
+
+[[distractor]]
+key = "order.2256.tracking"
+value = "sledovací číslo ZK46235169"
+
+[[distractor]]
+key = "order.2257.status"
+value = "odesláno 16. 1. přes Rychlo Expres"
+
+[[distractor]]
+key = "order.2257.total"
+value = "celkem 6 675 Kč"
+
+[[distractor]]
+key = "order.2257.tracking"
+value = "sledovací číslo ZK42226173"
+
+[[distractor]]
+key = "order.2259.status"
+value = "odesláno 25. 2. přes Doruč-To"
+
+[[distractor]]
+key = "order.2259.total"
+value = "celkem 5 640 Kč"
+
+[[distractor]]
+key = "order.2259.tracking"
+value = "sledovací číslo ZK47997708"
+
+[[distractor]]
+key = "order.2260.status"
+value = "předáno dopravci 1. 1."
+
+[[distractor]]
+key = "order.2260.total"
+value = "celkem 9 725 Kč"
+
+[[distractor]]
+key = "order.2260.items"
+value = "myš Arvel M1"
+
+[[distractor]]
+key = "order.2261.status"
+value = "doručeno 17. 10."
+
+[[distractor]]
+key = "order.2261.total"
+value = "celkem 3 330 Kč"
+
+[[distractor]]
+key = "order.2261.tracking"
+value = "sledovací číslo ZK43776226"
+
+[[distractor]]
+key = "order.2263.status"
+value = "doručeno 6. 6."
+
+[[distractor]]
+key = "order.2263.total"
+value = "celkem 7 150 Kč"
+
+[[distractor]]
+key = "order.2263.tracking"
+value = "sledovací číslo ZK46302824"
+
+[[distractor]]
+key = "order.2264.status"
+value = "předáno dopravci 20. 6."
+
+[[distractor]]
+key = "order.2264.total"
+value = "celkem 2 782 Kč"
+
+[[distractor]]
+key = "order.2266.status"
+value = "předáno dopravci 15. 6."
+
+[[distractor]]
+key = "order.2266.total"
+value = "celkem 2 390 Kč"
+
+[[distractor]]
+key = "order.2268.status"
+value = "čeká na platbu"
+
+[[distractor]]
+key = "order.2268.total"
+value = "celkem 6 274 Kč"
+
+[[distractor]]
+key = "order.2268.tracking"
+value = "sledovací číslo ZK40818240"
+
+[[distractor]]
+key = "order.2269.status"
+value = "čeká na platbu"
+
+[[distractor]]
+key = "order.2269.total"
+value = "celkem 1 155 Kč"
+
+[[distractor]]
+key = "order.2269.tracking"
+value = "sledovací číslo ZK42467772"
+
+[[distractor]]
+key = "order.2271.status"
+value = "čeká na platbu"
+
+[[distractor]]
+key = "order.2271.total"
+value = "celkem 9 231 Kč"
+
+[[distractor]]
+key = "order.2271.tracking"
+value = "sledovací číslo ZK42727686"
+
+[[distractor]]
+key = "order.2272.status"
+value = "předáno dopravci 17. 8."
+
+[[distractor]]
+key = "order.2272.total"
+value = "celkem 9 508 Kč"
+
+[[distractor]]
+key = "order.2274.status"
+value = "odesláno 16. 6. přes Balíkobus"
+
+[[distractor]]
+key = "order.2274.total"
+value = "celkem 2 340 Kč"
+
+[[distractor]]
+key = "order.2274.tracking"
+value = "sledovací číslo ZK41257178"
+
+[[distractor]]
+key = "order.2276.status"
+value = "doručeno 9. 6."
+
+[[distractor]]
+key = "order.2276.total"
+value = "celkem 7 971 Kč"
+
+[[distractor]]
+key = "order.2278.status"
+value = "čeká na platbu"
+
+[[distractor]]
+key = "order.2278.total"
+value = "celkem 4 344 Kč"
+
+[[distractor]]
+key = "order.2280.status"
+value = "odesláno 4. 9. přes Rychlo Expres"
+
+[[distractor]]
+key = "order.2280.total"
+value = "celkem 9 767 Kč"
+
+[[distractor]]
+key = "order.2280.tracking"
+value = "sledovací číslo ZK45385343"
+
+[[distractor]]
+key = "order.2280.items"
+value = "klávesnice Arvel K3"
+
+[[distractor]]
+key = "order.2282.status"
+value = "doručeno 26. 1."
+
+[[distractor]]
+key = "order.2282.total"
+value = "celkem 3 753 Kč"
+
+[[distractor]]
+key = "order.2282.tracking"
+value = "sledovací číslo ZK42870058"
+
+[[distractor]]
+key = "order.2284.status"
+value = "odesláno 6. 7. přes Balíkobus"
+
+[[distractor]]
+key = "order.2284.total"
+value = "celkem 8 596 Kč"
+
+[[distractor]]
+key = "order.2286.status"
+value = "doručeno 27. 1."
+
+[[distractor]]
+key = "order.2286.total"
+value = "celkem 1 413 Kč"
+
+[[distractor]]
+key = "order.2286.tracking"
+value = "sledovací číslo ZK48770783"
+
+[[distractor]]
+key = "order.2288.status"
+value = "předáno dopravci 24. 1."
+
+[[distractor]]
+key = "order.2288.total"
+value = "celkem 7 499 Kč"
+
+[[distractor]]
+key = "order.2289.status"
+value = "doručeno 5. 6."
+
+[[distractor]]
+key = "order.2289.total"
+value = "celkem 9 848 Kč"
+
+[[distractor]]
+key = "order.2289.tracking"
+value = "sledovací číslo ZK41712479"
+
+[[distractor]]
+key = "order.2292.status"
+value = "doručeno 27. 1."
+
+[[distractor]]
+key = "order.2292.total"
+value = "celkem 5 790 Kč"
+
+[[distractor]]
+key = "order.2292.tracking"
+value = "sledovací číslo ZK49117886"
+
+[[distractor]]
+key = "order.2294.status"
+value = "čeká na platbu"
+
+[[distractor]]
+key = "order.2294.total"
+value = "celkem 4 875 Kč"
+
+[[distractor]]
+key = "order.2296.status"
+value = "předáno dopravci 11. 9."
+
+[[distractor]]
+key = "order.2296.total"
+value = "celkem 5 596 Kč"
+
+[[distractor]]
+key = "order.2298.status"
+value = "zrušeno zákazníkem"
+
+[[distractor]]
+key = "order.2298.total"
+value = "celkem 3 301 Kč"
+
+[[distractor]]
+key = "order.2298.tracking"
+value = "sledovací číslo ZK44134036"
+
+[[distractor]]
+key = "order.2300.status"
+value = "doručeno 23. 5."
+
+[[distractor]]
+key = "order.2300.total"
+value = "celkem 6 452 Kč"
+
+[[distractor]]
+key = "order.2300.items"
+value = "sluchátka Arvel H2"
+
+[[distractor]]
+key = "order.2301.status"
+value = "odesláno 23. 11. přes Doruč-To"
+
+[[distractor]]
+key = "order.2301.total"
+value = "celkem 7 587 Kč"
+
+[[distractor]]
+key = "order.2301.tracking"
+value = "sledovací číslo ZK46721159"
+
+[[distractor]]
+key = "order.2303.status"
+value = "doručeno 3. 5."
+
+[[distractor]]
+key = "order.2303.total"
+value = "celkem 5 675 Kč"
+
+[[distractor]]
+key = "order.2303.tracking"
+value = "sledovací číslo ZK46879417"
+
+[[distractor]]
+key = "order.2304.status"
+value = "odesláno 7. 9. přes Doruč-To"
+
+[[distractor]]
+key = "order.2304.total"
+value = "celkem 2 790 Kč"
+
+[[distractor]]
+key = "order.2304.tracking"
+value = "sledovací číslo ZK41903330"
+
+[[distractor]]
+key = "order.2306.status"
+value = "předáno dopravci 8. 11."
+
+[[distractor]]
+key = "order.2306.total"
+value = "celkem 7 166 Kč"
+
+[[distractor]]
+key = "order.2308.status"
+value = "předáno dopravci 9. 9."
+
+[[distractor]]
+key = "order.2308.total"
+value = "celkem 6 844 Kč"
+
+[[distractor]]
+key = "order.2310.status"
+value = "zrušeno zákazníkem"
+
+[[distractor]]
+key = "order.2310.total"
+value = "celkem 8 430 Kč"
+
+[[distractor]]
+key = "order.2310.tracking"
+value = "sledovací číslo ZK44208955"
+
+[[distractor]]
+key = "order.2310.items"
+value = "repasovaný telefon Arvel P5"
+
+[[distractor]]
+key = "order.2312.status"
+value = "zrušeno zákazníkem"
+
+[[distractor]]
+key = "order.2312.total"
+value = "celkem 4 392 Kč"
+
+[[distractor]]
+key = "order.2314.status"
+value = "zrušeno zákazníkem"
+
+[[distractor]]
+key = "order.2314.total"
+value = "celkem 4 432 Kč"
+
+[[distractor]]
+key = "order.2314.tracking"
+value = "sledovací číslo ZK42630824"
+
+[[distractor]]
+key = "order.2316.status"
+value = "čeká na platbu"
+
+[[distractor]]
+key = "order.2316.total"
+value = "celkem 8 509 Kč"
+
+[[distractor]]
+key = "order.2316.tracking"
+value = "sledovací číslo ZK46633294"
+
+[[distractor]]
+key = "order.2318.status"
+value = "odesláno 3. 8. přes Balíkobus"
+
+[[distractor]]
+key = "order.2318.total"
+value = "celkem 6 656 Kč"
+
+[[distractor]]
+key = "order.2320.status"
+value = "zrušeno zákazníkem"
+
+[[distractor]]
+key = "order.2320.total"
+value = "celkem 7 556 Kč"
+
+[[distractor]]
+key = "order.2320.items"
+value = "svěrky Kovar 4 ks"
+
+[[distractor]]
+key = "order.2322.status"
+value = "doručeno 22. 10."
+
+[[distractor]]
+key = "order.2322.total"
+value = "celkem 3 379 Kč"
+
+[[distractor]]
+key = "order.2322.tracking"
+value = "sledovací číslo ZK48865516"
+
+[[distractor]]
+key = "order.2324.status"
+value = "doručeno 26. 8."
+
+[[distractor]]
+key = "order.2324.total"
+value = "celkem 1 431 Kč"
+
+[[distractor]]
+key = "order.2326.status"
+value = "odesláno 10. 1. přes Doruč-To"
+
+[[distractor]]
+key = "order.2326.total"
+value = "celkem 6 471 Kč"
+
+[[distractor]]
+key = "order.2328.status"
+value = "čeká na platbu"
+
+[[distractor]]
+key = "order.2328.total"
+value = "celkem 4 617 Kč"
+
+[[distractor]]
+key = "order.2328.tracking"
+value = "sledovací číslo ZK47322738"
+
+[[distractor]]
+key = "order.2329.status"
+value = "předáno dopravci 17. 1."
+
+[[distractor]]
+key = "order.2329.total"
+value = "celkem 9 568 Kč"
+
+[[distractor]]
+key = "order.2329.tracking"
+value = "sledovací číslo ZK43034357"
+
+[[distractor]]
+key = "order.2331.status"
+value = "odesláno 11. 5. přes Balíkobus"
+
+[[distractor]]
+key = "order.2331.total"
+value = "celkem 8 762 Kč"
+
+[[distractor]]
+key = "order.2331.tracking"
+value = "sledovací číslo ZK43933302"
+
+[[distractor]]
+key = "order.2332.status"
+value = "čeká na platbu"
+
+[[distractor]]
+key = "order.2332.total"
+value = "celkem 3 699 Kč"
+
+[[distractor]]
+key = "order.2334.status"
+value = "předáno dopravci 27. 7."
+
+[[distractor]]
+key = "order.2334.total"
+value = "celkem 8 372 Kč"
+
+[[distractor]]
+key = "order.2334.tracking"
+value = "sledovací číslo ZK41785186"
+
+[[distractor]]
+key = "order.2336.status"
+value = "předáno dopravci 15. 2."
+
+[[distractor]]
+key = "order.2336.total"
+value = "celkem 4 408 Kč"
+
+[[distractor]]
+key = "order.2338.status"
+value = "doručeno 27. 3."
+
+[[distractor]]
+key = "order.2338.total"
+value = "celkem 5 930 Kč"
+
+[[distractor]]
+key = "order.2340.status"
+value = "zrušeno zákazníkem"
+
+[[distractor]]
+key = "order.2340.total"
+value = "celkem 7 292 Kč"
+
+[[distractor]]
+key = "order.2340.tracking"
+value = "sledovací číslo ZK48040227"
+
+[[distractor]]
+key = "order.2340.items"
+value = "klávesnice Arvel K3"
+
+[[distractor]]
+key = "order.2341.status"
+value = "čeká na platbu"
+
+[[distractor]]
+key = "order.2341.total"
+value = "celkem 8 914 Kč"
+
+[[distractor]]
+key = "order.2341.tracking"
+value = "sledovací číslo ZK42769648"
+
+[[distractor]]
+key = "order.2343.status"
+value = "čeká na platbu"
+
+[[distractor]]
+key = "order.2343.total"
+value = "celkem 5 948 Kč"
+
+[[distractor]]
+key = "order.2343.tracking"
+value = "sledovací číslo ZK44956200"
+
+[[distractor]]
+key = "order.2344.status"
+value = "zrušeno zákazníkem"
+
+[[distractor]]
+key = "order.2344.total"
+value = "celkem 3 365 Kč"
+
+[[distractor]]
+key = "order.2346.status"
+value = "zrušeno zákazníkem"
+
+[[distractor]]
+key = "order.2346.total"
+value = "celkem 1 524 Kč"
+
+[[distractor]]
+key = "order.2346.tracking"
+value = "sledovací číslo ZK49730186"
+
+[[distractor]]
+key = "order.2348.status"
+value = "doručeno 23. 11."
+
+[[distractor]]
+key = "order.2348.total"
+value = "celkem 7 119 Kč"
+
+[[distractor]]
+key = "order.2349.status"
+value = "zrušeno zákazníkem"
+
+[[distractor]]
+key = "order.2349.total"
+value = "celkem 1 414 Kč"
+
+[[distractor]]
+key = "order.2349.tracking"
+value = "sledovací číslo ZK43008324"
+
+[[distractor]]
+key = "order.2351.status"
+value = "odesláno 14. 5. přes Balíkobus"
+
+[[distractor]]
+key = "order.2351.total"
+value = "celkem 8 856 Kč"
+
+[[distractor]]
+key = "order.2351.tracking"
+value = "sledovací číslo ZK49316094"
+
+[[distractor]]
+key = "order.2352.status"
+value = "čeká na platbu"
+
+[[distractor]]
+key = "order.2352.total"
+value = "celkem 2 232 Kč"
+
+[[distractor]]
+key = "order.2352.tracking"
+value = "sledovací číslo ZK48838519"
+
+[[distractor]]
+key = "order.2354.status"
+value = "zrušeno zákazníkem"
+
+[[distractor]]
+key = "order.2354.total"
+value = "celkem 8 487 Kč"
+
+[[distractor]]
+key = "order.2354.tracking"
+value = "sledovací číslo ZK41997862"
+
+[[distractor]]
+key = "order.2356.status"
+value = "zrušeno zákazníkem"
+
+[[distractor]]
+key = "order.2356.total"
+value = "celkem 5 718 Kč"
+
+[[distractor]]
+key = "order.2356.tracking"
+value = "sledovací číslo ZK41443266"
+
+[[distractor]]
+key = "order.2358.status"
+value = "odesláno 13. 4. přes Doruč-To"
+
+[[distractor]]
+key = "order.2358.total"
+value = "celkem 1 843 Kč"
+
+[[distractor]]
+key = "order.2358.tracking"
+value = "sledovací číslo ZK43396023"
+
+[[distractor]]
+key = "order.2360.status"
+value = "odesláno 12. 8. přes Rychlo Expres"
+
+[[distractor]]
+key = "order.2360.total"
+value = "celkem 7 608 Kč"
+
+[[distractor]]
+key = "order.2360.tracking"
+value = "sledovací číslo ZK41857037"
+
+[[distractor]]
+key = "order.2360.items"
+value = "nabíjecí kabel USB-C"
+
+[[distractor]]
+key = "order.2362.status"
+value = "doručeno 6. 8."
+
+[[distractor]]
+key = "order.2362.total"
+value = "celkem 7 897 Kč"
+
+[[distractor]]
+key = "order.2362.tracking"
+value = "sledovací číslo ZK40901290"
+
+[[distractor]]
+key = "return.r102.state"
+value = "reklamace R102 v řešení u výrobce"
+
+[[distractor]]
+key = "return.r102.item"
+value = "vrácen kus: sluchátka Arvel H2, praská zvuk"
+
+[[distractor]]
+key = "return.r105.state"
+value = "reklamace R105 vyřízena, peníze vráceny"
+
+[[distractor]]
+key = "return.r105.item"
+value = "vrácen kus: telefon Arvel P5, slabá baterie"
+
+[[distractor]]
+key = "return.r108.state"
+value = "reklamace R108 přijata, čeká na posouzení"
+
+[[distractor]]
+key = "return.r108.item"
+value = "vrácen kus: vodováha Kovar 60 cm, křivá libela"
+
+[[distractor]]
+key = "return.r111.state"
+value = "reklamace R111 vyřízena, peníze vráceny"
+
+[[distractor]]
+key = "return.r111.item"
+value = "vrácen kus: telefon Arvel P5, slabá baterie"
+
+[[distractor]]
+key = "return.r114.state"
+value = "reklamace R114 vyřízena výměnou kusu"
+
+[[distractor]]
+key = "return.r114.item"
+value = "vrácen kus: router Arvel R3, nedrží spojení"
+
+[[distractor]]
+key = "return.r117.state"
+value = "reklamace R117 vyřízena, peníze vráceny"
+
+[[distractor]]
+key = "return.r117.item"
+value = "vrácen kus: vodováha Kovar 60 cm, křivá libela"
+
+[[distractor]]
+key = "return.r119.state"
+value = "reklamace R119 vyřízena, peníze vráceny"
+
+[[distractor]]
+key = "return.r119.item"
+value = "vrácen kus: klávesnice Arvel K3, nefunguje klávesa"
+
+[[distractor]]
+key = "return.r120.state"
+value = "reklamace R120 vyřízena, peníze vráceny"
+
+[[distractor]]
+key = "return.r120.item"
+value = "vrácen kus: myš Arvel M1, dvojklik"
+
+[[distractor]]
+key = "return.r123.state"
+value = "reklamace R123 vyřízena, peníze vráceny"
+
+[[distractor]]
+key = "return.r123.item"
+value = "vrácen kus: sluchátka Arvel H2, praská zvuk"
+
+[[distractor]]
+key = "return.r126.state"
+value = "reklamace R126 přijata, čeká na posouzení"
+
+[[distractor]]
+key = "return.r126.item"
+value = "vrácen kus: klávesnice Arvel K3, nefunguje klávesa"
+
+[[distractor]]
+key = "return.r129.state"
+value = "reklamace R129 v řešení u výrobce"
+
+[[distractor]]
+key = "return.r129.item"
+value = "vrácen kus: myš Arvel M1, dvojklik"
+
+[[distractor]]
+key = "return.r130.state"
+value = "reklamace R130 přijata, čeká na posouzení"
+
+[[distractor]]
+key = "return.r130.item"
+value = "vrácen kus: telefon Arvel P5, slabá baterie"
+
+[[distractor]]
+key = "return.r132.state"
+value = "reklamace R132 vyřízena výměnou kusu"
+
+[[distractor]]
+key = "return.r132.item"
+value = "vrácen kus: router Arvel R3, nedrží spojení"
+
+[[distractor]]
+key = "return.r135.state"
+value = "reklamace R135 vyřízena výměnou kusu"
+
+[[distractor]]
+key = "return.r135.item"
+value = "vrácen kus: vodováha Kovar 60 cm, křivá libela"
+
+[[distractor]]
+key = "return.r138.state"
+value = "reklamace R138 vyřízena výměnou kusu"
+
+[[distractor]]
+key = "return.r138.item"
+value = "vrácen kus: telefon Arvel P5, slabá baterie"
+
+[[distractor]]
+key = "return.r139.state"
+value = "reklamace R139 v řešení u výrobce"
+
+[[distractor]]
+key = "return.r139.item"
+value = "vrácen kus: sluchátka Arvel H2, praská zvuk"
+
+[[distractor]]
+key = "return.r141.state"
+value = "reklamace R141 vyřízena výměnou kusu"
+
+[[distractor]]
+key = "return.r141.item"
+value = "vrácen kus: klávesnice Arvel K3, nefunguje klávesa"
+
+[[distractor]]
+key = "return.r144.state"
+value = "reklamace R144 přijata, čeká na posouzení"
+
+[[distractor]]
+key = "return.r144.item"
+value = "vrácen kus: klávesnice Arvel K3, nefunguje klávesa"
+
+[[distractor]]
+key = "return.r147.state"
+value = "reklamace R147 v řešení u výrobce"
+
+[[distractor]]
+key = "return.r147.item"
+value = "vrácen kus: klávesnice Arvel K3, nefunguje klávesa"
+
+[[distractor]]
+key = "return.r150.state"
+value = "reklamace R150 vyřízena, peníze vráceny"
+
+[[distractor]]
+key = "return.r150.item"
+value = "vrácen kus: vodováha Kovar 60 cm, křivá libela"
+
+[[distractor]]
+key = "return.r151.state"
+value = "reklamace R151 přijata, čeká na posouzení"
+
+[[distractor]]
+key = "return.r151.item"
+value = "vrácen kus: sluchátka Arvel H2, praská zvuk"
+
+[[distractor]]
+key = "return.r153.state"
+value = "reklamace R153 přijata, čeká na posouzení"
+
+[[distractor]]
+key = "return.r153.item"
+value = "vrácen kus: klávesnice Arvel K3, nefunguje klávesa"
+
+[[distractor]]
+key = "return.r156.state"
+value = "reklamace R156 přijata, čeká na posouzení"
+
+[[distractor]]
+key = "return.r156.item"
+value = "vrácen kus: telefon Arvel P5, slabá baterie"
+
+[[distractor]]
+key = "return.r159.state"
+value = "reklamace R159 vyřízena, peníze vráceny"
+
+[[distractor]]
+key = "return.r159.item"
+value = "vrácen kus: klávesnice Arvel K3, nefunguje klávesa"
+
+[[distractor]]
+key = "return.r162.state"
+value = "reklamace R162 v řešení u výrobce"
+
+[[distractor]]
+key = "return.r162.item"
+value = "vrácen kus: myš Arvel M1, dvojklik"
+
+[[distractor]]
+key = "return.r164.state"
+value = "reklamace R164 vyřízena výměnou kusu"
+
+[[distractor]]
+key = "return.r164.item"
+value = "vrácen kus: telefon Arvel P5, slabá baterie"
+
+[[distractor]]
+key = "return.r166.state"
+value = "reklamace R166 vyřízena, peníze vráceny"
+
+[[distractor]]
+key = "return.r166.item"
+value = "vrácen kus: klávesnice Arvel K3, nefunguje klávesa"
+
+[[distractor]]
+key = "return.r168.state"
+value = "reklamace R168 přijata, čeká na posouzení"
+
+[[distractor]]
+key = "return.r168.item"
+value = "vrácen kus: telefon Arvel P5, slabá baterie"
+
+[[distractor]]
+key = "device.screwdriver.serial"
+value = "sériové číslo šroubováku Kovar S-18: KV-2024-00981"
+
+[[distractor]]
+key = "device.screwdriver.battery"
+value = "baterie šroubováku S-18 vyměněna 3. 3. 2025"
+
+[[distractor]]
+key = "device.phone.model"
+value = "repasovaný telefon Arvel P5, třída B"
+
+[[distractor]]
+key = "device.phone.purchase"
+value = "telefon Arvel P5 koupen 14. 11. 2025"
+
+[[distractor]]
+key = "device.phone.case"
+value = "obal na telefon, černý"
+
+[[distractor]]
+key = "device.keyboard.model"
+value = "klávesnice Arvel K3, česká"
+
+[[distractor]]
+key = "device.headphones.model"
+value = "sluchátka Arvel H2"
+
+[[distractor]]
+key = "device.charger.model"
+value = "nabíječka Arvel C65 k notebooku"
+
+[[distractor]]
+key = "device.router.model"
+value = "repasovaný router Arvel R3"
+
+[[distractor]]
+key = "device.level.model"
+value = "vodováha Kovar 60 cm"
+
+[[distractor]]
+key = "warranty.policy"
+value = "repasované zboží má záruku 12 měsíců od převzetí"
+
+[[distractor]]
+key = "warranty.extension"
+value = "prodloužení záruky nelze dokoupit k repasovanému zboží"
+
+[[distractor]]
+key = "shop.returns.days"
+value = "vrácení bez udání důvodu do 14 dnů"
+
+[[distractor]]
+key = "shop.shipping.price_cz"
+value = "doprava po ČR 99 Kč, nad 3 000 Kč zdarma"
+
+[[distractor]]
+key = "shop.shipping.price_box"
+value = "výdejní box 69 Kč"
+
+[[distractor]]
+key = "shop.opening_hours"
+value = "prodejna Vzorov otevřeno po–pá 9–17"
+
+[[distractor]]
+key = "shop.store_address"
+value = "prodejna: Náměstí Vzorů 1, Vzorov"
+
+[[distractor]]
+key = "shop.student_discount"
+value = "studentská sleva 5 % na nářadí"
+
+[[distractor]]
+key = "shop.repair.price"
+value = "diagnostika v servisu 290 Kč"
+
+[[distractor]]
+key = "shop.payment.methods"
+value = "kartou, převodem nebo dobírkou"
+
+[[distractor]]
+key = "shop.cod_fee"
+value = "příplatek za dobírku 39 Kč"
+
+[[distractor]]
+key = "account.created"
+value = "zákaznický účet založen 5. 9. 2023"
+
+[[distractor]]
+key = "account.language"
+value = "komunikace česky"
+
+[[distractor]]
+key = "pref.contact_channel"
+value = "preferuje kontakt e-mailem"
+
+[[distractor]]
+key = "pref.wishlist"
+value = "sleduje repasovaný notebook Arvel N15"
+
+[[distractor]]
+key = "order.note.gift_wrap"
+value = "balení jako dárek u objednávky 2264"
+
+[[distractor]]
+key = "order.note.invoice_copy"
+value = "kopie faktury k objednávce 2248 zaslána znovu"
+
+[[question]]
+id = "m001"
+lang = "cs"
+kind = "direct"
+facts = [{ key = "order.2231.status", value = "odesláno 12. 3. kurýrem DoDveří" }]
+prior = []
+text = "Kdy jste odeslali objednávku 2231?"
+gold = ["order.2231.status"]
+need = "any"
+answers = [["12. 3.", "12.3."]]
+
+[[question]]
+id = "m002"
+lang = "cs"
+kind = "direct"
+facts = [{ key = "order.2245.tracking", value = "sledovací číslo ZK48817302" }]
+prior = []
+text = "Jaké je sledovací číslo k objednávce 2245?"
+gold = ["order.2245.tracking"]
+need = "any"
+answers = [["ZK48817302"]]
+
+[[question]]
+id = "m003"
+lang = "cs"
+kind = "direct"
+facts = [{ key = "order.2258.total", value = "celkem 7 490 Kč včetně dopravy" }]
+prior = []
+text = "Kolik stála objednávka 2258 celkem?"
+gold = ["order.2258.total"]
+need = "any"
+answers = [["7 490", "7490"]]
+
+[[question]]
+id = "m004"
+lang = "cs"
+kind = "direct"
+facts = [{ key = "device.notebook.model", value = "notebook Arvel N14 Pro, repas třídy A" }]
+prior = []
+text = "Jaký model notebooku jsem si koupil?"
+gold = ["device.notebook.model"]
+need = "any"
+answers = [["N14"]]
+
+[[question]]
+id = "m005"
+lang = "cs"
+kind = "direct"
+facts = [{ key = "warranty.drill.until", value = "záruka na vrtačku Kovar K-12 do 12. 3. 2027" }]
+prior = []
+text = "Do kdy platí záruka na vrtačku?"
+gold = ["warranty.drill.until"]
+need = "any"
+answers = [["12. 3. 2027", "12.3.2027", "12. 3. 27"]]
+
+[[question]]
+id = "m006"
+lang = "cs"
+kind = "direct"
+facts = [{ key = "return.r118.state", value = "reklamace R118 přijata, oprava v servisu hotova do 20. 4." }]
+prior = []
+text = "Jak to vypadá s reklamací R118?"
+gold = ["return.r118.state"]
+need = "any"
+answers = [["20. 4.", "20.4."]]
+
+[[question]]
+id = "m007"
+lang = "cs"
+kind = "direct"
+facts = [{ key = "shipping.carrier", value = "preferovaný dopravce DoDveří, doručení na adresu" }]
+prior = []
+text = "Jaký je můj preferovaný dopravce?"
+gold = ["shipping.carrier"]
+need = "any"
+answers = [["DoDveří"]]
+
+[[question]]
+id = "m008"
+lang = "cs"
+kind = "direct"
+facts = [{ key = "billing.invoice_terms", value = "faktura splatná 21 dní od vystavení" }]
+prior = []
+text = "Na kolik dní je splatná moje faktura?"
+gold = ["billing.invoice_terms"]
+need = "any"
+answers = [["21 dní", "21 dnů", "21 dni"]]
+
+[[question]]
+id = "m009"
+lang = "cs"
+kind = "direct"
+facts = [{ key = "device.drill.serial", value = "sériové číslo vrtačky Kovar K-12: KV-2025-00417" }]
+prior = []
+text = "Jaké je sériové číslo mé vrtačky?"
+gold = ["device.drill.serial"]
+need = "any"
+answers = [["KV-2025-00417"]]
+
+[[question]]
+id = "m010"
+lang = "cs"
+kind = "direct"
+facts = [{ key = "order.2262.items", value = "aku šroubovák Kovar S-20 a dvě baterie 4 Ah" }]
+prior = []
+text = "Co obsahovala objednávka 2262?"
+gold = ["order.2262.items"]
+need = "any"
+answers = [["S-20"]]
+
+[[question]]
+id = "m011"
+lang = "cs"
+kind = "direct"
+facts = [{ key = "account.loyalty", value = "stav věrnostních bodů: 1 260" }]
+prior = []
+text = "Kolik mám věrnostních bodů?"
+gold = ["account.loyalty"]
+need = "any"
+answers = [["1 260", "1260"]]
+
+[[question]]
+id = "m012"
+lang = "cs"
+kind = "direct"
+facts = [{ key = "order.2270.delivery", value = "doručení plánováno na 28. 3." }]
+prior = []
+text = "Kdy má být doručena objednávka 2270?"
+gold = ["order.2270.delivery"]
+need = "any"
+answers = [["28. 3.", "28.3."]]
+
+[[question]]
+id = "m013"
+lang = "en"
+kind = "direct"
+facts = [{ key = "order.2281.status", value = "shipped on 2 April by DoDveří courier" }]
+prior = []
+text = "When was order 2281 shipped?"
+gold = ["order.2281.status"]
+need = "any"
+answers = [["2 April", "April 2", "2. 4."]]
+
+[[question]]
+id = "m014"
+lang = "en"
+kind = "direct"
+facts = [{ key = "device.tablet.model", value = "tablet Arvel Tab 10, refurbished grade B" }]
+prior = []
+text = "Which tablet model did I buy?"
+gold = ["device.tablet.model"]
+need = "any"
+answers = [["Tab 10"]]
+
+[[question]]
+id = "m015"
+lang = "en"
+kind = "direct"
+facts = [{ key = "return.r131.refund", value = "refund of 1 890 CZK approved on 9 May" }]
+prior = []
+text = "How much is the refund for return R131?"
+gold = ["return.r131.refund"]
+need = "any"
+answers = [["1 890", "1890"]]
+
+[[question]]
+id = "m016"
+lang = "cs"
+kind = "other-wording"
+facts = [{ key = "pref.contact_time", value = "volat jen odpoledne po 15. hodině" }]
+prior = []
+text = "V kolik mi můžete zatelefonovat?"
+gold = ["pref.contact_time"]
+need = "any"
+answers = [["po 15", "od 15", "15:00", "15. hod"]]
+
+[[question]]
+id = "m017"
+lang = "cs"
+kind = "other-wording"
+facts = [{ key = "device.notebook.memory", value = "notebook má 16 GB operační paměti" }]
+prior = []
+text = "Kolik RAM má můj laptop?"
+gold = ["device.notebook.memory"]
+need = "any"
+answers = [["16 GB", "16GB"]]
+
+[[question]]
+id = "m018"
+lang = "cs"
+kind = "other-wording"
+facts = [{ key = "shipping.address", value = "Ulice Testovací 12, Vzorov" }]
+prior = []
+text = "Kam mi posíláte zásilky?"
+gold = ["shipping.address"]
+need = "any"
+answers = [["Testovací 12"]]
+
+[[question]]
+id = "m019"
+lang = "cs"
+kind = "other-wording"
+facts = [{ key = "pref.newsletter", value = "odběr novinek e-mailem zrušen 4. 2." }]
+prior = []
+text = "Chodí mi od vás ještě reklamní zprávy?"
+gold = ["pref.newsletter"]
+need = "any"
+answers = [["4. 2.", "4.2."]]
+
+[[question]]
+id = "m020"
+lang = "cs"
+kind = "other-wording"
+facts = [{ key = "order.2291.handover", value = "kurýr nechal balík u sousedů v čísle 14" }]
+prior = []
+text = "Komu jste předali mou zásilku, když jsem nebyl doma?"
+gold = ["order.2291.handover"]
+need = "any"
+answers = [["soused"]]
+
+[[question]]
+id = "m021"
+lang = "cs"
+kind = "other-wording"
+facts = [{ key = "device.drill.purchase", value = "vrtačka Kovar K-12 zakoupena 3. 1. 2025" }]
+prior = []
+text = "Kdy jsem pořídil tu svou příklepovku?"
+gold = ["device.drill.purchase"]
+need = "any"
+answers = [["3. 1. 2025", "3.1.2025"]]
+
+[[question]]
+id = "m022"
+lang = "cs"
+kind = "other-wording"
+facts = [{ key = "billing.company", value = "fakturovat na firmu Dílna Vzorov s. r. o." }]
+prior = []
+text = "Na koho mi vystavujete doklady?"
+gold = ["billing.company"]
+need = "any"
+answers = [["Dílna Vzorov"]]
+
+[[question]]
+id = "m023"
+lang = "cs"
+kind = "other-wording"
+facts = [{ key = "pref.packaging", value = "bez plastové výplně, jen papír" }]
+prior = []
+text = "Čím mi máte vycpávat krabice?"
+gold = ["pref.packaging"]
+need = "any"
+answers = [["papír"]]
+
+[[question]]
+id = "m024"
+lang = "cs"
+kind = "other-wording"
+facts = [{ key = "return.r140.reason", value = "vrácena nabíječka C65, nefunkční konektor" }]
+prior = []
+text = "Proč jsem posílal zpátky ten adaptér?"
+gold = ["return.r140.reason"]
+need = "any"
+answers = [["konektor"]]
+
+[[question]]
+id = "m025"
+lang = "en"
+kind = "other-wording"
+facts = [{ key = "pref.invoice_delivery", value = "invoices by post only, no electronic copy" }]
+prior = []
+text = "How should you send me my bills?"
+gold = ["pref.invoice_delivery"]
+need = "any"
+answers = [["by post", "in the post", "postal"]]
+
+[[question]]
+id = "m026"
+lang = "en"
+kind = "other-wording"
+facts = [{ key = "device.monitor.size", value = "monitor Arvel M27, 27-inch panel" }]
+prior = []
+text = "How big is my screen?"
+gold = ["device.monitor.size"]
+need = "any"
+answers = [["27-inch", "27 inch", "27\""]]
+
+[[question]]
+id = "m027"
+lang = "en"
+kind = "other-wording"
+facts = [{ key = "account.delivery_window", value = "deliveries accepted on weekdays between 8 and 12" }]
+prior = []
+text = "At what hours can a courier drop parcels off?"
+gold = ["account.delivery_window"]
+need = "any"
+answers = [["8 and 12", "8 to 12", "8-12", "8:00", "8 am"]]
+
+[[question]]
+id = "m028"
+lang = "cs"
+kind = "word-form"
+facts = [{ key = "gift.voucher", value = "dárkový poukaz DP-5521 na 1 000 Kč, platí do 30. 6." }]
+prior = []
+text = "Do kdy můžu uplatnit dárkové poukazy?"
+gold = ["gift.voucher"]
+need = "any"
+answers = [["30. 6.", "30.6."]]
+
+[[question]]
+id = "m029"
+lang = "cs"
+kind = "word-form"
+facts = [{ key = "device.saw.blade", value = "kotoučová pila Kovar P-190, kotouč 190 mm" }]
+prior = []
+text = "Jaký průměr mají kotouče mé pily?"
+gold = ["device.saw.blade"]
+need = "any"
+answers = [["190 mm", "190mm"]]
+
+[[question]]
+id = "m030"
+lang = "cs"
+kind = "word-form"
+facts = [{ key = "order.2302.pickup", value = "vyzvednutí na prodejně ve Vzorově do pátku 15. 5." }]
+prior = []
+text = "Do kdy si musím vyzvednout zboží z prodejny?"
+gold = ["order.2302.pickup"]
+need = "any"
+answers = [["15. 5.", "15.5."]]
+
+[[question]]
+id = "m031"
+lang = "cs"
+kind = "word-form"
+facts = [{ key = "account.discount", value = "sleva 10 % na baterie do konce roku" }]
+prior = []
+text = "Platí ještě slevy na baterku?"
+gold = ["account.discount"]
+need = "any"
+answers = [["10 %", "10%", "deset procent"]]
+
+[[question]]
+id = "m032"
+lang = "cs"
+kind = "word-form"
+facts = [{ key = "return.r152.label", value = "štítek pro vrácení poslán e-mailem 7. 6." }]
+prior = []
+text = "Kdy jste mi posílali štítky na vratku?"
+gold = ["return.r152.label"]
+need = "any"
+answers = [["7. 6.", "7.6."]]
+
+[[question]]
+id = "m033"
+lang = "cs"
+kind = "word-form"
+facts = [{ key = "device.compressor.oil", value = "kompresor Kovar KP-50, výměna oleje každých 6 měsíců" }]
+prior = []
+text = "Po kolika měsících měnit olejovou náplň kompresoru?"
+gold = ["device.compressor.oil"]
+need = "any"
+answers = [["6 měsíc", "šest měsíc", "půl roku"]]
+
+[[question]]
+id = "m034"
+lang = "cs"
+kind = "word-form"
+facts = [{ key = "order.2315.split", value = "objednávka rozdělena do dvou balíků, druhý odejde 22. 6." }]
+prior = []
+text = "Kdy odešle váš sklad zbývající balíky?"
+gold = ["order.2315.split"]
+need = "any"
+answers = [["22. 6.", "22.6."]]
+
+[[question]]
+id = "m035"
+lang = "cs"
+kind = "word-form"
+facts = [{ key = "pref.delivery_days", value = "doručovat jen v úterý a ve čtvrtek" }]
+prior = []
+text = "Jak máte nastavené doručování?"
+gold = ["pref.delivery_days"]
+need = "any"
+answers = [["úterý", "úterky"], ["čtvrtek", "čtvrtky", "čtvrtcích"]]
+
+[[question]]
+id = "m036"
+lang = "en"
+kind = "word-form"
+facts = [{ key = "account.payment_card", value = "card will expire in September 2027" }]
+prior = []
+text = "When are my cards expiring?"
+gold = ["account.payment_card"]
+need = "any"
+answers = [["September 2027", "09/27", "9/2027"]]
+
+[[question]]
+id = "m037"
+lang = "en"
+kind = "word-form"
+facts = [{ key = "device.printer.cartridge", value = "printer uses the black cartridge C-40" }]
+prior = []
+text = "Which cartridges fit my printers?"
+gold = ["device.printer.cartridge"]
+need = "any"
+answers = [["C-40", "C40"]]
+
+[[question]]
+id = "m038"
+lang = "cs"
+kind = "no-diacritics"
+facts = [{ key = "account.birthday", value = "narozeninová sleva 15 % v březnu" }]
+prior = []
+text = "Kolik procent dava narozeninova akce?"
+gold = ["account.birthday"]
+need = "any"
+answers = [["15 %", "15%", "patnact"]]
+
+[[question]]
+id = "m039"
+lang = "cs"
+kind = "no-diacritics"
+facts = [{ key = "order.2330.payment", value = "dobírka, zaplatit kurýrovi 3 120 Kč" }]
+prior = []
+text = "Jakou castku chce kuryr na dobirku?"
+gold = ["order.2330.payment"]
+need = "any"
+answers = [["3 120", "3120"]]
+
+[[question]]
+id = "m040"
+lang = "cs"
+kind = "no-diacritics"
+facts = [{ key = "device.grinder.disc", value = "úhlová bruska Kovar B-125, kotouče 125 mm na řezání kovu" }]
+prior = []
+text = "Jake kotouce potrebuje moje uhlova?"
+gold = ["device.grinder.disc"]
+need = "any"
+answers = [["125 mm", "125mm"]]
+
+[[question]]
+id = "m041"
+lang = "cs"
+kind = "no-diacritics"
+facts = [{ key = "return.r165.state", value = "reklamace zamítnuta, poškození pádem" }]
+prior = []
+text = "Proc je zamitnuta moje vratka?"
+gold = ["return.r165.state"]
+need = "any"
+answers = [["pádem", "spadl", "pád"]]
+
+[[question]]
+id = "m042"
+lang = "cs"
+kind = "no-diacritics"
+facts = [{ key = "order.2342.pickup_point", value = "výdejní místo: Hlavní třída 3, Vzorov" }]
+prior = []
+text = "Kde je moje vydejni misto?"
+gold = ["order.2342.pickup_point"]
+need = "any"
+answers = [["Hlavní třída 3"]]
+
+[[question]]
+id = "m043"
+lang = "cs"
+kind = "two-facts"
+facts = [{ key = "order.2350.total", value = "celkem 4 200 Kč" }, { key = "order.2350.paid", value = "zaplaceno zatím 2 000 Kč zálohou" }]
+prior = []
+text = "Kolik stojí objednávka 2350 a kolik už jsem zaplatil?"
+gold = ["order.2350.total", "order.2350.paid"]
+need = "all"
+answers = [["4 200", "4200"], ["2 000", "2000"]]
+
+[[question]]
+id = "m044"
+lang = "cs"
+kind = "two-facts"
+facts = [{ key = "order.2355.carrier", value = "veze kurýr DoDveří" }, { key = "order.2355.tracking", value = "sledovací číslo DD-77120" }]
+prior = []
+text = "Kterým dopravcem jede objednávka 2355 a jaké má sledovací číslo?"
+gold = ["order.2355.carrier", "order.2355.tracking"]
+need = "all"
+answers = [["DoDveří"], ["DD-77120"]]
+
+[[question]]
+id = "m045"
+lang = "cs"
+kind = "two-facts"
+facts = [{ key = "return.r170.item", value = "vrácen aku šroubovák S-20" }, { key = "return.r170.refund", value = "vráceno 2 450 Kč na účet" }]
+prior = []
+text = "Co jsem vracel v reklamaci R170 a kolik mi vrátíte?"
+gold = ["return.r170.item", "return.r170.refund"]
+need = "all"
+answers = [["S-20"], ["2 450", "2450"]]
+
+[[question]]
+id = "m046"
+lang = "cs"
+kind = "two-facts"
+facts = [{ key = "order.2361.date", value = "objednáno 2. 7." }, { key = "order.2361.delivery", value = "doručeno 9. 7." }]
+prior = []
+text = "Kdy jsem objednávku 2361 objednal a kdy byla doručena?"
+gold = ["order.2361.date", "order.2361.delivery"]
+need = "all"
+answers = [["2. 7.", "2.7."], ["9. 7.", "9.7."]]
+
+[[question]]
+id = "m047"
+lang = "cs"
+kind = "two-facts"
+facts = [{ key = "device.notebook.battery", value = "baterie notebooku vyměněna 10. 1. 2026" }, { key = "warranty.notebook.battery", value = "záruka na vyměněnou baterii 6 měsíců od výměny" }]
+prior = []
+text = "Do kdy mám záruku na baterii v notebooku?"
+gold = ["device.notebook.battery", "warranty.notebook.battery"]
+need = "all"
+answers = [["10. 7.", "10.7."]]
+
+[[question]]
+id = "m048"
+lang = "cs"
+kind = "two-facts"
+facts = [{ key = "account.points", value = "stav bodů: 900" }, { key = "loyalty.rule", value = "každých 100 bodů = sleva 50 Kč" }]
+prior = []
+text = "Jakou slevu mi dají moje body?"
+gold = ["account.points", "loyalty.rule"]
+need = "all"
+answers = [["450"]]
+
+[[question]]
+id = "m049"
+lang = "cs"
+kind = "two-facts"
+facts = [{ key = "order.2370.items", value = "2× pilový kotouč 254 mm" }, { key = "order.2370.unit_price", value = "cena za jeden kotouč 389 Kč" }]
+prior = []
+text = "Kolik stály kotouče v objednávce 2370 dohromady?"
+gold = ["order.2370.items", "order.2370.unit_price"]
+need = "all"
+answers = [["778"]]
+
+[[question]]
+id = "m050"
+lang = "cs"
+kind = "two-facts"
+facts = [{ key = "order.2375.weight", value = "hmotnost zásilky 14 kg" }, { key = "shipping.heavy_rule", value = "zásilky nad 10 kg doručit na Dílenská 5, Vzorov" }]
+prior = []
+text = "Na jakou adresu půjde objednávka 2375?"
+gold = ["order.2375.weight", "shipping.heavy_rule"]
+need = "all"
+answers = [["Dílenská 5"]]
+
+[[question]]
+id = "m051"
+lang = "en"
+kind = "two-facts"
+facts = [{ key = "order.2380.total", value = "total 5 600 CZK" }, { key = "order.2380.discount", value = "voucher DP-6034 applied, minus 1 000 CZK" }]
+prior = []
+text = "What will I pay for order 2380 after the voucher?"
+gold = ["order.2380.total", "order.2380.discount"]
+need = "all"
+answers = [["4 600", "4600"]]
+
+[[question]]
+id = "m052"
+lang = "en"
+kind = "two-facts"
+facts = [{ key = "device.tablet.purchase", value = "tablet bought on 3 March 2026" }, { key = "warranty.refurbished", value = "refurbished devices carry a 12-month warranty" }]
+prior = []
+text = "Until when is my tablet under warranty?"
+gold = ["device.tablet.purchase", "warranty.refurbished"]
+need = "all"
+answers = [["March 2027", "3. 3. 2027", "3/2027"]]
+
+[[question]]
+id = "m053"
+lang = "cs"
+kind = "unanswerable"
+facts = [{ key = "order.2231.status", value = "odesláno 12. 3. kurýrem DoDveří" }]
+prior = []
+text = "Kdy jste odeslali objednávku 2236?"
+gold = []
+need = "any"
+answers = []
+
+[[question]]
+id = "m054"
+lang = "cs"
+kind = "unanswerable"
+facts = [{ key = "device.drill.serial", value = "sériové číslo vrtačky Kovar K-12: KV-2025-00417" }]
+prior = []
+text = "Jaké je sériové číslo mé kotoučové pily?"
+gold = []
+need = "any"
+answers = []
+
+[[question]]
+id = "m055"
+lang = "cs"
+kind = "unanswerable"
+facts = []
+prior = []
+text = "Kolik stojí doprava na Slovensko?"
+gold = []
+need = "any"
+answers = []
+
+[[question]]
+id = "m056"
+lang = "cs"
+kind = "unanswerable"
+facts = []
+prior = []
+text = "Jaký je stav reklamace R199?"
+gold = []
+need = "any"
+answers = []
+
+[[question]]
+id = "m057"
+lang = "cs"
+kind = "unanswerable"
+facts = []
+prior = []
+text = "Kdy mi přijde náhradní nabíječka za reklamaci R140?"
+gold = []
+need = "any"
+answers = []
+
+[[question]]
+id = "m058"
+lang = "cs"
+kind = "unanswerable"
+facts = []
+prior = []
+text = "Jaké heslo mám k zákaznickému účtu?"
+gold = []
+need = "any"
+answers = []
+
+[[question]]
+id = "m059"
+lang = "en"
+kind = "unanswerable"
+facts = []
+prior = []
+text = "What is the tracking number for order 2290?"
+gold = []
+need = "any"
+answers = []
+
+[[question]]
+id = "m060"
+lang = "en"
+kind = "unanswerable"
+facts = []
+prior = []
+text = "Which colour did I pick for the tablet case?"
+gold = []
+need = "any"
+answers = []
