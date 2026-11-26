@@ -203,11 +203,20 @@ pub fn remote_encoder(
 /// conversation down with it. The admin editor refuses a value that does not
 /// resolve when a config is saved (`AppConfig::resolves`); a file edited by
 /// hand gets the line on stderr each time the store is opened.
+///
+/// **The hosted encoder is built only with `[recall] hybrid = true`.** A
+/// store that has an encoder uses it whether or not a search ever does: it
+/// embeds every fact as it is written, and the idle pass embeds every user
+/// message, every reply and every session digest. With nsmodels that work
+/// stays on this machine. With a provider it would send every conversation
+/// out of it and be billed for vectors nothing reads, so with `hybrid` off
+/// there is no encoder and nothing is sent.
 pub fn recall_encoder(
     cfg: &crate::config::AppConfig,
 ) -> Option<std::sync::Arc<dyn nscore::TextEncoder>> {
     match cfg.recall.encoder() {
         Ok(crate::config::RecallEncoder::Local) => encoder(&cfg.models, &cfg.recall),
+        Ok(crate::config::RecallEncoder::Remote { .. }) if !cfg.recall.hybrid => None,
         Ok(crate::config::RecallEncoder::Remote { .. }) => match remote_encoder(cfg) {
             Ok(enc) => Some(enc),
             Err(e) => {
@@ -311,6 +320,40 @@ mod tests {
         let enc = recall_encoder(&cfg).expect("the store gets the hosted encoder");
         assert_eq!(enc.model(), "baai/bge-m3");
         std::env::remove_var("NS_TEST_REMOTE_ENCODER_KEY_2026_11_26");
+    }
+
+    /// A store with an encoder embeds every fact, user message, reply and
+    /// digest whether or not a search uses the vectors. So with `hybrid` off
+    /// the store gets no hosted encoder, though one could be built: nothing
+    /// leaves the machine for a search path that is switched off. With
+    /// `hybrid` on and no key it gets none either, for the other reason.
+    #[test]
+    fn the_store_gets_the_hosted_encoder_only_with_hybrid_on() {
+        std::env::set_var("NS_TEST_REMOTE_ENCODER_GATE_2026_11_27", "sk-test");
+        let remote = |hybrid: bool, key_env: &str| {
+            crate::config::AppConfig::parse(&format!(
+                "[llm]\n\
+                 api_key_env = \"{key_env}\"\n\
+                 [recall]\n\
+                 hybrid = {hybrid}\n\
+                 encoder = \"remote\"\n\
+                 embed_model = \"baai/bge-m3\"\n\
+                 rerank_model = \"mongodb/rerank-2.5-lite\"\n"
+            ))
+            .unwrap()
+        };
+
+        let off = remote(false, "NS_TEST_REMOTE_ENCODER_GATE_2026_11_27");
+        assert!(remote_encoder(&off).is_ok(), "the key is there");
+        assert!(recall_encoder(&off).is_none());
+
+        let on = remote(true, "NS_TEST_REMOTE_ENCODER_GATE_2026_11_27");
+        assert!(recall_encoder(&on).is_some());
+
+        std::env::remove_var("NS_TEST_REMOTE_ENCODER_GATE_UNSET_2026_11_27");
+        let no_key = remote(true, "NS_TEST_REMOTE_ENCODER_GATE_UNSET_2026_11_27");
+        assert!(recall_encoder(&no_key).is_none());
+        std::env::remove_var("NS_TEST_REMOTE_ENCODER_GATE_2026_11_27");
     }
 
     /// Without the key there is no hosted encoder, the reason names the

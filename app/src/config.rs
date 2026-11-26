@@ -314,9 +314,13 @@ pub struct RecallSection {
     /// (the `[llm]` provider's `/v1/embeddings` and `/v1/rerank`). Resolved
     /// by [`RecallSection::encoder`].
     ///
-    /// `"remote"` needs no model service on this machine, and it sends every
-    /// stored fact and every `Task`/`Deep` question to the provider. It reads
-    /// `embed_model` and `rerank_model` as the provider's ids.
+    /// `"remote"` needs no model service on this machine and reads
+    /// `embed_model` and `rerank_model` as the provider's ids. With `hybrid`
+    /// on it sends to the provider every stored fact, every user message,
+    /// every reply and every session digest (the store embeds them all, the
+    /// last three in the idle pass), and every `Task`/`Deep` question. With
+    /// `hybrid` off it sends nothing: `models::recall_encoder` builds no
+    /// hosted encoder.
     #[serde(default = "default_recall_encoder")]
     pub encoder: String,
     /// The provider's id of the reranker, e.g. `mongodb/rerank-2.5-lite`.
