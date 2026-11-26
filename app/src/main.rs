@@ -8,7 +8,6 @@ mod factory;
 mod flowlib;
 mod grade;
 mod models;
-#[allow(dead_code, reason = "used by the eval-recall command in RQ-2")]
 mod recall_eval;
 mod registry;
 mod serve;

@@ -7,7 +7,7 @@
 //! terminal.
 
 use crate::config::{AppConfig, Role};
-use crate::{budget, env_override, eval, factory, grade, models};
+use crate::{budget, env_override, eval, factory, grade, models, recall_eval};
 use nscore::{SessionId, Tool};
 
 /// Every spec `ns-app budget` can price a recorded tool array with (M10
@@ -204,6 +204,21 @@ pub(crate) async fn run_oneshot(
             )
             .await,
         );
+    }
+
+    // `ns-app eval-recall [<ledger-path>]`: was the gold fact in front of the
+    // model, per kind of question, on the SQLite search path (retrieval split
+    // eval, RQ-2). No key and no network: the emitter is a scripted double,
+    // the store has no encoder and every database is a throwaway file.
+    if args.get(1).map(String::as_str) == Some("eval-recall") {
+        let parsed = match recall_eval::parse_args(&args[2..]) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(2);
+            }
+        };
+        std::process::exit(recall_eval::run_cmd(&parsed.ledger).await);
     }
 
     // `ns-app grade [--local] [--split dev|held|all]`: what an evaluator is

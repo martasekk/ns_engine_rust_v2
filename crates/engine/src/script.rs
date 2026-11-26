@@ -82,6 +82,27 @@ impl Emitter for ScriptedEmitter {
     }
 }
 
+/// Router double pinned to one tier: every input routes there, whatever its
+/// words, a pending confirmation or the previous turn say.
+///
+/// `tools` is always `None`, which at `Task` and `Deep` means every registered
+/// tool rides the turn. At `Chat` the same `None` means no registered tools,
+/// because that is what `None` means on a chat route (see [`Route::tools`]).
+///
+/// For an eval arm that asks what a tier would have shown, without arranging
+/// cues that happen to land there (retrieval split eval, `ns-app eval-recall`).
+pub struct FixedTier(pub nscore::Tier);
+
+impl crate::router::Router for FixedTier {
+    fn route(&self, _input: &crate::router::RouteInput<'_>) -> crate::router::Route {
+        crate::router::Route {
+            tier: self.0,
+            cues: vec![format!("fixed {}", self.0.as_str())],
+            tools: None,
+        }
+    }
+}
+
 /// Summarizer double: returns a fixed topic naming the range it was given
 /// and records every input it saw (previous present?, first and last turn).
 #[derive(Default)]
@@ -294,6 +315,46 @@ mod tests {
             .unwrap();
         assert_eq!(out.summary, "echo: ahoj");
         assert_eq!(out.trust, Trust::System);
+    }
+
+    /// Whatever the message, the flags or the registered tools, the route is
+    /// the pinned tier with no narrowing — even where `KeywordRouter` would
+    /// have picked another tier.
+    #[test]
+    fn fixed_tier_routes_every_input_to_its_tier_with_every_tool() {
+        use crate::router::{KeywordRouter, RouteInput, Router};
+        let tools = vec!["get_time".to_string(), "echo".to_string()];
+        let inputs = [
+            ("ahoj", false, false),
+            ("co jsem říkal minule?", false, false),
+            ("klikni na tlačítko", false, true),
+            ("ano", true, false),
+            ("", false, false),
+        ];
+        for tier in [Tier::Chat, Tier::Task, Tier::Deep] {
+            for (text, pending, used_tools) in inputs {
+                let input = RouteInput {
+                    user_text: text,
+                    pending_confirmation: pending,
+                    previous_turn_used_tools: used_tools,
+                    tool_names: &tools,
+                };
+                let route = FixedTier(tier).route(&input);
+                assert_eq!(route.tier, tier, "{text:?}");
+                assert_eq!(route.tools, None, "{text:?}");
+                assert_eq!(route.cues, vec![format!("fixed {}", tier.as_str())]);
+            }
+        }
+        // The double differs from the real router where it matters: a
+        // plain question is Chat to the keywords, Task to the pin.
+        let plain = RouteInput {
+            user_text: "ahoj",
+            pending_confirmation: false,
+            previous_turn_used_tools: false,
+            tool_names: &tools,
+        };
+        assert_eq!(KeywordRouter::default().route(&plain).tier, Tier::Chat);
+        assert_eq!(FixedTier(Tier::Task).route(&plain).tier, Tier::Task);
     }
 
     #[test]

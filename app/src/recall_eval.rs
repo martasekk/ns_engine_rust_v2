@@ -1,9 +1,23 @@
 //! `ns-app eval-recall`: the retrieval split eval (plan
 //! `2026-11-26-retrieval-split-eval.md`).
 //!
-//! RQ-1 holds only the question fixture: its types, the loader and the checks
-//! the loader refuses a bad file with. The runner, the scorer and the ledger
-//! are RQ-2 to RQ-4; the pure outcome table is `nstestkit::split`.
+//! The question fixture (its types, the loader and the checks the loader
+//! refuses a bad file with, RQ-1) and the free coverage run (RQ-2): for each
+//! question a throwaway `SqliteStore` seeded with the pool and the question's
+//! facts, an `Engine` whose emitter is a scripted double that answers at once,
+//! and the `ModelCall` manifests of the question's turn read back from the
+//! session's event log. The pure outcome table is `nstestkit::split`.
+//!
+//! **What "shown" means here.** A gold key is shown when it is in
+//! `ContextManifest::fact_keys` of a `ModelCall` the question's turn recorded.
+//! The facts block of a turn is `select_facts` (`crates/engine/src/turn/memory.rs`):
+//! the pinned core (`user.` keys, never gold) plus `search_facts` over the
+//! message, at every tier. A `recall` result (`ToolReturned`) is evidence too,
+//! but RQ-2 does not read it: the scripted double never proposes `recall`, and
+//! the `Deep` tier's pre-emptive recall (`crates/engine/src/turn/run.rs`) runs
+//! the same `search_facts` on the same message with `recall_top_k` (5) hits,
+//! no more than the facts block's relevant slice (`relevant_max`, 5) already
+//! holds. RQ-4 reads both places.
 //!
 //! **What the kinds mean on this engine.** Facts are not searched through
 //! FTS5. `SqliteStore::search_facts` (`crates/memory-sqlite/src/lib.rs`) loads
@@ -15,8 +29,20 @@
 //! builder in the same file serves the turn and digest searches, not facts.
 //! The tests at the bottom pin each kind against that function itself.
 
-use serde::Deserialize;
-use std::collections::HashSet;
+use nscore::{
+    Channel, ChannelError, ContextManifest, Emission, EmitError, Emitter, EmitterContext,
+    EventKind, Fact, HarnessBuilder, Incoming, LegalActionSet, MemoryStore, Proposal, SessionId,
+    Tier, Timestamp, Usage,
+};
+use nsengine::router::{KeywordRouter, Router};
+use nsengine::script::{FixedTier, ScriptedEmitter};
+use nsengine::store::NoopConsolidator;
+use nsengine::turn::{Engine, EngineConfig};
+use nsmemory_sqlite::SqliteStore;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// The one fixture format this loader reads.
 pub const FIXTURE_VERSION: u32 = 1;
@@ -52,6 +78,29 @@ pub enum Kind {
     TwoFacts,
     /// Nothing seeded answers it; no gold, no answers.
     Unanswerable,
+}
+
+impl Kind {
+    /// The kinds that have gold, in the order the table prints them.
+    pub const ANSWERABLE: [Kind; 5] = [
+        Kind::Direct,
+        Kind::OtherWording,
+        Kind::WordForm,
+        Kind::NoDiacritics,
+        Kind::TwoFacts,
+    ];
+
+    /// The fixture's own spelling of the kind.
+    pub fn label(self) -> &'static str {
+        match self {
+            Kind::Direct => "direct",
+            Kind::OtherWording => "other-wording",
+            Kind::WordForm => "word-form",
+            Kind::NoDiacritics => "no-diacritics",
+            Kind::TwoFacts => "two-facts",
+            Kind::Unanswerable => "unanswerable",
+        }
+    }
 }
 
 /// Whether one gold fact shown is enough, or all of them must be.
@@ -222,6 +271,709 @@ fn check(fixture: &Fixture) -> Result<(), FixtureError> {
         }
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// The coverage run (RQ-2): no model, no network
+// ---------------------------------------------------------------------------
+
+/// Beside `eval-ledger.json` in the working directory. A file of its own: the
+/// row format of `eval-ledger.json` does not change (plan D5).
+pub const DEFAULT_LEDGER: &str = "recall-ledger.json";
+
+const USAGE: &str = "usage: ns-app eval-recall [<ledger-path>]";
+
+/// The one session every question runs in, each in its own database.
+const SESSION: &str = "recall-eval";
+
+/// What the scripted double says. Plain text with no number in it, so the
+/// grounding check has nothing to flag and no second draft is asked for.
+const PLAIN_ANSWER: &str = "Rozumím.";
+
+/// `ns-app eval-recall [<ledger-path>]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Args {
+    pub ledger: PathBuf,
+}
+
+pub fn parse_args(args: &[String]) -> Result<Args, String> {
+    let mut ledger = None;
+    for arg in args {
+        // `--local` and `--live` are RQ-3 and RQ-4; until they exist a flag is
+        // refused rather than read as a ledger path.
+        if arg.starts_with('-') || ledger.is_some() {
+            return Err(format!("{USAGE} (got {args:?})"));
+        }
+        ledger = Some(PathBuf::from(arg));
+    }
+    Ok(Args {
+        ledger: ledger.unwrap_or_else(|| PathBuf::from(DEFAULT_LEDGER)),
+    })
+}
+
+/// Which router decides the question's tier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Arm {
+    /// `KeywordRouter::default()`, the router the shipped config builds.
+    Routed,
+    /// `FixedTier(Tier::Task)`: the full context whatever the words.
+    Task,
+}
+
+impl Arm {
+    pub const ALL: [Arm; 2] = [Arm::Routed, Arm::Task];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Arm::Routed => "routed",
+            Arm::Task => "task",
+        }
+    }
+
+    fn router(self) -> Arc<dyn Router> {
+        match self {
+            Arm::Routed => Arc::new(KeywordRouter::default()),
+            Arm::Task => Arc::new(FixedTier(Tier::Task)),
+        }
+    }
+}
+
+/// Why the run stopped before it had a table.
+#[derive(Debug, thiserror::Error)]
+pub enum RunError {
+    #[error("the fixture was refused: {0}")]
+    Fixture(#[from] FixtureError),
+    #[error("a throwaway database could not be made: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("store: {0}")]
+    Store(#[from] nscore::StoreError),
+    #[error("harness: {0}")]
+    Build(#[from] nscore::BuildError),
+    #[error("question `{id}`: the turn failed: {source}")]
+    Turn {
+        id: String,
+        source: nsengine::turn::EngineError,
+    },
+    #[error("question `{0}`: its turn recorded no model call, so there is no manifest to read")]
+    NoModelCall(String),
+}
+
+/// What one question's turn put in front of the model.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Probe {
+    /// Every fact key any `ModelCall` of the turn was shown, in the order of
+    /// first appearance.
+    pub fact_keys: Vec<String>,
+    /// The tier the first `ModelCall` manifest records.
+    pub tier: Option<Tier>,
+    pub model_calls: usize,
+}
+
+impl Probe {
+    fn add(&mut self, manifest: &ContextManifest) {
+        if self.model_calls == 0 {
+            self.tier = manifest.tier;
+        }
+        self.model_calls += 1;
+        for key in &manifest.fact_keys {
+            if !self.fact_keys.contains(key) {
+                self.fact_keys.push(key.clone());
+            }
+        }
+    }
+
+    /// Whether the question's gold was shown: one gold key for `need = "any"`,
+    /// every one for `need = "all"`. A question with no gold was never shown.
+    pub fn shows(&self, question: &Question) -> bool {
+        let has = |key: &String| self.fact_keys.contains(key);
+        match question.need {
+            Need::Any => question.gold.iter().any(has),
+            Need::All => !question.gold.is_empty() && question.gold.iter().all(has),
+        }
+    }
+}
+
+/// One question measured on both arms.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Measured {
+    pub id: String,
+    pub kind: Kind,
+    pub routed: Probe,
+    pub task: Probe,
+    /// `Probe::shows` per arm, worked out once while the question is at hand.
+    pub shown_routed: bool,
+    pub shown_task: bool,
+}
+
+impl Measured {
+    pub fn shown(&self, arm: Arm) -> bool {
+        match arm {
+            Arm::Routed => self.shown_routed,
+            Arm::Task => self.shown_task,
+        }
+    }
+}
+
+/// The scripted double plus the one thing a provider client does that the
+/// double does not: it books a `Usage` into the turn's sink. The engine
+/// appends a `ModelCall` event, and the manifest with it, only for a call
+/// that booked one (`record_model_calls`, `crates/engine/src/turn/accounting.rs`),
+/// so without this the log would hold no manifest to read. The same wrapper
+/// `nstestkit::eval` keeps crate-private as `MeteredEmitter`.
+struct Booked(ScriptedEmitter);
+
+fn scripted_usage() -> Usage {
+    Usage {
+        role: "emitter".into(),
+        model: "scripted".into(),
+        prompt_tokens: 0,
+        completion_tokens: 0,
+        estimated: true,
+        attempts: 1,
+        latency_ms: 0,
+        tools_tokens: 0,
+        cached_tokens: 0,
+    }
+}
+
+#[async_trait::async_trait]
+impl Emitter for Booked {
+    async fn propose(
+        &self,
+        ctx: EmitterContext,
+        legal: &LegalActionSet,
+    ) -> Result<Proposal, EmitError> {
+        let sink = ctx.usage.clone();
+        let proposed = self.0.propose(ctx, legal).await;
+        if let Some(sink) = sink {
+            sink.record(scripted_usage());
+        }
+        proposed
+    }
+
+    async fn propose_or_answer(
+        &self,
+        ctx: EmitterContext,
+        legal: &LegalActionSet,
+    ) -> Result<Emission, EmitError> {
+        let sink = ctx.usage.clone();
+        let emitted = self.0.propose_or_answer(ctx, legal).await;
+        if let Some(sink) = sink {
+            sink.record(scripted_usage());
+        }
+        emitted
+    }
+}
+
+/// A channel that never delivers and swallows what is sent. `run_turn` is
+/// called directly, so nothing reads from it, and nothing here opens a socket.
+struct NullChannel;
+
+#[async_trait::async_trait]
+impl Channel for NullChannel {
+    async fn recv(&self) -> Result<Incoming, ChannelError> {
+        Err(ChannelError::Closed)
+    }
+    async fn send(&self, _session: &SessionId, _text: &str) -> Result<(), ChannelError> {
+        Ok(())
+    }
+}
+
+/// The engine's defaults, which are the shipped `[memory]` defaults
+/// (`facts_in_context` 10, `relevant_max` 5, `pinned_prefixes` `user.`), with
+/// the arm's router. Hybrid recall stays off. `reply_regenerate` is off as
+/// `factory.rs` sets it for every deployment.
+fn engine_config(arm: Arm) -> EngineConfig {
+    EngineConfig {
+        router: Some(arm.router()),
+        recall_hybrid: false,
+        reply_regenerate: false,
+        ..EngineConfig::default()
+    }
+}
+
+fn seed_fact(seed: &SeedFact, scope: &str, at: Timestamp) -> Fact {
+    Fact {
+        key: seed.key.clone(),
+        value: serde_json::Value::String(seed.value.clone()),
+        scope: scope.to_string(),
+        last_validated: at,
+        valid_from: at,
+        ..Fact::default()
+    }
+}
+
+/// One turn on a fresh engine over the shared store. A fresh engine per turn
+/// is `nstestkit::eval`'s idiom: `run_turn` reloads the log from the store,
+/// so nothing a turn learned lives in the engine, and each turn gets a script
+/// of its own.
+async fn turn(
+    store: &Arc<SqliteStore>,
+    arm: Arm,
+    session: &SessionId,
+    question_id: &str,
+    text: &str,
+) -> Result<(), RunError> {
+    let mut b = HarnessBuilder::new();
+    b.set_emitter(Box::new(Booked(ScriptedEmitter::answering(vec![
+        Emission {
+            proposal: Proposal {
+                rationale: "scripted".into(),
+                action: "respond_directly".into(),
+                args: serde_json::json!({}),
+            },
+            answer: Some(PLAIN_ANSWER.into()),
+            say: None,
+        },
+    ]))));
+    // A second handle on the same store: the engine holds one, and the
+    // caller reads the event log back through the other.
+    b.set_memory(store.clone());
+    b.set_channel(Box::new(NullChannel));
+    b.set_consolidator(Box::new(NoopConsolidator));
+    let engine = Engine::new(b.build()?, engine_config(arm));
+    engine
+        .run_turn(Incoming {
+            session: session.clone(),
+            text: text.to_string(),
+        })
+        .await
+        .map(|_reply| ())
+        .map_err(|source| RunError::Turn {
+            id: question_id.to_string(),
+            source,
+        })
+}
+
+/// The pool, written once and closed, so every question starts from a copy
+/// of the same file rather than three hundred writes of its own. The content
+/// is what `put_fact` of the pool into each fresh file would leave.
+async fn seed_pool(
+    fixture: &Fixture,
+    path: &Path,
+    scope: &str,
+    at: Timestamp,
+) -> Result<(), RunError> {
+    let store = SqliteStore::open(path)?;
+    for seed in &fixture.distractors {
+        store.put_fact(seed_fact(seed, scope, at)).await?;
+    }
+    // Dropped here: the last connection closes and checkpoints the WAL.
+    Ok(())
+}
+
+/// A sibling of `path` with `suffix` after the file name (`x.sqlite-wal`).
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+/// Runs `question` on `arm` in its own database under `dir`.
+async fn probe(
+    question: &Question,
+    arm: Arm,
+    pool: &Path,
+    dir: &Path,
+    scope: &str,
+    at: Timestamp,
+) -> Result<Probe, RunError> {
+    let db = dir.join(format!("{}-{}.sqlite", question.id, arm.label()));
+    std::fs::copy(pool, &db)?;
+    // A WAL the close did not fold back holds pool rows; it goes along.
+    let wal = with_suffix(pool, "-wal");
+    if wal.exists() {
+        std::fs::copy(&wal, with_suffix(&db, "-wal"))?;
+    }
+    let cfg = EngineConfig::default();
+    // No encoder: `put_fact` writes no vector and makes no call, and
+    // `search_facts` is the lexical ranking the shipped default runs.
+    let store = Arc::new(
+        SqliteStore::open(&db)?
+            .with_activation(cfg.activation_weight, cfg.activation_half_life_days),
+    );
+    for seed in &question.facts {
+        store.put_fact(seed_fact(seed, scope, at)).await?;
+    }
+    let session = SessionId(SESSION.into());
+    for prior in &question.prior {
+        turn(&store, arm, &session, &question.id, prior).await?;
+    }
+    let before = store.load(&session).await?.len();
+    turn(&store, arm, &session, &question.id, &question.text).await?;
+    let events = store.load(&session).await?;
+    let mut probe = Probe::default();
+    for event in events.iter().skip(before) {
+        if let EventKind::ModelCall { manifest, .. } = &event.kind {
+            probe.add(manifest);
+        }
+    }
+    if probe.model_calls == 0 {
+        return Err(RunError::NoModelCall(question.id.clone()));
+    }
+    Ok(probe)
+}
+
+/// Every question of `fixture` on both arms, each in a fresh database.
+pub async fn measure(fixture: &Fixture) -> Result<Vec<Measured>, RunError> {
+    let dir = tempfile::tempdir()?;
+    let scope = (EngineConfig::default().scope_for)(&SessionId(SESSION.into()));
+    let at = Timestamp(nscore::now_ms());
+    let pool = dir.path().join("pool.sqlite");
+    seed_pool(fixture, &pool, &scope, at).await?;
+    let mut out = Vec::with_capacity(fixture.questions.len());
+    for q in &fixture.questions {
+        let routed = probe(q, Arm::Routed, &pool, dir.path(), &scope, at).await?;
+        let task = probe(q, Arm::Task, &pool, dir.path(), &scope, at).await?;
+        out.push(Measured {
+            id: q.id.clone(),
+            kind: q.kind,
+            shown_routed: q.answerable() && routed.shows(q),
+            shown_task: q.answerable() && task.shows(q),
+            routed,
+            task,
+        });
+    }
+    Ok(out)
+}
+
+fn tier_label(tier: Option<Tier>) -> &'static str {
+    tier.map(Tier::as_str).unwrap_or("none")
+}
+
+/// FNV-1a over the fixture with carriage returns dropped, so a checkout with
+/// CRLF line ends names the same set as one with LF.
+fn fingerprint(text: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in text.bytes().filter(|b| *b != b'\r') {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+/// One kind on one arm: shown out of answerable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct KindCell {
+    kind: String,
+    shown: u32,
+    answerable: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct ArmRow {
+    arm: String,
+    kinds: Vec<KindCell>,
+    /// The answerable questions whose gold was shown, so the next row can
+    /// name the ones that moved rather than only the count.
+    shown_ids: Vec<String>,
+}
+
+impl ArmRow {
+    fn totals(&self) -> (u32, u32) {
+        self.kinds
+            .iter()
+            .fold((0, 0), |(s, n), c| (s + c.shown, n + c.answerable))
+    }
+}
+
+/// One run of the coverage set.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Row {
+    at_ms: u64,
+    /// `fingerprint` of the fixture text: rows over different sets are not
+    /// like for like (plan D7).
+    fixture: String,
+    questions: u32,
+    unanswerable: u32,
+    arms: Vec<ArmRow>,
+    /// Questions per tier as `KeywordRouter::default()` routed them, all
+    /// questions counted.
+    routed_tiers: BTreeMap<String, u32>,
+}
+
+fn count(n: usize) -> u32 {
+    u32::try_from(n).unwrap_or(u32::MAX)
+}
+
+fn build_row(fixture_text: &str, results: &[Measured], at_ms: u64) -> Row {
+    let arms = Arm::ALL
+        .iter()
+        .map(|&arm| ArmRow {
+            arm: arm.label().to_string(),
+            kinds: Kind::ANSWERABLE
+                .iter()
+                .map(|&kind| {
+                    let of_kind = results.iter().filter(|m| m.kind == kind);
+                    KindCell {
+                        kind: kind.label().to_string(),
+                        shown: count(of_kind.clone().filter(|m| m.shown(arm)).count()),
+                        answerable: count(of_kind.count()),
+                    }
+                })
+                .collect(),
+            shown_ids: results
+                .iter()
+                .filter(|m| m.shown(arm))
+                .map(|m| m.id.clone())
+                .collect(),
+        })
+        .collect();
+    let mut routed_tiers = BTreeMap::new();
+    for m in results {
+        *routed_tiers
+            .entry(tier_label(m.routed.tier).to_string())
+            .or_insert(0) += 1;
+    }
+    Row {
+        at_ms,
+        fixture: fingerprint(fixture_text),
+        questions: count(results.len()),
+        unanswerable: count(
+            results
+                .iter()
+                .filter(|m| m.kind == Kind::Unanswerable)
+                .count(),
+        ),
+        arms,
+        routed_tiers,
+    }
+}
+
+/// The table: kind by arm, the unanswerable count, the routed tiers and the
+/// questions whose gold was not shown.
+fn render(row: &Row, results: &[Measured]) -> String {
+    use std::fmt::Write as _;
+    let mut s = String::new();
+    let _ = writeln!(
+        s,
+        "recall coverage: gold fact keys in the ModelCall manifest (sqlite, lexical, \
+         hybrid off, scripted emitter, no requests)"
+    );
+    let _ = write!(s, "{:<15}{:>4}", "kind", "n");
+    for arm in &row.arms {
+        let _ = write!(s, "{:>10}", arm.arm);
+    }
+    s.push('\n');
+    for (i, kind) in Kind::ANSWERABLE.iter().enumerate() {
+        let n = row
+            .arms
+            .first()
+            .and_then(|a| a.kinds.get(i))
+            .map(|c| c.answerable)
+            .unwrap_or(0);
+        let _ = write!(s, "{:<15}{:>4}", kind.label(), n);
+        for arm in &row.arms {
+            let cell = arm
+                .kinds
+                .get(i)
+                .map(|c| format!("{}/{}", c.shown, c.answerable))
+                .unwrap_or_default();
+            let _ = write!(s, "{cell:>10}");
+        }
+        s.push('\n');
+    }
+    let total = row.arms.first().map(|a| a.totals().1).unwrap_or(0);
+    let _ = write!(s, "{:<15}{:>4}", "all answerable", total);
+    for arm in &row.arms {
+        let (shown, n) = arm.totals();
+        let _ = write!(s, "{:>10}", format!("{shown}/{n}"));
+    }
+    s.push('\n');
+    let _ = writeln!(
+        s,
+        "unanswerable: {} questions, no gold, left out of the counts",
+        row.unanswerable
+    );
+    let tiers: Vec<String> = row
+        .routed_tiers
+        .iter()
+        .map(|(t, n)| format!("{t} {n}"))
+        .collect();
+    let _ = writeln!(
+        s,
+        "routed tier (KeywordRouter::default, all {} questions): {}",
+        row.questions,
+        tiers.join(", ")
+    );
+    for arm in Arm::ALL {
+        let missed: Vec<&str> = results
+            .iter()
+            .filter(|m| m.kind != Kind::Unanswerable && !m.shown(arm))
+            .map(|m| m.id.as_str())
+            .collect();
+        let _ = writeln!(
+            s,
+            "not shown, {}: {}",
+            arm.label(),
+            if missed.is_empty() {
+                "none".to_string()
+            } else {
+                missed.join(" ")
+            }
+        );
+    }
+    s
+}
+
+/// Append-only, in run order, as `eval-ledger.json` is.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+struct RecallLedger {
+    #[serde(default)]
+    rows: Vec<Row>,
+}
+
+impl RecallLedger {
+    /// Missing file: an empty ledger. Unparsable file: an error the caller
+    /// must not paper over, since overwriting it would lose every row.
+    fn load(path: &Path) -> Result<RecallLedger, String> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => serde_json::from_str(&text).map_err(|e| e.to_string()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(RecallLedger::default()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    fn save(&self, path: &Path) -> Result<(), String> {
+        let mut text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
+        text.push('\n');
+        nsevolution::files::write_atomic(path, text.as_bytes()).map_err(|e| e.to_string())
+    }
+}
+
+/// What moved since the previous row: per arm and kind the counts that
+/// changed, the questions that became shown or stopped being shown, and the
+/// routed tiers.
+fn diff_lines(previous: Option<&Row>, current: &Row) -> String {
+    use std::fmt::Write as _;
+    let Some(prev) = previous else {
+        return "  first row in this ledger, nothing to compare with.\n".to_string();
+    };
+    let mut s = String::new();
+    if prev.fixture != current.fixture {
+        let _ = writeln!(
+            s,
+            "  the fixture changed ({} -> {}): the counts are not like for like.",
+            prev.fixture, current.fixture
+        );
+    }
+    for arm in &current.arms {
+        let Some(before) = prev.arms.iter().find(|a| a.arm == arm.arm) else {
+            let _ = writeln!(s, "  arm {}: new, nothing to compare with.", arm.arm);
+            continue;
+        };
+        for cell in &arm.kinds {
+            let old = before.kinds.iter().find(|c| c.kind == cell.kind);
+            if old != Some(cell) {
+                let was = old
+                    .map(|c| format!("{}/{}", c.shown, c.answerable))
+                    .unwrap_or_else(|| "absent".to_string());
+                let _ = writeln!(
+                    s,
+                    "  {} · {}: {was} -> {}/{}",
+                    arm.arm, cell.kind, cell.shown, cell.answerable
+                );
+            }
+        }
+        let gained: Vec<&str> = arm
+            .shown_ids
+            .iter()
+            .filter(|id| !before.shown_ids.contains(id))
+            .map(String::as_str)
+            .collect();
+        let lost: Vec<&str> = before
+            .shown_ids
+            .iter()
+            .filter(|id| !arm.shown_ids.contains(id))
+            .map(String::as_str)
+            .collect();
+        if !gained.is_empty() {
+            let _ = writeln!(s, "  {}: now shown: {}", arm.arm, gained.join(" "));
+        }
+        if !lost.is_empty() {
+            let _ = writeln!(s, "  {}: no longer shown: {}", arm.arm, lost.join(" "));
+        }
+    }
+    if prev.routed_tiers != current.routed_tiers {
+        let fmt = |m: &BTreeMap<String, u32>| {
+            m.iter()
+                .map(|(t, n)| format!("{t} {n}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let _ = writeln!(
+            s,
+            "  routed tiers: {} -> {}",
+            fmt(&prev.routed_tiers),
+            fmt(&current.routed_tiers)
+        );
+    }
+    if s.is_empty() {
+        let totals: Vec<String> = current
+            .arms
+            .iter()
+            .map(|a| {
+                let (shown, n) = a.totals();
+                format!("{} {shown}/{n}", a.arm)
+            })
+            .collect();
+        let _ = writeln!(
+            s,
+            "  unchanged since the previous row: {}.",
+            totals.join(", ")
+        );
+    }
+    s
+}
+
+/// `ns-app eval-recall [<ledger-path>]`: runs the shipped fixture, prints the
+/// table and the comparison with the previous row, and appends a row.
+///
+/// Exits 0 whatever the coverage is: a measurement, not a gate. 2 when the
+/// run could not be made at all. A ledger that cannot be read or written is
+/// reported and does not change the exit code, as with `eval-ledger.json`.
+pub async fn run_cmd(ledger_path: &Path) -> i32 {
+    let fixture = match parse_fixture(SHIPPED_FIXTURE) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("eval-recall: {e}");
+            return 2;
+        }
+    };
+    let results = match measure(&fixture).await {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("eval-recall: {e}");
+            return 2;
+        }
+    };
+    let current = build_row(SHIPPED_FIXTURE, &results, nscore::now_ms());
+    print!("{}", render(&current, &results));
+    println!(
+        "ledger: {} · fixture {}",
+        ledger_path.display(),
+        current.fixture
+    );
+    match RecallLedger::load(ledger_path) {
+        Ok(mut ledger) => {
+            print!("{}", diff_lines(ledger.rows.last(), &current));
+            ledger.rows.push(current);
+            if let Err(e) = ledger.save(ledger_path) {
+                eprintln!("eval-recall: the ledger was not written: {e}");
+            }
+        }
+        Err(e) => {
+            eprintln!(
+                "eval-recall: {} did not parse ({e}).",
+                ledger_path.display()
+            );
+            eprintln!(
+                "eval-recall: this run was not recorded and the file is left as it is; \
+                 move it aside to start a new ledger."
+            );
+        }
+    }
+    0
 }
 
 #[cfg(test)]
@@ -568,5 +1320,269 @@ text = "What is my password?"
                 Kind::TwoFacts | Kind::Unanswerable => {}
             }
         }
+    }
+
+    // --- RQ-2: the coverage run ---------------------------------------------
+
+    fn seed(key: &str, value: &str) -> SeedFact {
+        SeedFact {
+            key: key.into(),
+            value: value.into(),
+        }
+    }
+
+    fn question(id: &str, facts: Vec<SeedFact>, text: &str, gold: &[&str]) -> Question {
+        Question {
+            id: id.into(),
+            lang: Lang::Cs,
+            kind: Kind::Direct,
+            facts,
+            prior: vec![],
+            text: text.into(),
+            gold: gold.iter().map(|g| g.to_string()).collect(),
+            need: Need::Any,
+            answers: vec![vec!["x".into()]],
+        }
+    }
+
+    /// The three-question fixture of the plan's acceptance. Built in code,
+    /// not parsed: the loader rightly refuses the second question, whose gold
+    /// key nothing seeds, and that is the case to prove.
+    fn three_questions() -> Fixture {
+        Fixture {
+            version: FIXTURE_VERSION,
+            distractors: vec![
+                seed("shop.returns.days", "vrácení zboží do 14 dnů"),
+                seed("shop.hours", "otevřeno po až pá 8 až 16"),
+                seed("order.3900.status", "zrušeno zákazníkem"),
+            ],
+            questions: vec![
+                // Repeats the fact's own words.
+                question(
+                    "own-words",
+                    vec![seed("order.4100.status", "objednávka 4100 odeslána 2. 4.")],
+                    "Kdy byla odeslána objednávka 4100?",
+                    &["order.4100.status"],
+                ),
+                // About a fact that is not in the store.
+                question(
+                    "absent",
+                    vec![],
+                    "Kdy byla odeslána objednávka 7777?",
+                    &["order.7777.status"],
+                ),
+                // A plain question: Chat to the keywords, Task when forced,
+                // and with prior turns, so the question's own turn is read.
+                Question {
+                    prior: vec!["Dobrý den.".into(), "Mám dotaz.".into()],
+                    ..question(
+                        "plain",
+                        vec![],
+                        "Za kolik dnů můžu vrátit zboží?",
+                        &["shop.returns.days"],
+                    )
+                },
+            ],
+        }
+    }
+
+    #[tokio::test]
+    async fn three_questions_prove_the_mechanism() {
+        let results = measure(&three_questions()).await.unwrap();
+        assert_eq!(results.len(), 3);
+        let by_id = |id: &str| results.iter().find(|m| m.id == id).unwrap();
+
+        // The fact's own words: its key is in the manifest on both arms.
+        let own = by_id("own-words");
+        for probe in [&own.routed, &own.task] {
+            assert!(
+                probe.fact_keys.contains(&"order.4100.status".to_string()),
+                "{probe:?}"
+            );
+            assert!(probe.model_calls >= 1);
+        }
+        assert!(own.shown(Arm::Routed) && own.shown(Arm::Task));
+
+        // A fact that is not in the store: never in the manifest, never
+        // shown, though other facts that share its words may be.
+        let absent = by_id("absent");
+        for probe in [&absent.routed, &absent.task] {
+            assert!(
+                !probe.fact_keys.contains(&"order.7777.status".to_string()),
+                "{probe:?}"
+            );
+        }
+        assert!(!absent.shown(Arm::Routed) && !absent.shown(Arm::Task));
+
+        // The forced arm's manifest says Task on every question; the routed
+        // arm records the tier the keywords gave the plain question.
+        for m in &results {
+            assert_eq!(m.task.tier, Some(Tier::Task), "{}", m.id);
+        }
+        let plain = by_id("plain");
+        assert_eq!(plain.routed.tier, Some(Tier::Chat));
+        // Two prior turns ran first; the gold is found by the question's own
+        // words (`zboží`, `dnů`), and the prior turns' words share none.
+        assert!(plain.shown(Arm::Task), "{:?}", plain.task);
+        assert!(plain.shown(Arm::Routed), "{:?}", plain.routed);
+    }
+
+    #[test]
+    fn need_all_wants_every_gold_key_and_no_gold_is_never_shown() {
+        let probe = Probe {
+            fact_keys: vec!["a".into(), "b".into()],
+            tier: Some(Tier::Task),
+            model_calls: 1,
+        };
+        let mut q = question("q", vec![], "t", &["a", "c"]);
+        assert!(probe.shows(&q));
+        q.need = Need::All;
+        assert!(!probe.shows(&q));
+        q.gold = vec!["a".into(), "b".into()];
+        assert!(probe.shows(&q));
+        q.gold.clear();
+        assert!(!probe.shows(&q));
+    }
+
+    #[test]
+    fn eval_recall_args_take_nothing_or_one_path_and_refuse_flags() {
+        assert_eq!(
+            parse_args(&[]).unwrap().ledger,
+            PathBuf::from(DEFAULT_LEDGER)
+        );
+        assert_eq!(
+            parse_args(&["x.json".into()]).unwrap().ledger,
+            PathBuf::from("x.json")
+        );
+        assert!(parse_args(&["--live".into()]).is_err());
+        assert!(parse_args(&["a.json".into(), "b.json".into()]).is_err());
+    }
+
+    #[test]
+    fn the_fingerprint_ignores_line_ends_and_sees_content() {
+        assert_eq!(fingerprint("a\r\nb\r\n"), fingerprint("a\nb\n"));
+        assert_ne!(fingerprint("a\nb\n"), fingerprint("a\nc\n"));
+        assert_eq!(fingerprint("").len(), 16);
+    }
+
+    fn measured(id: &str, kind: Kind, routed: bool, task: bool, tier: Tier) -> Measured {
+        Measured {
+            id: id.into(),
+            kind,
+            routed: Probe {
+                fact_keys: vec![],
+                tier: Some(tier),
+                model_calls: 1,
+            },
+            task: Probe {
+                fact_keys: vec![],
+                tier: Some(Tier::Task),
+                model_calls: 1,
+            },
+            shown_routed: routed,
+            shown_task: task,
+        }
+    }
+
+    #[test]
+    fn the_row_counts_kinds_per_arm_and_routed_tiers() {
+        let results = vec![
+            measured("m1", Kind::Direct, true, true, Tier::Chat),
+            measured("m2", Kind::Direct, false, true, Tier::Deep),
+            measured("m3", Kind::WordForm, false, false, Tier::Chat),
+            measured("m4", Kind::Unanswerable, false, false, Tier::Chat),
+        ];
+        let row = build_row("fixture", &results, 7);
+        assert_eq!(row.questions, 4);
+        assert_eq!(row.unanswerable, 1);
+        assert_eq!(row.routed_tiers.get("chat"), Some(&3));
+        assert_eq!(row.routed_tiers.get("deep"), Some(&1));
+        let routed = &row.arms[0];
+        assert_eq!(routed.arm, "routed");
+        assert_eq!(
+            routed.kinds[0],
+            KindCell {
+                kind: "direct".into(),
+                shown: 1,
+                answerable: 2
+            }
+        );
+        assert_eq!(routed.totals(), (1, 3));
+        assert_eq!(row.arms[1].totals(), (2, 3));
+        assert_eq!(row.arms[1].shown_ids, vec!["m1", "m2"]);
+        let table = render(&row, &results);
+        assert!(table.contains("unanswerable: 1 questions"), "{table}");
+        assert!(table.contains("not shown, routed: m2 m3"), "{table}");
+        assert!(table.contains("not shown, task: m3"), "{table}");
+    }
+
+    /// The ledger row round-trips through the file, a second row appends,
+    /// and the comparison names what moved.
+    #[test]
+    fn a_ledger_row_round_trips_and_the_next_run_is_compared_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("recall-ledger.json");
+        let first = build_row(
+            "fixture",
+            &[
+                measured("m1", Kind::Direct, true, true, Tier::Chat),
+                measured("m2", Kind::WordForm, false, true, Tier::Chat),
+            ],
+            1,
+        );
+        let mut ledger = RecallLedger::load(&path).expect("a missing ledger is an empty one");
+        assert_eq!(
+            diff_lines(ledger.rows.last(), &first),
+            "  first row in this ledger, nothing to compare with.\n"
+        );
+        ledger.rows.push(first.clone());
+        ledger.save(&path).unwrap();
+        let loaded = RecallLedger::load(&path).unwrap();
+        assert_eq!(loaded.rows, vec![first.clone()]);
+
+        // The same numbers again: said to be unchanged.
+        let same = Row {
+            at_ms: 2,
+            ..first.clone()
+        };
+        assert_eq!(
+            diff_lines(loaded.rows.last(), &same),
+            "  unchanged since the previous row: routed 1/2, task 2/2.\n"
+        );
+
+        // m2 gained on the routed arm, and routed to Deep instead.
+        let second = build_row(
+            "fixture",
+            &[
+                measured("m1", Kind::Direct, true, true, Tier::Chat),
+                measured("m2", Kind::WordForm, true, true, Tier::Deep),
+            ],
+            3,
+        );
+        let diff = diff_lines(loaded.rows.last(), &second);
+        assert!(diff.contains("routed · word-form: 0/1 -> 1/1"), "{diff}");
+        assert!(diff.contains("routed: now shown: m2"), "{diff}");
+        assert!(
+            diff.contains("routed tiers: chat 2 -> chat 1, deep 1"),
+            "{diff}"
+        );
+        assert!(!diff.contains("task"), "{diff}");
+
+        let mut ledger = loaded;
+        ledger.rows.push(second);
+        ledger.save(&path).unwrap();
+        assert_eq!(RecallLedger::load(&path).unwrap().rows.len(), 2);
+
+        // Another fixture is called out.
+        let other = build_row("other fixture", &[], 4);
+        assert!(diff_lines(Some(&first), &other).contains("the fixture changed"));
+    }
+
+    #[test]
+    fn an_unparsable_ledger_is_an_error_not_an_empty_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("recall-ledger.json");
+        std::fs::write(&path, "{ not json").unwrap();
+        assert!(RecallLedger::load(&path).is_err());
     }
 }
