@@ -17,7 +17,9 @@
 
 use crate::contract::StockPatch;
 use crate::error::DatastoreError;
-use crate::transport::{ApiKey, Method, Request, Response, SearchTransport, TransportFailure};
+use crate::transport::{
+    ApiKey, AuthScheme, Method, Request, Response, SearchTransport, TransportFailure,
+};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::{json, Map, Value};
@@ -481,6 +483,7 @@ impl MeiliClient {
                 method,
                 path,
                 key: &self.key,
+                scheme: AuthScheme::Bearer,
                 body,
                 timeout,
             })

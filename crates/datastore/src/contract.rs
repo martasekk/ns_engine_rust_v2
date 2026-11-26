@@ -10,7 +10,8 @@
 //! byte limit would cut names with diacritics shorter than plain ones.
 
 use crate::error::DatastoreError;
-use serde::{Deserialize, Serialize};
+use serde::ser::SerializeMap;
+use serde::{Deserialize, Serialize, Serializer};
 use std::collections::BTreeMap;
 
 /// The contract version every document carries in `v`.
@@ -518,16 +519,57 @@ impl Product {
 }
 
 /// A change to a product's stock and nothing else, for an index that updates
-/// fields in place. It is built only by the two constructors, so a patch
-/// cannot leave a stored product in a state [`Product`] would refuse to read.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+/// fields in place. It is built only by its constructors, so a patch cannot
+/// leave a stored product in a state [`Product`] would refuse to read.
+///
+/// A patch is for a product the index already holds. An index that updates
+/// in place creates a document for an id it does not know, and that document
+/// would hold nothing but these fields.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StockPatch {
     id: ProductId,
-    availability: Availability,
-    quantity: Quantity,
-    gone_at: Option<UnixSeconds>,
-    updated_at: UnixSeconds,
-    stock_checked_at: UnixSeconds,
+    change: StockChange,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StockChange {
+    /// The three stock fields and both stamps.
+    Stock {
+        availability: Availability,
+        quantity: Option<Quantity>,
+        gone_at: Option<UnixSeconds>,
+        at: UnixSeconds,
+    },
+    /// The stock was read and is what the index already says.
+    Checked { at: UnixSeconds },
+}
+
+impl Serialize for StockPatch {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match &self.change {
+            StockChange::Stock {
+                availability,
+                quantity,
+                gone_at,
+                at,
+            } => {
+                let mut map = serializer.serialize_map(Some(6))?;
+                map.serialize_entry("id", &self.id)?;
+                map.serialize_entry("availability", availability)?;
+                map.serialize_entry("quantity", quantity)?;
+                map.serialize_entry("gone_at", gone_at)?;
+                map.serialize_entry("updated_at", at)?;
+                map.serialize_entry("stock_checked_at", at)?;
+                map.end()
+            }
+            StockChange::Checked { at } => {
+                let mut map = serializer.serialize_map(Some(2))?;
+                map.serialize_entry("id", &self.id)?;
+                map.serialize_entry("stock_checked_at", at)?;
+                map.end()
+            }
+        }
+    }
 }
 
 impl StockPatch {
@@ -543,23 +585,49 @@ impl StockPatch {
         }
         Ok(Self {
             id,
-            availability: Availability::InStock,
-            quantity,
-            gone_at: None,
-            updated_at: checked_at,
-            stock_checked_at: checked_at,
+            change: StockChange::Stock {
+                availability: Availability::InStock,
+                quantity: Some(quantity),
+                gone_at: None,
+                at: checked_at,
+            },
         })
+    }
+
+    /// The shop has the product and gives no count, read at `checked_at`. It
+    /// clears a count the index held: a number nobody confirmed is worse
+    /// than none.
+    pub fn available(id: ProductId, checked_at: UnixSeconds) -> Self {
+        Self {
+            id,
+            change: StockChange::Stock {
+                availability: Availability::InStock,
+                quantity: None,
+                gone_at: None,
+                at: checked_at,
+            },
+        }
     }
 
     /// The product is no longer on offer, noticed at `at`.
     pub fn sold_out(id: ProductId, at: UnixSeconds) -> Self {
         Self {
             id,
-            availability: Availability::SoldOut,
-            quantity: Quantity::new(0),
-            gone_at: Some(at),
-            updated_at: at,
-            stock_checked_at: at,
+            change: StockChange::Stock {
+                availability: Availability::SoldOut,
+                quantity: Some(Quantity::new(0)),
+                gone_at: Some(at),
+                at,
+            },
+        }
+    }
+
+    /// The stock was read at `at` and is what the index already says. Only
+    /// `stock_checked_at` moves; `updated_at` stays, because nothing changed.
+    pub fn checked(id: ProductId, at: UnixSeconds) -> Self {
+        Self {
+            id,
+            change: StockChange::Checked { at },
         }
     }
 
@@ -716,6 +784,58 @@ mod tests {
             r#"{"id":"188229","availability":"in_stock","quantity":2,"gone_at":null,"updated_at":1795000200,"stock_checked_at":1795000200}"#
         );
         assert_eq!(back.id().as_str(), "188229");
+    }
+
+    #[test]
+    fn a_patch_for_a_shop_without_counts_clears_the_count() {
+        let id = ProductId::parse("188229").unwrap();
+        let patch = StockPatch::available(id, UnixSeconds::new(1_795_000_300));
+        assert_eq!(
+            serde_json::to_string(&patch).unwrap(),
+            r#"{"id":"188229","availability":"in_stock","quantity":null,"gone_at":null,"updated_at":1795000300,"stock_checked_at":1795000300}"#
+        );
+    }
+
+    #[test]
+    fn a_checked_patch_moves_one_stamp_and_nothing_else() {
+        let id = ProductId::parse("188229").unwrap();
+        let patch = StockPatch::checked(id, UnixSeconds::new(1_795_000_400));
+        assert_eq!(
+            serde_json::to_string(&patch).unwrap(),
+            r#"{"id":"188229","stock_checked_at":1795000400}"#
+        );
+        assert_eq!(patch.id().as_str(), "188229");
+    }
+
+    /// The two new patches laid over a stored product, as an index would lay
+    /// them: the result is still a product, and only what the patch names moved.
+    #[test]
+    fn a_product_patched_as_available_or_checked_still_reads_back() {
+        let id = ProductId::parse("188229").unwrap();
+        let stored: serde_json::Value = serde_json::from_str(PRODUCT_JSON).unwrap();
+        let before: Product = serde_json::from_value(stored.clone()).unwrap();
+
+        let mut checked = stored.clone();
+        let patch = StockPatch::checked(id.clone(), UnixSeconds::new(1_795_000_400));
+        for (field, value) in serde_json::to_value(patch).unwrap().as_object().unwrap() {
+            checked[field] = value.clone();
+        }
+        let after: Product = serde_json::from_value(checked).unwrap();
+        assert_eq!(after.stock_checked_at(), UnixSeconds::new(1_795_000_400));
+        assert_eq!(after.updated_at(), before.updated_at());
+        assert_eq!(after.quantity(), before.quantity());
+        assert_eq!(after.availability(), before.availability());
+
+        let mut available = stored;
+        let patch = StockPatch::available(id, UnixSeconds::new(1_795_000_500));
+        for (field, value) in serde_json::to_value(patch).unwrap().as_object().unwrap() {
+            available[field] = value.clone();
+        }
+        let after: Product = serde_json::from_value(available).unwrap();
+        assert_eq!(after.availability(), Availability::InStock);
+        assert_eq!(after.quantity(), None);
+        assert_eq!(after.updated_at(), UnixSeconds::new(1_795_000_500));
+        assert_eq!(after.name(), before.name());
     }
 
     #[test]

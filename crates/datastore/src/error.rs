@@ -37,4 +37,20 @@ pub enum DatastoreError {
     },
     #[error("task {task} did not finish in time")]
     TaskTimeout { task: u64 },
+    /// The shop source cannot answer this question at all. Not a failure of
+    /// one call: the caller leans on what the source can answer.
+    #[error("the shop source does not support {what}")]
+    NotSupported { what: &'static str },
+    /// A cursor or a page token this source did not write or cannot read. The
+    /// caller drops it and starts again without one.
+    #[error("the shop source cannot read this cursor")]
+    BadCursor,
+    /// The shop did not accept the key.
+    #[error("the shop refused the key ({code})")]
+    ShopAuth { code: String },
+    /// No usable answer from the shop: the network, a timeout, a server
+    /// error, or an answer that is not what its API promises. Never holds the
+    /// shop's own error text, which can show server paths.
+    #[error("the shop is unavailable: {reason}")]
+    ShopUnavailable { reason: String },
 }
