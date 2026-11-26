@@ -309,6 +309,21 @@ pub struct RecallSection {
     /// stored vectors will claim a model that did not write them.
     #[serde(default = "default_embed_model")]
     pub embed_model: String,
+    /// Which service answers the hybrid path's two model calls: `"local"`
+    /// (nsmodels on loopback, configured under `[models]`) or `"remote"`
+    /// (the `[llm]` provider's `/v1/embeddings` and `/v1/rerank`). Resolved
+    /// by [`RecallSection::encoder`].
+    ///
+    /// `"remote"` needs no model service on this machine, and it sends every
+    /// stored fact and every `Task`/`Deep` question to the provider. It reads
+    /// `embed_model` and `rerank_model` as the provider's ids.
+    #[serde(default = "default_recall_encoder")]
+    pub encoder: String,
+    /// The provider's id of the reranker, e.g. `mongodb/rerank-2.5-lite`.
+    /// Read only with `encoder = "remote"`, which does not start without it:
+    /// nsmodels serves the one reranker it was started with.
+    #[serde(default)]
+    pub rerank_model: Option<String>,
 }
 
 impl Default for RecallSection {
@@ -318,6 +333,65 @@ impl Default for RecallSection {
             coarse_k: default_coarse_k(),
             rerank_budget_ms: default_rerank_budget_ms(),
             embed_model: default_embed_model(),
+            encoder: default_recall_encoder(),
+            rerank_model: None,
+        }
+    }
+}
+
+/// Where the hybrid path's embedder and reranker run, with what the choice
+/// needs to be usable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecallEncoder {
+    /// nsmodels on loopback. The default, and the only choice before this
+    /// key existed.
+    Local,
+    /// The `[llm]` provider, with the two model ids it is asked for.
+    Remote {
+        embed_model: String,
+        rerank_model: String,
+    },
+}
+
+impl RecallSection {
+    /// `[recall] encoder`, resolved. Err says what is wrong, for the line
+    /// that reports it.
+    ///
+    /// The two refusals for `"remote"` exist because the store turns every
+    /// encoder failure into its lexical list without a word. A model id the
+    /// provider does not know would therefore look exactly like a hybrid
+    /// path that found nothing to add, on every search, for as long as the
+    /// process runs.
+    pub fn encoder(&self) -> Result<RecallEncoder, String> {
+        match self.encoder.as_str() {
+            "local" => Ok(RecallEncoder::Local),
+            "remote" => {
+                let rerank_model = self
+                    .rerank_model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|m| !m.is_empty())
+                    .ok_or_else(|| {
+                        "[recall] encoder = \"remote\" needs rerank_model = \"…\", the \
+                         provider's id of a reranker (e.g. \"mongodb/rerank-2.5-lite\")"
+                            .to_string()
+                    })?;
+                let embed_model = self.embed_model.trim();
+                if embed_model.is_empty() || embed_model == default_embed_model() {
+                    return Err(format!(
+                        "[recall] encoder = \"remote\" needs embed_model set to the provider's \
+                         id of an embedder (e.g. \"baai/bge-m3\"); {:?} is the name nsmodels uses",
+                        self.embed_model
+                    ));
+                }
+                Ok(RecallEncoder::Remote {
+                    embed_model: embed_model.to_string(),
+                    rerank_model: rerank_model.to_string(),
+                })
+            }
+            other => Err(format!(
+                "[recall] encoder must be \"local\" or \"remote\", got {other:?}"
+            )),
         }
     }
 }
@@ -331,6 +405,9 @@ fn default_rerank_budget_ms() -> u64 {
 }
 fn default_embed_model() -> String {
     "bge-m3".into()
+}
+fn default_recall_encoder() -> String {
+    "local".into()
 }
 fn default_embed_backfill_batch() -> usize {
     64
@@ -1693,6 +1770,7 @@ impl AppConfig {
         self.llm.schema_profile()?;
         self.router.depth()?;
         self.memory.budget_mode()?;
+        self.recall.encoder()?;
         for target in self.llm.roles()? {
             self.llm.shaping(target.role)?;
         }
@@ -1920,6 +1998,58 @@ mod tests {
         assert_eq!(set.memory.exemplars_max, 2);
         let pc = set.evolution.pass_config(true, &set.memory, &set.models);
         assert_eq!(pc.embed_backfill_batch, 8);
+    }
+
+    /// `[recall] encoder`: the default is the local service, as before the
+    /// key existed, and `"remote"` does not resolve until both of its model
+    /// ids are the provider's.
+    #[test]
+    fn the_recall_encoder_defaults_to_local_and_remote_needs_both_model_ids() {
+        let bare = AppConfig::parse("").unwrap();
+        assert_eq!(bare.recall.encoder, "local");
+        assert_eq!(bare.recall.rerank_model, None);
+        assert_eq!(bare.recall.encoder(), Ok(RecallEncoder::Local));
+        assert!(bare.resolves().is_ok());
+
+        let remote = AppConfig::parse(
+            "[recall]\n\
+             encoder = \"remote\"\n\
+             embed_model = \"baai/bge-m3\"\n\
+             rerank_model = \"mongodb/rerank-2.5-lite\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            remote.recall.encoder(),
+            Ok(RecallEncoder::Remote {
+                embed_model: "baai/bge-m3".into(),
+                rerank_model: "mongodb/rerank-2.5-lite".into(),
+            })
+        );
+        assert!(remote.resolves().is_ok());
+
+        // No reranker named: nsmodels serves the one it was started with, a
+        // provider has to be told.
+        let no_reranker =
+            AppConfig::parse("[recall]\nencoder = \"remote\"\nembed_model = \"baai/bge-m3\"\n")
+                .unwrap();
+        let err = no_reranker.recall.encoder().unwrap_err();
+        assert!(err.contains("rerank_model"), "{err}");
+        assert!(no_reranker.resolves().is_err());
+
+        // The default embedder name is nsmodels' own, which no provider knows.
+        let local_name = AppConfig::parse(
+            "[recall]\nencoder = \"remote\"\nrerank_model = \"mongodb/rerank-2.5-lite\"\n",
+        )
+        .unwrap();
+        let err = local_name.recall.encoder().unwrap_err();
+        assert!(
+            err.contains("embed_model") && err.contains("bge-m3"),
+            "{err}"
+        );
+
+        let typo = AppConfig::parse("[recall]\nencoder = \"cloud\"\n").unwrap();
+        let err = typo.resolves().unwrap_err();
+        assert!(err.contains("\"cloud\""), "{err}");
     }
 
     #[test]

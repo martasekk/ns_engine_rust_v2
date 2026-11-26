@@ -289,6 +289,19 @@ recall_sessions = 3
 # [llm.summarizer]
 # model = "ollama:qwen2.5:3b"
 
+# Hybrid recall on the Task and Deep tiers: word match plus embeddings, then
+# a reranker. Off by default. `encoder = "local"` (the default) asks the
+# nsmodels service on this machine ([models]); `encoder = "remote"` asks the
+# [llm] provider's /v1/embeddings and /v1/rerank with its key, and needs both
+# model ids. Remote sends every stored fact and every Task/Deep question to
+# that provider. A search that takes longer than rerank_budget_ms (800) is
+# answered from the word match alone.
+# [recall]
+# hybrid = true
+# encoder = "remote"
+# embed_model = "baai/bge-m3"
+# rerank_model = "mongodb/rerank-2.5-lite"
+
 # External HTTP endpoints exposed as tools (Windmill/n8n escape hatch).
 # [[http_component]]
 # name = "check_stock"

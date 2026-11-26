@@ -1,5 +1,6 @@
 pub mod client;
 pub mod emitter;
+pub mod encoder;
 pub mod provider;
 pub mod reference;
 pub mod salvage;
