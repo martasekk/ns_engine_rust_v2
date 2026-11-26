@@ -517,6 +517,57 @@ impl Product {
     }
 }
 
+/// A change to a product's stock and nothing else, for an index that updates
+/// fields in place. It is built only by the two constructors, so a patch
+/// cannot leave a stored product in a state [`Product`] would refuse to read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StockPatch {
+    id: ProductId,
+    availability: Availability,
+    quantity: Quantity,
+    gone_at: Option<UnixSeconds>,
+    updated_at: UnixSeconds,
+    stock_checked_at: UnixSeconds,
+}
+
+impl StockPatch {
+    /// The shop has `quantity` pieces, read at `checked_at`. Also what brings
+    /// back an item that was marked sold and is on the shelf again.
+    pub fn in_stock(
+        id: ProductId,
+        quantity: Quantity,
+        checked_at: UnixSeconds,
+    ) -> Result<Self, DatastoreError> {
+        if quantity.get() == 0 {
+            return Err(invalid("quantity", "is zero on an in_stock product"));
+        }
+        Ok(Self {
+            id,
+            availability: Availability::InStock,
+            quantity,
+            gone_at: None,
+            updated_at: checked_at,
+            stock_checked_at: checked_at,
+        })
+    }
+
+    /// The product is no longer on offer, noticed at `at`.
+    pub fn sold_out(id: ProductId, at: UnixSeconds) -> Self {
+        Self {
+            id,
+            availability: Availability::SoldOut,
+            quantity: Quantity::new(0),
+            gone_at: Some(at),
+            updated_at: at,
+            stock_checked_at: at,
+        }
+    }
+
+    pub fn id(&self) -> &ProductId {
+        &self.id
+    }
+}
+
 /// An info document's fields exactly as they are stored.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct InfoFields {
@@ -637,6 +688,7 @@ mod tests {
     fn rejected(f: ProductFields) -> &'static str {
         match Product::try_from(f) {
             Err(DatastoreError::Invalid { field, .. }) => field,
+            Err(_) => "another kind of error",
             Ok(_) => "accepted",
         }
     }
@@ -644,7 +696,68 @@ mod tests {
     fn rejected_info(f: InfoFields) -> &'static str {
         match InfoDoc::try_from(f) {
             Err(DatastoreError::Invalid { field, .. }) => field,
+            Err(_) => "another kind of error",
             Ok(_) => "accepted",
+        }
+    }
+
+    #[test]
+    fn a_stock_patch_carries_the_stock_fields_and_nothing_else() {
+        let id = ProductId::parse("188229").unwrap();
+        let sold = StockPatch::sold_out(id.clone(), UnixSeconds::new(1_795_000_100));
+        assert_eq!(
+            serde_json::to_string(&sold).unwrap(),
+            r#"{"id":"188229","availability":"sold_out","quantity":0,"gone_at":1795000100,"updated_at":1795000100,"stock_checked_at":1795000100}"#
+        );
+        let back =
+            StockPatch::in_stock(id, Quantity::new(2), UnixSeconds::new(1_795_000_200)).unwrap();
+        assert_eq!(
+            serde_json::to_string(&back).unwrap(),
+            r#"{"id":"188229","availability":"in_stock","quantity":2,"gone_at":null,"updated_at":1795000200,"stock_checked_at":1795000200}"#
+        );
+        assert_eq!(back.id().as_str(), "188229");
+    }
+
+    #[test]
+    fn a_stock_patch_cannot_say_in_stock_with_nothing_on_the_shelf() {
+        let id = ProductId::parse("1").unwrap();
+        let err = StockPatch::in_stock(id, Quantity::new(0), UnixSeconds::new(1)).unwrap_err();
+        assert!(matches!(
+            err,
+            DatastoreError::Invalid {
+                field: "quantity",
+                ..
+            }
+        ));
+    }
+
+    /// What an index does with a partial update: the patch's fields replace
+    /// the stored ones and the rest stay. Whatever the order of patches, the
+    /// result must still be a product the contract accepts.
+    #[test]
+    fn a_product_patched_in_either_direction_still_reads_back() {
+        let id = ProductId::parse("188229").unwrap();
+        let mut stored: serde_json::Value = serde_json::from_str(PRODUCT_JSON).unwrap();
+        let patches = [
+            serde_json::to_value(StockPatch::sold_out(
+                id.clone(),
+                UnixSeconds::new(1_795_000_100),
+            ))
+            .unwrap(),
+            serde_json::to_value(
+                StockPatch::in_stock(id, Quantity::new(1), UnixSeconds::new(1_795_000_200))
+                    .unwrap(),
+            )
+            .unwrap(),
+        ];
+        let expected = [Availability::SoldOut, Availability::InStock];
+        for (patch, availability) in patches.iter().zip(expected) {
+            for (field, value) in patch.as_object().unwrap() {
+                stored[field] = value.clone();
+            }
+            let product: Product = serde_json::from_value(stored.clone()).unwrap();
+            assert_eq!(product.availability(), availability);
+            assert_eq!(product.name(), "Bezdrátová sluchátka Example 1061T, černá");
         }
     }
 
