@@ -63,7 +63,7 @@ pub enum Lang {
 
 /// What the wording of a question has to do with the wording of its gold
 /// facts, measured with the lexical path's own tokens.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Kind {
     /// Shares at least one token with a gold fact.
@@ -112,6 +112,42 @@ pub enum Need {
     All,
 }
 
+/// The id of a question: the key of the fixture and of the ledger's
+/// `shown_ids`, written as the bare string in both.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct QuestionId(String);
+
+impl QuestionId {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for QuestionId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl From<&str> for QuestionId {
+    fn from(id: &str) -> Self {
+        QuestionId(id.to_string())
+    }
+}
+
+impl PartialEq<str> for QuestionId {
+    fn eq(&self, other: &str) -> bool {
+        self.0 == other
+    }
+}
+
+impl PartialEq<&str> for QuestionId {
+    fn eq(&self, other: &&str) -> bool {
+        self.0 == *other
+    }
+}
+
 /// A fact put into the store before the question is asked.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -124,7 +160,7 @@ pub struct SeedFact {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Question {
-    pub id: String,
+    pub id: QuestionId,
     pub lang: Lang,
     pub kind: Kind,
     /// Seeded on top of the shared pool, for this question only.
@@ -181,25 +217,25 @@ pub enum FixtureError {
     )]
     UnknownVersion { found: u32 },
     #[error("question id `{0}` appears more than once")]
-    DuplicateId(String),
+    DuplicateId(QuestionId),
     #[error("question `{0}` has an empty text")]
-    EmptyText(String),
+    EmptyText(QuestionId),
     #[error("question `{0}` is unanswerable but lists gold keys")]
-    UnanswerableWithGold(String),
+    UnanswerableWithGold(QuestionId),
     #[error("question `{0}` is unanswerable but lists answers")]
-    UnanswerableWithAnswers(String),
+    UnanswerableWithAnswers(QuestionId),
     #[error("question `{0}` is answerable but lists no gold key")]
-    AnswerableWithoutGold(String),
+    AnswerableWithoutGold(QuestionId),
     #[error("question `{0}` is answerable but lists no answers")]
-    AnswerableWithoutAnswers(String),
+    AnswerableWithoutAnswers(QuestionId),
     #[error("question `{0}` has an empty answer group or a blank answer variant")]
-    EmptyAnswer(String),
+    EmptyAnswer(QuestionId),
     #[error(
         "question `{id}`: gold key `{key}` is not a seeded fact (pool or the question's facts)"
     )]
-    UnknownGoldKey { id: String, key: String },
+    UnknownGoldKey { id: QuestionId, key: String },
     #[error("question `{id}`: gold key `{key}` is pinned (`user.`) and so always shown")]
-    PinnedGoldKey { id: String, key: String },
+    PinnedGoldKey { id: QuestionId, key: String },
 }
 
 /// Only the version, read first so that a file of another version is refused
@@ -312,7 +348,8 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
 }
 
 /// Which router decides the question's tier.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Arm {
     /// `KeywordRouter::default()`, the router the shipped config builds.
     Routed,
@@ -351,11 +388,11 @@ pub enum RunError {
     Build(#[from] nscore::BuildError),
     #[error("question `{id}`: the turn failed: {source}")]
     Turn {
-        id: String,
+        id: QuestionId,
         source: nsengine::turn::EngineError,
     },
     #[error("question `{0}`: its turn recorded no model call, so there is no manifest to read")]
-    NoModelCall(String),
+    NoModelCall(QuestionId),
 }
 
 /// What one question's turn put in front of the model.
@@ -396,7 +433,7 @@ impl Probe {
 /// One question measured on both arms.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Measured {
-    pub id: String,
+    pub id: QuestionId,
     pub kind: Kind,
     pub routed: Probe,
     pub task: Probe,
@@ -511,7 +548,7 @@ async fn turn(
     store: &Arc<SqliteStore>,
     arm: Arm,
     session: &SessionId,
-    question_id: &str,
+    question_id: &QuestionId,
     text: &str,
 ) -> Result<(), RunError> {
     let mut b = HarnessBuilder::new();
@@ -540,7 +577,7 @@ async fn turn(
         .await
         .map(|_reply| ())
         .map_err(|source| RunError::Turn {
-            id: question_id.to_string(),
+            id: question_id.clone(),
             source,
         })
 }
@@ -654,19 +691,21 @@ fn fingerprint(text: &str) -> String {
 
 /// One kind on one arm: shown out of answerable.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct KindCell {
-    kind: String,
+    kind: Kind,
     shown: u32,
     answerable: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ArmRow {
-    arm: String,
+    arm: Arm,
     kinds: Vec<KindCell>,
     /// The answerable questions whose gold was shown, so the next row can
     /// name the ones that moved rather than only the count.
-    shown_ids: Vec<String>,
+    shown_ids: Vec<QuestionId>,
 }
 
 impl ArmRow {
@@ -679,6 +718,7 @@ impl ArmRow {
 
 /// One run of the coverage set.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Row {
     at_ms: u64,
     /// `fingerprint` of the fixture text: rows over different sets are not
@@ -700,13 +740,13 @@ fn build_row(fixture_text: &str, results: &[Measured], at_ms: u64) -> Row {
     let arms = Arm::ALL
         .iter()
         .map(|&arm| ArmRow {
-            arm: arm.label().to_string(),
+            arm,
             kinds: Kind::ANSWERABLE
                 .iter()
                 .map(|&kind| {
                     let of_kind = results.iter().filter(|m| m.kind == kind);
                     KindCell {
-                        kind: kind.label().to_string(),
+                        kind,
                         shown: count(of_kind.clone().filter(|m| m.shown(arm)).count()),
                         answerable: count(of_kind.count()),
                     }
@@ -752,7 +792,7 @@ fn render(row: &Row, results: &[Measured]) -> String {
     );
     let _ = write!(s, "{:<15}{:>4}", "kind", "n");
     for arm in &row.arms {
-        let _ = write!(s, "{:>10}", arm.arm);
+        let _ = write!(s, "{:>10}", arm.arm.label());
     }
     s.push('\n');
     for (i, kind) in Kind::ANSWERABLE.iter().enumerate() {
@@ -818,6 +858,7 @@ fn render(row: &Row, results: &[Measured]) -> String {
 
 /// Append-only, in run order, as `eval-ledger.json` is.
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RecallLedger {
     #[serde(default)]
     rows: Vec<Row>,
@@ -859,9 +900,14 @@ fn diff_lines(previous: Option<&Row>, current: &Row) -> String {
     }
     for arm in &current.arms {
         let Some(before) = prev.arms.iter().find(|a| a.arm == arm.arm) else {
-            let _ = writeln!(s, "  arm {}: new, nothing to compare with.", arm.arm);
+            let _ = writeln!(
+                s,
+                "  arm {}: new, nothing to compare with.",
+                arm.arm.label()
+            );
             continue;
         };
+        let name = arm.arm.label();
         for cell in &arm.kinds {
             let old = before.kinds.iter().find(|c| c.kind == cell.kind);
             if old != Some(cell) {
@@ -870,8 +916,21 @@ fn diff_lines(previous: Option<&Row>, current: &Row) -> String {
                     .unwrap_or_else(|| "absent".to_string());
                 let _ = writeln!(
                     s,
-                    "  {} · {}: {was} -> {}/{}",
-                    arm.arm, cell.kind, cell.shown, cell.answerable
+                    "  {name} · {}: {was} -> {}/{}",
+                    cell.kind.label(),
+                    cell.shown,
+                    cell.answerable
+                );
+            }
+        }
+        for old in &before.kinds {
+            if !arm.kinds.iter().any(|c| c.kind == old.kind) {
+                let _ = writeln!(
+                    s,
+                    "  {name} · {}: {}/{} -> absent",
+                    old.kind.label(),
+                    old.shown,
+                    old.answerable
                 );
             }
         }
@@ -879,19 +938,29 @@ fn diff_lines(previous: Option<&Row>, current: &Row) -> String {
             .shown_ids
             .iter()
             .filter(|id| !before.shown_ids.contains(id))
-            .map(String::as_str)
+            .map(QuestionId::as_str)
             .collect();
         let lost: Vec<&str> = before
             .shown_ids
             .iter()
             .filter(|id| !arm.shown_ids.contains(id))
-            .map(String::as_str)
+            .map(QuestionId::as_str)
             .collect();
         if !gained.is_empty() {
-            let _ = writeln!(s, "  {}: now shown: {}", arm.arm, gained.join(" "));
+            let _ = writeln!(s, "  {name}: now shown: {}", gained.join(" "));
         }
         if !lost.is_empty() {
-            let _ = writeln!(s, "  {}: no longer shown: {}", arm.arm, lost.join(" "));
+            let _ = writeln!(s, "  {name}: no longer shown: {}", lost.join(" "));
+        }
+    }
+    for old in &prev.arms {
+        if !current.arms.iter().any(|a| a.arm == old.arm) {
+            let (shown, n) = old.totals();
+            let _ = writeln!(
+                s,
+                "  arm {}: no longer in the row (was {shown}/{n}).",
+                old.arm.label()
+            );
         }
     }
     if prev.routed_tiers != current.routed_tiers {
@@ -914,7 +983,7 @@ fn diff_lines(previous: Option<&Row>, current: &Row) -> String {
             .iter()
             .map(|a| {
                 let (shown, n) = a.totals();
-                format!("{} {shown}/{n}", a.arm)
+                format!("{} {shown}/{n}", a.arm.label())
             })
             .collect();
         let _ = writeln!(
@@ -1498,11 +1567,11 @@ text = "What is my password?"
         assert_eq!(row.routed_tiers.get("chat"), Some(&3));
         assert_eq!(row.routed_tiers.get("deep"), Some(&1));
         let routed = &row.arms[0];
-        assert_eq!(routed.arm, "routed");
+        assert_eq!(routed.arm, Arm::Routed);
         assert_eq!(
             routed.kinds[0],
             KindCell {
-                kind: "direct".into(),
+                kind: Kind::Direct,
                 shown: 1,
                 answerable: 2
             }
@@ -1584,5 +1653,161 @@ text = "What is my password?"
         let path = dir.path().join("recall-ledger.json");
         std::fs::write(&path, "{ not json").unwrap();
         assert!(RecallLedger::load(&path).is_err());
+    }
+
+    /// Another tool's JSON file (`evolution-ledger.json` is `{"entries": ..}`)
+    /// must not read as an empty ledger, or the run would overwrite it.
+    #[test]
+    fn a_foreign_json_file_is_an_error_not_an_empty_ledger() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("evolution-ledger.json");
+        std::fs::write(&path, r#"{"entries":{}}"#).unwrap();
+        assert!(RecallLedger::load(&path).is_err());
+    }
+
+    /// A question whose prior turn's words hit the gold fact but whose own
+    /// words do not: only the question's own turn is read, so not shown.
+    #[tokio::test]
+    async fn a_prior_turn_does_not_show_the_gold() {
+        let gold = ("warranty.period", "dva roky");
+        let prior = "Jaké je warranty period?";
+        let text = "Kolik to bude stát?";
+        let pair = [(gold.0.to_string(), gold.1.to_string())];
+        // The premise: the engine's own ranking hits on the prior, not on the
+        // question.
+        assert!(lexical_hit(&pair, prior));
+        assert!(!lexical_hit(&pair, text));
+        let mut fixture = three_questions();
+        fixture.questions = vec![Question {
+            prior: vec![prior.into()],
+            ..question("prior-only", vec![seed(gold.0, gold.1)], text, &[gold.0])
+        }];
+        let results = measure(&fixture).await.unwrap();
+        let m = &results[0];
+        assert!(!m.shown(Arm::Routed), "{:?}", m.routed);
+        assert!(!m.shown(Arm::Task), "{:?}", m.task);
+        assert!(!m.routed.fact_keys.contains(&gold.0.to_string()));
+        assert!(!m.task.fact_keys.contains(&gold.0.to_string()));
+    }
+
+    /// The eval builds its engine from `EngineConfig::default()` and
+    /// `KeywordRouter::default()`; the shipped app builds from the config
+    /// section defaults (`factory.rs`, `models.rs`). Equal today; this keeps
+    /// the measurement about the product.
+    #[test]
+    fn the_eval_engine_matches_the_shipped_defaults() {
+        use crate::config::{MemorySection, RecallSection, RouterSection};
+        let mem = MemorySection::default();
+        for eval in [EngineConfig::default(), engine_config(Arm::Routed)] {
+            assert_eq!(eval.facts_in_context, mem.facts_in_context);
+            assert_eq!(eval.relevant_max, mem.relevant_max);
+            assert_eq!(eval.pinned_prefixes, mem.pinned_prefixes);
+            assert_eq!(eval.pinned_max, mem.pinned_max);
+            assert_eq!(eval.activation_weight, mem.activation_weight);
+            assert_eq!(
+                eval.activation_half_life_days,
+                mem.activation_half_life_days
+            );
+            assert_eq!(eval.recall_top_k, mem.recall_top_k);
+            // The module doc: the Deep tier's pre-emptive recall holds no
+            // more than the facts block's relevant slice already does.
+            assert!(eval.recall_top_k <= eval.relevant_max);
+        }
+        assert!(!RecallSection::default().hybrid);
+        assert!(!engine_config(Arm::Routed).recall_hybrid);
+        assert!(!EngineConfig::default().recall_hybrid);
+
+        let shipped_router = RouterSection::default().router();
+        let eval_router = KeywordRouter::default();
+        assert_eq!(shipped_router.recall_cues, eval_router.recall_cues);
+        assert_eq!(shipped_router.task_cues, eval_router.task_cues);
+        assert_eq!(shipped_router.chat_tools, eval_router.chat_tools);
+        assert_eq!(
+            format!("{:?}", shipped_router.depth),
+            format!("{:?}", eval_router.depth)
+        );
+        let tier = |r: &KeywordRouter, text: &str| {
+            r.route(&nsengine::router::RouteInput {
+                user_text: text,
+                pending_confirmation: false,
+                previous_turn_used_tools: false,
+                tool_names: &[],
+            })
+            .tier
+        };
+        for q in &shipped().questions {
+            assert_eq!(
+                tier(&shipped_router, &q.text),
+                tier(&eval_router, &q.text),
+                "{}",
+                q.id
+            );
+        }
+    }
+
+    /// The ledger JSON is today's format: the enums serialize to the labels,
+    /// and the ids to bare strings.
+    #[test]
+    fn a_ledger_row_serializes_to_the_known_json() {
+        let row = Row {
+            at_ms: 5,
+            fixture: "f".into(),
+            questions: 2,
+            unanswerable: 1,
+            arms: vec![ArmRow {
+                arm: Arm::Routed,
+                kinds: vec![
+                    KindCell {
+                        kind: Kind::OtherWording,
+                        shown: 1,
+                        answerable: 2,
+                    },
+                    KindCell {
+                        kind: Kind::NoDiacritics,
+                        shown: 0,
+                        answerable: 1,
+                    },
+                ],
+                shown_ids: vec!["m1".into()],
+            }],
+            routed_tiers: BTreeMap::from([("chat".to_string(), 2)]),
+        };
+        let expected = r#"{"at_ms":5,"fixture":"f","questions":2,"unanswerable":1,"arms":[{"arm":"routed","kinds":[{"kind":"other-wording","shown":1,"answerable":2},{"kind":"no-diacritics","shown":0,"answerable":1}],"shown_ids":["m1"]}],"routed_tiers":{"chat":2}}"#;
+        assert_eq!(serde_json::to_string(&row).unwrap(), expected);
+        assert_eq!(serde_json::from_str::<Row>(expected).unwrap(), row);
+        // Every label is the serialized name.
+        for kind in Kind::ANSWERABLE {
+            assert_eq!(
+                serde_json::to_string(&kind).unwrap(),
+                format!("\"{}\"", kind.label())
+            );
+        }
+        for arm in Arm::ALL {
+            assert_eq!(
+                serde_json::to_string(&arm).unwrap(),
+                format!("\"{}\"", arm.label())
+            );
+        }
+    }
+
+    /// An arm, or a kind within an arm, the previous row had and this one
+    /// lacks is reported, not silently dropped.
+    #[test]
+    fn the_diff_names_what_disappeared() {
+        let results = [
+            measured("m1", Kind::Direct, true, true, Tier::Chat),
+            measured("m2", Kind::WordForm, false, true, Tier::Chat),
+        ];
+        let prev = build_row("f", &results, 1);
+        let mut current = prev.clone();
+        current.arms.remove(1);
+        current.arms[0].kinds.retain(|c| c.kind != Kind::WordForm);
+        let diff = diff_lines(Some(&prev), &current);
+        assert!(diff.contains("routed · word-form: 0/1 -> absent"), "{diff}");
+        assert!(
+            diff.contains("arm task: no longer in the row (was 2/2)."),
+            "{diff}"
+        );
+        assert!(!diff.contains("unchanged"), "{diff}");
     }
 }
