@@ -36,10 +36,13 @@ const PAGE: usize = 500;
 const ALLOWANCE: usize = 500;
 /// Order lines walked in one call; a cursor further behind jumps to the newest.
 const LINES_MAX: usize = 500;
-/// A by-id read, the light listing and the order lines.
+/// A by-id read and the order lines.
 const SHORT: Duration = Duration::from_secs(10);
 /// A page of full records, the stock listing, the category listing, and the
-/// first call's search for the shop's newest time.
+/// light listing. The light listing returns every row after the mark, so its
+/// size grows with a backlog (849 rows took 9.2 s on 2026-11-26): at 10 s a
+/// backlog would fail every quick sync from then on, since a failed call
+/// moves no cursor.
 const LONG: Duration = Duration::from_secs(60);
 /// The listing of every active id.
 const ACTIVE_LIST: Duration = Duration::from_secs(90);
@@ -482,7 +485,7 @@ impl PrestaShopSource {
             Window::Settled => cursor.mark,
             Window::Open => cursor.mark.minus_minute(),
         };
-        let rows = self.light(from, SHORT).await?;
+        let rows = self.light(from, LONG).await?;
         let mut by_second: BTreeMap<ShopTime, Vec<LightRow>> = BTreeMap::new();
         for row in rows {
             by_second.entry(row.at).or_default().push(row);
@@ -577,6 +580,7 @@ impl PrestaShopSource {
         // they were, so the same lines are read on the next call.
         let mut checked: Vec<(u64, Stock)> = Vec::new();
         let mut force_complete = false;
+        let mut complete_next = false;
         if !self.lines_on() {
             cursor.line = None;
             cursor.recheck.clear();
@@ -606,7 +610,7 @@ impl PrestaShopSource {
                             // Too many to carry: the next call takes a complete
                             // view instead of reading them once more.
                             cursor.recheck.clear();
-                            cursor.complete_at = 0;
+                            complete_next = true;
                         } else {
                             cursor.recheck = products.into_iter().collect();
                         }
@@ -649,6 +653,11 @@ impl PrestaShopSource {
                 Err(_) if force_complete => cursor.complete_at = 0,
                 Err(_) => {}
             }
+        }
+        // Set after this call's own view, so that the next call takes one
+        // whether or not this one did.
+        if complete_next {
+            cursor.complete_at = 0;
         }
         let stock = match stock {
             Some(view) => view,
@@ -1663,6 +1672,27 @@ mod tests {
 
     fn ids_of<'a>(levels: &[(&'a str, Stock)]) -> Vec<&'a str> {
         levels.iter().map(|(id, _)| *id).collect()
+    }
+
+    #[tokio::test]
+    async fn more_products_on_lines_than_the_cursor_carries_ask_for_a_complete_view_next_time() {
+        let (shop, source) = busy_shop(OrderLines::On);
+        let start = source.changes(None, now()).await.unwrap();
+        shop.with(|s| s.lines.extend((101..=201).map(|i| (i, 1_000 + i))));
+        let busy = source
+            .changes(Some(&start.cursor), later(10))
+            .await
+            .unwrap();
+        assert_eq!(partial(&busy).len(), 101);
+        let c = cursor_of(&busy);
+        assert!(c.recheck.is_empty());
+        assert_eq!(c.complete_at, 0);
+        let next = source.changes(Some(&busy.cursor), later(20)).await.unwrap();
+        assert!(
+            is_complete(&next),
+            "the second read of 101 products, as one complete view"
+        );
+        assert_eq!(cursor_of(&next).complete_at, later(20).get());
     }
 
     #[tokio::test]
