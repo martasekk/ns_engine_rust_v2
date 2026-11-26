@@ -8,14 +8,17 @@
 //!   double every test uses in its place.
 //! - `shop`: what is asked of a shop, whatever runs it, a shop held in memory
 //!   for tests, and the first real platform, PrestaShop.
+//! - `sync`: the decisions of a sync (swap guard, full-sync merge, comparison
+//!   and quick diff) as pure functions over the index's state.
 //!
-//! The importer and the tools arrive in the later steps of
+//! The importer's commands and the tools arrive in the later steps of
 //! `docs/plans/2026-11-26-public-datastore.md`.
 
 mod contract;
 mod error;
 mod meili;
 mod shop;
+mod sync;
 mod transport;
 
 pub use contract::{
@@ -24,13 +27,17 @@ pub use contract::{
 };
 pub use error::DatastoreError;
 pub use meili::{
-    Excerpt, Filter, Hit, IndexSettings, IndexUid, MeiliClient, Order, SearchPage, SearchQuery,
-    Sort, TaskUid,
+    CreatedKey, DocumentPage, Excerpt, Filter, Hit, IndexPattern, IndexSettings, IndexUid,
+    KeyAction, KeyUid, MeiliClient, Order, SearchPage, SearchQuery, Sort, TaskUid,
 };
 pub use shop::{
     Changes, ConditionGrade, MemorySource, OrderLines, PageToken, PrestaShopSettings,
     PrestaShopSource, ProductPage, ShopSource, SkipReason, Skipped, SourceCursor, Stock,
     StockCheck, StockLevel, StockView,
+};
+pub use sync::{
+    compare, merge, quick, swap_guard, Comparison, ComparisonDiff, Force, IndexState, IndexedStock,
+    KeepSold, MergeCounts, Merged, QuickWrites, Refusal, Verdict, ViewOutcome, STATE_FIELDS,
 };
 pub use transport::{
     ApiKey, AuthScheme, Method, Request, ReqwestTransport, Response, ScriptedTransport,

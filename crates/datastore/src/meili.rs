@@ -31,6 +31,10 @@ const BATCH: usize = 1_000;
 /// A customer is waiting on a search.
 const SEARCH_TIMEOUT: Duration = Duration::from_secs(3);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+/// A page of up to 1,000 documents for the importer; nobody is waiting.
+const READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// Documents per read the client asks for at most.
+const DOCUMENTS_PAGE_MAX: u32 = 1_000;
 const POLL_FIRST: Duration = Duration::from_millis(25);
 const POLL_MAX: Duration = Duration::from_millis(500);
 /// The service's own ceiling on hits per search.
@@ -243,6 +247,84 @@ impl IndexSettings {
     };
 }
 
+/// Some of the documents a filter matches, read in the index's own order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocumentPage<T> {
+    pub documents: Vec<T>,
+    /// How many documents match in all: exact, not an estimate.
+    pub total: u64,
+    /// Documents the service returned that did not read as a `T`. Counted,
+    /// so that a reader that must see every document can tell it did not.
+    pub skipped: u32,
+}
+
+/// What a key may do. The names are the service's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum KeyAction {
+    /// Search, and nothing else.
+    Search,
+    /// Add, update, read and delete documents.
+    Documents,
+    /// Create, read, update, delete and swap indexes.
+    Indexes,
+    /// Read and change index settings.
+    Settings,
+    /// Exchange two indexes. Part of [`KeyAction::Indexes`] already; named on
+    /// its own for a key that may swap and not create.
+    Swap,
+    /// Read and manage tasks, which is how a write is seen to have finished.
+    Tasks,
+}
+
+impl KeyAction {
+    fn as_str(self) -> &'static str {
+        match self {
+            KeyAction::Search => "search",
+            KeyAction::Documents => "documents.*",
+            KeyAction::Indexes => "indexes.*",
+            KeyAction::Settings => "settings.*",
+            KeyAction::Swap => "indexes.swap",
+            KeyAction::Tasks => "tasks.*",
+        }
+    }
+}
+
+/// The indexes a key applies to: one by name, or every index whose name
+/// starts with a given index name (`acme_` gives `acme_*`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct IndexPattern(String);
+
+impl IndexPattern {
+    pub fn exact(index: &IndexUid) -> Self {
+        Self(index.as_str().to_string())
+    }
+
+    pub fn starting_with(prefix: &IndexUid) -> Self {
+        Self(format!("{}*", prefix.as_str()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// The service's id of a key, which names it in later calls. Not secret.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct KeyUid(String);
+
+impl KeyUid {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// A key the service has just made. `key` is the secret and does not print.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreatedKey {
+    pub uid: KeyUid,
+    pub key: ApiKey,
+}
+
 pub struct MeiliClient {
     transport: Arc<dyn SearchTransport>,
     key: ApiKey,
@@ -389,6 +471,100 @@ impl MeiliClient {
         self.submit(Method::Delete, &path, None, Some(index)).await
     }
 
+    /// A page of the documents the filter matches, in the index's own order,
+    /// and the exact number that match in all. Unlike a search this pages
+    /// past 1,000. `fields` empty asks for every field; `limit` is held to 1
+    /// to 1,000. A filter may name only filterable fields.
+    pub async fn fetch_documents<T: DeserializeOwned>(
+        &self,
+        index: &IndexUid,
+        filter: &Filter,
+        fields: &[&'static str],
+        offset: u64,
+        limit: u32,
+    ) -> Result<DocumentPage<T>, DatastoreError> {
+        let mut body = Map::new();
+        body.insert("offset".into(), json!(offset));
+        body.insert("limit".into(), json!(limit.clamp(1, DOCUMENTS_PAGE_MAX)));
+        if !fields.is_empty() {
+            body.insert("fields".into(), json!(fields));
+        }
+        if !filter.is_empty() {
+            body.insert("filter".into(), filter.to_json());
+        }
+        let response = self.fetch(index, Value::Object(body)).await?;
+        let results = response
+            .body
+            .get("results")
+            .and_then(Value::as_array)
+            .ok_or_else(|| DatastoreError::Unavailable {
+                reason: "a read of documents was answered without a list of results".into(),
+            })?;
+        let mut page = DocumentPage {
+            documents: Vec::with_capacity(results.len()),
+            total: total(&response)?,
+            skipped: 0,
+        };
+        for document in results {
+            match serde_json::from_value::<T>(document.clone()) {
+                Ok(doc) => page.documents.push(doc),
+                Err(_) => page.skipped += 1,
+            }
+        }
+        Ok(page)
+    }
+
+    /// How many documents the filter matches, exactly. An empty filter
+    /// counts the whole index.
+    pub async fn count(&self, index: &IndexUid, filter: &Filter) -> Result<u64, DatastoreError> {
+        let mut body = Map::new();
+        body.insert("limit".into(), json!(0));
+        if !filter.is_empty() {
+            body.insert("filter".into(), filter.to_json());
+        }
+        let response = self.fetch(index, Value::Object(body)).await?;
+        total(&response)
+    }
+
+    /// Makes a key that never expires, allowed `actions` on the indexes that
+    /// `indexes` names. Needs the master key. The answer holds the new key's
+    /// value, which is shown once and never again: the caller stores it.
+    pub async fn create_key(
+        &self,
+        name: &str,
+        actions: &[KeyAction],
+        indexes: &[IndexPattern],
+    ) -> Result<CreatedKey, DatastoreError> {
+        let body = json!({
+            "name": name,
+            "actions": actions.iter().map(|a| a.as_str()).collect::<Vec<_>>(),
+            "indexes": indexes.iter().map(IndexPattern::as_str).collect::<Vec<_>>(),
+            "expiresAt": null,
+        });
+        let response = self
+            .send(Method::Post, "/keys", Some(&body), WRITE_TIMEOUT, None)
+            .await?;
+        let unreadable = || DatastoreError::Unavailable {
+            reason: "a key was made and the answer does not hold it".into(),
+        };
+        let key = text(Some(&response.body), "key")
+            .and_then(|k| ApiKey::new(k).ok())
+            .ok_or_else(unreadable)?;
+        let uid = text(Some(&response.body), "uid")
+            .filter(|u| !u.is_empty())
+            .ok_or_else(unreadable)?;
+        Ok(CreatedKey {
+            uid: KeyUid(uid.to_string()),
+            key,
+        })
+    }
+
+    async fn fetch(&self, index: &IndexUid, body: Value) -> Result<Response, DatastoreError> {
+        let path = format!("/indexes/{}/documents/fetch", index.as_str());
+        self.send(Method::Post, &path, Some(&body), READ_TIMEOUT, Some(index))
+            .await
+    }
+
     /// Waits until the task has succeeded. A task that failed or was
     /// cancelled is an error, and so is one still unfinished after `limit`.
     pub async fn wait_task(&self, task: TaskUid, limit: Duration) -> Result<(), DatastoreError> {
@@ -501,6 +677,17 @@ impl MeiliClient {
             Err(classify(&response, index))
         }
     }
+}
+
+/// The exact total of a read of documents.
+fn total(response: &Response) -> Result<u64, DatastoreError> {
+    response
+        .body
+        .get("total")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| DatastoreError::Unavailable {
+            reason: "a read of documents was answered without a total".into(),
+        })
 }
 
 fn text<'a>(object: Option<&'a Value>, field: &str) -> Option<&'a str> {
@@ -1103,5 +1290,416 @@ mod tests {
             Err(DatastoreError::TaskFailed { task: 2, .. })
         ));
         assert_eq!(transport.sent().len(), 2);
+    }
+
+    #[derive(Debug, PartialEq, Deserialize)]
+    struct Row {
+        id: String,
+        quantity: u32,
+    }
+
+    #[tokio::test]
+    async fn a_read_of_documents_sends_the_page_fields_and_filter_and_reads_the_exact_total() {
+        let (client, transport) = client(vec![ScriptedTransport::reply(
+            200,
+            json!({
+                "results": [
+                    {"id": "1", "quantity": 2},
+                    {"id": "2"},
+                    {"id": "3", "quantity": 1},
+                ],
+                "offset": 1000, "limit": 1000, "total": 5180,
+            }),
+        )]);
+        let page: DocumentPage<Row> = client
+            .fetch_documents(
+                &index(),
+                &Filter::new().is("availability", "in_stock"),
+                &["id", "quantity"],
+                1_000,
+                1_000,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            page.documents,
+            [
+                Row {
+                    id: "1".into(),
+                    quantity: 2
+                },
+                Row {
+                    id: "3".into(),
+                    quantity: 1
+                },
+            ]
+        );
+        assert_eq!(page.total, 5_180);
+        assert_eq!(page.skipped, 1);
+        let sent = only(&transport);
+        assert_eq!(sent.method, Method::Post);
+        assert_eq!(sent.path, "/indexes/acme_products/documents/fetch");
+        assert_eq!(sent.key, "test-key");
+        assert_eq!(sent.scheme, AuthScheme::Bearer);
+        assert_eq!(sent.timeout, READ_TIMEOUT);
+        assert_eq!(
+            sent.body,
+            Some(json!({
+                "offset": 1000,
+                "limit": 1000,
+                "fields": ["id", "quantity"],
+                "filter": ["availability = \"in_stock\""],
+            }))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_bare_read_of_documents_sends_no_filter_no_fields_and_a_limit_in_range() {
+        let empty = || {
+            ScriptedTransport::reply(
+                200,
+                json!({"results": [], "offset": 0, "limit": 1, "total": 0}),
+            )
+        };
+        let (client, transport) = client(vec![empty(), empty()]);
+        for limit in [0, 5_000] {
+            let page: DocumentPage<Value> = client
+                .fetch_documents(&index(), &Filter::new(), &[], 0, limit)
+                .await
+                .unwrap();
+            assert!(page.documents.is_empty());
+        }
+        let bodies: Vec<_> = transport.sent().into_iter().map(|s| s.body).collect();
+        assert_eq!(
+            bodies,
+            [
+                Some(json!({"offset": 0, "limit": 1})),
+                Some(json!({"offset": 0, "limit": 1000})),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_read_of_documents_without_results_or_total_or_index_is_no_answer() {
+        let (client, _) = client(vec![
+            ScriptedTransport::reply(200, json!({"total": 3})),
+            ScriptedTransport::reply(200, json!({"results": []})),
+            ScriptedTransport::reply(
+                404,
+                json!({"code": "index_not_found", "message": "Index `acme_products` not found."}),
+            ),
+        ]);
+        for _ in 0..2 {
+            assert!(matches!(
+                client
+                    .fetch_documents::<Value>(&index(), &Filter::new(), &[], 0, 10)
+                    .await,
+                Err(DatastoreError::Unavailable { .. })
+            ));
+        }
+        assert_eq!(
+            client
+                .fetch_documents::<Value>(&index(), &Filter::new(), &[], 0, 10)
+                .await,
+            Err(DatastoreError::MissingIndex {
+                index: "acme_products".into()
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_count_asks_for_no_documents_and_reads_the_total() {
+        let (client, transport) = client(vec![
+            ScriptedTransport::reply(
+                200,
+                json!({"results": [], "offset": 0, "limit": 0, "total": 5180}),
+            ),
+            ScriptedTransport::reply(
+                200,
+                json!({"results": [], "offset": 0, "limit": 0, "total": 6000}),
+            ),
+            ScriptedTransport::reply(200, json!({"results": []})),
+            ScriptedTransport::reply(404, json!({"code": "index_not_found"})),
+        ]);
+        let on_offer = Filter::new().is("availability", "in_stock");
+        assert_eq!(client.count(&index(), &on_offer).await, Ok(5_180));
+        assert_eq!(client.count(&index(), &Filter::new()).await, Ok(6_000));
+        assert!(matches!(
+            client.count(&index(), &on_offer).await,
+            Err(DatastoreError::Unavailable { .. })
+        ));
+        assert!(matches!(
+            client.count(&index(), &on_offer).await,
+            Err(DatastoreError::MissingIndex { .. })
+        ));
+        let sent = transport.sent();
+        assert!(sent.iter().all(
+            |s| s.method == Method::Post && s.path == "/indexes/acme_products/documents/fetch"
+        ));
+        assert_eq!(
+            sent[0].body,
+            Some(json!({"limit": 0, "filter": ["availability = \"in_stock\""]}))
+        );
+        assert_eq!(sent[1].body, Some(json!({"limit": 0})));
+    }
+
+    #[tokio::test]
+    async fn a_key_is_made_with_its_actions_and_indexes_and_never_expires() {
+        let (client, transport) = client(vec![ScriptedTransport::reply(
+            201,
+            json!({
+                "name": "acme-import", "description": null,
+                "key": "made-secret-value", "uid": "6062abda-a5aa-4414-ac91-ecd7944c0f8d",
+                "actions": ["documents.*"], "indexes": ["acme_*"],
+                "expiresAt": null, "createdAt": "2026-11-26T12:00:00Z",
+                "updatedAt": "2026-11-26T12:00:00Z",
+            }),
+        )]);
+        let prefix = IndexUid::parse("acme_").unwrap();
+        let made = client
+            .create_key(
+                "acme-import",
+                &[
+                    KeyAction::Search,
+                    KeyAction::Documents,
+                    KeyAction::Indexes,
+                    KeyAction::Settings,
+                    KeyAction::Swap,
+                    KeyAction::Tasks,
+                ],
+                &[
+                    IndexPattern::starting_with(&prefix),
+                    IndexPattern::exact(&index()),
+                ],
+            )
+            .await
+            .unwrap();
+        assert_eq!(made.key.expose(), "made-secret-value");
+        assert_eq!(made.uid.as_str(), "6062abda-a5aa-4414-ac91-ecd7944c0f8d");
+        assert!(!format!("{made:?}").contains("made-secret-value"));
+        let sent = only(&transport);
+        assert_eq!(sent.method, Method::Post);
+        assert_eq!(sent.path, "/keys");
+        assert_eq!(sent.key, "test-key");
+        assert_eq!(sent.scheme, AuthScheme::Bearer);
+        assert_eq!(
+            sent.body,
+            Some(json!({
+                "name": "acme-import",
+                "actions": [
+                    "search", "documents.*", "indexes.*", "settings.*", "indexes.swap", "tasks.*"
+                ],
+                "indexes": ["acme_*", "acme_products"],
+                "expiresAt": null,
+            }))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_key_answer_without_the_key_or_its_uid_is_no_answer() {
+        let (client, _) = client(vec![
+            ScriptedTransport::reply(201, json!({"uid": "u"})),
+            ScriptedTransport::reply(201, json!({"key": "", "uid": "u"})),
+            ScriptedTransport::reply(201, json!({"key": "k"})),
+            ScriptedTransport::reply(403, json!({"code": "invalid_api_key"})),
+        ]);
+        let pattern = [IndexPattern::exact(&index())];
+        for _ in 0..3 {
+            assert!(matches!(
+                client.create_key("x", &[KeyAction::Search], &pattern).await,
+                Err(DatastoreError::Unavailable { .. })
+            ));
+        }
+        assert_eq!(
+            client.create_key("x", &[KeyAction::Search], &pattern).await,
+            Err(DatastoreError::Auth {
+                code: "invalid_api_key".into()
+            })
+        );
+    }
+
+    /// The three reads and the key against a real service: a filter, a total
+    /// above 1,000, and a page past the first 1,000. Ignored by default; with
+    /// a service on `127.0.0.1:7700` (or `NS_MEILI_URL`) and a key that may
+    /// create indexes and keys:
+    ///
+    /// ```text
+    /// NS_MEILI_KEY=<the master key> cargo test -p ns-datastore --lib \
+    ///   live_reads_and_a_key -- --ignored --nocapture
+    /// ```
+    ///
+    /// It makes one index and one key with a name of its own, and deletes
+    /// both at the end, also when a check fails.
+    #[tokio::test]
+    #[ignore = "needs a running Meilisearch and NS_MEILI_KEY"]
+    async fn live_reads_and_a_key_against_a_real_service() {
+        use crate::sync::{IndexedStock, STATE_FIELDS};
+        use crate::transport::ReqwestTransport;
+
+        let url = std::env::var("NS_MEILI_URL").unwrap_or_else(|_| "http://127.0.0.1:7700".into());
+        let key =
+            ApiKey::new(std::env::var("NS_MEILI_KEY").expect("NS_MEILI_KEY is not set")).unwrap();
+        let transport: Arc<dyn SearchTransport> = Arc::new(ReqwestTransport::new(&url).unwrap());
+        let client = Arc::new(MeiliClient::new(transport.clone(), key.clone()));
+        client.health().await.unwrap();
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let live = IndexUid::parse(&format!("nsdatastore_ds5a_{stamp}")).unwrap();
+        let started = std::time::Instant::now();
+        let made: Arc<std::sync::Mutex<Option<KeyUid>>> = Arc::default();
+
+        let body = {
+            let (client, live, made) = (client.clone(), live.clone(), made.clone());
+            tokio::spawn(async move {
+                let wait = Duration::from_secs(120);
+                let task = client.create_index(&live).await.unwrap();
+                client.wait_task(task, wait).await.unwrap();
+                let task = client
+                    .update_settings(&live, &IndexSettings::PRODUCTS)
+                    .await
+                    .unwrap();
+                client.wait_task(task, wait).await.unwrap();
+
+                // 1,100 on offer and 100 sold: two write batches.
+                let documents: Vec<Product> = (0..1_200u32)
+                    .map(|n| {
+                        let sold = n >= 1_100;
+                        serde_json::from_value(json!({
+                            "v": 1, "id": format!("p{n:04}"), "reference": null,
+                            "name": format!("Výrobek {n}"), "description": "",
+                            "price_minor": 10_000 + u64::from(n), "price_original_minor": null,
+                            "currency": "CZK",
+                            "availability": if sold { "sold_out" } else { "in_stock" },
+                            "quantity": if sold { 0 } else { 1 + n % 5 },
+                            "gone_at": if sold { Some(1_795_000_000u64) } else { None },
+                            "condition": null, "warranty_months": null, "category": ["Zboží"],
+                            "manufacturer": null, "features": {},
+                            "url": format!("https://shop.example/p{n}.html"),
+                            "updated_at": 1_795_000_000u64, "stock_checked_at": 1_795_000_000u64,
+                        }))
+                        .unwrap()
+                    })
+                    .collect();
+                let tasks = client.add_documents(&live, &documents).await.unwrap();
+                assert_eq!(tasks.len(), 2);
+                client.wait_all(&tasks, wait).await.unwrap();
+
+                let in_stock = Filter::new().is("availability", "in_stock");
+                assert_eq!(client.count(&live, &Filter::new()).await, Ok(1_200));
+                assert_eq!(client.count(&live, &in_stock).await, Ok(1_100));
+
+                // The index's state, four fields a document, 1,000 a page.
+                let first: DocumentPage<IndexedStock> = client
+                    .fetch_documents(&live, &in_stock, &STATE_FIELDS, 0, 1_000)
+                    .await
+                    .unwrap();
+                let second: DocumentPage<IndexedStock> = client
+                    .fetch_documents(&live, &in_stock, &STATE_FIELDS, 1_000, 1_000)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    (first.documents.len(), first.total, first.skipped),
+                    (1_000, 1_100, 0)
+                );
+                assert_eq!(
+                    (second.documents.len(), second.total, second.skipped),
+                    (100, 1_100, 0)
+                );
+                let mut seen: Vec<_> = first
+                    .documents
+                    .iter()
+                    .chain(&second.documents)
+                    .map(|d| d.id.clone())
+                    .collect();
+                seen.sort();
+                seen.dedup();
+                assert_eq!(seen.len(), 1_100);
+                assert!(first
+                    .documents
+                    .iter()
+                    .all(|d| d.availability == Availability::InStock && d.gone_at.is_none()));
+
+                // The full records a full sync carries over.
+                let sold: DocumentPage<Product> = client
+                    .fetch_documents(
+                        &live,
+                        &Filter::new().is("availability", "sold_out"),
+                        &[],
+                        0,
+                        1_000,
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    (sold.documents.len(), sold.total, sold.skipped),
+                    (100, 100, 0)
+                );
+                assert!(sold
+                    .documents
+                    .iter()
+                    .all(|p| p.quantity() == Some(Quantity::new(0))));
+
+                // A search key for this index alone searches and reads nothing.
+                let search_key = client
+                    .create_key(
+                        live.as_str(),
+                        &[KeyAction::Search],
+                        &[IndexPattern::exact(&live)],
+                    )
+                    .await
+                    .unwrap();
+                *made.lock().unwrap() = Some(search_key.uid.clone());
+                let searcher = MeiliClient::new(
+                    Arc::new(ReqwestTransport::new(&url).unwrap()),
+                    search_key.key,
+                );
+                let query = SearchQuery {
+                    q: String::new(),
+                    filter: Filter::new().is("availability", "in_stock"),
+                    sort: None,
+                    limit: 5,
+                    excerpt: None,
+                };
+                let page: SearchPage<Product> = searcher.search(&live, &query).await.unwrap();
+                assert_eq!(page.hits.len(), 5);
+                assert!(matches!(
+                    searcher.count(&live, &Filter::new()).await,
+                    Err(DatastoreError::Auth { .. })
+                ));
+            })
+            .await
+        };
+
+        // Clean up whatever happened above, then report it.
+        let key_uid = made.lock().unwrap().take();
+        if let Some(uid) = key_uid {
+            let path = format!("/keys/{}", uid.as_str());
+            let deleted = transport
+                .send(Request {
+                    method: Method::Delete,
+                    path: &path,
+                    key: &key,
+                    scheme: AuthScheme::Bearer,
+                    body: None,
+                    timeout: WRITE_TIMEOUT,
+                })
+                .await;
+            println!("key deleted: {:?}", deleted.map(|r| r.status));
+        }
+        let deleted = match client.delete_index(&live).await {
+            Ok(task) => client.wait_task(task, Duration::from_secs(60)).await,
+            Err(e) => Err(e),
+        };
+        println!(
+            "index {} deleted: {deleted:?}; took {:?}",
+            live.as_str(),
+            started.elapsed()
+        );
+        if let Err(failure) = body {
+            std::panic::resume_unwind(failure.into_panic());
+        }
+        assert_eq!(deleted, Ok(()));
     }
 }
