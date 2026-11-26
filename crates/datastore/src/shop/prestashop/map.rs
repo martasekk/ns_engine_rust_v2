@@ -31,7 +31,7 @@ const CATEGORY_WALK_MAX: usize = 16;
 const PRICE_DIGITS_MAX: usize = 15;
 const MINOR_PER_UNIT: u64 = 100;
 
-fn int(v: Option<&Value>) -> Option<i64> {
+pub(crate) fn int(v: Option<&Value>) -> Option<i64> {
     match v? {
         Value::Number(n) => n.as_i64(),
         Value::String(s) => s.trim().parse().ok(),
@@ -40,13 +40,13 @@ fn int(v: Option<&Value>) -> Option<i64> {
 }
 
 /// An id the shop gave: a whole number above zero.
-fn shop_id(v: Option<&Value>) -> Option<u64> {
+pub(crate) fn shop_id(v: Option<&Value>) -> Option<u64> {
     int(v)
         .and_then(|n| u64::try_from(n).ok())
         .filter(|&n| n > 0)
 }
 
-fn flag(v: Option<&Value>) -> Option<bool> {
+pub(crate) fn flag(v: Option<&Value>) -> Option<bool> {
     match v? {
         Value::Bool(b) => Some(*b),
         other => match int(Some(other))? {
@@ -69,7 +69,7 @@ fn optional_text<'a>(r: &'a Map<String, Value>, field: &str) -> Result<Option<&'
 
 /// The rows of a listing, `{"<resource>": [...]}`. The shop answers `[]`
 /// when there are none.
-fn listing<'a>(answer: &'a Value, resource: &str) -> Option<&'a [Value]> {
+pub(crate) fn listing<'a>(answer: &'a Value, resource: &str) -> Option<&'a [Value]> {
     match answer {
         Value::Array(rows) if rows.is_empty() => Some(&[]),
         Value::Object(o) => o.get(resource)?.as_array().map(Vec::as_slice),
@@ -77,7 +77,7 @@ fn listing<'a>(answer: &'a Value, resource: &str) -> Option<&'a [Value]> {
     }
 }
 
-fn wrong_shape(what: &str) -> DatastoreError {
+pub(crate) fn wrong_shape(what: &str) -> DatastoreError {
     DatastoreError::ShopUnavailable {
         reason: format!("the shop's {what} is not of the expected shape"),
     }
@@ -227,6 +227,25 @@ impl StockRows {
     /// `None` when the product has no row of its own.
     pub(crate) fn pieces(&self, product: u64) -> Option<u32> {
         self.0.get(&product).copied()
+    }
+
+    /// Adds the rows of another answer, keeping a product's first row.
+    pub(crate) fn absorb(&mut self, other: StockRows) {
+        for (product, count) in other.0 {
+            self.0.entry(product).or_insert(count);
+        }
+    }
+
+    /// Every product with a row above zero, ascending by id.
+    pub(crate) fn above_zero(&self) -> Vec<(u64, u32)> {
+        let mut rows: Vec<(u64, u32)> = self
+            .0
+            .iter()
+            .filter(|(_, n)| **n > 0)
+            .map(|(p, n)| (*p, *n))
+            .collect();
+        rows.sort_unstable();
+        rows
     }
 }
 

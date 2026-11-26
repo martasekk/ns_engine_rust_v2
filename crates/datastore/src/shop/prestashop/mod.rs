@@ -5,22 +5,18 @@
 //!   stock rows) to contract documents. Pure functions, no network.
 //! - `text`: the shop's HTML as plain text, and the parameter table inside a
 //!   description.
-//!
-//! The requests and the cursor arrive with the source itself in DS-4c of
-//! `docs/plans/2026-11-26-public-datastore.md`. Until then only the tests
-//! call the mapping, which is what the two `expect`s below say; they fail the
-//! build once DS-4c calls it, and are removed then.
+//! - `query`: the requests, which fields each names, and how they are encoded.
+//! - `cursor`: the source's own cursor for the quick sync.
+//! - `source`: [`PrestaShopSource`], the five questions of a shop source put
+//!   to the Webservice.
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "called by the PrestaShop source of DS-4c")
-)]
+mod cursor;
 mod map;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "called by the PrestaShop source of DS-4c")
-)]
+mod query;
+mod source;
 mod text;
+
+pub use source::PrestaShopSource;
 
 use crate::contract::{Currency, LABEL_MAX, WARRANTY_MAX_MONTHS};
 use crate::error::DatastoreError;

@@ -7,11 +7,10 @@
 //! - `transport`: how the crate reaches a service over HTTP, and the scripted
 //!   double every test uses in its place.
 //! - `shop`: what is asked of a shop, whatever runs it, a shop held in memory
-//!   for tests, and the first real platform, PrestaShop (its settings and its
-//!   mapping so far).
+//!   for tests, and the first real platform, PrestaShop.
 //!
-//! The PrestaShop source itself, the importer and the tools arrive in the later
-//! steps of `docs/plans/2026-11-26-public-datastore.md`.
+//! The importer and the tools arrive in the later steps of
+//! `docs/plans/2026-11-26-public-datastore.md`.
 
 mod contract;
 mod error;
@@ -29,8 +28,9 @@ pub use meili::{
     Sort, TaskUid,
 };
 pub use shop::{
-    Changes, ConditionGrade, MemorySource, OrderLines, PageToken, PrestaShopSettings, ProductPage,
-    ShopSource, SkipReason, Skipped, SourceCursor, Stock, StockCheck, StockLevel, StockView,
+    Changes, ConditionGrade, MemorySource, OrderLines, PageToken, PrestaShopSettings,
+    PrestaShopSource, ProductPage, ShopSource, SkipReason, Skipped, SourceCursor, Stock,
+    StockCheck, StockLevel, StockView,
 };
 pub use transport::{
     ApiKey, AuthScheme, Method, Request, ReqwestTransport, Response, ScriptedTransport,
