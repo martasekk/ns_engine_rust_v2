@@ -5,7 +5,9 @@
 //! are answered even when it fails.
 //!
 //! It also answers what DS-5b left open: whether the import key, scoped to
-//! exact index names, can read the swap task and so finish a full sync;
+//! exact index names, can confirm a swap and so finish a full sync (it
+//! cannot read the swap task, so it sees the swap through a task of
+//! `_products_next` that reads under the live name afterwards);
 //! whether `documents/delete-batch` deletes; and the task error codes
 //! `index_already_exists` and `index_not_found`.
 //!
@@ -211,7 +213,8 @@ async fn body(ctx: Ctx) {
     }
 
     // The full sync with the import key: creates `_products_next`, fills it,
-    // swaps it in and reads the swap task. The open question of DS-5b.
+    // swaps it in and sees the swap through its settings task, which then
+    // reads under `_products`. The open question of DS-5b.
     let t3 = t2 + 60;
     let full = match importer
         .full_sync(&shop, UnixSeconds::new(t3), Force::No)
@@ -226,7 +229,7 @@ async fn body(ctx: Ctx) {
     };
     println!("{full}");
     println!(
-        "ANSWER swap: the exact-name import key read the swap task and finished the full sync"
+        "ANSWER swap: the exact-name import key saw the swap through the settings task of _products_next and finished the full sync"
     );
     assert_eq!((full.written, full.offered), (3, 3));
 

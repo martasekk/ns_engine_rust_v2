@@ -35,8 +35,10 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// Documents per read the client asks for at most.
 const DOCUMENTS_PAGE_MAX: u32 = 1_000;
-const POLL_FIRST: Duration = Duration::from_millis(25);
-const POLL_MAX: Duration = Duration::from_millis(500);
+/// The first pause between two polls of a task; each pause doubles up to
+/// `POLL_MAX`. Shared with the importer's wait for a swap.
+pub(crate) const POLL_FIRST: Duration = Duration::from_millis(25);
+pub(crate) const POLL_MAX: Duration = Duration::from_millis(500);
 /// The service's own ceiling on hits per search.
 const SEARCH_LIMIT_MAX: u32 = 1_000;
 const INDEX_UID_MAX_BYTES: usize = 512;
@@ -633,6 +635,31 @@ impl MeiliClient {
             self.wait_task(*task, limit).await?;
         }
         Ok(())
+    }
+
+    /// The index a task is filed under now, read once. A swap moves the
+    /// finished tasks of the two indexes along with their data, so a task of
+    /// `<prefix>_products_next` reads as `<prefix>_products` once the swap
+    /// has happened. `None` for a task that belongs to no index; an answer
+    /// without the field is an error.
+    pub async fn task_index(&self, task: TaskUid) -> Result<Option<IndexUid>, DatastoreError> {
+        let path = format!("/tasks/{}", task.0);
+        let response = self
+            .send(Method::Get, &path, None, WRITE_TIMEOUT, None)
+            .await?;
+        match response.body.get("indexUid") {
+            Some(Value::Null) => Ok(None),
+            Some(Value::String(name)) => {
+                IndexUid::parse(name)
+                    .map(Some)
+                    .map_err(|_| DatastoreError::Unavailable {
+                        reason: format!("task {} names an index that is not a valid name", task.0),
+                    })
+            }
+            _ => Err(DatastoreError::Unavailable {
+                reason: format!("task {} was answered without its index", task.0),
+            }),
+        }
     }
 
     async fn write_documents<T: Serialize + Sync>(
@@ -1338,6 +1365,55 @@ mod tests {
             Err(DatastoreError::TaskFailed { task: 2, .. })
         ));
         assert_eq!(transport.sent().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn task_index_reads_the_index_a_task_is_filed_under() {
+        let (client, transport) = client(vec![
+            ScriptedTransport::reply(
+                200,
+                json!({ "uid": 3, "indexUid": "acme_products", "status": "succeeded" }),
+            ),
+            ScriptedTransport::reply(200, json!({ "uid": 9, "indexUid": null })),
+        ]);
+        assert_eq!(client.task_index(TaskUid(3)).await, Ok(Some(index())));
+        assert_eq!(client.task_index(TaskUid(9)).await, Ok(None));
+        let sent = transport.sent();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0].method, Method::Get);
+        assert_eq!(sent[0].path, "/tasks/3");
+        assert_eq!(sent[1].path, "/tasks/9");
+    }
+
+    #[tokio::test]
+    async fn task_index_without_a_readable_index_or_for_an_unseen_task_is_an_error() {
+        for body in [
+            json!({ "uid": 3, "status": "succeeded" }),
+            json!({ "uid": 3, "indexUid": 7 }),
+            json!({ "uid": 3, "indexUid": "not a name" }),
+        ] {
+            let (client, _) = client(vec![ScriptedTransport::reply(200, body.clone())]);
+            assert!(
+                matches!(
+                    client.task_index(TaskUid(3)).await,
+                    Err(DatastoreError::Unavailable { .. })
+                ),
+                "{body}"
+            );
+        }
+        let (unseen, _) = client(vec![ScriptedTransport::reply(
+            404,
+            json!({ "code": "task_not_found", "message": "Task `3` not found." }),
+        )]);
+        assert!(matches!(
+            unseen.task_index(TaskUid(3)).await,
+            Err(DatastoreError::Rejected { status: 404, ref code, .. }) if code == "task_not_found"
+        ));
+        let (silent, _) = client(vec![Err(TransportFailure::Timeout)]);
+        assert!(matches!(
+            silent.task_index(TaskUid(3)).await,
+            Err(DatastoreError::Unavailable { .. })
+        ));
     }
 
     #[derive(Debug, PartialEq, Deserialize)]

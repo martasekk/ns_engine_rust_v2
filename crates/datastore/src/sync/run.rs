@@ -25,7 +25,10 @@ use super::decide::{
 use crate::config::{append_env, EnvName, IndexNames, Secrets};
 use crate::contract::{InfoDoc, Product, ProductId, StockPatch, UnixSeconds};
 use crate::error::DatastoreError;
-use crate::meili::{Filter, IndexPattern, IndexSettings, IndexUid, KeyAction, MeiliClient};
+use crate::meili::{
+    Filter, IndexPattern, IndexSettings, IndexUid, KeyAction, MeiliClient, TaskUid, POLL_FIRST,
+    POLL_MAX,
+};
 use crate::shop::{ShopSource, SkipReason, Skipped, SourceCursor, Stock, StockLevel};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -314,11 +317,18 @@ pub struct Importer<'a> {
     index: &'a MeiliClient,
     names: &'a IndexNames,
     keep: KeepSold,
+    /// How long a swap may take to be seen; `TASK_WAIT` but in tests.
+    swap_wait: Duration,
 }
 
 impl<'a> Importer<'a> {
     pub fn new(index: &'a MeiliClient, names: &'a IndexNames, keep: KeepSold) -> Self {
-        Self { index, names, keep }
+        Self {
+            index,
+            names,
+            keep,
+            swap_wait: TASK_WAIT,
+        }
     }
 
     /// Creates the indexes, applies their settings, makes the search key and
@@ -400,7 +410,7 @@ impl<'a> Importer<'a> {
     /// leftover `_products_next`; take a starting cursor if none is stored;
     /// create `_products_next` with its settings; read every page, then the
     /// listing, then the ids the merge still wants; write; wait; check the
-    /// guard; swap; delete the old index; store the state.
+    /// guard; swap; see the swap happen; delete the old index; store the state.
     ///
     /// A refused guard leaves `_products_next` for the next run to delete,
     /// and the live index and the state untouched.
@@ -422,7 +432,10 @@ impl<'a> Importer<'a> {
             },
         };
         self.create(&n.products_next).await?;
-        self.settings(&n.products_next, &IndexSettings::PRODUCTS)
+        // The marker of the swap: a task of this run's `_next`, waited to
+        // success, that reads under the live name once the swap has happened.
+        let marker = self
+            .settings(&n.products_next, &IndexSettings::PRODUCTS)
             .await?;
 
         let mut export = Vec::new();
@@ -460,7 +473,8 @@ impl<'a> Importer<'a> {
             .index
             .swap_indexes(&n.products, &n.products_next)
             .await?;
-        self.index.wait_task(swap, TASK_WAIT).await?;
+        self.confirm_swap(swap, marker, &n.products, &n.products_next)
+            .await?;
         self.drop_index(&n.products_next).await?;
 
         state.last_full = Some(now);
@@ -591,10 +605,11 @@ impl<'a> Importer<'a> {
         let n = self.names;
         let leftover = self.drop_index(&n.info_next).await?;
         self.create(&n.info_next).await?;
-        self.settings(&n.info_next, &IndexSettings::INFO).await?;
+        let marker = self.settings(&n.info_next, &IndexSettings::INFO).await?;
         self.write(&n.info_next, docs).await?;
         let swap = self.index.swap_indexes(&n.info, &n.info_next).await?;
-        self.index.wait_task(swap, TASK_WAIT).await?;
+        self.confirm_swap(swap, marker, &n.info, &n.info_next)
+            .await?;
         self.drop_index(&n.info_next).await?;
         Ok(Outcome::Done(InfoReport {
             written: docs.len(),
@@ -714,9 +729,55 @@ impl<'a> Importer<'a> {
         &self,
         index: &IndexUid,
         settings: &IndexSettings,
-    ) -> Result<(), DatastoreError> {
+    ) -> Result<TaskUid, DatastoreError> {
         let task = self.index.update_settings(index, settings).await?;
-        self.index.wait_task(task, TASK_WAIT).await
+        self.index.wait_task(task, TASK_WAIT).await?;
+        Ok(task)
+    }
+
+    /// Waits until the swap of `live` and `next` has happened, seen through
+    /// `marker`, a task of `next` that already succeeded: a swap moves the
+    /// finished tasks with the data, so `marker` reads as `live` once it is
+    /// done, and stays `next` when the swap failed. The swap task itself is
+    /// never read: a key scoped to index names gets 404 for a task that
+    /// belongs to no index. Nor is a later task of `next` waited for in its
+    /// place, since the service may batch it with earlier ones.
+    ///
+    /// Not seen in time is `SwapUnconfirmed`, and the caller deletes nothing
+    /// and stores nothing; a failed read is an error the same way.
+    async fn confirm_swap(
+        &self,
+        swap: TaskUid,
+        marker: TaskUid,
+        live: &IndexUid,
+        next: &IndexUid,
+    ) -> Result<(), DatastoreError> {
+        let started = tokio::time::Instant::now();
+        let mut pause = POLL_FIRST;
+        loop {
+            match self.index.task_index(marker).await? {
+                Some(index) if index == *live => return Ok(()),
+                Some(index) if index == *next => {}
+                other => {
+                    return Err(DatastoreError::Unavailable {
+                        reason: format!(
+                            "task {} of {} reads as filed under {:?}",
+                            marker.get(),
+                            next.as_str(),
+                            other.as_ref().map(IndexUid::as_str)
+                        ),
+                    })
+                }
+            }
+            if started.elapsed() >= self.swap_wait {
+                return Err(DatastoreError::SwapUnconfirmed {
+                    task: swap.get(),
+                    index: live.as_str().to_string(),
+                });
+            }
+            tokio::time::sleep(pause).await;
+            pause = (pause * 2).min(POLL_MAX);
+        }
     }
 
     /// Creates an index; one that exists already is no error.

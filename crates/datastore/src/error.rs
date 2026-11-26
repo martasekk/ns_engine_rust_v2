@@ -37,6 +37,12 @@ pub enum DatastoreError {
     },
     #[error("task {task} did not finish in time")]
     TaskTimeout { task: u64 },
+    /// A swap was accepted and was not seen to happen in time: a task of the
+    /// new index still read under its own name. Nothing was deleted and no
+    /// state stored. `task` is the swap's, for a look-up with an admin key
+    /// (the import key cannot read a swap task); `index` the live index.
+    #[error("the swap of {index} (task {task}) was not confirmed in time; nothing was deleted and no state stored")]
+    SwapUnconfirmed { task: u64, index: String },
     /// The shop source cannot answer this question at all. Not a failure of
     /// one call: the caller leans on what the source can answer.
     #[error("the shop source does not support {what}")]

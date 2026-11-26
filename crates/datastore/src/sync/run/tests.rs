@@ -121,6 +121,19 @@ impl Script {
         self
     }
 
+    /// A swap accepted, then one read of the marker task per name: the
+    /// index the marker reads as filed under, poll after poll.
+    fn swap(mut self, reads: &[&str]) -> Self {
+        self.accepted();
+        for index in reads {
+            self.replies.push(ScriptedTransport::reply(
+                200,
+                json!({ "uid": 0, "indexUid": index, "status": "succeeded" }),
+            ));
+        }
+        self
+    }
+
     fn client(self) -> (MeiliClient, Arc<ScriptedTransport>) {
         let transport = Arc::new(ScriptedTransport::new(self.replies));
         let key = ApiKey::new("import-key").unwrap();
@@ -519,7 +532,7 @@ async fn a_first_full_sync_end_to_end_deletes_a_leftover_next() {
         .task() // its settings
         .docs(vec![product_json("O", 1)])
         .task() // the documents
-        .task() // the swap
+        .swap(&["acme_products"]) // the swap, seen at once
         .task() // the old index deleted
         .task() // the state
         .client();
@@ -588,7 +601,7 @@ async fn a_full_sync_with_no_leftover_and_a_source_without_changes() {
         .task()
         .docs(vec![])
         .task()
-        .task()
+        .swap(&["acme_products"]) // the swap, seen at once
         .task()
         .task()
         .client();
@@ -613,7 +626,7 @@ async fn a_full_sync_keeps_a_stored_cursor_and_records_the_skips() {
         .task()
         .docs(vec![])
         .task()
-        .task()
+        .swap(&["acme_products"]) // the swap, seen at once
         .task()
         .task()
         .client();
@@ -848,7 +861,7 @@ async fn sync_info_replaces_the_info_index_through_a_swap() {
         .task()
         .task()
         .task()
-        .task()
+        .swap(&["acme_info"])
         .task()
         .client();
     let names = names();
@@ -1018,4 +1031,204 @@ async fn a_full_sync_fails_on_an_unreadable_old_record() {
         !calls.contains(&call(Method::Post, "/indexes/acme_products_next/documents")),
         "{calls:?}"
     );
+}
+
+/// A first full sync of one item, with `marker` scripting the swap's `202`
+/// (task 5) and the marker reads after it. Tasks 1 to 4 are the leftover's
+/// deletion, the creation, the settings (the marker) and the documents; 6
+/// and 7, the deletion of `_next` and the state, are scripted too, for a run
+/// that gets that far.
+async fn full_sync_seeing(
+    marker: Script,
+    wait: Duration,
+) -> (
+    Result<Outcome<FullReport>, DatastoreError>,
+    Arc<ScriptedTransport>,
+) {
+    let source = shop(&[("A", 1)]);
+    let mut replies = Script::new()
+        .docs(vec![])
+        .failed("index_not_found")
+        .task()
+        .task()
+        .docs(vec![])
+        .task()
+        .replies;
+    replies.extend(marker.task().task().replies);
+    let (client, transport) = Script { replies, task: 0 }.client();
+    let names = names();
+    let mut importer = Importer::new(&client, &names, KeepSold::days(7));
+    importer.swap_wait = wait;
+    let result = importer.full_sync(&source, now(), Force::No).await;
+    (result, transport)
+}
+
+/// The paths of the task reads, in order.
+fn task_reads(transport: &ScriptedTransport) -> Vec<String> {
+    transport
+        .sent()
+        .into_iter()
+        .filter(|r| r.method == Method::Get && r.path.starts_with("/tasks/"))
+        .map(|r| r.path)
+        .collect()
+}
+
+/// Every request after the swap, as (method, path), task reads included.
+fn after_swap(transport: &ScriptedTransport) -> Vec<(Method, String)> {
+    transport
+        .sent()
+        .into_iter()
+        .skip_while(|r| r.path != "/swap-indexes")
+        .skip(1)
+        .map(|r| (r.method, r.path))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_full_sync_sees_its_swap_through_the_settings_task_and_never_reads_the_swap_task() {
+    let mut marker = Script::new();
+    marker.task = 4;
+    let (result, transport) =
+        full_sync_seeing(marker.swap(&["acme_products"]), Duration::from_secs(5)).await;
+    done(result.unwrap());
+    let reads = task_reads(&transport);
+    assert!(!reads.contains(&"/tasks/5".to_string()), "{reads:?}");
+    assert_eq!(
+        after_swap(&transport),
+        [
+            call(Method::Get, "/tasks/3"),
+            call(Method::Delete, "/indexes/acme_products_next"),
+            call(Method::Get, "/tasks/6"),
+            call(Method::Post, STORE),
+            call(Method::Get, "/tasks/7"),
+        ]
+    );
+    assert_eq!(body(&transport, Method::Post, STORE)[0]["last_full"], NOW);
+}
+
+#[tokio::test]
+async fn a_full_sync_whose_swap_shows_on_a_later_poll_still_finishes() {
+    let mut marker = Script::new();
+    marker.task = 4;
+    let (result, transport) = full_sync_seeing(
+        marker.swap(&["acme_products_next", "acme_products_next", "acme_products"]),
+        Duration::from_secs(5),
+    )
+    .await;
+    done(result.unwrap());
+    let after = after_swap(&transport);
+    assert_eq!(
+        after[..4],
+        [
+            call(Method::Get, "/tasks/3"),
+            call(Method::Get, "/tasks/3"),
+            call(Method::Get, "/tasks/3"),
+            call(Method::Delete, "/indexes/acme_products_next"),
+        ]
+    );
+    assert!(after.contains(&call(Method::Post, STORE)), "{after:?}");
+}
+
+#[tokio::test]
+async fn a_full_sync_whose_swap_is_not_seen_in_time_deletes_nothing_and_stores_nothing() {
+    let mut marker = Script::new();
+    marker.task = 4;
+    let (result, transport) =
+        full_sync_seeing(marker.swap(&["acme_products_next"]), Duration::ZERO).await;
+    assert_eq!(
+        result,
+        Err(DatastoreError::SwapUnconfirmed {
+            task: 5,
+            index: "acme_products".into()
+        })
+    );
+    assert_eq!(after_swap(&transport), [call(Method::Get, "/tasks/3")]);
+    let calls = calls(&transport);
+    assert!(!calls.contains(&call(Method::Post, STORE)), "{calls:?}");
+}
+
+#[tokio::test]
+async fn a_full_sync_whose_marker_does_not_read_deletes_nothing_and_stores_nothing() {
+    let failures = [
+        Script::new().reply(404, json!({ "code": "task_not_found", "message": "no" })),
+        Script::new().reply(200, json!({ "uid": 3, "status": "succeeded" })),
+        Script::new().reply(200, json!({ "uid": 3, "indexUid": "acme_info" })),
+    ];
+    for marker in failures {
+        let mut swap = Script::new();
+        swap.task = 4;
+        swap.accepted();
+        swap.replies.extend(marker.replies);
+        let (result, transport) = full_sync_seeing(swap, Duration::from_secs(5)).await;
+        assert!(
+            matches!(
+                result,
+                Err(DatastoreError::Rejected { status: 404, .. })
+                    | Err(DatastoreError::Unavailable { .. })
+            ),
+            "{result:?}"
+        );
+        assert_eq!(after_swap(&transport), [call(Method::Get, "/tasks/3")]);
+    }
+}
+
+/// `sync_info` of one document, with the swap answered `202` and then the
+/// marker reads in `reads`: tasks 1 to 3 are the creation, the settings (the
+/// marker) and the documents; 4 is the swap and 5 the deletion of `_next`.
+async fn sync_info_seeing(
+    reads: &[&str],
+    wait: Duration,
+) -> (
+    Result<Outcome<InfoReport>, DatastoreError>,
+    Arc<ScriptedTransport>,
+) {
+    let doc = crate::info::parse_info(
+        "doruceni",
+        "---\nkind: faq\ntitle: Doručení\n---\nDo dvou dnů.",
+        now(),
+    )
+    .unwrap();
+    let (client, transport) = Script::new()
+        .reply(404, json!({ "code": "index_not_found", "message": "no" }))
+        .task()
+        .task()
+        .task()
+        .swap(reads)
+        .task()
+        .client();
+    let names = names();
+    let mut importer = Importer::new(&client, &names, KeepSold::days(7));
+    importer.swap_wait = wait;
+    let result = importer.sync_info(&[doc]).await;
+    (result, transport)
+}
+
+#[tokio::test]
+async fn sync_info_sees_its_swap_through_the_settings_task_on_a_later_poll() {
+    let (result, transport) =
+        sync_info_seeing(&["acme_info_next", "acme_info"], Duration::from_secs(5)).await;
+    assert_eq!(done(result.unwrap()).written, 1);
+    assert!(!task_reads(&transport).contains(&"/tasks/4".to_string()));
+    assert_eq!(
+        after_swap(&transport),
+        [
+            call(Method::Get, "/tasks/2"),
+            call(Method::Get, "/tasks/2"),
+            call(Method::Delete, "/indexes/acme_info_next"),
+            call(Method::Get, "/tasks/5"),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn sync_info_whose_swap_is_not_seen_in_time_deletes_nothing() {
+    let (result, transport) = sync_info_seeing(&["acme_info_next"], Duration::ZERO).await;
+    assert_eq!(
+        result,
+        Err(DatastoreError::SwapUnconfirmed {
+            task: 4,
+            index: "acme_info".into()
+        })
+    );
+    assert_eq!(after_swap(&transport), [call(Method::Get, "/tasks/2")]);
 }
