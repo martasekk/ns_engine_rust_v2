@@ -4,15 +4,15 @@ Written for a session that has seen none of this work. Current state first.
 
 ## 1. Where things are
 
-- **Done, not committed:** bugs 1–4 and items 5, 6, 7a, 7b, 8a–8c, 9, 11 and 12 (section 3). Four files changed,
-  +221/−84, all uncommitted: `app/src/admin/flows.html`, `README.md`, `config.example.toml`, `docs/flows-gate.sh`.
+- **Done and committed (`6e68681`):** bugs 1–4 and items 5, 6, 7a, 7b, 8a–8c, 9, 11 and 12 (section 3). Four files changed,
+  +221/−84: `app/src/admin/flows.html`, `README.md`, `config.example.toml`, `docs/flows-gate.sh`.
   No `.rs` file changed.
 - **Still open:** 8d, the second half of 10, and the smaller things listed under "Not fixed" in section 3.
-- **Branch:** `flow-editor-fixes`, cut from `main` at `cbdc0ae` ("Merge flows into main"). No commits on it yet.
-- **Worktree:** `C:\Users\Acemagic\ns_engine_rust_v2-flow-editor-fixes`. This file is in that worktree too, also uncommitted.
+- **Branch:** `flow-editor-fixes`, cut from `main` at `cbdc0ae` ("Merge flows into main"). One commit on it, `6e68681`, plus the one that records this.
+- **Worktree:** `C:\Users\Acemagic\ns_engine_rust_v2-flow-editor-fixes`. This file is in that worktree too, committed with the rest.
 - **Build folder:** `C:\Users\Acemagic\cargo-targets\flow-editor-fixes`. It belongs to this worktree; delete both together.
 - **Not merged, not pushed.** The main checkout (`C:\Users\Acemagic\ns_engine_rust_v2`) has none of this.
-- **Waiting on the user:** whether to commit, and then whether to merge into `main` (section 5).
+- **Waiting on the user:** whether to merge into `main` (section 5).
 - `docs/plans/README.md` has no row for this file in this worktree on purpose: the live index is in the main
   checkout with other sessions' uncommitted edits, and the session that asked for this handoff adds the pointer there.
 
@@ -43,7 +43,7 @@ Line numbers in the two "second pass" tables are for `app/src/admin/flows.html` 
 The numbers in the first table (bugs 1–4) are from before the second pass and have moved by about 50 lines;
 find the functions by name.
 
-### Fixed in this worktree (uncommitted): first pass
+### Fixed on this branch: first pass
 
 | # | Problem | Fix | Lines |
 |---|---|---|---|
@@ -55,7 +55,7 @@ find the functions by name.
 How "unsaved" is decided: the flow is compared with its state at load, save or creation, ignoring `version`
 (Save sets it). Changing only the order of keys counts as an edit, so renaming a role and renaming it back still asks.
 
-### Fixed in this worktree (uncommitted): second pass, same day
+### Fixed on this branch: second pass, same day
 
 | # | Problem | What was done | Where |
 |---|---|---|---|
@@ -184,7 +184,7 @@ What 2a covered: switching flow, loading another version, "+ flow", deleting a v
 
 ## 5. What is left, in order, and what the user decides
 
-1. **Commit** the four changed files (and this file, if it should live on the branch) on `flow-editor-fixes`. Asked; no answer yet.
+1. **Commit**: done on 26 Nov 2026 at the user's word, `6e68681` on `flow-editor-fixes`, this file included.
 2. **Merge `flow-editor-fixes` into `main`.** Not asked yet. The branch starts at `main`'s tip (`cbdc0ae`), so while
    `main` has not moved the merge is a fast-forward. At the start of the second pass the main checkout had
    uncommitted edits in `docs/plans/` and an untracked `MERGE_INSTRUCTIONS.txt` only, none in these four files.
