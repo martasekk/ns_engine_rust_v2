@@ -709,6 +709,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ns-datastore"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "ns-engine"
 version = "0.1.0"
 dependencies = [

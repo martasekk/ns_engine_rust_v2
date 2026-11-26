@@ -1,0 +1,15 @@
+[package]
+name = "ns-datastore"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "nsdatastore"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true
