@@ -139,6 +139,14 @@ and the credentials each of them needs. It edits `config.toml` and
 that would not load — so a mistake is a message on screen rather than a
 process that will not start.
 
+The page links to a second one, **Flows**: an editor for the flows kept in
+`flows/<id>/<version>.json` beside the config. A flow narrows which of a
+company's tools the model is offered and names the details it still has to
+collect. A company runs one by naming it — `[library] flow = "<id>"`, the
+"Flow" field on the settings page. A save is always a new version file, and
+`ns-app` picks it up at its next restart. `docs/flows-spec.md` is the
+reference.
+
 Keys are the part worth knowing about. The config never holds one: it names
 an environment variable, and that is what keeps a credential out of a file
 somebody commits. The page keeps that rule — it writes *values* to a

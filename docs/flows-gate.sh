@@ -47,7 +47,3 @@ if [ $code -ne 0 ]; then echo "TESTS: cargo test exited $code"; fail=1; fi
 
 if [ $fail -eq 0 ]; then echo PASS; else echo FAIL; fi
 exit $fail
-</content>
-</invoke>
-<invoke name="mcp__ccd_turn__update_plan">
-<parameter name="advance">true

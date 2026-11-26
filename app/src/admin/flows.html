@@ -44,10 +44,12 @@
     cursor: grab; user-select: none; box-shadow: 0 3px 10px rgba(0,0,0,.35); }
   .node.sel { border-color: var(--accent); }
   .node.pseudo { border-style: dashed; opacity: .8; }
-  .node h4 { margin: 0; font-size: 13px; }
+  .node h3 { margin: 0; font-size: 13px; }
   .node .comp { color: var(--accent); font-size: 12px; }
   .node .guard { color: var(--dim); font-size: 11px; }
   .node .writes { color: var(--warn); font-size: 11px; }
+  /* What v2 keeps in the flow file but does not act on yet. */
+  .notrun { color: var(--warn); }
   .port { position: absolute; width: 12px; height: 12px; border-radius: 50%;
     background: var(--accent); top: 50%; transform: translateY(-50%); cursor: crosshair; }
   .port.outp { right: -6px; }
@@ -57,20 +59,32 @@
   .panel { position: fixed; background: var(--panel); border: 1px solid var(--line);
     border-radius: 12px; box-shadow: 0 8px 30px rgba(0,0,0,.5);
     backdrop-filter: blur(6px); z-index: 10; }
-  #topbar { top: 12px; left: 50%; transform: translateX(-50%);
-    display: flex; gap: 10px; align-items: center; padding: 8px 14px; max-width: 90vw; }
-  #topbar h2 { font-size: 15px; margin: 0 8px 0 0; white-space: nowrap; }
+  /* Centred in the space to the right of the left panel (12 + 250 + 12), so on a narrow window that
+     panel no longer covers the flow's name. The name and the version pills give way first. */
+  #topbar { top: 12px; left: 274px; right: 12px; width: fit-content; margin: 0 auto;
+    max-width: calc(100vw - 286px);
+    display: flex; gap: 10px; align-items: center; padding: 8px 14px; }
+  #topbar h2 { font-size: 15px; margin: 0 8px 0 0; white-space: nowrap;
+    overflow: hidden; text-overflow: ellipsis; min-width: 3em; }
+  #topbar button, #topbar .muted { flex: none; }
   #topbar .primary { background: var(--accent); border-color: var(--accent); color: #fff; }
-  #history { white-space: nowrap; overflow-x: auto; max-width: 34vw; font-size: 13px; }
-  #history span.v { display: inline-block; padding: 1px 6px 1px 9px; margin: 0 3px 0 0;
+  #history { white-space: nowrap; overflow-x: auto; max-width: 34vw; min-width: 0; font-size: 13px; }
+  #history span.v { display: inline-block; padding: 3px 9px; margin: 0 3px 0 0;
     border: 1px solid var(--line); border-radius: 12px; cursor: pointer; white-space: nowrap; }
   #history span.v:hover { border-color: var(--accent); }
   #history span.v.current { border-color: var(--ok); color: var(--ok); }
   #history b.x { margin-left: 5px; color: var(--dim); font-weight: normal; cursor: pointer; }
   #history b.x:hover { color: var(--err); }
 
-  #report { position: fixed; top: 64px; left: 50%; transform: translateX(-50%);
-    z-index: 11; max-width: 620px; width: max-content; }
+  #report { position: fixed; top: 64px; left: 274px; right: 12px; margin: 0 auto;
+    z-index: 11; max-width: min(620px, calc(100vw - 286px)); width: max-content; }
+  /* With the inspector open on a wide window the messages stay in the gap between the two panels
+     (274 on the left, 12 + 360 + 12 on the right), so they do not cover the inspector's title.
+     On a narrower window that gap is too small for a sentence and they lie over the inspector. */
+  @media (min-width: 1100px) {
+    body:has(#right:not([hidden])) #report { right: 384px;
+      max-width: min(620px, calc(100vw - 658px)); }
+  }
   #report div { padding: 6px 12px; border-radius: 8px; margin-bottom: 4px; font-size: 13px;
     box-shadow: 0 4px 16px rgba(0,0,0,.4); }
   #report .e { background: #472525; color: #f0b0b0; }
@@ -91,7 +105,8 @@
   #tree .t-group b { margin-left: auto; color: var(--dim); font-weight: normal;
     cursor: pointer; padding: 0 4px; }
   #tree .t-group b:hover { color: var(--text); }
-  #tree .t-item { padding: 2px 8px; border-radius: 5px; cursor: pointer;
+  #tree .t-group .notrun { margin-left: 6px; text-transform: none; letter-spacing: 0; }
+  #tree .t-item { padding: 4px 8px; border-radius: 5px; cursor: pointer;
     display: flex; align-items: center; }
   #tree .t-item:hover { background: var(--line); }
   #tree .t-item.sel { background: var(--accent); color: #fff; }
@@ -111,7 +126,7 @@
     display: flex; flex-direction: column; padding: 12px; }
   #right h3 { margin: 0 0 2px; font-size: 13px; }
   #modetoggle { position: absolute; top: 10px; right: 12px; display: flex; gap: 2px; }
-  #modetoggle b { font-weight: normal; font-size: 11px; padding: 1px 8px; cursor: pointer;
+  #modetoggle b { font-weight: normal; font-size: 11px; padding: 3px 9px; cursor: pointer;
     border: 1px solid var(--line); color: var(--dim); }
   #modetoggle b:first-child { border-radius: 6px 0 0 6px; }
   #modetoggle b:last-child { border-radius: 0 6px 6px 0; }
@@ -124,12 +139,12 @@
     width: 100%; }
   #objform .chips { display: flex; flex-wrap: wrap; gap: 4px; }
   #objform .chip { display: inline-flex; align-items: center; gap: 5px;
-    border: 1px solid var(--line); border-radius: 12px; padding: 1px 8px; font-size: 12px; }
+    border: 1px solid var(--line); border-radius: 12px; padding: 3px 9px; font-size: 12px; }
   #objform .chip.out { border-color: var(--accent); }
   #objform .chip b { color: var(--dim); cursor: pointer; font-weight: normal; }
   #objform .chip b:hover { color: var(--err); }
   #objform .adders { display: flex; gap: 4px; margin-top: 5px; flex-wrap: wrap; }
-  #objform .adders select, #objform .adders button { font-size: 12px; padding: 2px 6px;
+  #objform .adders select, #objform .adders button { font-size: 12px; padding: 4px 8px;
     width: auto; background: none; border-style: dashed; color: var(--dim); }
   #objform .adders select:hover, #objform .adders button:hover { color: var(--text); }
   #objform .check { display: flex; align-items: center; gap: 6px; font-size: 13px;
@@ -138,8 +153,11 @@
   #objform table { border-collapse: collapse; width: 100%; }
   #objform td { padding: 2px 4px 2px 0; }
   #objform td input { width: 100%; }
+  #objform .f-note { font-size: 12px; margin: 14px 0 10px; padding-top: 10px;
+    border-top: 1px solid var(--line); }
+  #objnote { font-size: 12px; margin-bottom: 8px; }
   .node.replynode { border-color: var(--ok); }
-  .node.replynode h4 { color: var(--ok); }
+  .node.replynode h3 { color: var(--ok); }
   #right .path { color: var(--dim); font-size: 12px; margin-bottom: 8px;
     font-family: ui-monospace, monospace; }
   #objedit { flex: 1; width: 100%; font: 12px/1.5 ui-monospace, monospace;
@@ -164,6 +182,13 @@
     color: var(--dim); background: var(--panel); border: 1px solid var(--line);
     border-radius: 8px; padding: 3px 10px; user-select: none; }
   #zoomhud b { cursor: pointer; color: var(--text); font-weight: normal; padding: 0 4px; }
+  /* Narrow window: the gap between the two side panels is smaller than the zoom bar, so the bar
+     moves to the foot of the canvas beside the left panel and the inspector ends above it. */
+  @media (max-width: 920px) {
+    #zoomhud { left: 274px; right: auto; }
+    #right { max-height: calc(100vh - 116px); }
+    #objform, #objedit { max-height: calc(100vh - 220px); }
+  }
 
   dialog { background: #1c1f26; color: var(--text); border: 1px solid var(--line);
            border-radius: 10px; }
@@ -172,19 +197,8 @@
 </head>
 <body>
 
-<div id="viewport"><div id="world"><svg id="edges"></svg></div></div>
-
-<div id="topbar" class="panel" hidden>
-  <h2 id="title"></h2>
-  <span class="muted" style="white-space:nowrap">latest v<span id="latest">?</span>
-    → saves as v<span id="nextv">?</span></span>
-  <span id="history"></span>
-  <button onclick="runValidate()">Validate</button>
-  <button class="primary" onclick="save()"
-    title="saves a new version; restart ns-app for companies running this flow to pick it up">Save</button>
-</div>
-<div id="report"></div>
-
+<!-- In heading order: the page (h1), the open flow (h2), then its nodes and the inspector (h3).
+     Every block is position: fixed, so this order decides nothing about where it is drawn. -->
 <div id="left" class="panel">
   <h1>Flows</h1>
   <a id="settingslink" href="/" style="display:block; margin: 0 0 8px; font-size:13px; color: var(--accent); text-decoration: none;">← Settings</a>
@@ -197,11 +211,25 @@
   </div>
 </div>
 
+<div id="topbar" class="panel" hidden>
+  <h2 id="title"></h2>
+  <span class="muted" style="white-space:nowrap">latest v<span id="latest">?</span>
+    → saves as v<span id="nextv">?</span></span>
+  <span id="history"></span>
+  <button onclick="runValidate()">Validate</button>
+  <button class="primary" onclick="save()"
+    title="saves a new version; restart ns-app for companies running this flow to pick it up">Save</button>
+</div>
+<div id="report"></div>
+
+<div id="viewport"><div id="world"><svg id="edges"></svg></div></div>
+
 <div id="right" class="panel" hidden>
   <div id="modetoggle"><b id="mode-ui" onclick="setMode('ui')">UI</b><b id="mode-json"
     onclick="setMode('json')">JSON</b></div>
   <h3 id="objtitle">nothing selected</h3>
   <div class="path" id="objpath"></div>
+  <div id="objnote" class="notrun" hidden></div>
   <div id="objform" hidden></div>
   <textarea id="objedit"></textarea>
   <div class="btns" id="jsonbtns">
@@ -258,38 +286,92 @@ async function api(path, opts = {}) {
   opts.headers = Object.assign(
     { 'authorization': 'Bearer ' + token(), 'content-type': 'application/json' },
     opts.headers || {});
-  const res = await fetch(path, opts);
-  if (res.status === 401) { $('flowlist').textContent = 'Not authorised: open the link ns-app admin printed (it carries this run\'s token).'; throw new Error('unauthorized'); }
+  let res;
+  try { res = await fetch(path, opts); }
+  catch (e) { return { status: 0, body: { error: 'ns-app admin did not answer — is it still running?' } }; }
+  // Returned like any other refusal, not thrown: nothing catches it, and the caller says it where it belongs.
+  if (res.status === 401) return { status: 401, body: { error: 'Not authorised: open the link ns-app admin printed (it carries this run\'s token).' } };
   return { status: res.status, body: await res.json().catch(() => null) };
 }
+
+// The server's rule for a name in flows/ (tenant.rs, valid_library_name). Said by the page before a
+// request is made: in the address a name is percent-encoded, and the server's refusal shows it that
+// way ("bad%20id").
+const usableName = id => /^[A-Za-z0-9_-]{1,64}$/.test(id);
+const badName = id => ({ errors: [`"${id}" is not a usable flow name: letters, digits, - and _ only`], warnings: [] });
+
+// ---- what v2 does not run ----
+// v2 keeps every field of a v1 flow file and checks it, but acts on part of it: an action's
+// component and guard decide which tools the model is offered, and the required roles decide what
+// it is told to collect (docs/flows-spec.md). The rest is marked where it is edited, so a save's
+// warnings are not the first place it is said.
+const NOT_RUN = {
+  action: 'everything below is checked, but the model fills the tool\'s arguments',
+  template: 'v2 does not render templates: the model writes every reply',
+  fastpath: 'v2 does not run fast-path rules: they answer nothing',
+  reply: 'the model writes every reply, whatever is chosen here',
+  followup: 'v2 does not wake conversations',
+};
+const notRunNote = why => 'Stored, not run by v2 yet — ' + why + '.';
+
+// A refusal comes in two shapes: {errors, warnings} from the flow check, and {error} for everything
+// else (a name the server will not use, a file it could not write). Both have to reach the page.
+function failure(status, body, what) {
+  const errors = body && Array.isArray(body.errors) && body.errors.length ? body.errors
+    : [body && body.error ? body.error : `${what} failed (${status})`];
+  return { errors, warnings: (body && body.warnings) || [] };
+}
+
+// ---- unsaved edits ----
+// The flow as it was loaded, saved or created. The version is left out: Save sets it.
+let savedDoc = null;
+const docKey = f => JSON.stringify(Object.assign({}, f, { version: 0 }));
+function unsaved() { return flow !== null && savedDoc !== null && docKey(flow) !== savedDoc; }
+function okToDiscard() {
+  return !unsaved() || confirm(`${flow.id} has edits that are not saved. Drop them?`);
+}
+// Leaving the page (← Settings, reload, closing the tab): the browser asks in its own words.
+window.addEventListener('beforeunload', (e) => {
+  if (unsaved()) { e.preventDefault(); e.returnValue = ''; }
+});
 
 // ================= flows =================
 async function boot() {
   const { status, body } = await api('/api/flows');
-  if (status !== 200) { $('flowlist').textContent = 'failed to load'; return; }
+  if (status !== 200) { $('flowlist').textContent = failure(status, body, 'loading the flows').errors[0]; return; }
   const list = $('flowlist'); list.innerHTML = '';
-  for (const f of body.flows) {
+  const row = (id, detail) => {
     const div = document.createElement('div');
-    div.className = 'flow' + (f.id === selectedId ? ' active' : '');
-    div.innerHTML = `${f.id} <small>v${f.latest_version}</small>`;
-    div.onclick = () => open(f.id);
+    div.className = 'flow' + (id === selectedId ? ' active' : '');
+    div.textContent = id + ' ';
+    const small = document.createElement('small');
+    small.textContent = detail;
+    div.appendChild(small);
     list.appendChild(div);
-  }
-  if (!body.flows.length) list.innerHTML = '<span class="muted">none yet</span>';
+    return div;
+  };
+  for (const f of body.flows)
+    row(f.id, 'v' + f.latest_version).onclick = () => { if (okToDiscard()) open(f.id); };
+  // A new flow is not on disk until its first save, so the server's list cannot show it as the open one.
+  if (flow && latest === null && !body.flows.some(f => f.id === selectedId)) row(selectedId, 'not saved');
+  if (!list.children.length) list.innerHTML = '<span class="muted">none yet</span>';
 }
 
+// Loads without asking: callers that act on a click check okToDiscard() first.
 async function open(id, version) {
+  const q = version ? `?version=${version}` : '';
+  const { status, body } = await api(`/api/flows/${id}${q}`);
+  if (status !== 200) { report(failure(status, body, `loading ${id}`)); return; }
+  const vs = await api(`/api/flows/${id}/versions`);
+  if (vs.status !== 200) { report(failure(vs.status, vs.body, `loading the versions of ${id}`)); return; }
   const switching = id !== selectedId;
   selectedId = id;
   sel = null;
   pendingConnect = null;
-  const q = version ? `?version=${version}` : '';
-  const { status, body } = await api(`/api/flows/${id}${q}`);
-  if (status !== 200) return;
   flow = body;
+  savedDoc = docKey(flow);
   undoStack = []; redoStack = [];
   docBaseline = JSON.stringify(flow);
-  const vs = await api(`/api/flows/${id}/versions`);
   latest = Math.max(...vs.body.versions);
   loadLayout();
   renderHistory(vs.body.versions, body.version);
@@ -299,19 +381,23 @@ async function open(id, version) {
 }
 
 function newFlow() {
-  const id = prompt('flow id (letters, digits, dashes):');
+  if (!okToDiscard()) return;
+  const id = (prompt('flow id (letters, digits, - and _):') || '').trim();
   if (!id) return;
+  if (!usableName(id)) { report(badName(id)); return; }
   selectedId = id;
   sel = null;
   latest = null;
   flow = { id, version: 1, roles: {}, required_roles: [], actions: [],
            fast_path: [], reply_template: null, templates: {}, follow_up_ms: null };
+  savedDoc = docKey(flow);
   undoStack = []; redoStack = [];
   docBaseline = JSON.stringify(flow);
   loadLayout();
   renderHistory([], 1);
   renderAll();
   fitView();
+  boot();   // the list still marks the flow that was open before
 }
 
 function renderHistory(versions, current) {
@@ -321,17 +407,19 @@ function renderHistory(versions, current) {
     s.className = 'v' + (v === current ? ' current' : '');
     s.textContent = 'v' + v;
     s.title = 'load this version';
-    s.onclick = () => open(selectedId, v);
+    s.onclick = () => { if (okToDiscard()) open(selectedId, v); };
     if (versions.length > 1) {
       const x = document.createElement('b');
       x.className = 'x'; x.textContent = '✕';
       x.title = 'delete this version';
       x.onclick = async (ev) => {
         ev.stopPropagation();
-        if (!confirm(`Delete ${selectedId} v${v}? Deleting the latest rolls back to the previous version at the next restart.`)) return;
+        // Deleting reloads the flow, so edits that are not saved go with it: say so in the one question.
+        if (!confirm(`Delete ${selectedId} v${v}? Deleting the latest rolls back to the previous version at the next restart.`
+            + (unsaved() ? ' Your edits that are not saved will be dropped too.' : ''))) return;
         const { status, body } = await api(
           `/api/flows/${selectedId}/versions/${v}`, { method: 'DELETE' });
-        if (status !== 200) { report(body ? { errors: [body.error], warnings: [] } : null); return; }
+        if (status !== 200) { report(failure(status, body, `deleting v${v}`)); return; }
         report({ errors: [], warnings: [] }, `deleted v${v} — latest is now v${body.latest_version}`);
         open(selectedId);
       };
@@ -353,10 +441,16 @@ function renderAll() {
 }
 
 // ================= object tree (left) =================
-function treeGroup(label, addFn) {
+function treeGroup(label, addFn, notRun) {
   const g = document.createElement('div');
   g.className = 't-group';
   g.textContent = label;
+  if (notRun) {
+    const s = document.createElement('span');
+    s.className = 'notrun'; s.textContent = 'not run by v2';
+    s.title = notRunNote(notRun);
+    g.appendChild(s);
+  }
   if (addFn) {
     const b = document.createElement('b');
     b.textContent = '+'; b.title = 'add';
@@ -369,7 +463,13 @@ function treeGroup(label, addFn) {
 function treeItem(label, detail, s, delFn) {
   const d = document.createElement('div');
   d.className = 't-item' + (sameSel(s) ? ' sel' : '');
-  d.innerHTML = `${label}` + (detail ? ` <small>${detail}</small>` : '');
+  // Names and template text come from the flow file: put on the page as text, never as markup.
+  d.textContent = label;
+  if (detail) {
+    const small = document.createElement('small');
+    small.textContent = detail;
+    d.append(' ', small);
+  }
   d.onclick = () => select(s);
   if (delFn) {
     const x = document.createElement('b');
@@ -407,12 +507,12 @@ function renderTree() {
     t.appendChild(treeItem(a.name, a.component, { kind: 'action', name: a.name },
       () => removeAction(a.name)));
 
-  t.appendChild(treeGroup('templates', addTemplatePrompt));
+  t.appendChild(treeGroup('templates', addTemplatePrompt, NOT_RUN.template));
   for (const k of Object.keys(flow.templates))
     t.appendChild(treeItem(k, flow.templates[k].slice(0, 24), { kind: 'template', key: k },
       () => { delete flow.templates[k]; if (flow.reply_template === k) flow.reply_template = null; dirty(); }));
 
-  t.appendChild(treeGroup('fast path', addFastPathRule));
+  t.appendChild(treeGroup('fast path', addFastPathRule, NOT_RUN.fastpath));
   flow.fast_path.forEach((r, i) =>
     t.appendChild(treeItem(`rule ${i}`, `${r.pattern ?? ''} → ${r.reply_template}`,
       { kind: 'fastpath', index: i },
@@ -424,7 +524,8 @@ function renderTree() {
   t.appendChild(treeItem('required roles', flow.required_roles.join(', ') || 'none',
     { kind: 'required' }));
 
-  t.appendChild(treeGroup('reply'));
+  t.appendChild(treeGroup('reply', null,
+    'the model writes every reply, and v2 does not wake conversations'));
   const rt = flow.reply_template;
   t.appendChild(treeItem('reply',
     rt == null ? '(model-generated)' : rt === '' ? '(silent)'
@@ -478,7 +579,7 @@ function resolveSel(s) {
     case 'action': {
       const a = flow.actions.find(x => x.name === s.name);
       return a ? [a, false,
-        'reads: role names or $out:action.field · writes: roles · the component must be registered in the server', true] : null;
+        'component: the name of a tool the company has (its own, a module\'s or a built-in one); the model is offered it only while the guard holds · reads: role names or $out:action.field · writes: roles', true] : null;
     }
     case 'template': return s.key in flow.templates ? [flow.templates[s.key], true,
       '{slot_name} placeholders are filled from memory; a missing one renders empty', true] : null;
@@ -486,13 +587,13 @@ function resolveSel(s) {
       ? [flow.fast_path[s.index], false,
         'match_on: null matches the message text, or name a field · sets: role → value', true] : null;
     case 'roles': return [flow.roles, false,
-      'role (what the classifier hears) → slot (where it is remembered)', false];
+      'role (a detail the flow collects) → slot (the fact key it is remembered under); a role is filled once that fact exists', false];
     case 'required': return [flow.required_roles, false,
-      'roles that must be filled before actions run', false];
+      'while one of these is not filled, the model is told to collect it', false];
     case 'reply': return [flow.reply_template, false,
       'a template id, or null to generate the reply with the model', false];
     case 'followup': return [flow.follow_up_ms, false,
-      '⚠ re-arms every main-path turn, recurs without a count cap until the user replies · null = off', false];
+      'milliseconds of silence before a follow-up · null = off', false];
   }
   return null;
 }
@@ -536,6 +637,10 @@ function renderInspector() {
   $('objpath').textContent = path;
   $('objhint').textContent = hint;
   $('objdel').hidden = !deletable;
+  // An action is run in part, so its mark sits inside the form, above the part that is not.
+  const why = sel.kind === 'action' ? null : NOT_RUN[sel.kind];
+  $('objnote').hidden = !why;
+  $('objnote').textContent = why ? notRunNote(why) : '';
 
   const jsonOnly = sel.kind === 'root';
   const uiMode = !jsonOnly && !isText && inspectorMode === 'ui';
@@ -612,8 +717,8 @@ function buildActionForm(form) {
   form.appendChild(frow('name', el('input', { type: 'text', value: act.name,
     onchange: e => renameAction(act.name, e.target.value.trim()) })));
 
-  form.appendChild(frow('component', el('input', { type: 'text', value: act.component,
-    placeholder: 'registered in the server',
+  form.appendChild(frow('component (tool name)', el('input', { type: 'text', value: act.component,
+    placeholder: 'a tool the company has',
     onchange: e => { act.component = e.target.value.trim(); dirty(); } })));
 
   // ---- guard ----
@@ -625,7 +730,8 @@ function buildActionForm(form) {
       : k === 'intent_is' ? { when: k, value: '' }
       : { when: k };
     dirty();
-  } }, ...kinds.map(k => el('option', { value: k, selected: (act.when?.when === k) }, k)));
+  } }, ...kinds.map(k => el('option', { value: k, selected: (act.when?.when === k) },
+      k === 'intent_is' ? 'intent_is (never holds in v2)' : k)));
   const gval = el('div', { style: 'margin-top:4px' });
   const w = act.when || { when: 'always' };
   if (w.when === 'roles_filled') {
@@ -649,6 +755,8 @@ function buildActionForm(form) {
       onchange: e => { w.value = e.target.value.trim(); act.when = w; dirty(); } }));
   }
   form.appendChild(frow('when (guard)', gsel, gval));
+
+  form.appendChild(el('div', { class: 'f-note notrun' }, notRunNote(NOT_RUN.action)));
 
   // ---- reads ----
   const chips = el('div', { class: 'chips' });
@@ -701,7 +809,7 @@ function buildActionForm(form) {
 
   form.appendChild(frow('write scope', el('select', { onchange: e => {
     act.write_scope = e.target.value; dirty();
-  } }, ...['turn', 'flow', 'conversation', 'user', 'global'].map(s =>
+  } }, ...['turn', 'flow', 'conversation', 'user'].map(s =>
       el('option', { value: s, selected: act.write_scope === s }, s)))));
 
   // ---- args ----
@@ -775,8 +883,8 @@ function buildRolesForm(form) {
   }
   form.appendChild(frow('role → slot', rt, el('div', { class: 'adders' },
     el('button', { onclick: () => {
-      const r = prompt('role (what the classifier hears):'); if (!r) return;
-      const s = prompt('slot (where it is remembered):', r); if (!s) return;
+      const r = prompt('role (a detail the flow collects):'); if (!r) return;
+      const s = prompt('slot (the fact key it is remembered under):', r); if (!s) return;
       flow.roles[r.trim()] = s.trim(); dirty();
     } }, '+ role'))));
 }
@@ -795,7 +903,7 @@ function buildRequiredForm(form) {
   }
   if (!Object.keys(flow.roles).length)
     d.appendChild(el('span', { class: 'muted' }, 'no roles declared yet'));
-  form.appendChild(frow('roles that must be filled before actions run', d));
+  form.appendChild(frow('roles the model is told to collect while they are not filled', d));
 }
 
 function buildReplyForm(form) {
@@ -994,7 +1102,7 @@ $('viewport').addEventListener('contextmenu', (e) => {
 
 function memoryCtx(e) {
   showCtx(e.clientX, e.clientY, [
-    { h: 'memory / classifier' },
+    { h: 'memory' },
     { label: 'connect role → (pick an action)', fn: () => {
         pendingConnect = MEMORY;
         report({ errors: [], warnings: ['click the action that should read a role — Esc cancels'] });
@@ -1051,7 +1159,7 @@ function nodeCtx(e, name) {
         dirty();
       } },
     { label: 'set component…', fn: () => {
-        const c = prompt('component name (must be registered in the server):', act.component);
+        const c = prompt('component: the name of a tool the company has:', act.component);
         if (c === null) return;
         act.component = c.trim(); dirty();
       } },
@@ -1204,11 +1312,11 @@ function saveLayout() {
 const MEMORY = '·memory·';
 const REPLY = '·reply·';
 
-/// The reply is not an ActionDecl — it is the "speak" half of the neural
-/// seam, rendered after the DAG settles — but it IS a data consumer: a
+/// The reply is not an ActionDecl, but in the flow file it IS a data consumer: a
 /// template's {placeholders} name slots, and slots trace back to the actions
-/// (or the classifier) that write them. Drawing it as the terminal node makes
-/// the whole flow read left to right: ears → work → mouth.
+/// (or to memory) that write them. Drawing it as the terminal node makes the
+/// whole flow read left to right. v2 keeps these settings and does not act on
+/// them (NOT_RUN.reply): the picture shows what the file says.
 function replyEdges() {
   const edges = [];
   if (!flow.actions.length && flow.reply_template == null) return edges;
@@ -1297,10 +1405,10 @@ function drawGraph() {
 
   if (!layout[MEMORY]) layout[MEMORY] = { x: 20, y: 60 };
   if (flow.actions.length || flow.reply_template != null) {
-    world.appendChild(nodeDiv(MEMORY, 'memory / classifier', '', 'roles arrive here', true));
+    world.appendChild(nodeDiv(MEMORY, 'memory', '', 'remembered facts fill the roles', true));
   }
   for (const a of flow.actions) {
-    const guard = a.when ? (a.when.when + (a.when.value !== undefined ? `: ${JSON.stringify(a.when.value)}` : '')) : '';
+    const guard = a.when ? 'when ' + a.when.when + (a.when.value !== undefined ? `: ${JSON.stringify(a.when.value)}` : '') : '';
     const writes = (a.writes || []).length ? '→ ' + a.writes.join(', ') : '';
     world.appendChild(nodeDiv(a.name, a.name, a.component, guard, false, writes));
   }
@@ -1315,7 +1423,8 @@ function drawGraph() {
       : rt === '' ? 'silent — says nothing'
       : rt.startsWith('$out:') ? 'from ' + rt
       : 'template: ' + rt;
-    const rn = nodeDiv(REPLY, 'reply', '', label, true);
+    // Anything but "model-generated" is a setting v2 keeps and does not act on.
+    const rn = nodeDiv(REPLY, 'reply', '', label, true, rt == null ? '' : 'not run by v2: the model writes the reply');
     rn.classList.add('replynode');
     rn.onclick = () => {
       if (pendingConnect && pendingConnect !== MEMORY) {
@@ -1328,7 +1437,9 @@ function drawGraph() {
   drawEdges();
 }
 
-function nodeDiv(name, title, comp, guard, pseudo, writes) {
+// `note` is the grey line (an action's guard, a fixed node's description), shown as given;
+// `writes` is the amber one.
+function nodeDiv(name, title, comp, note, pseudo, writes) {
   const div = document.createElement('div');
   div.className = 'node' + (pseudo ? ' pseudo' : '') +
     (sel && sel.kind === 'action' && sel.name === name ? ' sel' : '');
@@ -1336,10 +1447,17 @@ function nodeDiv(name, title, comp, guard, pseudo, writes) {
   const pos = layout[name] || { x: 0, y: 0 };
   div.style.left = pos.x + 'px';
   div.style.top = pos.y + 'px';
-  div.innerHTML = `<h4>${title}</h4>` +
-    (comp ? `<div class="comp">${comp}</div>` : '') +
-    (guard ? `<div class="guard">when ${guard}</div>` : '') +
-    (writes ? `<div class="writes">${writes}</div>` : '');
+  // As text, never as markup: every one of these comes from the flow file.
+  const line = (tag, cls, text) => {
+    const e = document.createElement(tag);
+    if (cls) e.className = cls;
+    e.textContent = text;
+    div.appendChild(e);
+  };
+  line('h3', '', title);
+  if (comp) line('div', 'comp', comp);
+  if (note) line('div', 'guard', note);
+  if (writes) line('div', 'writes', writes);
   if (!pseudo) {
     const outp = document.createElement('div');
     outp.className = 'port outp';
@@ -1357,11 +1475,10 @@ function nodeDiv(name, title, comp, guard, pseudo, writes) {
   } else {
     div.onpointerdown = e => startDrag(e, div, name);
     if (name === MEMORY) {
-      // The neural part is a source like any other: dragging from here gives
-      // an action a role read — what the classifier hears becomes its input.
+      // Memory is a source like any other: dragging from here gives an action a role read.
       const outp = document.createElement('div');
       outp.className = 'port outp';
-      outp.title = 'drag onto an action: it will read a role the classifier fills';
+      outp.title = 'drag onto an action: it will read a role from memory';
       outp.onpointerdown = e => startConnect(e, MEMORY);
     div.appendChild(outp);
     }
@@ -1401,10 +1518,10 @@ function finishConnect(fromName, toName) {
   const act = flow.actions.find(a => a.name === toName);
   if (!act) return;
   if (fromName === MEMORY) {
-    // From the neural part: the action reads a role the classifier fills.
+    // From memory: the action reads a role.
     const declared = Object.keys(flow.roles);
     const role = prompt(
-      `${toName} will read a role from the classifier/memory.\n` +
+      `${toName} will read a role from memory.\n` +
       (declared.length ? `Declared roles: ${declared.join(', ')}\n` : '') +
       `Role name (an undeclared one is declared on the spot):`);
     if (!role) return;
@@ -1473,6 +1590,9 @@ function nodeRect(name) {
 function drawEdges() {
   const svg = $('edges');
   svg.innerHTML = '';
+  // Several lines can join the same two nodes (one per placeholder of a template, one per role an
+  // action reads) and they are drawn along the same curve, so their labels are stacked, not overlaid.
+  const drawn = {};
   for (const e of edgesOf().concat(replyEdges())) {
     const a = nodeRect(e.from), b = nodeRect(e.to);
     if (!a || !b) continue;
@@ -1503,7 +1623,9 @@ function drawEdges() {
     }
     svg.appendChild(p);
     const t = document.createElementNS('http://www.w3.org/2000/svg', 'text');
-    t.setAttribute('x', mx); t.setAttribute('y', (y1 + y2) / 2 - 6);
+    const pair = e.from + '\u0000' + e.to;
+    const above = drawn[pair] = (drawn[pair] || 0) + 1;
+    t.setAttribute('x', mx); t.setAttribute('y', (y1 + y2) / 2 - 6 - (above - 1) * 13);
     t.setAttribute('text-anchor', 'middle');
     t.textContent = e.label;
     svg.appendChild(t);
@@ -1560,12 +1682,15 @@ function report(r, okMsg) {
 }
 
 async function runValidate() {
-  const { body } = await api('/api/validate-flow',
+  const { status, body } = await api('/api/validate-flow',
     { method: 'POST', body: JSON.stringify(flow) });
+  if (status !== 200) { report(failure(status, body, 'validate')); return; }
   report(body, 'valid — no errors');
 }
 
 async function save() {
+  // The name can be changed in the whole-document JSON, so it is checked here as well as at "+ flow".
+  if (!usableName(flow.id)) { report(badName(flow.id)); return; }
   flow.version = latest === null ? flow.version : latest + 1;
   const { status, body } = await api(`/api/flows/${flow.id}`,
     { method: 'POST', body: JSON.stringify(flow) });
@@ -1577,7 +1702,7 @@ async function save() {
     report({ errors: [body.error + ' — press Save again to save as v' + (latest + 1)],
              warnings: [] });
   } else {
-    report(body || { errors: ['save failed (' + status + ')'], warnings: [] });
+    report(failure(status, body, 'save'));
   }
 }
 

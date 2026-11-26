@@ -171,9 +171,17 @@ path = "ns.sqlite"
 #
 # A company that writes its own [persona] text gets that, and the reference
 # is left unused. Modules *add* to whatever the company defines for itself.
+#
+# `flow` names a directory `flows/<id>/` beside them, holding one JSON file per
+# version. A flow narrows which of the company's tools the model is offered
+# and names the details it has to collect. The highest version is loaded at
+# startup, and a missing or invalid one stops startup with the company named.
+# The Flows page of `ns-app admin` edits them; docs/flows-spec.md is the
+# reference.
 # [library]
 # persona = "support-brief"
 # modules = ["orders", "stock"]
+# flow = "booking"
 
 # Which of this company's modules a group of its people may reach.
 #
