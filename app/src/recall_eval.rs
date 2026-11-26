@@ -333,7 +333,7 @@ fn check(fixture: &Fixture) -> Result<(), FixtureError> {
 /// row format of `eval-ledger.json` does not change (plan D5).
 pub const DEFAULT_LEDGER: &str = "recall-ledger.json";
 
-const USAGE: &str = "usage: ns-app eval-recall [--local] [<ledger-path>]";
+const USAGE: &str = "usage: ns-app eval-recall [--local | --remote[=voyage]] [<ledger-path>]";
 
 /// The one session every question runs in, each in its own database.
 const SESSION: &str = "recall-eval";
@@ -350,9 +350,52 @@ pub enum HybridArm {
     /// `--local`: and the Task tier with `[recall] hybrid` on, through the
     /// local model service.
     Local,
+    /// `--remote`: the same arm through the `[llm]` provider's embedder and
+    /// reranker, with no model service on this machine. It spends money,
+    /// well under a cent a run with the pairs below.
+    Remote(RemotePair),
 }
 
-/// `ns-app eval-recall [--local] [<ledger-path>]`.
+/// The two provider models a `--remote` run asks for.
+///
+/// A closed list and not two free strings: a row of the ledger is comparable
+/// with an earlier one only when both ran the same models, and the row
+/// records the embedder alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemotePair {
+    /// `--remote`: `baai/bge-m3`, the embedder nsmodels serves for `--local`,
+    /// so the two hybrid arms differ in where the model runs and not in
+    /// which model it is.
+    BgeM3,
+    /// `--remote=voyage`: `mongodb/voyage-4-lite`, the fastest embedder with
+    /// steady timings when the provider was probed on 2026-11-26.
+    Voyage4Lite,
+}
+
+impl RemotePair {
+    fn from_flag(flag: &str) -> Option<RemotePair> {
+        match flag {
+            "--remote" | "--remote=bge-m3" => Some(RemotePair::BgeM3),
+            "--remote=voyage" => Some(RemotePair::Voyage4Lite),
+            _ => None,
+        }
+    }
+
+    pub fn embed_model(self) -> &'static str {
+        match self {
+            RemotePair::BgeM3 => "baai/bge-m3",
+            RemotePair::Voyage4Lite => "mongodb/voyage-4-lite",
+        }
+    }
+
+    /// One reranker for both pairs: priced by the token, which made a search
+    /// about 350 times cheaper than the rerankers priced by the request.
+    pub fn rerank_model(self) -> &'static str {
+        "mongodb/rerank-2.5-lite"
+    }
+}
+
+/// `ns-app eval-recall [--local | --remote[=voyage]] [<ledger-path>]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Args {
     pub ledger: PathBuf,
@@ -367,8 +410,13 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             hybrid = HybridArm::Local;
             continue;
         }
+        if let (Some(pair), HybridArm::Off) = (RemotePair::from_flag(arg), hybrid) {
+            hybrid = HybridArm::Remote(pair);
+            continue;
+        }
         // `--live` is RQ-4; until it exists it, any other flag and a second
-        // `--local` are refused rather than read as a ledger path.
+        // `--local` or `--remote` are refused rather than read as a ledger
+        // path.
         if arg.starts_with('-') || ledger.is_some() {
             return Err(format!("{USAGE} (got {args:?})"));
         }
@@ -606,6 +654,20 @@ impl LocalConfig {
             },
         }
     }
+
+    /// Where the arm's encoder is dialled, for the table's first line and
+    /// the ledger row. The local arm dials `[models] base_url`. The remote
+    /// arm dials the `[llm]` provider, which is always the default one here:
+    /// the command reads no `config.toml` and [`remote_config`] writes no
+    /// `[llm]` section. A test holds the two together.
+    fn address(&self) -> String {
+        match self.recall.encoder() {
+            Ok(crate::config::RecallEncoder::Remote { .. }) => {
+                crate::config::DEFAULT_BASE_URL.to_string()
+            }
+            _ => self.models.base_url.clone(),
+        }
+    }
 }
 
 /// The encoder the hybrid arm runs on, checked to answer both calls the
@@ -667,6 +729,58 @@ async fn local_setup(local: &LocalConfig) -> Result<HybridSetup, String> {
     HybridSetup::checked(encoder, local.clone())
         .await
         .map_err(|e| format!("nsmodels on {url} answers /health but not the hybrid path: {e}"))
+}
+
+/// The app's config as a `config.toml` gives it that turns hybrid recall on,
+/// names the hosted encoder with the pair's two models, and says nothing
+/// else. No `[llm]` section, so the provider and the key are the defaults.
+fn remote_config(pair: RemotePair) -> Result<crate::config::AppConfig, String> {
+    crate::config::AppConfig::parse(&format!(
+        "[recall]\nhybrid = true\nencoder = \"remote\"\nembed_model = \"{}\"\nrerank_model = \"{}\"\n",
+        pair.embed_model(),
+        pair.rerank_model()
+    ))
+}
+
+/// `--remote`: the app builds its hosted encoder from `cfg`, and the encoder
+/// answers both calls. Any failure is the refusal `--local` gives for a
+/// service that is not there: no question runs.
+///
+/// The encoder comes back a second time as its own type, for the line that
+/// says what the run cost.
+async fn remote_setup(
+    cfg: &crate::config::AppConfig,
+) -> Result<(HybridSetup, Arc<nsllm::encoder::RemoteEncoder>), String> {
+    let remote = crate::models::remote_encoder(cfg).map_err(|e| {
+        format!("--remote needs the hosted encoder, and the app cannot build it: {e}")
+    })?;
+    let config = LocalConfig {
+        models: cfg.models.clone(),
+        recall: cfg.recall.clone(),
+    };
+    let address = config.address();
+    let encoder: Arc<dyn TextEncoder> = remote.clone();
+    let setup = HybridSetup::checked(encoder, config)
+        .await
+        .map_err(|e| format!("the provider at {address} does not answer the hybrid path: {e}"))?;
+    Ok((setup, remote))
+}
+
+/// What a `--remote` run asked the provider for and what the provider says
+/// it cost, the check before the first question included.
+fn spend_line(remote: &nsllm::encoder::RemoteEncoder) -> String {
+    let spend = remote.spend();
+    format!(
+        "hosted encoder: {} + {}; {} embed and {} rerank requests answered, {} failed, \
+         {} tokens, ${:.8}\n",
+        TextEncoder::model(remote),
+        remote.rerank_model(),
+        spend.embed_calls,
+        spend.rerank_calls,
+        spend.failed_calls,
+        spend.tokens,
+        spend.cost_usd
+    )
 }
 
 /// Which encoder call.
@@ -1282,7 +1396,7 @@ async fn measure_hybrid(
     Ok(HybridRun {
         measured,
         encoder: observed.model().to_string(),
-        base_url: setup.config.models.base_url.clone(),
+        base_url: setup.config.address(),
         dim: setup.dim,
         rerank_budget_ms: setup.config.recall.rerank_budget_ms,
         pool_facts: count(fixture.distractors.len()),
@@ -1860,14 +1974,14 @@ fn diff_lines(previous: Option<&Row>, current: &Row) -> String {
     s
 }
 
-/// `ns-app eval-recall [--local] [<ledger-path>]`: runs the shipped fixture,
-/// prints the table and the comparison with the previous row, and appends a
-/// row.
+/// `ns-app eval-recall [--local | --remote[=voyage]] [<ledger-path>]`: runs
+/// the shipped fixture, prints the table and the comparison with the previous
+/// row, and appends a row.
 ///
 /// Exits 0 whatever the coverage is: a measurement, not a gate. 2 when the
-/// run could not be made at all, which with `--local` includes a service
-/// that does not answer and an encoder call that fails mid-run; then no
-/// number is printed and no row written. A ledger that cannot be read or
+/// run could not be made at all, which with `--local` or `--remote` includes
+/// a service that does not answer and an encoder call that fails mid-run;
+/// then no number is printed and no row written. A ledger that cannot be read or
 /// written is reported and does not change the exit code, as with
 /// `eval-ledger.json`.
 pub async fn run_cmd(args: &Args) -> i32 {
@@ -1876,8 +1990,36 @@ pub async fn run_cmd(args: &Args) -> i32 {
 
 /// [`run_cmd`] on any fixture text and service address.
 async fn run_cmd_with(args: &Args, fixture_text: &str, local: &LocalConfig) -> i32 {
+    let mut hosted = None;
     let setup = match args.hybrid {
         HybridArm::Off => None,
+        HybridArm::Remote(pair) => {
+            let built = match remote_config(pair) {
+                Ok(cfg) => remote_setup(&cfg).await,
+                Err(e) => Err(e),
+            };
+            match built {
+                Ok((setup, remote)) => {
+                    println!(
+                        "models: {} answering /v1/embeddings ({}, {}-dim) and /v1/rerank ({})",
+                        setup.config.address(),
+                        pair.embed_model(),
+                        setup.dim,
+                        pair.rerank_model()
+                    );
+                    hosted = Some(remote);
+                    Some(setup)
+                }
+                Err(e) => {
+                    eprintln!("eval-recall: {e}");
+                    eprintln!(
+                        "eval-recall: nothing was measured and no ledger row was written; \
+                         without --remote the two lexical arms run with no request."
+                    );
+                    return 2;
+                }
+            }
+        }
         HybridArm::Local => match local_setup(local).await {
             Ok(setup) => {
                 println!(
@@ -1896,7 +2038,12 @@ async fn run_cmd_with(args: &Args, fixture_text: &str, local: &LocalConfig) -> i
             }
         },
     };
-    run_with(fixture_text, &args.ledger, setup.as_ref()).await
+    let code = run_with(fixture_text, &args.ledger, setup.as_ref()).await;
+    // Printed after a run that stopped half way too: the requests were made.
+    if let Some(remote) = &hosted {
+        print!("{}", spend_line(remote));
+    }
+    code
 }
 
 async fn run_with(fixture_text: &str, ledger_path: &Path, hybrid: Option<&HybridSetup>) -> i32 {
@@ -3452,5 +3599,163 @@ text = "What is my password?"
         assert_eq!(account.pool_facts_without_vector, 0);
         assert!(account.fell_back.is_empty(), "{account:?}");
         assert!(row.arms[2].shown_ids.contains(&QuestionId::from("a")));
+    }
+
+    // The remote arm (`--remote`): the hybrid arm through the provider.
+
+    #[test]
+    fn remote_is_taken_once_and_never_beside_local() {
+        let remote = |pair| Args {
+            ledger: PathBuf::from(DEFAULT_LEDGER),
+            hybrid: HybridArm::Remote(pair),
+        };
+        assert_eq!(args(&["--remote"]).unwrap(), remote(RemotePair::BgeM3));
+        assert_eq!(
+            args(&["--remote=bge-m3"]).unwrap(),
+            remote(RemotePair::BgeM3)
+        );
+        assert_eq!(
+            args(&["--remote=voyage"]).unwrap(),
+            remote(RemotePair::Voyage4Lite)
+        );
+        let beside_a_path = args(&["x.json", "--remote"]).unwrap();
+        assert_eq!(beside_a_path.ledger, PathBuf::from("x.json"));
+        assert_eq!(beside_a_path.hybrid, HybridArm::Remote(RemotePair::BgeM3));
+        assert!(args(&["--remote=nothing"]).is_err());
+        assert!(args(&["--remote", "--remote"]).is_err());
+        assert!(args(&["--remote", "--remote=voyage"]).is_err());
+        assert!(args(&["--remote", "--local"]).is_err());
+        assert!(args(&["--local", "--remote"]).is_err());
+        assert!(args(&["--remote", "--live"]).is_err());
+    }
+
+    /// The remote arm is the app with `[recall] hybrid` on and the hosted
+    /// encoder named: every other value is the config default, the 800 ms
+    /// budget included, and no `[models]` service is part of it. The address
+    /// the table prints is the one the app's encoder dials.
+    #[test]
+    fn the_remote_arm_is_the_shipped_defaults_with_the_hosted_encoder() {
+        for pair in [RemotePair::BgeM3, RemotePair::Voyage4Lite] {
+            let cfg = remote_config(pair).unwrap();
+            assert_eq!(cfg.models, ModelsSection::default());
+            assert_eq!(
+                cfg.recall,
+                RecallSection {
+                    hybrid: true,
+                    encoder: "remote".into(),
+                    embed_model: pair.embed_model().into(),
+                    rerank_model: Some(pair.rerank_model().into()),
+                    ..RecallSection::default()
+                }
+            );
+            assert_eq!(
+                cfg.recall.encoder(),
+                Ok(crate::config::RecallEncoder::Remote {
+                    embed_model: pair.embed_model().into(),
+                    rerank_model: pair.rerank_model().into(),
+                })
+            );
+            let tuning = crate::models::recall_tuning(&cfg.recall);
+            assert_eq!(tuning.rerank_budget_ms, 800);
+            assert_eq!(tuning.coarse_k, 10);
+
+            let arm = LocalConfig {
+                models: cfg.models.clone(),
+                recall: cfg.recall.clone(),
+            };
+            let target = cfg.llm.role(crate::config::Role::Emitter).unwrap();
+            assert_eq!(arm.address(), target.base_url_or_default());
+            assert_eq!(target.api_key_env, crate::config::DEFAULT_API_KEY_ENV);
+        }
+        assert_ne!(
+            RemotePair::BgeM3.embed_model(),
+            RemotePair::Voyage4Lite.embed_model()
+        );
+        // The local arm's address is unchanged by the new method.
+        assert_eq!(LocalConfig::shipped().address(), "http://127.0.0.1:7374");
+    }
+
+    /// `--remote` without the provider's key: refused before any question,
+    /// and the refusal names the variable.
+    #[tokio::test]
+    async fn remote_without_its_key_refuses_and_names_the_variable() {
+        std::env::remove_var("NS_TEST_RECALL_EVAL_UNSET_2026_11_26");
+        let cfg = crate::config::AppConfig::parse(
+            "[llm]\n\
+             api_key_env = \"NS_TEST_RECALL_EVAL_UNSET_2026_11_26\"\n\
+             [recall]\n\
+             hybrid = true\n\
+             encoder = \"remote\"\n\
+             embed_model = \"baai/bge-m3\"\n\
+             rerank_model = \"mongodb/rerank-2.5-lite\"\n",
+        )
+        .unwrap();
+        let refused = remote_setup(&cfg).await.err().unwrap();
+        assert!(refused.contains("--remote"), "{refused}");
+        assert!(
+            refused.contains("NS_TEST_RECALL_EVAL_UNSET_2026_11_26"),
+            "{refused}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_spend_line_names_both_models_and_what_the_provider_reported() {
+        let wire = nsllm::transport::MockTransport::ok(vec![serde_json::json!({
+            "data": [{"index": 0, "embedding": [1.0, 0.0]}],
+            "usage": {"total_tokens": 18, "cost": 1.8e-7},
+        })]);
+        let remote = nsllm::encoder::RemoteEncoder::new(
+            nsllm::encoder::RemoteEncoderConfig {
+                base_url: "https://provider.test/api".into(),
+                api_key: "k".into(),
+                embed_model: "baai/bge-m3".into(),
+                rerank_model: "mongodb/rerank-2.5-lite".into(),
+                timeout_ms: 2000,
+            },
+            wire,
+        );
+        let text = "a".to_string();
+        remote
+            .embed(std::slice::from_ref(&text), "query")
+            .await
+            .unwrap();
+        // Nothing is queued for a second request, so this one fails.
+        assert!(remote
+            .rerank("a", std::slice::from_ref(&text), 1)
+            .await
+            .is_err());
+        assert_eq!(
+            spend_line(&remote),
+            "hosted encoder: baai/bge-m3 + mongodb/rerank-2.5-lite; 1 embed and 0 rerank \
+             requests answered, 1 failed, 18 tokens, $0.00000018\n"
+        );
+    }
+
+    /// The three arms against the real provider, on the small fixture. The
+    /// fallbacks are not asserted to be none: a request over the network can
+    /// run past the budget. What is asserted is that the account is honest
+    /// about it: question `a` is shown, or it is listed as fallen back.
+    #[tokio::test]
+    #[ignore = "needs OPENROUTER_API_KEY and spends a fraction of a cent"]
+    async fn the_three_arms_run_against_the_real_provider() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = dir.path().join("recall-ledger.json");
+        let a = Args {
+            ledger: ledger.clone(),
+            hybrid: HybridArm::Remote(RemotePair::BgeM3),
+        };
+        assert_eq!(run_cmd_with(&a, SMALL, &LocalConfig::shipped()).await, 0);
+        let mut rows = RecallLedger::load(&ledger).unwrap().rows;
+        let row = rows.pop().unwrap();
+        assert_eq!(row.arms.len(), 3);
+        let account = row.arms[2].hybrid.as_ref().unwrap();
+        assert_eq!(account.encoder, "baai/bge-m3");
+        assert_eq!(account.base_url, "https://openrouter.ai/api");
+        assert_eq!(account.pool_facts_without_vector, 0);
+        let a = QuestionId::from("a");
+        assert!(
+            row.arms[2].shown_ids.contains(&a) || account.fell_back.iter().any(|f| f.id == a),
+            "`a` is neither shown nor listed as fallen back: {account:?}"
+        );
     }
 }

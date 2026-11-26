@@ -206,10 +206,11 @@ pub(crate) async fn run_oneshot(
         );
     }
 
-    // `ns-app eval-recall [--local] [<ledger-path>]`: was the gold fact in front of the
-    // model, per kind of question, on the SQLite search path (retrieval split
-    // eval, RQ-2). No key and no network: the emitter is a scripted double,
-    // the store has no encoder and every database is a throwaway file.
+    // `ns-app eval-recall [--local | --remote[=voyage]] [<ledger-path>]`: was the gold
+    // fact in front of the model, per kind of question, on the SQLite search path
+    // (retrieval split eval, RQ-2). Without a flag, no key and no network: the
+    // emitter is a scripted double, the store has no encoder and every database is
+    // a throwaway file. `--remote` adds the hybrid arm through the `[llm]` provider.
     if args.get(1).map(String::as_str) == Some("eval-recall") {
         let parsed = match recall_eval::parse_args(&args[2..]) {
             Ok(p) => p,
