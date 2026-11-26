@@ -106,8 +106,9 @@ impl KeepSold {
         Self { days }
     }
 
-    /// A sold item whose `gone_at` is below this has expired. The same set
-    /// is deleted by `Filter::new().below("gone_at", cutoff)`.
+    /// With one day or more, a sold item whose `gone_at` is below this has
+    /// expired. With zero days every sold item has (D10: 0 removes at once),
+    /// including one marked sold at `now`, which is not below it.
     pub fn cutoff(self, now: UnixSeconds) -> UnixSeconds {
         UnixSeconds::new(
             now.get()
@@ -116,7 +117,12 @@ impl KeepSold {
     }
 
     fn expired(self, gone_at: Option<UnixSeconds>, now: UnixSeconds) -> bool {
-        gone_at.is_some_and(|at| at < self.cutoff(now))
+        gone_at.is_some_and(|at| self.days == 0 || at < self.cutoff(now))
+    }
+
+    /// An item a decision marks sold at `now` has expired at once.
+    fn expires_at_once(self, now: UnixSeconds) -> bool {
+        self.expired(Some(now), now)
     }
 }
 
@@ -213,10 +219,12 @@ pub struct MergeCounts {
 /// - An id exported twice is written once: the later copy, the fresher read.
 /// - An exported id the listing lacks is written as sold, with the export's
 ///   record; it keeps an older `gone_at` the old index had for it.
-/// - An id listed and not exported goes to `to_fetch`.
+/// - An id listed and not exported goes to `to_fetch`, and keeps its old
+///   record meanwhile; a sold one stays sold.
 /// - An item the old index had on offer that is neither listed nor exported
 ///   is carried over as sold, noticed at `now`. A sold item is carried over
-///   while inside `keep`, and dropped after.
+///   while inside `keep`, and dropped after; with zero days, one this merge
+///   marks sold is dropped at once.
 /// - Where the export and an old record name the same id, the export wins.
 ///
 /// The listing decides only what is on offer; the counts are the export's.
@@ -248,8 +256,11 @@ pub fn merge(
         }
     }
 
+    // Every id exported or listed; the last loop handles only the others.
+    let mut handled: BTreeSet<ProductId> = BTreeSet::new();
     let mut documents: BTreeMap<ProductId, Product> = BTreeMap::new();
     for (id, product) in exported {
+        handled.insert(id.clone());
         if listed.contains(&id) {
             documents.insert(id, product);
             continue;
@@ -259,7 +270,8 @@ pub fn merge(
             .get(&id)
             .filter(|p| p.availability() == Availability::SoldOut)
             .and_then(|p| p.gone_at());
-        if keep.expired(earlier, now) {
+        let gone_at = earlier.unwrap_or(now);
+        if keep.expired(Some(gone_at), now) {
             counts.sold_dropped += 1;
             continue;
         }
@@ -268,28 +280,42 @@ pub fn merge(
         } else {
             counts.newly_sold += 1;
         }
-        let sold = sold_record(&product, earlier.unwrap_or(now), now)?;
+        let sold = sold_record(&product, gone_at, now)?;
         documents.insert(id, sold);
     }
 
     let mut to_fetch = Vec::new();
     for id in listed {
-        if documents.contains_key(id) {
+        if !handled.insert(id.clone()) {
             continue;
         }
         to_fetch.push(id.clone());
-        if let Some(record) = old.get(id) {
-            documents.insert(id.clone(), (*record).clone());
+        let Some(record) = old.get(id) else {
+            continue;
+        };
+        // A listing alone never puts a sold item on offer: it stays sold,
+        // and expires like any other, until the fetch brings its record.
+        if record.availability() == Availability::SoldOut {
+            if keep.expired(record.gone_at(), now) {
+                counts.sold_dropped += 1;
+                continue;
+            }
+            counts.sold_kept += 1;
         }
+        documents.insert(id.clone(), (*record).clone());
     }
 
     for (id, record) in &old {
-        if documents.contains_key(*id) {
+        if handled.contains(*id) {
             continue;
         }
         if record.availability() != Availability::SoldOut {
-            counts.newly_sold += 1;
-            documents.insert((*id).clone(), sold_record(record, now, now)?);
+            if keep.expires_at_once(now) {
+                counts.sold_dropped += 1;
+            } else {
+                counts.newly_sold += 1;
+                documents.insert((*id).clone(), sold_record(record, now, now)?);
+            }
         } else if keep.expired(record.gone_at(), now) {
             counts.sold_dropped += 1;
         } else {
@@ -340,16 +366,13 @@ fn read(item: &IndexedStock, stock: Stock, now: UnixSeconds) -> Reading {
     let id = item.id.clone();
     let in_stock = item.availability == Availability::InStock;
     match stock {
-        Stock::Available(Some(pieces)) if pieces.get() > 0 => {
-            if in_stock && item.quantity == Some(pieces) {
-                Reading::Same
-            } else {
-                match StockPatch::in_stock(id.clone(), pieces, now) {
-                    Ok(patch) => Reading::Changed(patch),
-                    Err(_) => Reading::Sold(StockPatch::sold_out(id, now)),
-                }
-            }
-        }
+        // A count of zero cannot reach here (`StockLevel::new`); were it to,
+        // the patch refuses it and the item reads as sold.
+        Stock::Available(Some(pieces)) => match StockPatch::in_stock(id.clone(), pieces, now) {
+            Err(_) => Reading::Sold(StockPatch::sold_out(id, now)),
+            Ok(_) if in_stock && item.quantity == Some(pieces) => Reading::Same,
+            Ok(patch) => Reading::Changed(patch),
+        },
         Stock::Available(None) => {
             if in_stock && item.quantity.is_none() {
                 Reading::Same
@@ -357,9 +380,7 @@ fn read(item: &IndexedStock, stock: Stock, now: UnixSeconds) -> Reading {
                 Reading::Changed(StockPatch::available(id, now))
             }
         }
-        // A count of zero cannot reach here (`StockLevel::new`), and would
-        // mean the same.
-        Stock::Available(Some(_)) | Stock::Gone => Reading::Sold(StockPatch::sold_out(id, now)),
+        Stock::Gone => Reading::Sold(StockPatch::sold_out(id, now)),
     }
 }
 
@@ -388,9 +409,11 @@ pub struct ComparisonDiff {
     /// Items on offer confirmed as the index has them: `stock_checked_at`
     /// moves to `now` (Q13).
     pub restamps: Vec<StockPatch>,
-    /// Sold items past the retention, to delete.
+    /// Sold items past the retention, to delete after the patches. With
+    /// zero days this includes every item in `sold`.
     pub expired: Vec<ProductId>,
-    /// The `gone_at` below which a sold item has expired.
+    /// With one day or more, the `gone_at` below which a sold item has
+    /// expired; with zero days every sold item has ([`KeepSold::cutoff`]).
     pub cutoff: UnixSeconds,
 }
 
@@ -422,9 +445,19 @@ pub fn compare(
             (true, Some(stock)) => match read(item, stock, now) {
                 Reading::Same => diff.restamps.push(StockPatch::checked(id.clone(), now)),
                 Reading::Changed(patch) => diff.changes.push(patch),
-                Reading::Sold(patch) => diff.sold.push(patch),
+                Reading::Sold(patch) => {
+                    diff.sold.push(patch);
+                    if keep.expires_at_once(now) {
+                        diff.expired.push(id.clone());
+                    }
+                }
             },
-            (true, None) => diff.sold.push(StockPatch::sold_out(id.clone(), now)),
+            (true, None) => {
+                diff.sold.push(StockPatch::sold_out(id.clone(), now));
+                if keep.expires_at_once(now) {
+                    diff.expired.push(id.clone());
+                }
+            }
             (false, Some(_)) => {
                 if !skipped.contains(id) {
                     diff.to_fetch.push(id.clone());
@@ -463,16 +496,20 @@ pub enum ViewOutcome {
 /// where a product record and the view disagree, the view wins.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QuickWrites {
-    /// New and edited products, written whole.
+    /// New and edited products, written whole. An id the same answer
+    /// reports gone is not among them.
     pub products: Vec<Product>,
-    /// Items the source reported gone that the index had on offer.
+    /// Items the source reported gone that the index had on offer before
+    /// this answer, including one the answer also sent as a product.
     pub gone: Vec<StockPatch>,
     /// What the stock view changed or confirmed.
     pub stock: Vec<StockPatch>,
     pub view: ViewOutcome,
-    /// Sold items past the retention, to delete.
+    /// Sold items past the retention, to delete after the writes above.
+    /// With zero days this includes every item this answer marks sold.
     pub expired: Vec<ProductId>,
-    /// The `gone_at` below which a sold item has expired.
+    /// With one day or more, the `gone_at` below which a sold item has
+    /// expired; with zero days every sold item has ([`KeepSold::cutoff`]).
     pub cutoff: UnixSeconds,
     /// What the source could not map, for the log.
     pub skipped: Vec<Skipped>,
@@ -483,11 +520,14 @@ pub struct QuickWrites {
 /// The quick diff (section 2, layer 3): the index's state and one answer of
 /// the source's `changes`.
 /// - The products are written whole (a newly active listing, an edit, a sold
-///   item back on offer); of two with one id, the later.
-/// - A gone id the index has on offer is marked sold.
+///   item back on offer); of two with one id, the later. A product whose id
+///   the same answer reports gone is not written.
+/// - A gone id the index has on offer is marked sold; for an id also sent as
+///   a product, what counts is the index before this answer.
 /// - The view is applied last. A partial view touches only the ids it names;
 ///   a complete view also marks sold every item on offer it does not list,
-///   and is refused when that would be more than half of them.
+///   and is refused when its marks and the gone marks together would be more
+///   than half of what is on offer after the products and before the gone.
 /// - No write goes to an id the index does not hold (or this answer does not
 ///   write), and a stock reading never puts a sold item back on offer.
 /// - A named item whose reading is what the index has is restamped, unless
@@ -498,13 +538,18 @@ pub fn quick(
     now: UnixSeconds,
     keep: KeepSold,
 ) -> QuickWrites {
+    let reported_gone: BTreeSet<&ProductId> = changes.gone.iter().collect();
     let mut held = state.items.clone();
     let mut products: BTreeMap<ProductId, Product> = BTreeMap::new();
     for product in changes.products {
+        if reported_gone.contains(product.id()) {
+            continue;
+        }
         held.insert(product.id().clone(), IndexedStock::of(&product));
         products.insert(product.id().clone(), product);
     }
 
+    let on_offer = held.values().filter(|i| i.is_on_offer()).count();
     let mut gone = Vec::new();
     for id in &changes.gone {
         if let Some(item) = held.get_mut(id).filter(|i| i.is_on_offer()) {
@@ -513,13 +558,12 @@ pub fn quick(
         }
     }
 
-    let on_offer = held.values().filter(|i| i.is_on_offer()).count();
     let (named, complete) = match &changes.stock {
         StockView::Partial(view) => (levels(view), false),
         StockView::Complete(view) => (levels(view), true),
     };
     let mut stock = Vec::new();
-    let mut would_sell = 0;
+    let mut view_sold = Vec::new();
     for item in held.values().filter(|i| i.is_on_offer()) {
         let reading = match named.get(&item.id) {
             Some(level) => read(item, *level, now),
@@ -531,19 +575,26 @@ pub fn quick(
             Reading::Same => stock.push(StockPatch::checked(item.id.clone(), now)),
             Reading::Changed(patch) => stock.push(patch),
             Reading::Sold(patch) => {
-                would_sell += 1;
+                view_sold.push(item.id.clone());
                 stock.push(patch);
             }
         }
     }
+    let would_sell = gone.len() + view_sold.len();
     let view = match (complete, too_many_sold(would_sell, on_offer, Force::No)) {
         (true, Some(refusal)) => {
             stock.clear();
+            view_sold.clear();
             ViewOutcome::Refused(refusal)
         }
         (true, None) => ViewOutcome::Complete,
         (false, _) => ViewOutcome::Partial,
     };
+    for id in &view_sold {
+        if let Some(item) = held.get_mut(id) {
+            item.sold(now);
+        }
+    }
 
     let expired = held
         .values()
@@ -988,8 +1039,8 @@ mod tests {
         assert_eq!(
             writes.view,
             ViewOutcome::Refused(Refusal::TooManySold {
-                would_sell: 4,
-                on_offer: 4
+                would_sell: 5,
+                on_offer: 5
             })
         );
         assert_eq!(writes.cursor.as_str(), "next");
@@ -1104,5 +1155,241 @@ mod tests {
         assert!(item.is_on_offer());
         let state = IndexState::new([item, gone("s", NOW)]);
         assert_eq!((state.len(), state.on_offer()), (2, 1));
+    }
+
+    // The complete-view guard counts the gone ids of its answer.
+
+    fn ids(n: usize) -> Vec<String> {
+        (0..n).map(|i| format!("p{i:04}")).collect()
+    }
+
+    fn gone_and_view(
+        on_offer: usize,
+        gone_n: usize,
+        omitted: usize,
+        complete: bool,
+    ) -> QuickWrites {
+        let all = ids(on_offer);
+        let state: Vec<_> = all.iter().map(|i| on(i, 1)).collect();
+        let gone_ids: Vec<&str> = all[..gone_n].iter().map(String::as_str).collect();
+        let rest = &all[gone_n..];
+        let view = if complete {
+            StockView::Complete(rest[omitted..].iter().map(|i| count(i, 1)).collect())
+        } else {
+            StockView::Partial(
+                rest[..omitted]
+                    .iter()
+                    .map(|i| StockLevel::new(id(i), Stock::Gone))
+                    .collect(),
+            )
+        };
+        quicked(&state, answer(vec![], &gone_ids, view))
+    }
+
+    #[test]
+    fn a_complete_view_is_refused_when_its_gone_ids_and_its_omissions_are_over_half() {
+        let writes = gone_and_view(1_000, 400, 300, true);
+        assert_eq!(
+            writes.view,
+            ViewOutcome::Refused(Refusal::TooManySold {
+                would_sell: 700,
+                on_offer: 1_000
+            })
+        );
+        assert_eq!(writes.gone.len(), 400);
+        assert!(writes.stock.is_empty());
+        assert_eq!(writes.cursor.as_str(), "next");
+    }
+
+    #[test]
+    fn gone_ids_and_a_complete_view_at_exactly_half_pass_and_one_more_is_refused() {
+        let writes = gone_and_view(100, 20, 30, true);
+        assert_eq!(writes.view, ViewOutcome::Complete);
+        assert_eq!((writes.gone.len(), writes.stock.len()), (20, 80));
+        assert_eq!(
+            gone_and_view(100, 20, 31, true).view,
+            ViewOutcome::Refused(Refusal::TooManySold {
+                would_sell: 51,
+                on_offer: 100
+            })
+        );
+    }
+
+    #[test]
+    fn a_partial_view_is_never_refused_whatever_the_gone_ids() {
+        let writes = gone_and_view(1_000, 400, 300, false);
+        assert_eq!(writes.view, ViewOutcome::Partial);
+        assert_eq!((writes.gone.len(), writes.stock.len()), (400, 300));
+    }
+
+    // One id in both the products and the gone ids of one answer.
+
+    #[test]
+    fn a_product_also_reported_gone_and_on_offer_is_marked_sold_and_not_written() {
+        let state = [on("a", 1), on("b", 1)];
+        let writes = quicked(
+            &state,
+            answer(vec![product("a", 2)], &["a"], StockView::Partial(vec![])),
+        );
+        assert!(writes.products.is_empty());
+        assert_eq!(writes.gone, [sold_out("a")]);
+        assert!(writes.stock.is_empty());
+    }
+
+    #[test]
+    fn a_product_also_reported_gone_and_already_sold_writes_nothing() {
+        let state = [on("a", 1), gone("s", NOW - DAY)];
+        let writes = quicked(
+            &state,
+            answer(vec![product("s", 2)], &["s"], StockView::Partial(vec![])),
+        );
+        // No write at all, so its `gone_at` stays where it was.
+        assert!(writes.products.is_empty() && writes.gone.is_empty() && writes.stock.is_empty());
+    }
+
+    #[test]
+    fn a_product_also_reported_gone_and_not_held_writes_nothing() {
+        let state = [on("a", 1)];
+        let writes = quicked(
+            &state,
+            answer(
+                vec![product("x", 1)],
+                &["x"],
+                StockView::Complete(vec![count("a", 1), count("x", 1)]),
+            ),
+        );
+        assert!(writes.products.is_empty() && writes.gone.is_empty());
+        assert_eq!(writes.stock, [checked("a")]);
+    }
+
+    // Zero days of retention removes at once (D10).
+
+    fn merged_keeping(
+        old: &[Product],
+        export: Vec<Product>,
+        listing: &[&str],
+        keep: KeepSold,
+    ) -> Merged {
+        let listing: Vec<_> = listing.iter().map(|i| count(i, 1)).collect();
+        merge(old, export, &listing, now(), keep).unwrap()
+    }
+
+    #[test]
+    fn a_merge_keeping_zero_days_drops_what_it_marks_sold() {
+        // `b` was on offer and is gone from the shop; `c` is exported and not
+        // listed.
+        let out = merged_keeping(
+            &[product("b", 1)],
+            vec![product("a", 1), product("c", 1)],
+            &["a"],
+            KeepSold::days(0),
+        );
+        assert_eq!(out.documents, [product("a", 1)]);
+        assert_eq!((out.counts.newly_sold, out.counts.sold_dropped), (0, 2));
+        assert_eq!(out.counts.not_listed, 1);
+    }
+
+    #[test]
+    fn a_comparison_keeping_zero_days_expires_what_it_marks_sold() {
+        let state = IndexState::new([on("a", 1), on("b", 1), on("c", 1), on("d", 1)]);
+        let shop = [
+            count("a", 1),
+            StockLevel::new(id("b"), Stock::Gone),
+            count("c", 1),
+        ];
+        let diff = applied(compare(
+            &state,
+            &shop,
+            &BTreeSet::new(),
+            now(),
+            KeepSold::days(0),
+            Force::No,
+        ));
+        assert_eq!(diff.sold, [sold_out("b"), sold_out("d")]);
+        assert_eq!(strs(&diff.expired), ["b", "d"]);
+    }
+
+    #[test]
+    fn a_quick_sync_keeping_zero_days_expires_what_it_marks_sold() {
+        let state = IndexState::new([on("a", 1), on("b", 1), on("c", 1), on("d", 1)]);
+        let view = StockView::Complete(vec![count("b", 1), count("c", 1)]);
+        let writes = quick(
+            &state,
+            answer(vec![], &["a"], view),
+            now(),
+            KeepSold::days(0),
+        );
+        assert_eq!(writes.gone, [sold_out("a")]);
+        assert_eq!(writes.stock, [checked("b"), checked("c"), sold_out("d")]);
+        assert_eq!(strs(&writes.expired), ["a", "d"]);
+    }
+
+    #[test]
+    fn a_retention_of_one_day_keeps_what_a_decision_marks_sold() {
+        let keep = KeepSold::days(1);
+        let out = merged_keeping(
+            &[product("b", 1)],
+            vec![product("a", 1), product("c", 1)],
+            &["a"],
+            keep,
+        );
+        assert_eq!(names(&out.documents), ["a", "b", "c"]);
+        assert_eq!((out.counts.newly_sold, out.counts.sold_dropped), (2, 0));
+
+        let state = IndexState::new([on("a", 1), on("b", 1)]);
+        let diff = applied(compare(
+            &state,
+            &[count("a", 1)],
+            &BTreeSet::new(),
+            now(),
+            keep,
+            Force::No,
+        ));
+        assert_eq!(diff.sold, [sold_out("b")]);
+        assert!(diff.expired.is_empty());
+
+        let writes = quick(
+            &state,
+            answer(vec![], &["a"], StockView::Partial(vec![])),
+            now(),
+            keep,
+        );
+        assert_eq!(writes.gone, [sold_out("a")]);
+        assert!(writes.expired.is_empty());
+    }
+
+    // A sold old record the listing has and the export lacks.
+
+    #[test]
+    fn a_listing_alone_never_puts_a_sold_item_on_offer() {
+        let out = merged(&[sold("s", NOW - DAY)], vec![], &["s"]);
+        assert_eq!(out.documents, [sold("s", NOW - DAY)]);
+        assert_eq!(strs(&out.to_fetch), ["s"]);
+        assert_eq!(out.counts.on_offer, 0);
+    }
+
+    #[test]
+    fn a_listed_sold_record_the_export_lacks_is_counted_and_dropped_past_the_retention() {
+        let old = [sold("in", NOW - DAY), sold("out", NOW - 8 * DAY)];
+        let out = merged(&old, vec![], &["in", "out"]);
+        assert_eq!(out.documents, [sold("in", NOW - DAY)]);
+        assert_eq!(strs(&out.to_fetch), ["in", "out"]);
+        assert_eq!((out.counts.sold_kept, out.counts.sold_dropped), (1, 1));
+    }
+
+    #[test]
+    fn an_exported_id_not_listed_whose_old_record_expired_is_dropped() {
+        let out = merged(&[sold("x", NOW - 8 * DAY)], vec![product("x", 1)], &[]);
+        assert!(out.documents.is_empty(), "{:?}", out.documents);
+        assert_eq!((out.counts.not_listed, out.counts.sold_dropped), (1, 1));
+        assert_eq!((out.counts.sold_kept, out.counts.newly_sold), (0, 0));
+    }
+
+    #[test]
+    fn a_refused_complete_view_still_returns_the_expired_items() {
+        let state = [on("a", 1), on("b", 1), gone("old", NOW - 8 * DAY)];
+        let writes = quicked(&state, answer(vec![], &[], StockView::Complete(vec![])));
+        assert!(matches!(writes.view, ViewOutcome::Refused(_)));
+        assert_eq!(strs(&writes.expired), ["old"]);
     }
 }
