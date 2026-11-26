@@ -10,7 +10,6 @@ use crate::state::fold;
 use crate::trace::window_range;
 use nscore::{EventKind, EventLog};
 
-
 impl Engine {
     /// M6 §6.5: the facts a turn shows both models — a pinned core (keys
     /// under `pinned_prefixes`, newest validated first, never cold) plus the
@@ -51,7 +50,12 @@ impl Engine {
     /// saving on its reply prompt. With `hybrid` false this is byte-for-byte
     /// what it always was, and with no encoder `search_facts_hybrid` is
     /// `search_facts` anyway — the knob can only ever add.
-    pub(super) async fn select_facts(&self, scope: &str, user_text: &str, hybrid: bool) -> Vec<nscore::Fact> {
+    pub(super) async fn select_facts(
+        &self,
+        scope: &str,
+        user_text: &str,
+        hybrid: bool,
+    ) -> Vec<nscore::Fact> {
         let pinned = self.pinned_facts(scope).await;
         let k = self.cfg.relevant_max + pinned.len();
         let relevant = if hybrid {
@@ -212,7 +216,11 @@ impl Engine {
 
     /// Views of `facts` for the contexts; pinned keys carry the value they
     /// superseded (M6 §6.1: "what was my name before" from context alone).
-    pub(super) async fn fact_views(&self, scope: &str, facts: &[nscore::Fact]) -> Vec<nscore::FactView> {
+    pub(super) async fn fact_views(
+        &self,
+        scope: &str,
+        facts: &[nscore::Fact],
+    ) -> Vec<nscore::FactView> {
         let mut views = Vec::with_capacity(facts.len());
         for f in facts {
             let mut view: nscore::FactView = f.into();

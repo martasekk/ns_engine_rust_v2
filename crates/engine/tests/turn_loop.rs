@@ -3863,12 +3863,11 @@ async fn usage_from_two_overlapping_turns_lands_on_their_own_model_calls() {
                 _ => None,
             })
             .collect();
-        for role in ["emitter"] {
-            assert!(
-                calls.iter().any(|u| u.role == role),
-                "session {sid} has a ModelCall for its {role}"
-            );
-        }
+        let role = "emitter";
+        assert!(
+            calls.iter().any(|u| u.role == role),
+            "session {sid} has a ModelCall for its {role}"
+        );
         for u in &calls {
             assert_eq!(
                 u.model,
