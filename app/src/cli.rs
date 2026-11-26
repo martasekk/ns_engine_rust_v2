@@ -206,7 +206,7 @@ pub(crate) async fn run_oneshot(
         );
     }
 
-    // `ns-app eval-recall [<ledger-path>]`: was the gold fact in front of the
+    // `ns-app eval-recall [--local] [<ledger-path>]`: was the gold fact in front of the
     // model, per kind of question, on the SQLite search path (retrieval split
     // eval, RQ-2). No key and no network: the emitter is a scripted double,
     // the store has no encoder and every database is a throwaway file.
@@ -218,7 +218,7 @@ pub(crate) async fn run_oneshot(
                 std::process::exit(2);
             }
         };
-        std::process::exit(recall_eval::run_cmd(&parsed.ledger).await);
+        std::process::exit(recall_eval::run_cmd(&parsed).await);
     }
 
     // `ns-app grade [--local] [--split dev|held|all]`: what an evaluator is
