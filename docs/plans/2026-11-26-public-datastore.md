@@ -2,7 +2,7 @@
 
 **Date:** 2026-11-26, reworked the same day after the owner's answers, and reviewed that evening. **State:** DS-1,
 DS-2, DS-3, DS-4a to DS-4c and DS-5a to DS-5c done (commits `54be3c5`, `0f9d0f7`, `61a24c5`, `7cf319a`, `45fa011`, `31ce433`, `8fc1d65`, `fad65d9`, the review fixes `cdf5844`, `d7fb907`, `c144f6b` and the fixes from DS-5c's review `d23c1b4` on `datastore`);
-Meilisearch v1.58.0 runs locally and holds the shop's catalogue from the manual run of 2026-11-26 (5,156 items, not refreshed since); **DS-6 is next; its decision was answered on 2026-11-30: `id` becomes a filterable field of the products index** (see the log, 30 Nov; the fix pass on `sync/decide.rs` from DS-5a's review is in, `cdf5844`; Q12, Q13 and Q14 are taken on their recommended answers, to be confirmed by the owner; see the log). The plan was reviewed on 2026-11-26 (last log entry): its 8 must-fix
+Meilisearch v1.58.0 runs locally and holds the shop's catalogue from the manual run of 2026-11-26 (5,156 items, not refreshed since); **DS-6 done on 2026-11-30 (`d2680c7`): the three tools, and `id` a filterable field of the products index; DS-7 is next** (see the log, 30 Nov; the fix pass on `sync/decide.rs` from DS-5a's review is in, `cdf5844`; Q12, Q13 and Q14 are taken on their recommended answers, to be confirmed by the owner; see the log). The plan was reviewed on 2026-11-26 (last log entry): its 8 must-fix
 and 12 should-fix items are written into sections 2 and 4 and into DS-4 and DS-5, which are now six steps
 (DS-4a to DS-4c, DS-5a to DS-5c). Q11 is answered; three of the fixes rest on answers the owner has not
 confirmed (Q12 to Q14).
@@ -21,9 +21,9 @@ the step you are starting. Everything the work knows is in this file; chat histo
 **Where things are**
 - **This plan is committed on branch `datastore`** (owner's word, 2026-11-30); the untracked copy in the main
   checkout was removed then. Its row in `docs/plans/README.md` is still an uncommitted edit in the main checkout.
-- **Code:** branch `datastore`, worktree `C:\Users\Acemagic\ns_engine_rust_v2-datastore`, clean, at `d23c1b4`
-  (DS-2, DS-3, DS-4a to DS-4c and DS-5a to DS-5c done). Target folder `C:\Users\Acemagic\cargo-targets\datastore`. The contract is
-  `docs/datastore-contract.md` on that branch. Nothing of DS-6 onwards exists.
+- **Code:** branch `datastore`, worktree `C:\Users\Acemagic\ns_engine_rust_v2-datastore`, clean after DS-6 (`d2680c7`, recorded in the next commit)
+  (DS-2, DS-3, DS-4a to DS-4c, DS-5a to DS-5c and DS-6 done). Target folder `C:\Users\Acemagic\cargo-targets\datastore`. The contract is
+  `docs/datastore-contract.md` on that branch. Nothing of DS-7 onwards exists.
 - **Meilisearch** v1.58.0 on `127.0.0.1:7700`, holding `repasovnik_products` (5,156 items), `repasovnik_info`
   (empty) and `repasovnik_sync` since the manual run of 2026-11-26; that run's folder, with its config and the
   two Meilisearch keys, is `C:\Users\Acemagic\meilisearch\run`. It does not start with
@@ -48,7 +48,7 @@ the step you are starting. Everything the work knows is in this file; chat histo
   step on `datastore` after its gates pass; never push.
 
 **Next**
-1. **DS-6**: first the owner's answer on how `get_product` finds an item by its id (the last log entry), then
+1. ~~DS-6~~ done 2026-11-30 (`d2680c7`, see the log). Was: first the owner's answer on how `get_product` finds an item by its id (the last log entry), then
    the three tools. DS-5a to DS-5c are done (`8fc1d65`, `fad65d9`, `d7fb907`, `c144f6b`), the manual run on the
    shop included;
    see the log. The steps are now run from the ns engine session that also carries the retrieval eval (`RQ-`).
@@ -344,7 +344,7 @@ to it in DS-5b.
 
 Index settings (set by `init`): products search `name`, `reference`, `manufacturer`, `category`, `features_text`,
 `description` in that order; filter on `price_minor`, `availability`, `category`, `manufacturer`, `condition`,
-`gone_at`; sort on `price_minor`. Info searches `title`, `text`; filters on `kind`. Typo tolerance stays at the
+`gone_at`, `id` (DS-6); sort on `price_minor`. Info searches `title`, `text`; filters on `kind`. Typo tolerance stays at the
 defaults.
 
 Keys: the search key has action `search` on `<prefix>_products` and `<prefix>_info` only, so it reads neither
@@ -858,7 +858,7 @@ built from the tree that became `c144f6b`. Nothing failed: no error, time-out or
 - The index is left in place for DS-8's manual run: `repasovnik_products` with 5,156 items as of 20:51 UTC, not
   refreshed since. `repasovnik_info` is empty.
 
-### DS-6. The tools
+### DS-6. The tools (done 2026-11-30, `d2680c7`)
 Depends on: DS-3, DS-4c (for `StockCheck`). Files: `crates/datastore/src/tools.rs` (depends on `ns-core`).
 - `search_products(query, max_price?, min_price?, category?, condition?, limit?)`: items on offer only.
 - `get_product(id)`: one item in full: every parameter, the description, condition, warranty, both prices.
@@ -1692,3 +1692,31 @@ with it in v1.58.0, which the docs did not confirm. Needs an embedding provider 
   (workspace fmt per package, clippy `-D warnings`, tests, `scripts/check-deps.mjs`, the lint-debt ratchet) and
   denies `unwrap`, `expect`, `panic` and `unsafe` (`docs/plans/2026-11-30-architecture-cleanup.md`); this branch
   is brought up to `main` and under that gate before DS-6.
+- 2026-11-30. **DS-6 done: `d2680c7`** (one commit on `datastore`; seven files: `crates/datastore/{Cargo.toml,
+  src/lib.rs,src/meili.rs,src/tools.rs,src/tools/tests.rs}`, `docs/datastore-contract.md`, `Cargo.lock`).
+  - `id` is the last filterable field of the products index (code, contract document, section 4). The test that
+    pins the list (`settings_carry_the_contract_field_lists`) grew by that one entry, as approved; no other
+    assertion changed. The live index does not have it yet: `init` or a full sync brings it, at DS-8.
+  - `tools.rs`: `Catalogue` holds the search client, the two indexes, the optional live check (`None` when no shop
+    key), its limit (1.5 s) and a clock; `into_tools` gives the three tools sharing it behind one `Arc`. All Pure,
+    all `Trust::External`. `search_products` filters `availability != "sold_out"` (on offer, as
+    `IndexedStock::is_on_offer`), prices whole units times 100 (a `shortcut:` comment: every currency is taken to
+    have 100 minor units), `category` and `condition` as exact values; limit 5, capped at 8. Hits the shop calls
+    `Gone` are left out and counted; a live count replaces the index's; a missing, failing (`NotSupported`,
+    `ShopUnavailable`) or slow check adds a line with the age of the oldest reading shown. Whole hits within
+    1,100 characters. Nothing on offer: a second search on `availability = "sold_out"` with the same query and
+    filters, limit 2, listed with the day they went; when the live check removes every hit, those are listed as
+    sold today. `get_product` searches `id = "<id>"` with the search key, shows sold items marked sold, and
+    beyond 2,000 characters keeps whole lines and stores the full text as an artifact (as `http_tool`).
+    `search_info`: 3 entries, an excerpt of 40 words of `text`, `kind` checked against the four kinds. Bad
+    arguments are `ToolError` kind `args`; a Meilisearch failure is `datastore_unavailable`; a shop failure
+    never is.
+  - New public items: `Catalogue` (`new`, `with_live_limit`, `with_clock`, `into_tools`), `SearchProducts`,
+    `GetProduct`, `SearchInfo` (each `new(Arc<Catalogue>)`), `LIVE_CHECK_LIMIT`, `Filter::is_not`.
+  - Gate: `node scripts/verify.mjs` "all steps passed in 117s" (fmt per package, check-deps, lint-debt
+    ratchet 13 of 13, clippy `-D warnings`, workspace tests 1,341 passed, 0 failed, 5 ignored; ns-datastore lib
+    299 passed, 1 ignored, 275 before).
+  - Not done or not verified: nothing ran against the live Meilisearch or the shop (no `init`, no sync). Choices
+    DS-6's text leaves open, taken here: `get_product`'s 2,000-character summary, `search_info`'s 3 entries and
+    40-word excerpt, and a hit longer than 1,100 characters by itself (a URL near 2,000 bytes) shown as "0 shown".
+    The row in `docs/plans/README.md` lives in the main checkout and was not touched.
