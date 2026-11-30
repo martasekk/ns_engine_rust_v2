@@ -1,3 +1,4 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use nscore::*;
 use nsengine::dispatch::{panic_message, Dispatcher, ShardSlots, TurnFailure};
 use nsengine::script::*;

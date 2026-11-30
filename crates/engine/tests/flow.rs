@@ -1,6 +1,7 @@
 //! The engine obeys a flow (docs/flows-spec.md, "What a flow does in a turn"):
 //! a flow narrows which registered tools are offered, and names the roles
 //! still to collect in the guidance.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use nscore::flow::FlowDef;
 use nscore::*;

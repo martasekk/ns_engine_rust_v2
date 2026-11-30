@@ -1,5 +1,6 @@
 //! The MCP surface, driven the way a client drives it: JSON-RPC lines in,
 //! JSON-RPC lines out, over an in-memory pipe.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use nspointer::mcp::{parse_key, Confirm, McpServer, MCP_PROTOCOL};
 use nspointer::mock::MockPointer;

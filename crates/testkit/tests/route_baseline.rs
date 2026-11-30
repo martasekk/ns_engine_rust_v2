@@ -16,6 +16,7 @@
 //!
 //! Read the numbers with `cargo test -p ns-testkit --test route_baseline --
 //! --nocapture`.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::collections::BTreeMap;
 

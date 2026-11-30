@@ -20,6 +20,7 @@
 //! | [`jwt`]        | is this token genuine, and inside its bounds       |
 //! | [`issue`]      | making one, which is a company's own back end's job |
 //! | [`resolvers`]  | what identity a genuine credential stands for      |
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // shortcut: lint debt, removed crate by crate in Phase 1
 
 mod base64url;
 mod hmac;

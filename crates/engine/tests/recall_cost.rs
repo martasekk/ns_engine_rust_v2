@@ -4,6 +4,7 @@
 //! `nscore::TextEncoder`: an embedding and a rerank. These tests run whole
 //! turns against the SQLite store with an encoder that records every call it
 //! is given, so a number here is a number of requests a deployment would send.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use nscore::*;
 use nsengine::script::{EchoTool, ScriptedEmitter};

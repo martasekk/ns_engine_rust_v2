@@ -1,4 +1,5 @@
 //! Every coordinate rule, proven without a display server.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use nspointer::gesture;
 use nspointer::mock::MockPointer;

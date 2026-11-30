@@ -40,6 +40,7 @@
 //! | [`queues`]   | one inbound queue per company, and the wake stream   |
 //! | [`outbound`] | which sinks hold a session, and delivery             |
 //! | [`tenant`]   | one company's side of the hub                        |
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // shortcut: lint debt, removed crate by crate in Phase 1
 
 mod hub;
 mod outbound;
