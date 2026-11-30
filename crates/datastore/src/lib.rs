@@ -17,8 +17,10 @@
 //!
 //! - `lock`: one writer per company, a lock file beside the config.
 //!
-//! The importer's binary is `src/bin/ns-datastore.rs`, `watch` included; the
-//! tools arrive in a later step of `docs/plans/2026-11-26-public-datastore.md`.
+//! - `tools`: the chatbot's three tools over the indexes, `search_products`,
+//!   `get_product` and `search_info`, with the shop's live check.
+//!
+//! The importer's binary is `src/bin/ns-datastore.rs`, `watch` included.
 
 mod config;
 mod contract;
@@ -28,6 +30,7 @@ mod lock;
 mod meili;
 mod shop;
 mod sync;
+mod tools;
 mod transport;
 
 pub use config::{
@@ -59,6 +62,7 @@ pub use sync::{
     QuickReport, RefusalText, StatusReport, SyncState,
 };
 pub use sync::{LastRuns, Layer, Next, Schedule, Watch};
+pub use tools::{Catalogue, GetProduct, SearchInfo, SearchProducts, LIVE_CHECK_LIMIT};
 pub use transport::{
     ApiKey, AuthScheme, Method, Request, ReqwestTransport, Response, ScriptedTransport,
     SearchTransport, SentRequest, TransportFailure,

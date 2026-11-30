@@ -65,7 +65,7 @@ swapped in (a swap carries the settings with the documents). Both indexes have t
 
 | Index | Searchable, in order of importance | Filterable | Sortable |
 |---|---|---|---|
-| `<prefix>_products` | `name`, `reference`, `manufacturer`, `category`, `features_text`, `description` | `price_minor`, `availability`, `category`, `manufacturer`, `condition`, `gone_at` | `price_minor` |
+| `<prefix>_products` | `name`, `reference`, `manufacturer`, `category`, `features_text`, `description` | `price_minor`, `availability`, `category`, `manufacturer`, `condition`, `gone_at`, `id` | `price_minor` |
 | `<prefix>_info` | `title`, `text` | `kind` | none |
 
 Typo tolerance stays at the service's defaults. A reader may filter and sort only on the fields above.

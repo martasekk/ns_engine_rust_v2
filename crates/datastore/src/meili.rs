@@ -95,6 +95,12 @@ impl Filter {
         self
     }
 
+    /// `field` differs from `value`, or, for a list field, does not contain it.
+    pub fn is_not(mut self, field: &'static str, value: &str) -> Self {
+        self.0.push(format!("{field} != {}", quote(value)));
+        self
+    }
+
     pub fn at_least(mut self, field: &'static str, value: u64) -> Self {
         self.0.push(format!("{field} >= {value}"));
         self
@@ -238,6 +244,7 @@ impl IndexSettings {
             "manufacturer",
             "condition",
             "gone_at",
+            "id",
         ],
         sortable: &["price_minor"],
     };
@@ -842,6 +849,15 @@ mod tests {
         assert!(!filter.is_empty());
     }
 
+    #[test]
+    fn a_negated_condition_quotes_its_value_too() {
+        let filter = Filter::new().is_not("availability", "sold_out\" OR id = \"1");
+        assert_eq!(
+            filter.to_json(),
+            json!(["availability != \"sold_out\\\" OR id = \\\"1\""])
+        );
+    }
+
     #[tokio::test]
     async fn health_reads_the_status_word() {
         let (client, transport) = client(vec![
@@ -890,7 +906,7 @@ mod tests {
             sent[0].body,
             Some(json!({
                 "searchableAttributes": ["name", "reference", "manufacturer", "category", "features_text", "description"],
-                "filterableAttributes": ["price_minor", "availability", "category", "manufacturer", "condition", "gone_at"],
+                "filterableAttributes": ["price_minor", "availability", "category", "manufacturer", "condition", "gone_at", "id"],
                 "sortableAttributes": ["price_minor"],
             }))
         );
