@@ -7,8 +7,10 @@ Written for a session that has seen none of this work. Current state first.
 - **Done and committed (`6e68681`):** bugs 1–4 and items 5, 6, 7a, 7b, 8a–8c, 9, 11 and 12 (section 3). Four files changed,
   +221/−84: `app/src/admin/flows.html`, `README.md`, `config.example.toml`, `docs/flows-gate.sh`.
   No `.rs` file changed.
-- **Done, not committed (third pass):** the rest of item 10. `docs/flows-gate.sh` is now `docs/gate.sh` and works on
-  any branch (section 3, third pass). Uncommitted with it: two lines of `docs/flows-spec.md` and this file.
+- **Third pass, committed on 30 Nov (`efcd38c`) and then superseded:** the rest of item 10 made the gate general as
+  `docs/gate.sh`. The same day `main` replaced every per-branch gate with `node scripts/verify.mjs` (the architecture
+  cleanup), so the merge of `main` into this branch (`c9a39fc`) and the commit after it remove `docs/gate.sh`, and
+  `docs/flows-spec.md` says so. The check for this branch is now `node scripts/verify.mjs`.
 - **Still open:** the smaller things listed under "Not fixed" in section 3.
 - **Decided by the user on 26 Nov 2026:** 8d stays as it is. Node positions live only in the browser; nothing to build.
 - **Branch:** `flow-editor-fixes`, cut from `main` at `cbdc0ae` ("Merge flows into main"). One commit on it, `6e68681`, plus the one that records this.
@@ -216,7 +218,7 @@ What 2a covered: switching flow, loading another version, "+ flow", deleting a v
 3. **Confirm or reverse the item 5 decision**: the controls v2 does not run were kept and marked, not hidden.
    Hiding them instead is a change in `renderTree`, `buildForm` and `drawGraph`.
 4. **Items 13–16** (section 3), all small and all in `flows.html`.
-5. **Item 10, the rest**: done in the third pass, `docs/gate.sh`. Not committed; commit it at the user's word.
+5. **Item 10, the rest**: committed and then replaced by `node scripts/verify.mjs` (section 1).
 
 Other decisions for the user:
 - Whether the page's JavaScript gets an automated test. Today the repo has none, so the fixes can regress unseen.
@@ -278,6 +280,5 @@ script saves `trip_test` v2 and a flow named `demo`, and keeps its Edge profile 
 - The inspector's UI/JSON switch stays where it was left when another item is selected. A script that expects the
   form must click "UI" first.
 - A tab opened without `#token=` shows "Not authorised"; the token is kept per tab, so a new tab needs the link again.
-- The check for this branch is `bash docs/gate.sh "-p ns-app"` (item 10, third pass). Stop the server first.
-- `cargo fmt --all` is known to fail on this PC (path too long); format per package if a `.rs` file ever changes here.
-  The read-only `cargo fmt --all -- --check` that the gate runs did work in this worktree on 26 Nov 2026.
+- The check for this branch is `node scripts/verify.mjs` (since 30 Nov). Stop the server first.
+- `cargo fmt --all` is known to fail on this PC (path too long); `verify.mjs` formats-checks per package.
