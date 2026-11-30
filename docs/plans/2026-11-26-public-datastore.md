@@ -1720,3 +1720,7 @@ with it in v1.58.0, which the docs did not confirm. Needs an embedding provider 
     DS-6's text leaves open, taken here: `get_product`'s 2,000-character summary, `search_info`'s 3 entries and
     40-word excerpt, and a hit longer than 1,100 characters by itself (a URL near 2,000 bytes) shown as "0 shown".
     The row in `docs/plans/README.md` lives in the main checkout and was not touched.
+- 2026-11-30. **Paused at the owner's word after DS-6.** Not done yet, in this order when work resumes: (1) a
+  review of DS-6 (`d2680c7`) by an agent that did not write it; (2) DS-7; (3) the `docs/plans/README.md` row in
+  the main checkout. The builder's open choices are in its log entry above (the 1,100-character cap shows about two
+  hits of five; `get_product`'s 2,000-character summary; `search_info`'s 3 entries).
