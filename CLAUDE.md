@@ -24,8 +24,9 @@ workspace maps onto them, and what is still being cleaned up, is in `docs/plans/
   using an API.
 
 ## Rules
-- No `unwrap`, `expect`, `panic!` or `unsafe` outside tests. The lints deny them. A crate root that still carries
-  `// shortcut: lint debt` is old debt, and `verify` caps how many of those exist; never add one.
+- No `unwrap`, `expect`, `panic!` or `unsafe` outside tests. The lints deny them, except in the 12 crates whose root
+  still carries `// shortcut: lint debt`: there the compiler lets new ones through, so the rule is yours to keep.
+  `verify` caps those lines and rejects any other allow of these lints outside `tests/`; never add one.
 - Business rules and state transitions are methods on domain types. IDs are newtypes. States are enums, not strings or
   bools.
 - One error enum per library crate, mapped at crate boundaries. No `Result<_, String>` in new code.

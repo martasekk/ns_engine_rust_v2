@@ -34,8 +34,9 @@ const RULES = [
   },
   {
     packages: ["ns-provenance"],
-    forbidden: (dep) => dep.startsWith("ns-") && dep !== "ns-core",
-    fix: "ns-provenance is pure logic over ns-core types; it may depend on ns-core only.",
+    forbidden: (dep) =>
+      ["tokio", "reqwest", "rusqlite"].includes(dep) || (dep.startsWith("ns-") && dep !== "ns-core"),
+    fix: "ns-provenance is pure logic over ns-core types: no runtime, no I/O, and no workspace crate but ns-core.",
   },
   {
     packages: ["ns-engine"],

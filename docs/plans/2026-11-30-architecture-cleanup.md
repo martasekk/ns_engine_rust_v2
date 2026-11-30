@@ -118,7 +118,7 @@ Duplication:
 | F7, F9, F10, F13, F14 | Long functions: the tools in pointer's `mcp.rs` as one match, `run_report` (`evolution/src/pass.rs:742`), `run_builtin` (`engine/src/turn/builtins.rs:203`), `emit` (`llm/src/emitter.rs:279`), `build_engine` and `build_pass` (`app/src/factory.rs:409`, `:843`) | presence | 7 |
 | F8 | No property tests anywhere | measured | 6 |
 | F12 | Full sorts where a selection would do (`memory-sqlite/src/lib.rs:861, 934, 1534, 2629`) | presence | 7 |
-| F20 | `Vec::remove(0)` in loops (`engine/src/turn/memory.rs:118`, `core/src/budget.rs:256`, `:363`) | presence | 7 |
+| F20 | `Vec::remove(0)` in loops (`engine/src/turn/memory.rs:118`, `core/src/budget.rs:256`; the one at `:363` went with `fit_reply` in 0.9) | presence | 7 |
 | F21 | Unbounded channels (`channel-hub/src/hub.rs:64`, `app/src/registry/mod.rs:397`, `:635`) | presence | 7 |
 | F15 | `tokio::Mutex` held across `.await` to serialize one connection, receiver or build (8 sites at `ab2c3c6`) | not rechecked | D4 |
 | F22 | `std::fs` inside async code (43 uses in `admin/mod.rs`, 9 in `tenant.rs`) | presence | 5 |
@@ -242,6 +242,6 @@ merges:
 | 0.4 lint ratchet | done 30 Nov | `320ffb9` | 13 lint-debt lines, each checked as needed; 134 sites for Phase 1 |
 | 0.5 check-deps | done 30 Nov | `f44a044` | 5 rules; fails on tokio in core (tried) |
 | 0.6 verify | done 30 Nov | `25660d2` | all steps pass in 75 s |
-| 0.7 CLAUDE.md, 0.8 index | done 30 Nov | | rules-rebuild and its review archived. The classifier-router row exists only as an uncommitted edit in the main checkout, so it is not on this branch; the stale prompt-caching bullet (the branch is merged, the file is gone) is dropped |
-| 0.9 unneeded code | in progress | | added by the owner on 30 Nov: delete dead code, unused dependencies and stale docs found by a sweep |
+| 0.7 CLAUDE.md, 0.8 index | done 30 Nov | `1e9a9ca` | rules-rebuild and its review archived. The classifier-router row exists only as an uncommitted edit in the main checkout, so it is not on this branch; the stale prompt-caching bullet (the branch is merged, the file is gone) is dropped |
+| 0.9 unneeded code | done 30 Nov | `21561c5`, `3f30bcf`, `15c54f9`, review fixes | Added by the owner on 30 Nov. Deleted 9 unused public items (fit_reply and helper, add_plugin and HarnessPlugin, state_summary, lexical_ignores_question, memory_is_silent, Trust::PlatformVerified, run_all_ablating, Row::pass_rate), three now_ms copies, four unused dependencies, docs/flows-gate.sh (in `21561c5`, not `15c54f9` as its message says) and the retired keys in config.example.toml. Kept for the owner: llm ANSWER_INSTRUCTION (its removal removes a test assertion), test-only items, pointer public API (an external daemon uses it). A second-agent review of the branch found no must-fix; its four should-fix items are applied: the ratchet also fails on an unmarked allow, provenance gets the no-runtime rule, two stale doc references, this table |
 | Phases 1-8 | outlined | | Each gets its own plan and approval. Phases 1 (engine, llm, testkit, app), 2, 3 and 7 wait until `retrieval-eval` and `remote-encoder` land or close. |
