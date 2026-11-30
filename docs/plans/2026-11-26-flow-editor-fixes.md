@@ -7,7 +7,10 @@ Written for a session that has seen none of this work. Current state first.
 - **Done and committed (`6e68681`):** bugs 1–4 and items 5, 6, 7a, 7b, 8a–8c, 9, 11 and 12 (section 3). Four files changed,
   +221/−84: `app/src/admin/flows.html`, `README.md`, `config.example.toml`, `docs/flows-gate.sh`.
   No `.rs` file changed.
-- **Still open:** 8d, the second half of 10, and the smaller things listed under "Not fixed" in section 3.
+- **Done, not committed (third pass):** the rest of item 10. `docs/flows-gate.sh` is now `docs/gate.sh` and works on
+  any branch (section 3, third pass). Uncommitted with it: two lines of `docs/flows-spec.md` and this file.
+- **Still open:** the smaller things listed under "Not fixed" in section 3.
+- **Decided by the user on 26 Nov 2026:** 8d stays as it is. Node positions live only in the browser; nothing to build.
 - **Branch:** `flow-editor-fixes`, cut from `main` at `cbdc0ae` ("Merge flows into main"). One commit on it, `6e68681`, plus the one that records this.
 - **Worktree:** `C:\Users\Acemagic\ns_engine_rust_v2-flow-editor-fixes`. This file is in that worktree too, committed with the rest.
 - **Build folder:** `C:\Users\Acemagic\cargo-targets\flow-editor-fixes`. It belongs to this worktree; delete both together.
@@ -71,12 +74,34 @@ How "unsaved" is decided: the flow is compared with its state at load, save or c
 | 11 | A refused name shown percent-encoded (`"bad%20id"`) | Fixed **in the page, not the server**: `save()` checks the name with the same rule as "+ flow" before any request, so the page shows `"bad id"`. `flows.rs` is unchanged: a direct API caller still gets the name as it was in the address | `usableName` 300; `save` 1691 |
 | 12 | Labels of several lines between the same two nodes drawn on top of each other | Stacked 13px apart | `drawEdges` 1590 |
 
+### Fixed on this branch: third pass, same day (not committed)
+
+Item 10, the rest. The user chose "make it general" over deleting the script.
+
+- `docs/flows-gate.sh` is renamed `docs/gate.sh`. Same three checks (fmt, clippy, tests), same arguments.
+- Base commit: `git merge-base HEAD main`, where it was the fixed `ab2c3c6`. `GATE_BASE=<commit>` overrides it.
+- Build folder: `target` in the main checkout, `cargo-targets/<name>` beside it for a worktree `<main>-<name>`, where
+  it was the fixed `cargo-targets/flows`. `GATE_TARGET_DIR=<path>` overrides it.
+- New: a format check that could not read a file ("os error 206") fails the gate; before, it looked clean.
+- New: with no arguments the script prints its usage and exits 2.
+- `docs/flows-spec.md` lines 91–92 name the new script.
+
+Checked on 26 Nov 2026 in this worktree, build folder `cargo-targets/flow-editor-fixes`:
+
+| Run | Result |
+|---|---|
+| `bash docs/gate.sh "-p ns-app"` | PASS. No `.rs` file changed; 236 + 4 + 3 tests pass |
+| `GATE_BASE=ab2c3c6 bash docs/gate.sh "-p ns-core -p ns-engine -p ns-app"` | PASS. Judges the 19 `.rs` files of the flows work, as the old script did |
+| `GATE_BASE=578ab57 bash docs/gate.sh "-p ns-core -p ns-components-std"` | FAIL, as it must: 10 unformatted files and the clippy warning in `crates/core/src/event.rs` are then in scope |
+
+Not run: the script from the main checkout or from another worktree. For those, only the base commit and build
+folder it picks were checked (main: `target`; datastore: `cargo-targets/datastore`; prompt-cache: `cargo-targets/prompt-cache`).
+
 ### Not fixed
 
 | # | Problem | Where |
 |---|---|---|
-| 8d | Node positions are kept only in the browser's `localStorage`, per flow id, not with the flow. The user's decision | `layoutKey` 1301 |
-| 10 (rest) | `docs/flows-gate.sh` still points at the old `flows` worktree's base commit and build folder, so it is not a gate for this branch. Delete it or make it general: the user's decision | `docs/flows-gate.sh:14–15` |
+| 8d | Node positions are kept only in the browser's `localStorage`, per flow id, not with the flow. Kept that way by the user's decision of 26 Nov 2026: closed, nothing to fix | `layoutKey` 1301 |
 | 13 | Seen in the second pass: a long label (`memory.conversation.trip_destination`) is wider than the gap between two close nodes and runs under them. Stacking (12) did not change that | `drawEdges` 1590 |
 | 14 | Seen in the second pass: a new action is placed at a fixed spot and can land under the reply node (trip_test, first action) until "auto-layout" is pressed | `addAction` 1635 |
 | 15 | Seen in the second pass: "+ flow" with the name of an existing flow opens a blank flow under that name; Save is then refused once (409) and a second Save stores the blank flow as the next version | `newFlow` 383 |
@@ -191,12 +216,12 @@ What 2a covered: switching flow, loading another version, "+ flow", deleting a v
 3. **Confirm or reverse the item 5 decision**: the controls v2 does not run were kept and marked, not hidden.
    Hiding them instead is a change in `renderTree`, `buildForm` and `drawGraph`.
 4. **Items 13–16** (section 3), all small and all in `flows.html`.
-5. **Item 10, the rest**: delete `docs/flows-gate.sh` or make it general now that `flows` is merged.
+5. **Item 10, the rest**: done in the third pass, `docs/gate.sh`. Not committed; commit it at the user's word.
 
 Other decisions for the user:
 - Whether the page's JavaScript gets an automated test. Today the repo has none, so the fixes can regress unseen.
   Bringing the browser script into the repo would add a file and need Edge on the machine.
-- Whether node positions should be saved with the flow (item 8d).
+- Item 8d is decided (26 Nov 2026): node positions stay in the browser only and are not saved with the flow.
 - The v1 repo's uncommitted `[hidden]` line in `admin_ui.html`: commit it there or drop it. v2 already has it.
 
 ## 6. Running and checking it from a cold start
@@ -253,5 +278,6 @@ script saves `trip_test` v2 and a flow named `demo`, and keeps its Edge profile 
 - The inspector's UI/JSON switch stays where it was left when another item is selected. A script that expects the
   form must click "UI" first.
 - A tab opened without `#token=` shows "Not authorised"; the token is kept per tab, so a new tab needs the link again.
-- `docs/flows-gate.sh` is not the check for this branch (item 10).
-- `cargo fmt --all` fails on this PC (path too long); format per package if a `.rs` file ever changes here.
+- The check for this branch is `bash docs/gate.sh "-p ns-app"` (item 10, third pass). Stop the server first.
+- `cargo fmt --all` is known to fail on this PC (path too long); format per package if a `.rs` file ever changes here.
+  The read-only `cargo fmt --all -- --check` that the gate runs did work in this worktree on 26 Nov 2026.

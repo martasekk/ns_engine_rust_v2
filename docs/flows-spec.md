@@ -88,6 +88,8 @@ that no flow id is reserved.)
 - **Never run `cargo fmt`** (write mode): 13 files are unformatted at the branch point and must stay as they are.
   Format a file you created with `rustfmt --edition 2021 <file>`; in an existing file, format your own lines by hand.
 - Build with `--target-dir C:/Users/Acemagic/cargo-targets/flows -j 8`.
-- Gate: `bash C:/Users/Acemagic/ns_engine_rust_v2-flows/docs/flows-gate.sh "<-p crate …>" <cargo test args>`,
-  e.g. `bash docs/flows-gate.sh "-p ns-core" --test flow`. Last line PASS or FAIL. Do not commit; the lead commits.
+- Gate: `bash docs/gate.sh "<-p crate …>" <cargo test args>`, run from the worktree,
+  e.g. `bash docs/gate.sh "-p ns-core" --test flow`. Last line PASS or FAIL. Do not commit; the lead commits.
+  (Until `flows` was merged this was `docs/flows-gate.sh`, fixed to this branch's base commit and build folder.
+  It now works on any branch.)
 - Never run `rustfmt` on a `lib.rs`, `main.rs` or `mod.rs`: it follows `mod` lines into the unformatted files.
