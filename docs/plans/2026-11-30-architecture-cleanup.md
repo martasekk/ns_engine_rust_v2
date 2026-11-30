@@ -4,7 +4,7 @@
 "approve with changes"; 3 must-fix and 8 should-fix items, all applied). **Approved by the owner on 30 Nov** with
 every recommendation taken: Q1 no new tools, Q2 the two eval branches land first, Q3 D1-D7 as written, Q4 Phase 0
 starts. Phase 0 is in progress on branch `architecture-cleanup` (worktree `../ns_engine_rust_v2-arch`). **Base:** `main` at `3d98b64`. **Rules:** `docs/rust-guardrails.md` (the owner's guide, adopted 30 Nov) and
-`~/.claude/CLAUDE.md`. **Replaces:** `2026-11-24-rules-rebuild.md`, which was audited at `ab2c3c6`, never started, and
+`~/.claude/CLAUDE.md`. **Replaces:** `archive/2026-11-24-rules-rebuild.md`, which was audited at `ab2c3c6`, never started, and
 written against rules that were removed on 25 Nov. Step 0.8 moves it to `archive/`. Its findings that still hold on
 today's main are carried into section 1.4; the rest are dropped.
 
@@ -236,5 +236,12 @@ merges:
 | Research | done 30 Nov | | section 1 |
 | Plan review | done 30 Nov | | second agent: 3 must-fix, 8 should-fix, all applied |
 | Owner approval | done 30 Nov | | all four questions answered with the recommendation |
-| Phase 0 | in progress | | branch `architecture-cleanup` |
+| 0.1 fmt | done 30 Nov | `589694e` | 11 files, formatting only |
+| 0.2 clippy green | done 30 Nov | `f3042b6` | `ModelCall.manifest` boxed (11 sites), plus the two other default-lint findings; tests 1,038 passed |
+| 0.3 no unsafe | done 30 Nov | `0e7d692` | `Waker::noop()` and `pin!` |
+| 0.4 lint ratchet | done 30 Nov | `320ffb9` | 13 lint-debt lines, each checked as needed; 134 sites for Phase 1 |
+| 0.5 check-deps | done 30 Nov | `f44a044` | 5 rules; fails on tokio in core (tried) |
+| 0.6 verify | done 30 Nov | `25660d2` | all steps pass in 75 s |
+| 0.7 CLAUDE.md, 0.8 index | done 30 Nov | | rules-rebuild and its review archived. The classifier-router row exists only as an uncommitted edit in the main checkout, so it is not on this branch; the stale prompt-caching bullet (the branch is merged, the file is gone) is dropped |
+| 0.9 unneeded code | in progress | | added by the owner on 30 Nov: delete dead code, unused dependencies and stale docs found by a sweep |
 | Phases 1-8 | outlined | | Each gets its own plan and approval. Phases 1 (engine, llm, testkit, app), 2, 3 and 7 wait until `retrieval-eval` and `remote-encoder` land or close. |
