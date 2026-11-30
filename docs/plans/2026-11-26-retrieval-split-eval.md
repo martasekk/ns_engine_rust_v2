@@ -2,7 +2,7 @@
 
 **Date:** 2026-11-26. **State:** started on the owner's "start" (section 5 points 1, 2, 4 and 5 taken as approved; the paid
 pass stays his to start); the plan is not reviewed; RQ-1 and RQ-2 done on branch `retrieval-eval` (`0e238cd`, `7937978`, review fixes `0e73ea6`), not
-merged, not pushed; **RQ-3 done and reviewed (`aa517fa`, review fixes `b51ecd8`, on `retrieval-eval`, gates green)**: with nsmodels on this PC five of six questions ran past the shipped 800 ms budget, so its hybrid column is not a clean hybrid number. A second way to run that arm, through a hosted encoder (`--remote`, branch `remote-encoder` on top of `retrieval-eval`: the encoder `e8b45a4`, the arm `b9e7159`, review fixes `e1f3d16`, gates green, not merged, not pushed), gave a clean one: 50/52 against 22/52 lexical (Log, 22:50 UTC to 23:20 UTC). Next: RQ-4 (paid, the owner's to start).
+merged, not pushed; **RQ-3 done and reviewed (`aa517fa`, review fixes `b51ecd8`, on `retrieval-eval`, gates green)**: with nsmodels on this PC five of six questions ran past the shipped 800 ms budget, so its hybrid column is not a clean hybrid number. A second way to run that arm, through a hosted encoder (`--remote`, branch `remote-encoder` on top of `retrieval-eval`: the encoder `e8b45a4`, the arm `b9e7159`, review fixes `e1f3d16`, gates green, not merged, not pushed), gave a clean one: 50/52 against 22/52 lexical (Log, 22:50 UTC to 23:20 UTC). **RQ-4 built (`3603fab`, gates green, not run against a provider)**: `--live` and `--score`. Next: the five-question smoke (`--first 5`), run by the lead session, then the owner's yes for the full pass.
 **Base:** `main` at `cbdc0ae`. **Rules:** `~/.claude/CLAUDE.md`, `~/.claude/rules/rust.md`.
 **Step ids:** `RQ-<n>`. **Branch for the work:** `retrieval-eval` (commit per step after its gates pass; no push).
 **Related:** `2026-11-26-classifier-router.md` (a lookup routed to a tier without tools is one of the outcomes
@@ -621,3 +621,21 @@ when routing leans, the datastore plan when search leans.
   a call starting while a passage embed or the same search's query embed still runs stays `unexpected`. Five new
   `classify` tests and one `Observed` test; no existing assertion changed. Verify: all steps passed, 1095 tests
   passed, 0 failed, 2 ignored.
+- 2026-11-30. **RQ-4 built, not yet run live** (`3603fab`). `ns-app eval-recall --live --config <file> [--out <dir>]
+  [--first N]` builds one engine per question with `factory::build_engine` (`Mode::Cli`, request ceiling 30, which
+  also keeps the idle evolution pass off) over a fresh copy of the seeded pool, facts in the `global` scope; it runs
+  the prior turns and the question and writes `<out>/<id>.json` (reply, the question turn's events, tokens of every
+  turn), then prints the token sum and its projection to all 60. `--score [<dir>] [--verdicts <file>]` is offline:
+  shown = every gold key (need any/all, union over the turn) in a `ModelCall` manifest or on an exact
+  `from memory, <key> is ` tool-result line; verdict = the verdicts file, else `auto_right`. **Verdicts file format:**
+  `[verdict]`, then `<id> = "right" | "wrong" | "abstained"`; for an unanswerable question `abstained` (or `right`)
+  means it declined and `wrong` that it answered; a verdict for a question not recorded is refused. Undecided
+  replies are listed under `to_read`, and the report says INCOMPLETE and gives no lean. Acceptance met: a test scores
+  made-up recorded files twice and gets the same bytes. Not done: the `--first 5` smoke and its table (the lead
+  session runs the smoke). Seen while testing, for the owner: since RC-2 a turn's one search is judged on a window
+  that closes at the turn's end (`classify`, pinned by `classify_names_each_fallback`), so on a loaded PC the two
+  clean-encoder hybrid tests (`a_working_encoder_gives_a_clean_hybrid_arm`, `facts_without_a_vector_are_counted`)
+  flake with `over-budget` when a turn takes over 800 ms. Under RC-3 the store's last budget check is the rerank's
+  own end, so the window could close there, but that changes an existing assertion and waits on the owner. Also
+  accepted with a `shortcut:` comment on `Observed::failure_since`: a call the store gave up on that fails after its
+  question's check is seen by no check. Verify on `3603fab`: all steps passed, 1101 passed, 0 failed, 2 ignored.
