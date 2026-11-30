@@ -99,8 +99,8 @@ Duplication:
 | Gate | Today |
 |---|---|
 | `cargo fmt -p <crate> -- --check` | **Red** in 7 crates: core, engine, memory-sqlite, llm, provenance, pointer, components-std. `cargo fmt --all` cannot run on this PC (os error 206). |
-| `cargo clippy --workspace --all-targets -- -D warnings` | **Red** on `clippy::large_enum_variant` for `EventKind` (`core/src/event.rs:15`, at least 336 bytes). With that lint allowed: BASELINE-CLIPPY |
-| `cargo test --workspace` | BASELINE-TEST |
+| `cargo clippy --workspace --all-targets -- -D warnings` | **Red** on `clippy::large_enum_variant` for `EventKind` (`core/src/event.rs:15`, at least 336 bytes). With that lint allowed and `--keep-going`, two more findings, both mechanical: `clippy::single_element_loop` at `engine/tests/turn_loop.rs:3866` and `clippy::single_match` at `app/src/budget.rs:101`. Step 0.2 fixes all three. |
+| `cargo test --workspace` | **Green**: 47 test binaries, 1,038 passed, 1 ignored (run 30 Nov on `3d98b64`) |
 | `unwrap`, `expect` or `panic` in library and binary targets | About 135 in all: engine 42, pointer 29, testkit 19, app 18, core 6, llm 6, components-std 4, channel-http 4, evolution 4, hub 1, identity 1, tcp 1. The `#[cfg(test)]` modules hold many more, which the clippy.toml settings in 0.4 cover. |
 | `unwrap`, `expect` or `panic` in other targets | `panic!` 18 times in 7 `tests/` files, and in `#[cfg(test)]` modules of crates that have none in non-test code (`provenance/src/classify.rs:173, 195`, `memory-sqlite/src/lib.rs:3402, 3410`); `.unwrap()` in the example `pointer/examples/protocol_samples.rs:7` |
 | `unsafe` | 2 blocks, both in the test helper `block_on` (`identity/src/resolvers.rs:96, 99`, under `#[cfg(test)]` at `:81`) |

@@ -1834,12 +1834,12 @@ mod tests {
                 Timestamp(turn as u64),
                 EventKind::ModelCall {
                     usage: usage(),
-                    manifest: ContextManifest {
+                    manifest: Box::new(ContextManifest {
                         fact_keys: vec!["shop.promo".into(), "shop.hours".into()],
                         guidance: 1,
                         note_hashes: vec![note.hash.clone()],
                         ..Default::default()
-                    },
+                    }),
                 },
             );
             log.append(
@@ -1870,7 +1870,7 @@ mod tests {
             Timestamp(9),
             EventKind::ModelCall {
                 usage: usage(),
-                manifest: ContextManifest::default(),
+                manifest: Box::default(),
             },
         );
         b.append(
