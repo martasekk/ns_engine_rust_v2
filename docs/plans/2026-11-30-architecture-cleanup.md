@@ -3,7 +3,7 @@
 **Date:** 2026-11-30. **State:** researched and drafted on 30 Nov, then reviewed by a second agent the same day (verdict
 "approve with changes"; 3 must-fix and 8 should-fix items, all applied). **Approved by the owner on 30 Nov** with
 every recommendation taken: Q1 no new tools, Q2 the two eval branches land first, Q3 D1-D7 as written, Q4 Phase 0
-starts. Phase 0 is in progress on branch `architecture-cleanup` (worktree `../ns_engine_rust_v2-arch`). **Base:** `main` at `3d98b64`. **Rules:** `docs/rust-guardrails.md` (the owner's guide, adopted 30 Nov) and
+starts. **Phase 0 is done and merged into main on 30 Nov (`d6a8bc1`)**; Phases 1-8 are not started. **Base:** `main` at `3d98b64`. **Rules:** `docs/rust-guardrails.md` (the owner's guide, adopted 30 Nov) and
 `~/.claude/CLAUDE.md`. **Replaces:** `archive/2026-11-24-rules-rebuild.md`, which was audited at `ab2c3c6`, never started, and
 written against rules that were removed on 25 Nov. Step 0.8 moves it to `archive/`. Its findings that still hold on
 today's main are carried into section 1.4; the rest are dropped.
@@ -244,4 +244,5 @@ merges:
 | 0.6 verify | done 30 Nov | `25660d2` | all steps pass in 75 s |
 | 0.7 CLAUDE.md, 0.8 index | done 30 Nov | `1e9a9ca` | rules-rebuild and its review archived. The classifier-router row exists only as an uncommitted edit in the main checkout, so it is not on this branch; the stale prompt-caching bullet (the branch is merged, the file is gone) is dropped |
 | 0.9 unneeded code | done 30 Nov | `21561c5`, `3f30bcf`, `15c54f9`, review fixes | Added by the owner on 30 Nov. Deleted 9 unused public items (fit_reply and helper, add_plugin and HarnessPlugin, state_summary, lexical_ignores_question, memory_is_silent, Trust::PlatformVerified, run_all_ablating, Row::pass_rate), three now_ms copies, four unused dependencies, docs/flows-gate.sh (in `21561c5`, not `15c54f9` as its message says) and the retired keys in config.example.toml. Kept for the owner: llm ANSWER_INSTRUCTION (its removal removes a test assertion), test-only items, pointer public API (an external daemon uses it). A second-agent review of the branch found no must-fix; its four should-fix items are applied: the ratchet also fails on an unmarked allow, provenance gets the no-runtime rule, two stale doc references, this table |
+| Phase 0 merge | done 30 Nov | `d6a8bc1` | merged into main on the owner's yes; the merged tree is identical to the branch that passed verify |
 | Phases 1-8 | outlined | | Each gets its own plan and approval. Phases 1 (engine, llm, testkit, app), 2, 3 and 7 wait until `retrieval-eval` and `remote-encoder` land or close. |
