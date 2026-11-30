@@ -691,14 +691,29 @@ enum Answer {
         in_range: bool,
     },
     Failed(String),
+    /// Not answered yet. The store's RC-3 `within` stops waiting for a call
+    /// at the search's budget without cancelling it, so a call may still be
+    /// running when its turn ends.
+    Pending,
 }
 
+/// One encoder call, recorded when it starts and completed in place when it
+/// answers, so a call the store stopped waiting for stays in the window of
+/// the question that made it and never shows up in a later one.
 #[derive(Debug, Clone)]
 struct Call {
     op: Op,
     start: Instant,
-    end: Instant,
+    /// `None` while the answer is [`Answer::Pending`].
+    end: Option<Instant>,
     answer: Answer,
+}
+
+impl Call {
+    /// Still running at `at`: not answered, or answered after it.
+    fn running_at(&self, at: Instant) -> bool {
+        self.end.is_none_or(|end| end > at)
+    }
 }
 
 /// The app's encoder with a log of every call. One instance for the whole
@@ -727,6 +742,26 @@ impl Observed {
 
     fn mark(&self) -> usize {
         self.log().len()
+    }
+
+    /// Record a call as started; [`Observed::finish`] fills in its answer.
+    fn begin(&self, op: Op) -> usize {
+        let mut log = self.log();
+        log.push(Call {
+            op,
+            start: Instant::now(),
+            end: None,
+            answer: Answer::Pending,
+        });
+        log.len() - 1
+    }
+
+    /// Complete the call `begin` returned `at` for, in place.
+    fn finish(&self, at: usize, answer: Answer) {
+        if let Some(call) = self.log().get_mut(at) {
+            call.end = Some(Instant::now());
+            call.answer = answer;
+        }
     }
 
     fn since(&self, mark: usize) -> Vec<Call> {
@@ -760,7 +795,12 @@ impl TextEncoder for Observed {
         texts: &[String],
         kind: &str,
     ) -> Result<Vec<Vec<f32>>, nscore::StoreError> {
-        let start = Instant::now();
+        let op = if kind == "query" {
+            Op::EmbedQuery
+        } else {
+            Op::EmbedPassage
+        };
+        let at = self.begin(op);
         let out = self.inner.embed(texts, kind).await;
         let answer = match &out {
             Ok(v) => Answer::Vectors {
@@ -769,17 +809,7 @@ impl TextEncoder for Observed {
             },
             Err(e) => Answer::Failed(e.to_string()),
         };
-        let op = if kind == "query" {
-            Op::EmbedQuery
-        } else {
-            Op::EmbedPassage
-        };
-        self.log().push(Call {
-            op,
-            start,
-            end: Instant::now(),
-            answer,
-        });
+        self.finish(at, answer);
         out
     }
 
@@ -789,7 +819,7 @@ impl TextEncoder for Observed {
         docs: &[String],
         k: usize,
     ) -> Result<Vec<(usize, f32)>, nscore::StoreError> {
-        let start = Instant::now();
+        let at = self.begin(Op::Rerank);
         let out = self.inner.rerank(query, docs, k).await;
         let answer = match &out {
             Ok(r) => Answer::Ranked {
@@ -798,12 +828,7 @@ impl TextEncoder for Observed {
             },
             Err(e) => Answer::Failed(e.to_string()),
         };
-        self.log().push(Call {
-            op: Op::Rerank,
-            start,
-            end: Instant::now(),
-            answer,
-        });
+        self.finish(at, answer);
         out
     }
 }
@@ -880,12 +905,6 @@ pub enum Fallback {
     /// and returned the lexical list before dialling (`stored.is_empty()`),
     /// or no hybrid search ran.
     NoSearch,
-    /// The turn sent fewer queries to `/embed` than it makes hybrid fact
-    /// searches ([`SEARCHES_PER_TURN`]): at least one search returned the
-    /// lexical list before dialling, as `hybrid_fact_hits` does when its read
-    /// of the vectors or facts fails, and the one that was seen may not be
-    /// the one the prompt was built from.
-    MissedSearch,
     /// An `/embed` or `/rerank` call failed (a refusal, the 2 s request
     /// timeout, or the client out of service). The run stops on it, so a
     /// ledger row never holds this; it keeps [`classify`] total.
@@ -896,9 +915,11 @@ pub enum Fallback {
     StoppedAfterEmbed,
     /// `/rerank` answered with nothing, or with an index past the docs.
     RerankUnusable,
-    /// The search may have run past `[recall] rerank_budget_ms`: the time
-    /// between the call before its embed (or the turn's start) and the call
-    /// after its rerank (or the turn's end) is over the budget. That time
+    /// The search may have run past `[recall] rerank_budget_ms`: one of its
+    /// calls was still pending when the turn ended or still running when the
+    /// next call started (the store gave up on it), or the time between the
+    /// call before its embed (or the turn's start) and the call after its
+    /// rerank (or the turn's end) is over the budget. That time
     /// holds the store's own clock, so this can count a search that was in
     /// time; it never misses one that was not.
     OverBudget,
@@ -911,7 +932,6 @@ impl Fallback {
         match self {
             Fallback::FactsWithoutVector => "facts-without-vector",
             Fallback::NoSearch => "no-search",
-            Fallback::MissedSearch => "missed-search",
             Fallback::EncoderFailed => "encoder-failed",
             Fallback::StoppedAfterEmbed => "stopped-after-embed",
             Fallback::RerankUnusable => "rerank-unusable",
@@ -922,10 +942,22 @@ impl Fallback {
 }
 
 /// Every way the question's turn may have ended on the lexical list, from
-/// the encoder calls of that turn (`calls`), its start and end, the budget
-/// and the census. Empty: every fact search of the turn was a complete
-/// hybrid success. A hybrid search is `/embed` of the query, then `/rerank`
-/// (`hybrid_fact_hits`); the turn may hold more than one, and each must pass.
+/// the encoder calls of that turn (`calls`, in the order they started), its
+/// start and end, the budget and the census. Empty: every fact search of the
+/// turn was a complete hybrid success. A hybrid search is `/embed` of the
+/// query, then `/rerank` (`hybrid_fact_hits`); the turn may hold more than
+/// one, and each must pass.
+///
+/// Since RC-2 and RC-3 the store makes two more patterns, and neither is
+/// [`Fallback::Unexpected`]:
+/// - The store stops waiting for a call at the search's budget and does not
+///   cancel it (`within`). A call still pending when the turn's window is
+///   read, or still running when the next call starts, was given up on:
+///   [`Fallback::OverBudget`]. The next search may then start while it runs.
+/// - A search whose query vector the memo (`MemoEncoder`) answered sends
+///   only its `/rerank`: a rerank right after another rerank is such a
+///   search. Its memo misses when the documents changed, or when the first
+///   rerank is still running and so has no kept answer yet.
 fn classify(
     calls: &[Call],
     turn: (Instant, Instant),
@@ -936,44 +968,88 @@ fn classify(
     if missing_vectors > 0 {
         out.push(Fallback::FactsWithoutVector);
     }
-    let overlapping = calls.windows(2).any(|w| w[1].start < w[0].end);
+    // A call may still run when the next starts only when the store gave up
+    // on it, and that ends its search: a running query embed followed by a
+    // rerank (its own search going on) or a running passage embed (awaited
+    // in full) is not the store's.
+    let overlapping = calls.windows(2).any(|w| {
+        w[0].running_at(w[1].start)
+            && match w[0].op {
+                Op::EmbedPassage => true,
+                Op::EmbedQuery => w[1].op == Op::Rerank,
+                Op::Rerank => false,
+            }
+    });
     if overlapping {
         out.push(Fallback::Unexpected);
     }
+    // Given up on by the store: pending when the window was read, or running
+    // when the next call started.
+    let abandoned = |i: usize| {
+        calls.get(i).is_some_and(|c| {
+            c.answer == Answer::Pending || calls.get(i + 1).is_some_and(|n| c.running_at(n.start))
+        })
+    };
+    // The store's clock starts after the last call that ended before this
+    // one started (or at the turn's start).
+    let opened = |i: usize| {
+        let start = calls.get(i).map_or(turn.0, |c| c.start);
+        calls
+            .get(..i)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|c| c.end)
+            .filter(|end| *end <= start)
+            .max()
+            .unwrap_or(turn.0)
+    };
+    // The verdict on a search's rerank at `r`, whose window opened at
+    // `from`; its last check runs before the call after it (or the turn's
+    // end).
+    let rerank = |r: usize, from: Instant| {
+        let closed = calls.get(r + 1).map_or(turn.1, |c| c.start);
+        match calls.get(r).map(|c| &c.answer) {
+            Some(Answer::Failed(_)) => Some(Fallback::EncoderFailed),
+            _ if abandoned(r) => Some(Fallback::OverBudget),
+            Some(Answer::Ranked { len, in_range }) if *len == 0 || !*in_range => {
+                Some(Fallback::RerankUnusable)
+            }
+            Some(Answer::Ranked { .. }) if closed.saturating_duration_since(from) > budget => {
+                Some(Fallback::OverBudget)
+            }
+            Some(Answer::Ranked { .. }) => None,
+            Some(Answer::Vectors { .. } | Answer::Pending) | None => Some(Fallback::Unexpected),
+        }
+    };
     let mut searches = 0usize;
     let mut i = 0usize;
     while let Some(call) = calls.get(i) {
         match call.op {
             Op::EmbedPassage => {}
-            Op::Rerank => out.push(Fallback::Unexpected),
-            Op::EmbedQuery => {
-                searches += 1;
-                // The store's clock starts after the call before this one
-                // (or the turn's start) and its last check runs before the
-                // call after the rerank (or the turn's end).
-                let opened = i
+            Op::Rerank => {
+                let memo_search = i
                     .checked_sub(1)
                     .and_then(|p| calls.get(p))
-                    .map_or(turn.0, |p| p.end);
+                    .is_some_and(|p| p.op == Op::Rerank);
+                if memo_search {
+                    searches += 1;
+                    out.extend(rerank(i, opened(i)));
+                } else {
+                    out.push(Fallback::Unexpected);
+                }
+            }
+            Op::EmbedQuery => {
+                searches += 1;
+                let from = opened(i);
                 let reason = match (&call.answer, calls.get(i + 1)) {
                     (Answer::Failed(_), _) => Some(Fallback::EncoderFailed),
+                    // A rerank while this embed still runs is the overlap
+                    // above; the search is judged on its rerank.
                     (_, Some(next)) if next.op == Op::Rerank => {
                         i += 1;
-                        let closed = calls.get(i + 1).map_or(turn.1, |c| c.start);
-                        match &next.answer {
-                            Answer::Failed(_) => Some(Fallback::EncoderFailed),
-                            Answer::Ranked { len, in_range } if *len == 0 || !*in_range => {
-                                Some(Fallback::RerankUnusable)
-                            }
-                            Answer::Vectors { .. } => Some(Fallback::Unexpected),
-                            Answer::Ranked { .. }
-                                if closed.saturating_duration_since(opened) > budget =>
-                            {
-                                Some(Fallback::OverBudget)
-                            }
-                            Answer::Ranked { .. } => None,
-                        }
+                        rerank(i, from)
                     }
+                    _ if abandoned(i) => Some(Fallback::OverBudget),
                     _ => Some(Fallback::StoppedAfterEmbed),
                 };
                 out.extend(reason);
@@ -989,20 +1065,19 @@ fn classify(
     out
 }
 
-/// The hybrid fact searches one question's turn makes on this arm (a Task
-/// turn whose scripted emitter answers with `respond_directly`): one for the
-/// emitter's prompt (`select_facts` in `crates/engine/src/turn/prompt.rs`)
-/// and one for the reply (`crates/engine/src/turn/reply.rs`). Pinned by
-/// `a_hybrid_turn_makes_the_expected_searches`.
-const SEARCHES_PER_TURN: usize = 2;
-
-/// [`Fallback::MissedSearch`] when the turn's calls hold some query embeds
-/// but fewer than [`SEARCHES_PER_TURN`]. None at all is [`classify`]'s
-/// [`Fallback::NoSearch`].
-fn missed_search(calls: &[Call]) -> Option<Fallback> {
-    let queries = calls.iter().filter(|c| c.op == Op::EmbedQuery).count();
-    (queries > 0 && queries < SEARCHES_PER_TURN).then_some(Fallback::MissedSearch)
-}
+/// The encoder calls one question's turn makes on this arm (a Task turn
+/// whose scripted emitter answers with `respond_directly`). The turn searches
+/// twice, for the emitter's prompt (`select_facts` in
+/// `crates/engine/src/turn/prompt.rs`) and for the reply
+/// (`crates/engine/src/turn/reply.rs`), with the same question; since the
+/// recall cost fix RC-2 the store answers the second from its memo of the
+/// encoder's last answers, so the encoder sees one `/embed` and one
+/// `/rerank`. Until 30 Nov 2026 this was 2, and a turn showing fewer was
+/// reported as `missed-search`; under the memo a second search cannot fail
+/// on its own, so that check was retired (owner's decision, see the plan's
+/// log). Pinned by `a_hybrid_turn_makes_the_expected_searches`.
+#[cfg(test)]
+const SEARCHES_PER_TURN: usize = 1;
 
 fn seed_fact(seed: &SeedFact, scope: &str, at: Timestamp) -> Fact {
     Fact {
@@ -1237,9 +1312,7 @@ async fn probe_hybrid(
     observed.failure_since(from, during)?;
     let budget = Duration::from_millis(setup.config.recall.rerank_budget_ms);
     let calls = observed.since(mark);
-    let mut fallbacks = classify(&calls, (opened, closed), budget, missing);
-    fallbacks.extend(missed_search(&calls));
-    fallbacks.sort();
+    let fallbacks = classify(&calls, (opened, closed), budget, missing);
     let probe = read_probe(&store, &session, before, question).await?;
     Ok(HybridMeasured {
         id: question.id.clone(),
@@ -2956,8 +3029,8 @@ text = "What is my password?"
 
     /// A normal question turn on the hybrid arm, through the fake encoder,
     /// sends exactly [`SEARCHES_PER_TURN`] queries to `/embed`, each with its
-    /// `/rerank`. An engine change that adds or drops a fact search fails
-    /// here instead of flagging every question `missed-search`.
+    /// `/rerank`. An engine or store change that adds or drops a fact search
+    /// fails here.
     #[tokio::test]
     async fn a_hybrid_turn_makes_the_expected_searches() {
         let fixture = with_paraphrase();
@@ -2993,49 +3066,6 @@ text = "What is my password?"
         let reranks = ops.iter().filter(|op| **op == Op::Rerank).count();
         assert_eq!(queries, SEARCHES_PER_TURN, "{ops:?}");
         assert_eq!(reranks, SEARCHES_PER_TURN, "{ops:?}");
-        assert_eq!(missed_search(&calls), None);
-    }
-
-    /// A turn whose calls show one search fewer than the turn makes is
-    /// reported, though the search that was seen is clean: the case of a
-    /// store read error on the emitter's search and a clean reply search.
-    #[test]
-    fn a_turn_with_a_search_missing_is_reported() {
-        let t0 = Instant::now();
-        let embed = |a, b| call(Op::EmbedQuery, a, b, Answer::Vectors { empty: 0 }, t0);
-        let ranked = |a, b| {
-            call(
-                Op::Rerank,
-                a,
-                b,
-                Answer::Ranked {
-                    len: 3,
-                    in_range: true,
-                },
-                t0,
-            )
-        };
-        let one = [embed(10, 20), ranked(20, 30)];
-        assert_eq!(
-            classify(
-                &one,
-                (t0, t0 + Duration::from_millis(40)),
-                Duration::from_millis(800),
-                0
-            ),
-            vec![]
-        );
-        assert_eq!(SEARCHES_PER_TURN, 2);
-        assert_eq!(missed_search(&one), Some(Fallback::MissedSearch));
-        let two = [embed(10, 20), ranked(20, 30), embed(40, 50), ranked(50, 60)];
-        assert_eq!(missed_search(&two), None);
-        // None at all is classify's `no-search`, not a second label.
-        assert_eq!(missed_search(&[]), None);
-        assert_eq!(Fallback::MissedSearch.label(), "missed-search");
-        assert_eq!(
-            serde_json::to_string(&Fallback::MissedSearch).unwrap(),
-            "\"missed-search\""
-        );
     }
 
     /// A rerank past the budget: the store returns the lexical list, the
@@ -3137,7 +3167,7 @@ text = "What is my password?"
         Call {
             op,
             start: t0 + Duration::from_millis(from_ms),
-            end: t0 + Duration::from_millis(to_ms),
+            end: Some(t0 + Duration::from_millis(to_ms)),
             answer,
         }
     }
@@ -3258,6 +3288,182 @@ text = "What is my password?"
             ),
             vec![]
         );
+    }
+
+    fn pending(op: Op, from_ms: u64, t0: Instant) -> Call {
+        Call {
+            op,
+            start: t0 + Duration::from_millis(from_ms),
+            end: None,
+            answer: Answer::Pending,
+        }
+    }
+
+    fn ranked_ok(from_ms: u64, to_ms: u64, t0: Instant) -> Call {
+        call(
+            Op::Rerank,
+            from_ms,
+            to_ms,
+            Answer::Ranked {
+                len: 3,
+                in_range: true,
+            },
+            t0,
+        )
+    }
+
+    /// RC-3: a rerank the store stopped waiting for is still pending when
+    /// the turn's window is read. That search ended on the lexical list at
+    /// its budget, however short the turn was.
+    #[test]
+    fn a_rerank_pending_at_the_turns_end_is_over_budget() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let budget = Duration::from_millis(50);
+        let embed = call(Op::EmbedQuery, 1, 2, Answer::Vectors { empty: 0 }, t0);
+        assert_eq!(
+            classify(
+                &[embed, pending(Op::Rerank, 2, t0)],
+                (t0, at(60)),
+                budget,
+                0
+            ),
+            vec![Fallback::OverBudget]
+        );
+    }
+
+    /// RC-2 and RC-3: the reply's search finds the query vector in the memo
+    /// but not the rerank, which is still running, so it sends a rerank of
+    /// its own while the first runs. That is the store's normal behaviour:
+    /// over budget, never unexpected.
+    #[test]
+    fn a_second_rerank_while_the_first_runs_is_not_unexpected() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let budget = Duration::from_millis(50);
+        let embed = || call(Op::EmbedQuery, 1, 2, Answer::Vectors { empty: 0 }, t0);
+        // Both still pending at the turn's end.
+        let both = [
+            embed(),
+            pending(Op::Rerank, 2, t0),
+            pending(Op::Rerank, 60, t0),
+        ];
+        assert_eq!(
+            classify(&both, (t0, at(115)), budget, 0),
+            vec![Fallback::OverBudget]
+        );
+        // The first answered late, after the second started: its search
+        // fell back though it answered before the turn ended.
+        let late = [embed(), ranked_ok(2, 150, t0), ranked_ok(60, 70, t0)];
+        assert_eq!(
+            classify(&late, (t0, at(80)), budget, 0),
+            vec![Fallback::OverBudget]
+        );
+    }
+
+    /// A rerank right after a clean one, with no embed between, is a second
+    /// search whose query vector came from the memo (its documents changed,
+    /// so the rerank memo missed). Judged on its own.
+    #[test]
+    fn a_search_with_its_embed_from_the_memo_is_judged_on_its_rerank() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let budget = Duration::from_millis(800);
+        let embed = call(Op::EmbedQuery, 10, 20, Answer::Vectors { empty: 0 }, t0);
+        let clean = [embed.clone(), ranked_ok(20, 30, t0), ranked_ok(40, 50, t0)];
+        assert_eq!(classify(&clean, (t0, at(60)), budget, 0), vec![]);
+        let unusable = call(
+            Op::Rerank,
+            40,
+            50,
+            Answer::Ranked {
+                len: 0,
+                in_range: true,
+            },
+            t0,
+        );
+        assert_eq!(
+            classify(
+                &[embed, ranked_ok(20, 30, t0), unusable],
+                (t0, at(60)),
+                budget,
+                0
+            ),
+            vec![Fallback::RerankUnusable]
+        );
+    }
+
+    /// A query embed the store gave up on: pending at the turn's end, or
+    /// still running when the next search embeds again (its memo had no
+    /// vector yet). Over budget, not stopped-after-embed or unexpected.
+    #[test]
+    fn a_query_embed_given_up_on_is_over_budget() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let budget = Duration::from_millis(50);
+        assert_eq!(
+            classify(&[pending(Op::EmbedQuery, 1, t0)], (t0, at(60)), budget, 0),
+            vec![Fallback::OverBudget]
+        );
+        let again = [
+            pending(Op::EmbedQuery, 1, t0),
+            call(Op::EmbedQuery, 60, 61, Answer::Vectors { empty: 0 }, t0),
+            ranked_ok(61, 70, t0),
+        ];
+        assert_eq!(
+            classify(&again, (t0, at(80)), budget, 0),
+            vec![Fallback::OverBudget]
+        );
+    }
+
+    /// The store awaits a passage embed in full, so a call that starts while
+    /// one runs is not the store's.
+    #[test]
+    fn a_call_during_a_running_passage_embed_is_unexpected() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let budget = Duration::from_millis(800);
+        let calls = [
+            pending(Op::EmbedPassage, 0, t0),
+            call(Op::EmbedQuery, 10, 20, Answer::Vectors { empty: 0 }, t0),
+            ranked_ok(20, 30, t0),
+        ];
+        assert_eq!(
+            classify(&calls, (t0, at(40)), budget, 0),
+            vec![Fallback::Unexpected]
+        );
+    }
+
+    /// The log records a call when it starts and completes it in place: a
+    /// late answer never becomes an entry of a later window, and a failure
+    /// that comes late is still found from the window it started in.
+    #[tokio::test]
+    async fn a_late_answer_stays_in_the_window_that_made_the_call() {
+        let observed = Arc::new(Observed::new(Arc::new(FakeEncoder(FakeMode::SlowRerank(
+            100,
+        )))));
+        let docs = vec!["a".to_string()];
+        let task = {
+            let (observed, docs) = (observed.clone(), docs.clone());
+            tokio::spawn(async move { observed.rerank("q", &docs, 1).await })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let window = observed.since(0);
+        assert_eq!(window.len(), 1);
+        assert_eq!(window[0].answer, Answer::Pending);
+        assert!(window[0].end.is_none());
+        let next = observed.mark();
+        task.await.unwrap().unwrap();
+        assert!(observed.since(next).is_empty());
+        let done = observed.since(0);
+        assert_eq!(done.len(), 1);
+        assert!(matches!(done[0].answer, Answer::Ranked { .. }));
+        assert!(done[0].end.is_some());
+
+        let failing = Observed::new(Arc::new(FakeEncoder(FakeMode::FailingQueries)));
+        let from = failing.mark();
+        assert!(failing.embed(&["q".to_string()], "query").await.is_err());
+        assert!(failing.failure_since(from, "q".into()).is_err());
     }
 
     /// `--local` with nothing listening: refused before any question, exit
@@ -3402,7 +3608,12 @@ text = "What is my password?"
         let mut h = HybridRun {
             measured: vec![
                 hm("m1", Kind::Direct, true, vec![]),
-                hm("m2", Kind::WordForm, false, vec![Fallback::MissedSearch]),
+                hm(
+                    "m2",
+                    Kind::WordForm,
+                    false,
+                    vec![Fallback::StoppedAfterEmbed],
+                ),
             ],
             encoder: "bge-m3".into(),
             base_url: "http://127.0.0.1:7374".into(),

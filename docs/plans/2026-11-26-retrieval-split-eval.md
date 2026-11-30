@@ -608,3 +608,16 @@ when routing leans, the datastore plan when search leans.
   one gate, `node scripts/verify.mjs`, and denies `unwrap`, `expect`, `panic` and `unsafe`; this branch is brought
   up to `main` and under that gate before RQ-4. The empty `app/src/recall_eval.rs` in the main checkout (the
   builder's mistake noted above) is still there; it blocks merging this branch into `main` until it is deleted.
+- 2026-11-30. **The eval brought under `main`'s recall-cost fixes (RC-2, RC-3).** After the merge of `main`
+  (`2524320`) verify failed in `app/src/recall_eval.rs` for two reasons. (1) RC-2: the store answers a turn's second
+  identical fact search from its memo, so the encoder sees one `/embed` and one `/rerank` a turn, not two; the
+  owner's decision (30 Nov): expect 1 (`SEARCHES_PER_TURN = 1`) and retire the `missed-search` fallback and its
+  test. (2) RC-3: `within` stops waiting for an encoder call at the search's budget without cancelling it, and the
+  eval's `Observed` logged a call only when it answered, so a slow rerank was missing from its question's window
+  (`a_slow_rerank_is_a_counted_fallback` got `stopped-after-embed`) and landed in the next question's. `Observed`
+  now records a call when it starts (`Answer::Pending`, no end) and completes it in place; `classify` reads a call
+  still pending at the turn's end, or still running when the next call starts, as `over-budget`; a rerank right
+  after a rerank is a search whose query vector came from the memo (judged on its own rerank, not `unexpected`);
+  a call starting while a passage embed or the same search's query embed still runs stays `unexpected`. Five new
+  `classify` tests and one `Observed` test; no existing assertion changed. Verify: all steps passed, 1095 tests
+  passed, 0 failed, 2 ignored.
