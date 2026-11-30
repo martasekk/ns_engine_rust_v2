@@ -1,5 +1,6 @@
 //! The wire of `nschannel_tcp`, driven by raw `TcpStream` clients
 //! (multi-conversation plan Phase 3, S3.3).
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::net::SocketAddr;
 use std::sync::Arc;

@@ -8,7 +8,6 @@ use super::reply::value_text;
 use super::Engine;
 use nscore::ToolOutcome;
 
-
 impl Engine {
     /// The `recall` search itself (M6 §7): verbatim turns beyond the window
     /// first, then live facts, with the lowest trust among them.

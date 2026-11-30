@@ -10,7 +10,6 @@ name = "nschannel_tcp"
 ns-core = { path = "../core" }
 ns-channel-hub = { path = "../channel-hub" }
 ns-identity = { path = "../identity" }
-async-trait = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

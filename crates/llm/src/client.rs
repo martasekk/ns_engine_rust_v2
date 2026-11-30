@@ -254,8 +254,8 @@ impl OpenRouterClient {
     ) {
         let Some(trace) = &self.trace else { return };
         let mut entry = serde_json::json!({
-            "at_ms": crate::trace::now_ms(),
-            "at": nscore::time::format_utc(crate::trace::now_ms()),
+            "at_ms": nscore::now_ms(),
+            "at": nscore::time::format_utc(nscore::now_ms()),
             "role": self.label,
             "url": url,
             "model": request.get("model").cloned().unwrap_or(serde_json::Value::Null),

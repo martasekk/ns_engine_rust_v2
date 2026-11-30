@@ -84,6 +84,10 @@ that no flow id is reserved.)
 
 ## Rules for every chunk
 
+History: these were the rules while the `flows` branch was built; it was merged into main (`cbdc0ae`). Since 30 Nov
+2026 the workspace is formatted, `docs/flows-gate.sh` is gone, and the gate is `node scripts/verify.mjs` (see
+`CLAUDE.md`).
+
 - Work only in `C:\Users\Acemagic\ns_engine_rust_v2-flows` (branch `flows`). Touch only the files the brief names.
 - **Never run `cargo fmt`** (write mode): 13 files are unformatted at the branch point and must stay as they are.
   Format a file you created with `rustfmt --edition 2021 <file>`; in an existing file, format your own lines by hand.

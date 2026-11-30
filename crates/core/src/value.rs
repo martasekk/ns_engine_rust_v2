@@ -19,9 +19,19 @@ pub fn min_trust(chain: &[Trust]) -> Trust {
 #[serde(tag = "type")]
 pub enum Provenance {
     Constant,
-    UserInput { turn: u32, start: u32, end: u32 },
-    CopiedOutput { call: EventId, path: String },
-    Transform { func: String, inputs: Vec<Provenance> },
+    UserInput {
+        turn: u32,
+        start: u32,
+        end: u32,
+    },
+    CopiedOutput {
+        call: EventId,
+        path: String,
+    },
+    Transform {
+        func: String,
+        inputs: Vec<Provenance>,
+    },
     Residual,
 }
 

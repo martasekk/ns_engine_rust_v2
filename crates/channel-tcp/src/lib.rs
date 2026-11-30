@@ -66,6 +66,7 @@
 //! |--------------|-----------------------------------------------------|
 //! | [`listener`] | the socket, the accept loop and one connection      |
 //! | [`wire`]     | the line formats, and the bounds on a hello         |
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // shortcut: lint debt, removed crate by crate in Phase 1
 
 mod listener;
 mod wire;

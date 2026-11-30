@@ -20,7 +20,9 @@ pub struct ReqwestToolTransport {
 
 impl ReqwestToolTransport {
     pub fn new() -> Self {
-        Self { client: reqwest::Client::new() }
+        Self {
+            client: reqwest::Client::new(),
+        }
     }
 }
 
@@ -37,7 +39,13 @@ impl ToolTransport for ReqwestToolTransport {
         url: &str,
         body: &serde_json::Value,
     ) -> Result<(u16, serde_json::Value), String> {
-        let resp = self.client.post(url).json(body).send().await.map_err(|e| e.to_string())?;
+        let resp = self
+            .client
+            .post(url)
+            .json(body)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
         let status = resp.status().as_u16();
         let body: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
         Ok((status, body))
@@ -52,7 +60,10 @@ pub struct MockToolTransport {
 
 impl MockToolTransport {
     pub fn new(responses: Vec<Result<(u16, serde_json::Value), String>>) -> Arc<Self> {
-        Arc::new(Self { responses: Mutex::new(responses.into()), requests: Mutex::new(Vec::new()) })
+        Arc::new(Self {
+            responses: Mutex::new(responses.into()),
+            requests: Mutex::new(Vec::new()),
+        })
     }
 }
 
@@ -63,7 +74,14 @@ impl ToolTransport for MockToolTransport {
         url: &str,
         body: &serde_json::Value,
     ) -> Result<(u16, serde_json::Value), String> {
-        self.requests.lock().unwrap().push((url.to_string(), body.clone()));
-        self.responses.lock().unwrap().pop_front().unwrap_or(Err("mock queue exhausted".into()))
+        self.requests
+            .lock()
+            .unwrap()
+            .push((url.to_string(), body.clone()));
+        self.responses
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or(Err("mock queue exhausted".into()))
     }
 }
