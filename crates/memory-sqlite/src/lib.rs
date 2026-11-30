@@ -248,13 +248,9 @@ fn digest_text(topic: &str, established_json: &str, open_json: &str) -> String {
             .unwrap_or_default()
             .join("; ")
     };
-    format!(
-        "{topic}. {} {}",
-        list(established_json),
-        list(open_json)
-    )
-    .trim()
-    .to_string()
+    format!("{topic}. {} {}", list(established_json), list(open_json))
+        .trim()
+        .to_string()
 }
 
 /// What a fact is embedded as (M11 T1.1): `key + " " + value`, with the key's
@@ -870,7 +866,10 @@ impl SqliteStore {
             .collect();
         let by_id: std::collections::HashMap<(String, u64), &Fact> =
             stored.iter().map(|(f, _)| (key_of(f), f)).collect();
-        let rows: Vec<&Fact> = fused.iter().filter_map(|id| by_id.get(id).copied()).collect();
+        let rows: Vec<&Fact> = fused
+            .iter()
+            .filter_map(|id| by_id.get(id).copied())
+            .collect();
         if rows.is_empty() {
             return Ok(None);
         }
@@ -1415,7 +1414,12 @@ impl MemoryStore for SqliteStore {
                     .map_err(io_err)?;
                 for row in rows {
                     let (rowid, session_id, topic, established, open) = row.map_err(io_err)?;
-                    pending.push(("digest", session_id, rowid, digest_text(&topic, &established, &open)));
+                    pending.push((
+                        "digest",
+                        session_id,
+                        rowid,
+                        digest_text(&topic, &established, &open),
+                    ));
                 }
             }
             // M11 T1.1: the same three lines for facts. `owner` is the scope
@@ -2632,7 +2636,9 @@ mod tests {
         }
     }
 
-    fn corpus_store(enc: Option<std::sync::Arc<dyn nscore::TextEncoder>>) -> (tempfile::TempDir, SqliteStore, SessionId) {
+    fn corpus_store(
+        enc: Option<std::sync::Arc<dyn nscore::TextEncoder>>,
+    ) -> (tempfile::TempDir, SqliteStore, SessionId) {
         let dir = tempfile::tempdir().unwrap();
         let mut store = SqliteStore::open(&dir.path().join("t.sqlite")).unwrap();
         if let Some(e) = enc {
@@ -2698,9 +2704,8 @@ mod tests {
     /// invalidates rather than mixes two geometries in one index.
     #[tokio::test]
     async fn a_model_change_invalidates_rather_than_mixing() {
-        let (dir, store, sid) = corpus_store(Some(std::sync::Arc::new(ScriptedEncoder::new(
-            "bge-m3",
-        ))));
+        let (dir, store, sid) =
+            corpus_store(Some(std::sync::Arc::new(ScriptedEncoder::new("bge-m3"))));
         fill(&store, &sid).await;
         assert_eq!(store.backfill_embeddings(100).await.unwrap(), 4);
         drop(store);
@@ -2734,9 +2739,8 @@ mod tests {
     /// with vectors already stored: the failure must not cost a line.
     #[tokio::test]
     async fn with_the_service_down_the_hybrid_search_is_exactly_the_bm25_list() {
-        let (dir, store, sid) = corpus_store(Some(std::sync::Arc::new(ScriptedEncoder::new(
-            "bge-m3",
-        ))));
+        let (dir, store, sid) =
+            corpus_store(Some(std::sync::Arc::new(ScriptedEncoder::new("bge-m3"))));
         fill(&store, &sid).await;
         store.backfill_embeddings(100).await.unwrap();
         let q = "what is our budget for the campaign";
@@ -2759,9 +2763,8 @@ mod tests {
     /// line it is asking about. bm25 cannot return it; the fused arm does.
     #[tokio::test]
     async fn the_vector_arm_finds_a_paraphrase_bm25_cannot() {
-        let (_d, store, sid) = corpus_store(Some(std::sync::Arc::new(ScriptedEncoder::new(
-            "bge-m3",
-        ))));
+        let (_d, store, sid) =
+            corpus_store(Some(std::sync::Arc::new(ScriptedEncoder::new("bge-m3"))));
         fill(&store, &sid).await;
         store.backfill_embeddings(100).await.unwrap();
         let q = "how much money are we allowed to spend";
@@ -2783,9 +2786,8 @@ mod tests {
     /// lexical rather than holding the turn.
     #[tokio::test]
     async fn a_recall_over_the_rerank_budget_falls_back_to_lexical() {
-        let (dir, store, sid) = corpus_store(Some(std::sync::Arc::new(ScriptedEncoder::new(
-            "bge-m3",
-        ))));
+        let (dir, store, sid) =
+            corpus_store(Some(std::sync::Arc::new(ScriptedEncoder::new("bge-m3"))));
         fill(&store, &sid).await;
         store.backfill_embeddings(100).await.unwrap();
         let q = "what is our budget for the campaign";
@@ -2808,7 +2810,11 @@ mod tests {
             .unwrap();
         assert_eq!(hybrid, lexical, "over budget must return today's list");
         // The budget bounds the wait too: one slow round trip, not two.
-        assert!(started.elapsed().as_millis() < 200, "{:?}", started.elapsed());
+        assert!(
+            started.elapsed().as_millis() < 200,
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     /// T3.6's substrate: digests are embedded by the same backfill and read
@@ -2829,9 +2835,8 @@ mod tests {
             last_turn: 2,
             at: Timestamp(1),
         };
-        let (_d, store, _sid) = corpus_store(Some(std::sync::Arc::new(ScriptedEncoder::new(
-            "bge-m3",
-        ))));
+        let (_d, store, _sid) =
+            corpus_store(Some(std::sync::Arc::new(ScriptedEncoder::new("bge-m3"))));
         store
             .put_session_digest(&digest("a", "what the campaign budget is"))
             .await
@@ -2842,7 +2847,11 @@ mod tests {
             .unwrap();
 
         assert!(
-            store.nearest_digests("global", "how much can we spend", 2).await.unwrap().is_empty(),
+            store
+                .nearest_digests("global", "how much can we spend", 2)
+                .await
+                .unwrap()
+                .is_empty(),
             "no vectors stored yet: the exemplars step did not happen"
         );
         store.backfill_embeddings(100).await.unwrap();
@@ -2927,7 +2936,10 @@ mod tests {
         for q in ["campaign budget", "martin", "deadline friday", "nothing"] {
             let lexical = store.search_facts("global", q, 5).await.unwrap();
             let hybrid = store.search_facts_hybrid("global", q, 5).await.unwrap();
-            assert_eq!(hybrid, lexical, "service down must be today's list for {q:?}");
+            assert_eq!(
+                hybrid, lexical,
+                "service down must be today's list for {q:?}"
+            );
         }
     }
 
@@ -2983,11 +2995,7 @@ mod tests {
             "put_fact embedded them; the backfill must find nothing"
         );
         assert_eq!(
-            store
-                .fact_vectors("global", "bge-m3")
-                .await
-                .unwrap()
-                .len(),
+            store.fact_vectors("global", "bge-m3").await.unwrap().len(),
             3
         );
 
@@ -2998,7 +3006,11 @@ mod tests {
             .await
             .unwrap();
         let live = store.fact_vectors("global", "bge-m3").await.unwrap();
-        assert_eq!(live.len(), 3, "one version per key stays reachable: {live:?}");
+        assert_eq!(
+            live.len(),
+            3,
+            "one version per key stays reachable: {live:?}"
+        );
         assert!(live
             .iter()
             .any(|(f, _)| f.key == "campaign.budget" && f.valid_from == Timestamp(9)));

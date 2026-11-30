@@ -81,7 +81,6 @@ pub enum EngineError {
     RequestCap { spent: u32, cap: u32 },
 }
 
-
 impl Engine {
     pub fn new(parts: HarnessParts, cfg: EngineConfig) -> Self {
         Self::with_clock(

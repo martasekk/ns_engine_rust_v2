@@ -29,7 +29,6 @@ pub(super) fn last_proposal_ran(events: &[nscore::Event], turn: u32) -> bool {
         .unwrap_or(false)
 }
 
-
 impl Engine {
     /// Append one `ModelCall` for every provider call recorded in `sink`
     /// since its last drain (M7 T0.1).

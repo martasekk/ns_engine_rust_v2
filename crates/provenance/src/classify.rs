@@ -9,9 +9,20 @@ fn value_as_match_string(v: &serde_json::Value) -> String {
 }
 
 fn find_output_leaf(v: &serde_json::Value, index: &ValueIndex) -> Option<(Provenance, Trust)> {
-    index.output_leaves.iter().rev().find(|l| l.value == *v).map(|l| {
-        (Provenance::CopiedOutput { call: l.call, path: l.path.clone() }, l.trust)
-    })
+    index
+        .output_leaves
+        .iter()
+        .rev()
+        .find(|l| l.value == *v)
+        .map(|l| {
+            (
+                Provenance::CopiedOutput {
+                    call: l.call,
+                    path: l.path.clone(),
+                },
+                l.trust,
+            )
+        })
 }
 
 fn find_user_span(
@@ -24,8 +35,16 @@ fn find_user_span(
     if needle.is_empty() || !needle.chars().any(|c| c.is_alphanumeric()) {
         return None;
     }
-    let current = index.user_texts.iter().rev().filter(|(t, _)| *t == current_turn);
-    let earlier = index.user_texts.iter().rev().filter(|(t, _)| *t != current_turn);
+    let current = index
+        .user_texts
+        .iter()
+        .rev()
+        .filter(|(t, _)| *t == current_turn);
+    let earlier = index
+        .user_texts
+        .iter()
+        .rev()
+        .filter(|(t, _)| *t != current_turn);
     for (turn, text) in current.chain(earlier) {
         if let Some(start) = text.find(needle) {
             return Some((
@@ -71,9 +90,10 @@ fn classify_value(
         return hit;
     }
     // 4: registered normalizers over sources 1–2
-    for (func, normalized) in
-        [("trim", needle.trim().to_string()), ("lowercase", needle.to_lowercase())]
-    {
+    for (func, normalized) in [
+        ("trim", needle.trim().to_string()),
+        ("lowercase", needle.to_lowercase()),
+    ] {
         if normalized == needle {
             continue; // normalization changed nothing; already tried
         }
@@ -81,7 +101,13 @@ fn classify_value(
         let hit = find_output_leaf(&as_value, index)
             .or_else(|| find_user_span(&normalized, index, current_turn));
         if let Some((prov, trust)) = hit {
-            return (Provenance::Transform { func: func.into(), inputs: vec![prov] }, trust);
+            return (
+                Provenance::Transform {
+                    func: func.into(),
+                    inputs: vec![prov],
+                },
+                trust,
+            );
         }
     }
     // 5: matched nothing — the model made it up. Trust::System (model-internal,
@@ -103,7 +129,14 @@ pub fn classify_args(
             map.iter()
                 .map(|(k, v)| {
                     let (prov, trust) = classify_value(k, v, spec, index, current_turn);
-                    (k.clone(), TaggedValue { value: v.clone(), prov, trust })
+                    (
+                        k.clone(),
+                        TaggedValue {
+                            value: v.clone(),
+                            prov,
+                            trust,
+                        },
+                    )
                 })
                 .collect()
         })
@@ -137,7 +170,10 @@ mod tests {
 
     fn index() -> ValueIndex {
         ValueIndex {
-            user_texts: vec![(1, "order a widget please".into()), (2, "make it so".into())],
+            user_texts: vec![
+                (1, "order a widget please".into()),
+                (2, "make it so".into()),
+            ],
             output_leaves: vec![OutputLeaf {
                 call: EventId(7),
                 path: "$.order.id".into(),
@@ -168,7 +204,10 @@ mod tests {
         match &tv.prov {
             Provenance::UserInput { turn, start, end } => {
                 assert_eq!(*turn, 1);
-                assert_eq!(&"order a widget please"[*start as usize..*end as usize], "widget");
+                assert_eq!(
+                    &"order a widget please"[*start as usize..*end as usize],
+                    "widget"
+                );
             }
             other => panic!("expected UserInput, got {other:?}"),
         }
@@ -209,8 +248,12 @@ mod tests {
     fn current_turn_user_text_is_searched_first() {
         let mut idx = index();
         idx.user_texts.push((2, "widget again".into()));
-        let out =
-            classify_args(&serde_json::json!({"product": "widget"}), &spec_with_enum(), &idx, 2);
+        let out = classify_args(
+            &serde_json::json!({"product": "widget"}),
+            &spec_with_enum(),
+            &idx,
+            2,
+        );
         let (_, tv) = &out[0];
         assert!(matches!(&tv.prov, Provenance::UserInput { turn: 2, .. }));
     }
@@ -223,8 +266,12 @@ mod tests {
         let mut idx = index();
         idx.user_texts.push((2, "well, so be it! ?".into()));
         for junk in [", ", ",", " ", "!?", "! ?"] {
-            let out =
-                classify_args(&serde_json::json!({"product": junk}), &spec_with_enum(), &idx, 2);
+            let out = classify_args(
+                &serde_json::json!({"product": junk}),
+                &spec_with_enum(),
+                &idx,
+                2,
+            );
             let (_, tv) = &out[0];
             assert!(
                 matches!(tv.prov, Provenance::Residual),
@@ -233,7 +280,12 @@ mod tests {
             );
         }
         // single meaningful characters still ground
-        let out = classify_args(&serde_json::json!({"product": "b"}), &spec_with_enum(), &idx, 2);
+        let out = classify_args(
+            &serde_json::json!({"product": "b"}),
+            &spec_with_enum(),
+            &idx,
+            2,
+        );
         assert!(matches!(&out[0].1.prov, Provenance::UserInput { .. }));
     }
 }

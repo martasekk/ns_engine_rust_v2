@@ -164,9 +164,7 @@ fn widen_to_nullable(prop: &mut serde_json::Value) {
                 obj["type"] = serde_json::json!([t, "null"]);
             }
         }
-        Some(serde_json::Value::Array(ts))
-            if !ts.iter().any(|t| t.as_str() == Some("null")) =>
-        {
+        Some(serde_json::Value::Array(ts)) if !ts.iter().any(|t| t.as_str() == Some("null")) => {
             let mut ts = ts.clone();
             ts.push(serde_json::json!("null"));
             obj["type"] = serde_json::Value::Array(ts);
@@ -580,7 +578,10 @@ mod strict_schema_tests {
             false,
         );
         let props = &t["function"]["parameters"]["properties"];
-        assert_eq!(props["screen"]["type"], serde_json::json!(["string", "null"]));
+        assert_eq!(
+            props["screen"]["type"],
+            serde_json::json!(["string", "null"])
+        );
         assert_eq!(
             props["modifiers"]["type"],
             serde_json::json!(["array", "null"])
