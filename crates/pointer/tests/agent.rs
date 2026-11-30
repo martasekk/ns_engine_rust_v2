@@ -2,6 +2,7 @@
 //! protocol, no socket and no desktop. Doubles as the conformance suite for
 //! an agent written in another language — every assertion here is a rule
 //! `docs/pointer-protocol.md` states.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use nspointer::agent::{Agent, AgentConfig, Audit, Limits};
 use nspointer::client::RemotePointer;

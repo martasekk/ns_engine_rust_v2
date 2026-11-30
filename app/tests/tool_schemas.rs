@@ -15,6 +15,7 @@
 //!
 //! The provider rejects on the first offender and fails the entire request,
 //! so one loose spec takes the whole turn with it.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use nscore::SchemaProfile;
 

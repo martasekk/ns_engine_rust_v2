@@ -1,5 +1,6 @@
 //! The compression pipeline, against the rules `A11y-Compressor`
 //! (arXiv 2605.00551) measured.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use nspointer::ui::{compress, Options, UiNode, UiView};
 use nspointer::Point;

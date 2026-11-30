@@ -6,10 +6,6 @@ use async_trait::async_trait;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-pub trait HarnessPlugin {
-    fn build(&self, app: &mut HarnessBuilder);
-}
-
 /// The default summarizer: never summarizes (M6 §5.1 layer off).
 pub struct NoopSummarizer;
 
@@ -65,11 +61,6 @@ pub struct HarnessParts {
 impl HarnessBuilder {
     pub fn new() -> Self {
         Self::default()
-    }
-
-    pub fn add_plugin(mut self, p: &dyn HarnessPlugin) -> Self {
-        p.build(&mut self);
-        self
     }
 
     pub fn set_emitter(&mut self, e: Box<dyn Emitter>) {
