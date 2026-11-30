@@ -1,0 +1,7 @@
+# Clippy settings for the whole workspace (see docs/rust-guardrails.md, "Enforce it with commands").
+# unwrap_used, expect_used and panic are denied in Cargo.toml's [workspace.lints.clippy]; these keys let
+# #[test] functions and #[cfg(test)] modules keep them. Files under tests/ need their own
+# #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] line for their helper functions.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true

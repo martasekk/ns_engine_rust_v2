@@ -644,7 +644,6 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "base64",
- "hmac",
  "ns-channel-hub",
  "ns-channel-tcp",
  "ns-core",
@@ -653,7 +652,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha1",
- "sha2",
  "tempfile",
  "thiserror",
  "tokio",
@@ -672,7 +670,6 @@ dependencies = [
 name = "ns-channel-tcp"
 version = "0.1.0"
 dependencies = [
- "async-trait",
  "base64",
  "ns-channel-hub",
  "ns-core",
@@ -779,7 +776,6 @@ dependencies = [
  "async-trait",
  "ns-core",
  "reqwest",
- "serde",
  "serde_json",
  "tempfile",
  "thiserror",
@@ -828,6 +824,7 @@ dependencies = [
  "ns-evolution",
  "serde_json",
  "tokio",
+ "toml",
 ]
 
 [[package]]

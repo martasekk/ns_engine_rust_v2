@@ -80,10 +80,10 @@ pub struct EmitterContext {
     /// their records. `None` — every scripted double, every caller outside a
     /// turn — leaves the client to the sink it was built with, or to none.
     pub usage: Option<std::sync::Arc<crate::usage::UsageSink>>,
-    /// M12 T4.2: what this call would need to answer the user directly,
-    /// present only on a chat-tier turn with `[llm] chat_act_or_answer` on.
-    /// `None` — every other tier, every other config, every scripted double
-    /// — is the request the emitter has always sent, byte for byte.
+    /// M12 T4.2: what this call would need to answer the user directly. The
+    /// engine offers it on every turn (`engine/src/turn/prompt.rs`); the
+    /// `[llm] chat_act_or_answer` knob that once gated it is retired. `None`,
+    /// as the scripted doubles send, is the request without that offer.
     pub answer: Option<AnswerBlocks>,
 }
 

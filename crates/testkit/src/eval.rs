@@ -2706,20 +2706,6 @@ pub async fn run_all() -> Vec<Ability> {
 /// at a non-zero weight decays the way the shipped config would.
 const ACTIVATION_HALF_LIFE: f32 = 7.0;
 
-/// The same set with one context block blanked on every model call of every
-/// fixture (M9 T0.4), or the full set when `ablate` is `None`.
-///
-/// A parameter rather than a switch the fixtures read off a global: the two
-/// arms are built one after the other in the same process, and `cargo test`
-/// runs this file's own tests beside them.
-pub async fn run_all_ablating(ablate: Option<Ablate>) -> Vec<Ability> {
-    run_all_for(Run {
-        ablate,
-        ..Run::default()
-    })
-    .await
-}
-
 /// The set under one arm's configuration (M9 T3.3).
 pub async fn run_all_for(run: Run) -> Vec<Ability> {
     vec![

@@ -48,13 +48,6 @@ impl Arm {
                 .collect(),
         }
     }
-
-    pub fn pass_rate(&self) -> f64 {
-        if self.total == 0 {
-            return 0.0;
-        }
-        self.passed as f64 / self.total as f64
-    }
 }
 
 /// Both arms for one block.

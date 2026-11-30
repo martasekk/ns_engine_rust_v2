@@ -6,6 +6,7 @@
 //! [`a_reply_reaches_a_web_window_and_a_desktop_socket_at_once`]: a company
 //! whose customer has a browser tab open and a desktop app running is one
 //! conversation, not two, and the engine is not told which is which.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::net::SocketAddr;
 use std::sync::Arc;
