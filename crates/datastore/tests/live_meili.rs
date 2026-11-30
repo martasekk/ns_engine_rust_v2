@@ -10,6 +10,7 @@
 //!
 //! `NS_MEILI_URL` names another address. It creates and deletes two indexes
 //! called `nsdatastore_livetest` and `nsdatastore_livetest_next`.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use nsdatastore::{
     ApiKey, Availability, DatastoreError, Excerpt, Filter, IndexSettings, IndexUid, MeiliClient,

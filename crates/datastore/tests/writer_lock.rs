@@ -2,6 +2,7 @@
 //! a company's lock, the binary refuses to write for that company, and it
 //! says why. Nothing is sent anywhere: the lock is taken before any key is
 //! read, and no key is set.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use nsdatastore::{lock_path, IndexUid, WriterLock};
 use std::path::Path;
