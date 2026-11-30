@@ -428,13 +428,6 @@ pub struct EvolutionPass {
     clock: Box<dyn Fn() -> u64 + Send + Sync>,
 }
 
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
-
 /// Does `turn` already carry a grade from `by` — in the log, or in what this
 /// run has just decided to append to it?
 fn graded_by(
@@ -479,7 +472,7 @@ impl EvolutionPass {
             learned_path,
             ledger_path,
             cfg,
-            clock: Box::new(now_ms),
+            clock: Box::new(nscore::now_ms),
         }
     }
     /// Add a scorer beside the symbolic one. Its grades are recorded under

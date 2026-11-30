@@ -403,7 +403,7 @@ pub struct Report {
 impl Report {
     /// Whether M6 §12.8's trigger has fired for this retriever.
     pub fn trigger_fired(&self) -> bool {
-        self.paraphrase.miss_rate() > 0.20
+        self.paraphrase.miss_rate() > TRIGGER_MISS_RATE
     }
 }
 

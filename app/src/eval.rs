@@ -782,13 +782,6 @@ fn is_hash(s: &str) -> bool {
     s.len() >= 40 && s.chars().all(|c| c.is_ascii_hexdigit())
 }
 
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
-
 /// Runs the set at one `[memory] activation_weight` (M9 T3.3, M10 T5.2),
 /// prints the table and the ledger diff, and returns the process exit code:
 /// 0 when every ability passed, 1 otherwise.
@@ -897,7 +890,7 @@ fn report(
 ) -> i32 {
     print!("{}", render_table(abilities));
 
-    let current = Row::build(harness_hash(Path::new(".")), now_ms(), abilities);
+    let current = Row::build(harness_hash(Path::new(".")), nscore::now_ms(), abilities);
     // M12 T5.2, the same rule again: a run at a wider window or a deeper
     // fact list is a different arm, and a row of its numbers would make the
     // next default diff read as a harness change.
