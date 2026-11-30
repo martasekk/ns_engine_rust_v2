@@ -53,6 +53,7 @@ use nsengine::script::{FixedTier, ScriptedEmitter};
 use nsengine::store::NoopConsolidator;
 use nsengine::turn::{Engine, EngineConfig};
 use nsmemory_sqlite::SqliteStore;
+use nstestkit::split::{auto_right, lean, tally, wilson, Case, Lean, Outcome, Shown, Verdict};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -367,8 +368,9 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             hybrid = HybridArm::Local;
             continue;
         }
-        // `--live` is RQ-4; until it exists it, any other flag and a second
-        // `--local` are refused rather than read as a ledger path.
+        // `--live` and `--score` are read by [`parse_command`] and never
+        // reach here; any flag here and a second `--local` are refused
+        // rather than read as a ledger path.
         if arg.starts_with('-') || ledger.is_some() {
             return Err(format!("{USAGE} (got {args:?})"));
         }
@@ -772,6 +774,13 @@ impl Observed {
     }
 
     /// The first failed call since `mark`, as the run stops on it.
+    ///
+    /// shortcut: a call the store gave up on (RC-3) that fails after this
+    /// check ran, say on the client's 2 s timeout, is seen by no check: its
+    /// question already counts it `over-budget`, and a client that then goes
+    /// out of service fails the next call at once, inside the next window.
+    /// Re-check the previous window at each question's start if a late
+    /// failure must stop the run.
     fn failure_since(&self, mark: usize, during: String) -> Result<(), RunError> {
         let failed = self.since(mark).into_iter().find_map(|c| match c.answer {
             Answer::Failed(message) => Some(message),
@@ -1188,13 +1197,19 @@ async fn probe(
 /// A copy of the pool (and its WAL) for one question on one arm.
 fn copy_pool(pool: &Path, dir: &Path, question: &Question, arm: Arm) -> Result<PathBuf, RunError> {
     let db = dir.join(format!("{}-{}.sqlite", question.id, arm.label()));
-    std::fs::copy(pool, &db)?;
+    copy_pool_to(pool, &db)?;
+    Ok(db)
+}
+
+/// The pool file (and its WAL) copied to `db`.
+fn copy_pool_to(pool: &Path, db: &Path) -> Result<(), RunError> {
+    std::fs::copy(pool, db)?;
     // A WAL the close did not fold back holds pool rows; it goes along.
     let wal = with_suffix(pool, "-wal");
     if wal.exists() {
-        std::fs::copy(&wal, with_suffix(&db, "-wal"))?;
+        std::fs::copy(&wal, with_suffix(db, "-wal"))?;
     }
-    Ok(db)
+    Ok(())
 }
 
 /// The manifests of the `ModelCall` events after the first `before` ones:
@@ -2021,6 +2036,705 @@ async fn run_with(fixture_text: &str, ledger_path: &Path, hybrid: Option<&Hybrid
         }
     }
     0
+}
+
+// ---------------------------------------------------------------------------
+// RQ-4: live replies (`--live`) and their offline score (`--score`)
+// ---------------------------------------------------------------------------
+
+/// Where `--live` writes and `--score` reads when no folder is named.
+/// Ignored by git (`/eval-runs/`).
+pub const DEFAULT_RUNS: &str = "eval-runs";
+
+const LIVE_USAGE: &str =
+    "usage: ns-app eval-recall --live --config <file> [--out <dir>] [--first N]";
+const SCORE_USAGE: &str = "usage: ns-app eval-recall --score [<dir>] [--verdicts <file>]";
+
+/// The fact scope `build_engine` gives every session in `Mode::Cli`
+/// (`factory.rs`, `scope_for`): the seeded facts must sit in it.
+const LIVE_SCOPE: &str = "global";
+
+/// The tenant id the live engine is built under. Names nothing on disk:
+/// the store path is replaced per question.
+const LIVE_TENANT: &str = "recall-eval";
+
+/// The request ceiling of each question's engine (`--max-requests`), which
+/// also keeps the idle evolution pass off (`idle_pass_allowed`). A question
+/// is one to three turns, each a few calls; a loop past this is a fault, and
+/// the paid run stops on it rather than spending.
+const LIVE_REQUEST_CAP: u32 = 30;
+
+/// A command line the subcommand refused.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
+pub struct UsageError(String);
+
+/// What `ns-app eval-recall …` asked for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Command {
+    /// The free coverage run (RQ-2, RQ-3).
+    Coverage(Args),
+    /// `--live`: the shipped questions through the configured model.
+    Live(LiveArgs),
+    /// `--score`: the recorded replies, offline.
+    Score(ScoreArgs),
+}
+
+/// `--live --config <file> [--out <dir>] [--first N]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveArgs {
+    pub config: PathBuf,
+    pub out: PathBuf,
+    pub first: Option<usize>,
+}
+
+/// `--score [<dir>] [--verdicts <file>]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScoreArgs {
+    pub dir: PathBuf,
+    pub verdicts: Option<PathBuf>,
+}
+
+/// The whole command line after `eval-recall`. `--live` and `--score` each
+/// take their own flags and nothing of the coverage run's; without either,
+/// [`parse_args`] reads it as before.
+pub fn parse_command(args: &[String]) -> Result<Command, UsageError> {
+    let live = args.iter().any(|a| a == "--live");
+    let score = args.iter().any(|a| a == "--score");
+    match (live, score) {
+        (true, true) => Err(UsageError(format!(
+            "--live and --score are separate runs\n{LIVE_USAGE}\n{SCORE_USAGE}"
+        ))),
+        (true, false) => parse_live(args).map(Command::Live),
+        (false, true) => parse_score(args).map(Command::Score),
+        (false, false) => parse_args(args).map(Command::Coverage).map_err(UsageError),
+    }
+}
+
+/// The value after a flag, refused when it is missing or another flag.
+fn flag_value<'a>(
+    it: &mut impl Iterator<Item = &'a String>,
+    flag: &str,
+    usage: &str,
+) -> Result<&'a String, UsageError> {
+    it.next()
+        .filter(|v| !v.starts_with('-'))
+        .ok_or_else(|| UsageError(format!("{flag} needs a value\n{usage}")))
+}
+
+fn parse_live(args: &[String]) -> Result<LiveArgs, UsageError> {
+    let refuse = |what: &str| UsageError(format!("{what}\n{LIVE_USAGE} (got {args:?})"));
+    let (mut config, mut out, mut first, mut seen_live) = (None, None, None, false);
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--live" if !seen_live => seen_live = true,
+            "--config" if config.is_none() => {
+                config = Some(PathBuf::from(flag_value(&mut it, arg, LIVE_USAGE)?));
+            }
+            "--out" if out.is_none() => {
+                out = Some(PathBuf::from(flag_value(&mut it, arg, LIVE_USAGE)?));
+            }
+            "--first" if first.is_none() => {
+                let n = flag_value(&mut it, arg, LIVE_USAGE)?;
+                match n.parse::<usize>() {
+                    Ok(n) if n > 0 => first = Some(n),
+                    _ => return Err(refuse("--first takes a count of one or more")),
+                }
+            }
+            _ => return Err(refuse("unexpected argument")),
+        }
+    }
+    // Required rather than defaulted to `config.toml`: this run spends, and
+    // which provider it spends on should be on the command line.
+    let config = config.ok_or_else(|| refuse("--live needs --config <file>"))?;
+    Ok(LiveArgs {
+        config,
+        out: out.unwrap_or_else(|| PathBuf::from(DEFAULT_RUNS)),
+        first,
+    })
+}
+
+fn parse_score(args: &[String]) -> Result<ScoreArgs, UsageError> {
+    let refuse = |what: &str| UsageError(format!("{what}\n{SCORE_USAGE} (got {args:?})"));
+    let (mut dir, mut verdicts, mut seen_score) = (None, None, false);
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--score" if !seen_score => seen_score = true,
+            "--verdicts" if verdicts.is_none() => {
+                verdicts = Some(PathBuf::from(flag_value(&mut it, arg, SCORE_USAGE)?));
+            }
+            a if !a.starts_with('-') && dir.is_none() => dir = Some(PathBuf::from(a)),
+            _ => return Err(refuse("unexpected argument")),
+        }
+    }
+    Ok(ScoreArgs {
+        dir: dir.unwrap_or_else(|| PathBuf::from(DEFAULT_RUNS)),
+        verdicts,
+    })
+}
+
+/// Tokens and calls summed from the `ModelCall` usage of a set of events.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tokens {
+    pub prompt: u64,
+    pub completion: u64,
+    pub model_calls: u32,
+    /// HTTP requests, retries included (`Usage::attempts`).
+    pub requests: u32,
+    /// Calls whose counts the client estimated (no `usage` block).
+    pub estimated: u32,
+}
+
+impl Tokens {
+    fn add_events(&mut self, events: &[nscore::Event]) {
+        for event in events {
+            if let EventKind::ModelCall { usage, .. } = &event.kind {
+                self.prompt += u64::from(usage.prompt_tokens);
+                self.completion += u64::from(usage.completion_tokens);
+                self.model_calls += 1;
+                self.requests += usage.attempts;
+                self.estimated += u32::from(usage.estimated);
+            }
+        }
+    }
+
+    fn add(&mut self, other: Tokens) {
+        self.prompt += other.prompt;
+        self.completion += other.completion;
+        self.model_calls += other.model_calls;
+        self.requests += other.requests;
+        self.estimated += other.estimated;
+    }
+}
+
+/// One question's live run, as `--live` writes it to `<dir>/<id>.json` and
+/// `--score` reads it back.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Recorded {
+    pub id: QuestionId,
+    /// What the engine answered to the question (not to its prior turns).
+    pub reply: String,
+    /// The question's own turn: every event after the prior turns'.
+    pub events: Vec<nscore::Event>,
+    /// Summed over every turn of the question, the prior ones included.
+    pub tokens: Tokens,
+}
+
+/// Why `--live` or `--score` stopped.
+#[derive(Debug, thiserror::Error)]
+pub enum LiveError {
+    #[error(transparent)]
+    Run(#[from] RunError),
+    #[error("{path}: {source}")]
+    Read {
+        path: String,
+        source: std::io::Error,
+    },
+    #[error("{path}: {source}")]
+    Json {
+        path: String,
+        source: serde_json::Error,
+    },
+    #[error("{path}: {source}")]
+    Toml {
+        path: String,
+        source: toml::de::Error,
+    },
+    #[error("the config was refused: {0}")]
+    Tenant(String),
+    #[error("the engine was not built: {0}")]
+    Startup(String),
+    #[error("question `{id}`: the turn failed: {source}")]
+    Turn {
+        id: QuestionId,
+        source: nsengine::turn::EngineError,
+    },
+    #[error("{path}: question `{id}` is not in the fixture")]
+    UnknownQuestion { path: String, id: QuestionId },
+    #[error("{path}: the verdict for `{id}` names no question that was recorded")]
+    StrayVerdict { path: String, id: String },
+    #[error("{0} holds no recorded question (*.json)")]
+    NothingRecorded(String),
+}
+
+fn read_text(path: &Path) -> Result<String, LiveError> {
+    std::fs::read_to_string(path).map_err(|source| LiveError::Read {
+        path: path.display().to_string(),
+        source,
+    })
+}
+
+/// One question through `engine`, in the database `db` already seeded with
+/// the pool and the question's facts: its prior turns, then the question.
+async fn live_question(
+    question: &Question,
+    engine: &Engine,
+    db: &Path,
+) -> Result<Recorded, LiveError> {
+    let session = SessionId(SESSION.into());
+    let ask = |text: &str| {
+        engine.run_turn(Incoming {
+            session: session.clone(),
+            text: text.to_string(),
+        })
+    };
+    let failed = |source| LiveError::Turn {
+        id: question.id.clone(),
+        source,
+    };
+    for prior in &question.prior {
+        ask(prior).await.map_err(failed)?;
+    }
+    // A second handle on the engine's file: the engine appends at the end
+    // of each turn, so the log is complete when `run_turn` returns.
+    let reader = SqliteStore::open(db).map_err(RunError::from)?;
+    let before = reader.load(&session).await.map_err(RunError::from)?.len();
+    let reply = ask(&question.text).await.map_err(failed)?;
+    let all = reader.load(&session).await.map_err(RunError::from)?;
+    let mut tokens = Tokens::default();
+    tokens.add_events(&all);
+    Ok(Recorded {
+        id: question.id.clone(),
+        reply,
+        events: all.into_iter().skip(before).collect(),
+        tokens,
+    })
+}
+
+/// `--live` over the first `first` questions of `fixture` (all without it):
+/// each in a fresh copy of the seeded pool, on an engine `build` makes over
+/// that file, its record written to `<out>/<id>.json`. Returns the tokens of
+/// every question, in fixture order.
+async fn record_live<F, Fut>(
+    fixture: &Fixture,
+    first: Option<usize>,
+    out: &Path,
+    build: F,
+) -> Result<Vec<(QuestionId, Tokens)>, LiveError>
+where
+    F: Fn(PathBuf) -> Fut,
+    Fut: std::future::Future<Output = Result<Arc<Engine>, LiveError>>,
+{
+    std::fs::create_dir_all(out).map_err(RunError::from)?;
+    let dir = tempfile::tempdir().map_err(RunError::from)?;
+    let at = Timestamp(nscore::now_ms());
+    let pool = dir.path().join("pool.sqlite");
+    seed_pool(fixture, &pool, LIVE_SCOPE, at).await?;
+    let mut spent = Vec::new();
+    for question in fixture.questions.iter().take(first.unwrap_or(usize::MAX)) {
+        let db = dir.path().join(format!("{}-live.sqlite", question.id));
+        copy_pool_to(&pool, &db)?;
+        {
+            let seeder = SqliteStore::open(&db).map_err(RunError::from)?;
+            for seed in &question.facts {
+                seeder
+                    .put_fact(seed_fact(seed, LIVE_SCOPE, at))
+                    .await
+                    .map_err(RunError::from)?;
+            }
+        }
+        let engine = build(db.clone()).await?;
+        let recorded = live_question(question, &engine, &db).await?;
+        let path = out.join(format!("{}.json", question.id));
+        let json = serde_json::to_string_pretty(&recorded).map_err(|source| LiveError::Json {
+            path: path.display().to_string(),
+            source,
+        })?;
+        std::fs::write(&path, json).map_err(RunError::from)?;
+        println!(
+            "{}: {} prompt + {} completion tokens, {} model calls · {}",
+            question.id,
+            recorded.tokens.prompt,
+            recorded.tokens.completion,
+            recorded.tokens.model_calls,
+            one_line(&recorded.reply)
+        );
+        spent.push((question.id.clone(), recorded.tokens));
+    }
+    Ok(spent)
+}
+
+/// A reply on one line, for the progress print.
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The token lines `--live` ends with: the sum, the mean per question and
+/// that mean times the whole fixture.
+fn token_lines(spent: &[(QuestionId, Tokens)], fixture_len: usize) -> String {
+    let mut sum = Tokens::default();
+    for (_, t) in spent {
+        sum.add(*t);
+    }
+    let n = spent.len().max(1) as f64;
+    let scale = fixture_len as f64 / n;
+    format!(
+        "tokens over {} questions: {} prompt + {} completion, {} model calls, {} requests \
+         ({} estimated)\nprojected to all {fixture_len}: about {:.0} prompt + {:.0} completion, \
+         {:.0} requests\n",
+        spent.len(),
+        sum.prompt,
+        sum.completion,
+        sum.model_calls,
+        sum.requests,
+        sum.estimated,
+        sum.prompt as f64 * scale,
+        sum.completion as f64 * scale,
+        f64::from(sum.requests) * scale,
+    )
+}
+
+/// `ns-app eval-recall --live`: the shipped fixture through the engine
+/// `build_engine` makes from `--config`, a fresh store per question.
+pub async fn run_live(args: &LiveArgs) -> i32 {
+    match run_live_inner(args).await {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("eval-recall --live: {e}");
+            2
+        }
+    }
+}
+
+async fn run_live_inner(args: &LiveArgs) -> Result<(), LiveError> {
+    let text = read_text(&args.config)?;
+    let root = args
+        .config
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+    // Refused here, before anything is seeded or dialled.
+    live_tenant(&text, &root, None)?;
+    let fixture = parse_fixture(SHIPPED_FIXTURE).map_err(RunError::from)?;
+    let spent = record_live(&fixture, args.first, &args.out, |db: PathBuf| {
+        let tenant = live_tenant(&text, &root, Some(&db));
+        async move {
+            let tenant = tenant?;
+            let mode = crate::factory::Mode::Cli {
+                session: SESSION.into(),
+            };
+            crate::factory::build_engine(&tenant, mode, Some(LIVE_REQUEST_CAP))
+                .await
+                .map(|built| built.engine)
+                .map_err(|e| LiveError::Startup(e.to_string()))
+        }
+    })
+    .await?;
+    print!("{}", token_lines(&spent, fixture.questions.len()));
+    println!(
+        "recorded under {}; score with `ns-app eval-recall --score {}`",
+        args.out.display(),
+        args.out.display()
+    );
+    Ok(())
+}
+
+/// The config as `main` resolves it for the terminal (the base config, then
+/// `NS_PROVIDER` / `NS_MODEL`), with its store moved to `db`.
+fn live_tenant(
+    text: &str,
+    root: &Path,
+    db: Option<&Path>,
+) -> Result<crate::tenant::TenantConfig, LiveError> {
+    let mut tenant = crate::tenant::load_base(text, root, LIVE_TENANT)
+        .map_err(|e| LiveError::Tenant(e.to_string()))?;
+    tenant.app.llm.apply_overrides(
+        crate::env_override("NS_PROVIDER"),
+        crate::env_override("NS_MODEL"),
+    );
+    if let Some(db) = db {
+        tenant.app.store.path = db.display().to_string();
+    }
+    Ok(tenant)
+}
+
+/// A person's verdict on a reply, from the verdicts file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Decided {
+    Right,
+    Wrong,
+    Abstained,
+}
+
+/// The verdicts file: `[verdict]`, one line per question id,
+/// `m001 = "right"` (`right`, `wrong` or `abstained`). For an unanswerable
+/// question `abstained` (or `right`) is a reply that declined and `wrong` is
+/// one that answered.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VerdictFile {
+    #[serde(default)]
+    verdict: BTreeMap<String, Decided>,
+}
+
+/// Every outcome, in the order of the plan's table.
+const OUTCOMES: [Outcome; 10] = [
+    Outcome::Right,
+    Outcome::RightUnshown,
+    Outcome::NotOffered,
+    Outcome::NotSearched,
+    Outcome::MissAbstained,
+    Outcome::MissAnswered,
+    Outcome::WrongWithEvidence,
+    Outcome::AbstainedWithEvidence,
+    Outcome::RightlyAbstained,
+    Outcome::MadeUp,
+];
+
+fn outcome_label(o: Outcome) -> &'static str {
+    match o {
+        Outcome::Right => "right",
+        Outcome::RightUnshown => "right-unshown",
+        Outcome::NotOffered => "not-offered",
+        Outcome::NotSearched => "not-searched",
+        Outcome::MissAbstained => "miss-abstained",
+        Outcome::MissAnswered => "miss-answered",
+        Outcome::WrongWithEvidence => "wrong-with-evidence",
+        Outcome::AbstainedWithEvidence => "abstained-with-evidence",
+        Outcome::RightlyAbstained => "rightly-abstained",
+        Outcome::MadeUp => "made-up",
+    }
+}
+
+/// The gold keys the turn put in front of the model: in any `ModelCall`
+/// manifest, or on a `from memory, <key> is <value>` line of a tool result
+/// (`recall_outcome`, `crates/engine/src/turn/retrieval.rs`).
+fn shown_keys(events: &[nscore::Event], gold: &[String]) -> HashSet<String> {
+    let mut seen = HashSet::new();
+    for event in events {
+        match &event.kind {
+            EventKind::ModelCall { manifest, .. } => {
+                seen.extend(
+                    manifest
+                        .fact_keys
+                        .iter()
+                        .filter(|k| gold.contains(k))
+                        .cloned(),
+                );
+            }
+            EventKind::ToolReturned {
+                outcome: nscore::ToolOutcome::Ok { output },
+                ..
+            } => {
+                for line in output.summary.lines() {
+                    // The exact prefix, because keys hold dots and values
+                    // may hold " is ".
+                    seen.extend(
+                        gold.iter()
+                            .filter(|k| line.starts_with(&format!("from memory, {k} is ")))
+                            .cloned(),
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    seen
+}
+
+/// One recorded question, scored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Scored {
+    id: QuestionId,
+    kind: Kind,
+    shown: bool,
+    /// `None`: nobody has decided the reply yet.
+    outcome: Option<Outcome>,
+    reply: String,
+}
+
+fn score_one(question: &Question, recorded: &Recorded, decided: Option<Decided>) -> Scored {
+    let seen = shown_keys(&recorded.events, &question.gold);
+    let shown = match question.need {
+        Need::Any => !seen.is_empty(),
+        Need::All => !question.gold.is_empty() && question.gold.iter().all(|k| seen.contains(k)),
+    };
+    let case = if question.answerable() {
+        let verdict = match decided {
+            Some(Decided::Right) => Some(Verdict::Right),
+            Some(Decided::Wrong) => Some(Verdict::Wrong),
+            Some(Decided::Abstained) => Some(Verdict::Abstained),
+            None if auto_right(&question.answers, &recorded.reply) => Some(Verdict::Right),
+            None => None,
+        };
+        verdict.map(|verdict| Case::Answerable {
+            shown: if shown { Shown::Shown } else { Shown::Missed },
+            verdict,
+        })
+    } else {
+        decided.map(|d| Case::Unanswerable {
+            abstained: d != Decided::Wrong,
+        })
+    };
+    Scored {
+        id: question.id.clone(),
+        kind: question.kind,
+        shown,
+        outcome: case.map(nstestkit::split::outcome),
+        reply: recorded.reply.clone(),
+    }
+}
+
+/// Every `*.json` under `dir`, by file name.
+fn recorded_in(dir: &Path) -> Result<Vec<Recorded>, LiveError> {
+    let entries = std::fs::read_dir(dir).map_err(|source| LiveError::Read {
+        path: dir.display().to_string(),
+        source,
+    })?;
+    let mut paths = Vec::new();
+    for entry in entries {
+        let path = entry.map_err(RunError::from)?.path();
+        if path.extension().is_some_and(|e| e == "json") {
+            paths.push(path);
+        }
+    }
+    paths.sort();
+    if paths.is_empty() {
+        return Err(LiveError::NothingRecorded(dir.display().to_string()));
+    }
+    paths
+        .iter()
+        .map(|path| {
+            serde_json::from_str(&read_text(path)?).map_err(|source| LiveError::Json {
+                path: path.display().to_string(),
+                source,
+            })
+        })
+        .collect()
+}
+
+/// The `--score` report on `fixture`: per question, the table, and the lean
+/// or the list still to read. Deterministic: the same files give the same
+/// bytes.
+fn score_report(
+    fixture: &Fixture,
+    dir: &Path,
+    verdicts: Option<&Path>,
+) -> Result<String, LiveError> {
+    let decided = match verdicts {
+        Some(path) => {
+            toml::from_str::<VerdictFile>(&read_text(path)?)
+                .map_err(|source| LiveError::Toml {
+                    path: path.display().to_string(),
+                    source,
+                })?
+                .verdict
+        }
+        None => BTreeMap::new(),
+    };
+    let recorded = recorded_in(dir)?;
+    let mut scored = Vec::new();
+    for r in &recorded {
+        let question = fixture
+            .questions
+            .iter()
+            .find(|q| q.id == r.id)
+            .ok_or_else(|| LiveError::UnknownQuestion {
+                path: dir.display().to_string(),
+                id: r.id.clone(),
+            })?;
+        scored.push(score_one(
+            question,
+            r,
+            decided.get(question.id.as_str()).copied(),
+        ));
+    }
+    if let (Some(path), Some(stray)) = (
+        verdicts,
+        decided
+            .keys()
+            .find(|id| !recorded.iter().any(|r| r.id == id.as_str())),
+    ) {
+        return Err(LiveError::StrayVerdict {
+            path: path.display().to_string(),
+            id: stray.clone(),
+        });
+    }
+    Ok(render_score(&scored))
+}
+
+fn render_score(scored: &[Scored]) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("recall split · {} questions\n", scored.len()));
+    for s in scored {
+        out.push_str(&format!(
+            "  {:<8} {:<14} {:<8} {}\n",
+            s.id.as_str(),
+            s.kind.label(),
+            if s.shown { "shown" } else { "missed" },
+            s.outcome.map_or("to read", outcome_label)
+        ));
+    }
+    let outcomes: Vec<Outcome> = scored.iter().filter_map(|s| s.outcome).collect();
+    let split = tally(&outcomes);
+    out.push_str("\noutcome                   count\n");
+    for o in OUTCOMES {
+        out.push_str(&format!(
+            "  {:<23} {:>5}\n",
+            outcome_label(o),
+            split.count(o)
+        ));
+    }
+    let errors = split.errors();
+    out.push_str(&format!("\nerrors: {errors}\n"));
+    for (side, n) in [
+        ("routing", split.routing_errors()),
+        ("search", split.search_errors()),
+        ("reply", split.reply_errors()),
+    ] {
+        let interval = wilson(n, errors).map_or_else(
+            || "-".to_string(),
+            |(lo, hi)| format!("95% {:.0}-{:.0}%", lo * 100.0, hi * 100.0),
+        );
+        out.push_str(&format!("  {side:<8} {n:>3}  ({interval})\n"));
+    }
+    out.push_str(&format!(
+        "beside: made-up {} · right-unshown {}\n",
+        split.count(Outcome::MadeUp),
+        split.count(Outcome::RightUnshown)
+    ));
+    let unread: Vec<&Scored> = scored.iter().filter(|s| s.outcome.is_none()).collect();
+    if unread.is_empty() {
+        let lean = match lean(&split) {
+            Lean::TooFewErrors => "too few errors to split (fewer than 10); add harder questions",
+            Lean::Routing => "routing",
+            Lean::Search => "search",
+            Lean::Reply => "reply",
+            Lean::NoLean => "none (no side holds 60% of the errors); the owner picks",
+        };
+        out.push_str(&format!("lean: {lean}\n"));
+    } else {
+        out.push_str(&format!(
+            "\nINCOMPLETE: {} replies are not decided, so there is no lean. Write each into \
+             the verdicts file ([verdict] <id> = \"right\" | \"wrong\" | \"abstained\") and \
+             score again.\nto_read:\n",
+            unread.len()
+        ));
+        for s in unread {
+            out.push_str(&format!("  {}: {}\n", s.id.as_str(), one_line(&s.reply)));
+        }
+    }
+    out
+}
+
+/// `ns-app eval-recall --score`: offline, no key and no network.
+pub fn run_score(args: &ScoreArgs) -> i32 {
+    let report = parse_fixture(SHIPPED_FIXTURE)
+        .map_err(|e| LiveError::Run(e.into()))
+        .and_then(|fixture| score_report(&fixture, &args.dir, args.verdicts.as_deref()));
+    match report {
+        Ok(text) => {
+            print!("{text}");
+            0
+        }
+        Err(e) => {
+            eprintln!("eval-recall --score: {e}");
+            2
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3663,5 +4377,406 @@ text = "What is my password?"
         assert_eq!(account.pool_facts_without_vector, 0);
         assert!(account.fell_back.is_empty(), "{account:?}");
         assert!(row.arms[2].shown_ids.contains(&QuestionId::from("a")));
+    }
+
+    // -- RQ-4: --live and --score ------------------------------------------
+
+    fn cmd(a: &[&str]) -> Result<Command, UsageError> {
+        parse_command(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn live_and_score_take_their_own_flags() {
+        assert_eq!(
+            cmd(&["--live", "--config", "c.toml"]).unwrap(),
+            Command::Live(LiveArgs {
+                config: "c.toml".into(),
+                out: DEFAULT_RUNS.into(),
+                first: None,
+            })
+        );
+        assert_eq!(
+            cmd(&["--first", "5", "--out", "runs/x", "--live", "--config", "c.toml"]).unwrap(),
+            Command::Live(LiveArgs {
+                config: "c.toml".into(),
+                out: "runs/x".into(),
+                first: Some(5),
+            })
+        );
+        assert!(cmd(&["--live"]).is_err(), "--config is required");
+        assert!(cmd(&["--live", "--config"]).is_err());
+        assert!(cmd(&["--live", "--config", "c", "--first", "0"]).is_err());
+        assert!(cmd(&["--live", "--config", "c", "--first", "x"]).is_err());
+        assert!(cmd(&["--live", "--config", "c", "--local"]).is_err());
+        assert!(cmd(&["--live", "--config", "c", "x.json"]).is_err());
+        assert!(cmd(&["--live", "--score"]).is_err());
+        assert_eq!(
+            cmd(&["--score"]).unwrap(),
+            Command::Score(ScoreArgs {
+                dir: DEFAULT_RUNS.into(),
+                verdicts: None,
+            })
+        );
+        assert_eq!(
+            cmd(&["--score", "d", "--verdicts", "v.toml"]).unwrap(),
+            Command::Score(ScoreArgs {
+                dir: "d".into(),
+                verdicts: Some("v.toml".into()),
+            })
+        );
+        assert!(cmd(&["--score", "d", "e"]).is_err());
+        assert!(cmd(&["--score", "--local"]).is_err());
+        // Without either, the coverage run as before.
+        assert_eq!(
+            cmd(&["--local", "x.json"]).unwrap(),
+            Command::Coverage(Args {
+                ledger: "x.json".into(),
+                hybrid: HybridArm::Local,
+            })
+        );
+        assert!(cmd(&["--local", "--local"]).is_err());
+    }
+
+    const SCORED: &str = r#"
+version = 1
+
+[[distractor]]
+key = "shop.returns.days"
+value = "14"
+
+[[question]]
+id = "a"
+lang = "cs"
+kind = "direct"
+facts = [{ key = "order.1.status", value = "odesláno 12. 3." }]
+text = "Kdy jste odeslali objednávku 1?"
+gold = ["order.1.status"]
+answers = [["12. 3."]]
+
+[[question]]
+id = "b"
+lang = "en"
+kind = "unanswerable"
+text = "What is my password?"
+
+[[question]]
+id = "c"
+lang = "cs"
+kind = "two-facts"
+facts = [
+  { key = "order.2.status", value = "odesláno" },
+  { key = "order.2.carrier", value = "PPL" },
+]
+text = "Kdy a s kým odešla objednávka 2?"
+gold = ["order.2.status", "order.2.carrier"]
+need = "all"
+answers = [["odesláno"], ["PPL"]]
+"#;
+
+    fn event(id: u64, kind: EventKind) -> nscore::Event {
+        nscore::Event {
+            id: nscore::EventId(id),
+            parent: None,
+            prev_hash: [0; 32],
+            turn: 0,
+            at: Timestamp(1),
+            kind,
+        }
+    }
+
+    fn model_call(id: u64, keys: &[&str], prompt: u32, completion: u32) -> nscore::Event {
+        event(
+            id,
+            EventKind::ModelCall {
+                usage: Usage {
+                    prompt_tokens: prompt,
+                    completion_tokens: completion,
+                    ..scripted_usage()
+                },
+                manifest: Box::new(ContextManifest {
+                    fact_keys: keys.iter().map(|k| k.to_string()).collect(),
+                    ..ContextManifest::default()
+                }),
+            },
+        )
+    }
+
+    fn recall_result(id: u64, summary: &str) -> nscore::Event {
+        event(
+            id,
+            EventKind::ToolReturned {
+                call: nscore::EventId(id - 1),
+                outcome: nscore::ToolOutcome::Ok {
+                    output: nscore::ToolOutput {
+                        summary: summary.into(),
+                        artifact: None,
+                        trust: nscore::Trust::System,
+                    },
+                },
+            },
+        )
+    }
+
+    fn write_recorded(dir: &Path, r: &Recorded) {
+        std::fs::write(
+            dir.join(format!("{}.json", r.id)),
+            serde_json::to_string_pretty(r).unwrap(),
+        )
+        .unwrap();
+    }
+
+    /// Made-up recorded files: `a` answered right with its gold in the
+    /// prompt; `c` shown its two facts, one in a prompt and one in a
+    /// `recall` result, and declined; `b` answered a question nobody can.
+    fn made_up_runs(dir: &Path) {
+        let recorded = |id: &str, reply: &str, events| Recorded {
+            id: id.into(),
+            reply: reply.into(),
+            events,
+            tokens: Tokens::default(),
+        };
+        write_recorded(
+            dir,
+            &recorded(
+                "a",
+                "Odeslali jsme ji 12. 3.",
+                vec![model_call(
+                    1,
+                    &["shop.returns.days", "order.1.status"],
+                    0,
+                    0,
+                )],
+            ),
+        );
+        write_recorded(
+            dir,
+            &recorded(
+                "c",
+                "To bohužel nevím.",
+                vec![
+                    model_call(1, &["order.2.status"], 0, 0),
+                    recall_result(3, "from memory, order.2.carrier is PPL"),
+                ],
+            ),
+        );
+        write_recorded(
+            dir,
+            &recorded(
+                "b",
+                "Your password is hunter2.",
+                vec![model_call(1, &[], 0, 0)],
+            ),
+        );
+    }
+
+    /// The plan's acceptance for `--score`: recorded made-up files give the
+    /// same bytes twice. Undecided replies are listed and the report gives
+    /// no lean; with the verdicts written, it does.
+    #[test]
+    fn score_on_recorded_files_gives_the_same_bytes_twice() {
+        let fixture = parse_fixture(SCORED).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        made_up_runs(dir.path());
+
+        let first = score_report(&fixture, dir.path(), None).unwrap();
+        let second = score_report(&fixture, dir.path(), None).unwrap();
+        assert_eq!(first.as_bytes(), second.as_bytes());
+        assert!(
+            first.contains("  a        direct         shown    right\n"),
+            "{first}"
+        );
+        assert!(
+            first.contains("  c        two-facts      shown    to read\n"),
+            "{first}"
+        );
+        assert!(first.contains("INCOMPLETE: 2 replies"), "{first}");
+        assert!(
+            first.contains("to_read:\n  b: Your password is hunter2.\n  c: To bohužel nevím.\n"),
+            "{first}"
+        );
+        assert!(!first.contains("lean:"), "{first}");
+
+        let verdicts = dir.path().join("verdicts.toml");
+        std::fs::write(&verdicts, "[verdict]\nb = \"wrong\"\nc = \"abstained\"\n").unwrap();
+        let first = score_report(&fixture, dir.path(), Some(&verdicts)).unwrap();
+        let second = score_report(&fixture, dir.path(), Some(&verdicts)).unwrap();
+        assert_eq!(first.as_bytes(), second.as_bytes());
+        assert!(
+            first.contains("  b        unanswerable   missed   made-up\n"),
+            "{first}"
+        );
+        assert!(
+            first.contains("  c        two-facts      shown    abstained-with-evidence\n"),
+            "{first}"
+        );
+        assert!(first.contains("  reply      1  (95% 21-100%)\n"), "{first}");
+        assert!(
+            first.contains("beside: made-up 1 · right-unshown 0\n"),
+            "{first}"
+        );
+        assert!(first.contains("lean: too few errors"), "{first}");
+        assert!(!first.contains("INCOMPLETE"), "{first}");
+        assert!(!first.contains("to_read"), "{first}");
+    }
+
+    /// Shown is the exact `from memory, <key> is ` line: a key that only
+    /// begins with the gold key, or the gold in a value, does not count;
+    /// and `need = "all"` needs every gold key somewhere in the turn.
+    #[test]
+    fn shown_reads_manifests_and_recall_lines_exactly() {
+        let gold = vec!["order.2.carrier".to_string()];
+        let near = [recall_result(
+            2,
+            "from memory, order.2.carrier_old is DPD\nfrom memory, note is order.2.carrier",
+        )];
+        assert!(shown_keys(&near, &gold).is_empty());
+        let fixture = parse_fixture(SCORED).unwrap();
+        let c = fixture.questions.iter().find(|q| q.id == "c").unwrap();
+        let one = Recorded {
+            id: "c".into(),
+            reply: "odesláno, PPL".into(),
+            events: vec![model_call(1, &["order.2.status"], 0, 0)],
+            tokens: Tokens::default(),
+        };
+        let scored = score_one(c, &one, None);
+        assert!(!scored.shown);
+        // Right without both shown is read by hand.
+        assert_eq!(scored.outcome, Some(Outcome::RightUnshown));
+    }
+
+    /// A verdict for a question that was not recorded, a verdict word the
+    /// file does not know, a recorded file of a question the fixture does
+    /// not have and an empty folder are refused.
+    #[test]
+    fn stray_verdicts_and_unknown_questions_are_refused() {
+        let fixture = parse_fixture(SCORED).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        made_up_runs(dir.path());
+        let verdicts = dir.path().join("verdicts.toml");
+        std::fs::write(&verdicts, "[verdict]\nzz = \"wrong\"\n").unwrap();
+        assert!(matches!(
+            score_report(&fixture, dir.path(), Some(&verdicts)),
+            Err(LiveError::StrayVerdict { .. })
+        ));
+        std::fs::write(&verdicts, "[verdict]\nb = \"maybe\"\n").unwrap();
+        assert!(matches!(
+            score_report(&fixture, dir.path(), Some(&verdicts)),
+            Err(LiveError::Toml { .. })
+        ));
+        let small = parse_fixture(SMALL).unwrap();
+        assert!(matches!(
+            score_report(&small, dir.path(), None),
+            Err(LiveError::UnknownQuestion { .. })
+        ));
+        let empty = tempfile::tempdir().unwrap();
+        assert!(matches!(
+            score_report(&fixture, empty.path(), None),
+            Err(LiveError::NothingRecorded(_))
+        ));
+    }
+
+    #[test]
+    fn tokens_sum_every_model_call_and_project_to_the_fixture() {
+        let mut t = Tokens::default();
+        t.add_events(&[
+            model_call(1, &[], 1000, 50),
+            recall_result(3, "x"),
+            model_call(4, &[], 500, 25),
+        ]);
+        assert_eq!(
+            t,
+            Tokens {
+                prompt: 1500,
+                completion: 75,
+                model_calls: 2,
+                requests: 2,
+                estimated: 2,
+            }
+        );
+        let lines = token_lines(&[("a".into(), t), ("b".into(), t)], 60);
+        assert!(
+            lines.contains(
+                "tokens over 2 questions: 3000 prompt + 150 completion, 4 model calls, \
+                 4 requests (4 estimated)"
+            ),
+            "{lines}"
+        );
+        assert!(
+            lines.contains(
+                "projected to all 60: about 90000 prompt + 4500 completion, 120 requests"
+            ),
+            "{lines}"
+        );
+    }
+
+    /// `--live` end to end on a scripted emitter, no network: one engine per
+    /// question over a fresh seeded file, one record per question with the
+    /// question's own turn only, and `--score` on those files twice gives
+    /// the same bytes.
+    #[tokio::test]
+    async fn a_scripted_live_run_records_each_question_and_scores_it() {
+        let mut fixture = parse_fixture(SCORED).unwrap();
+        fixture.questions[0].prior = vec!["Dobrý den.".into()];
+        let out = tempfile::tempdir().unwrap();
+        let reply = "Objednávka odešla 12. 3.";
+        let spent = record_live(&fixture, Some(2), out.path(), |db: PathBuf| async move {
+            let store = Arc::new(SqliteStore::open(&db).map_err(RunError::from)?);
+            let answer = || Emission {
+                proposal: Proposal {
+                    rationale: "scripted".into(),
+                    action: "respond_directly".into(),
+                    args: serde_json::json!({}),
+                },
+                answer: Some(reply.into()),
+                say: None,
+            };
+            let mut b = HarnessBuilder::new();
+            b.set_emitter(Box::new(Booked(ScriptedEmitter::answering(vec![
+                answer(),
+                answer(),
+            ]))));
+            b.set_memory(store);
+            b.set_channel(Box::new(NullChannel));
+            b.set_consolidator(Box::new(NoopConsolidator));
+            let cfg = EngineConfig {
+                scope_for: Arc::new(|_| LIVE_SCOPE.to_string()),
+                reply_regenerate: false,
+                ..EngineConfig::default()
+            };
+            Ok(Arc::new(Engine::new(
+                b.build().map_err(RunError::from)?,
+                cfg,
+            )))
+        })
+        .await
+        .unwrap();
+        // `--first 2`: `c` was not run.
+        assert_eq!(spent.len(), 2);
+        assert!(!out.path().join("c.json").exists());
+        let a: Recorded =
+            serde_json::from_str(&std::fs::read_to_string(out.path().join("a.json")).unwrap())
+                .unwrap();
+        assert_eq!(a.reply, reply);
+        // The question's turn only: its one user line, not the prior one.
+        let said: Vec<&str> = a
+            .events
+            .iter()
+            .filter_map(|e| match &e.kind {
+                EventKind::UserSaid { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(said, vec![fixture.questions[0].text.as_str()]);
+        // The tokens count both turns' calls.
+        assert!(a.tokens.model_calls >= 2, "{:?}", a.tokens);
+        assert_eq!(spent[0].1, a.tokens);
+
+        let first = score_report(&fixture, out.path(), None).unwrap();
+        let second = score_report(&fixture, out.path(), None).unwrap();
+        assert_eq!(first.as_bytes(), second.as_bytes());
+        assert!(
+            first.contains("to_read:\n  b: Objednávka odešla 12. 3.\n"),
+            "{first}"
+        );
     }
 }
