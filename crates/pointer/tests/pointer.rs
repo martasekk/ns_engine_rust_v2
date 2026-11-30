@@ -1,4 +1,5 @@
 //! Every coordinate rule, proven without a display server.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use nspointer::gesture;
 use nspointer::mock::MockPointer;
@@ -721,7 +722,8 @@ fn older_messages_still_parse_with_the_old_meaning() {
     // field has to keep meaning that — it is how a caller asks "what does
     // this say", as against "where does it say this".
     let r: Request =
-        serde_json::from_str(r#"{"id":9,"op":"ocr","x":0,"y":0,"width":800,"height":600}"#).unwrap();
+        serde_json::from_str(r#"{"id":9,"op":"ocr","x":0,"y":0,"width":800,"height":600}"#)
+            .unwrap();
     assert_eq!(
         r.op,
         Op::Ocr {

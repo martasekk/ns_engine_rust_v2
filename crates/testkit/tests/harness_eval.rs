@@ -9,6 +9,7 @@
 //! Ten abilities: the six memory ones from M6 §11 Phase 7, and four desktop
 //! tasks over a control tree of the recorded size, which are what exercise
 //! M7's own phases — the clip and its handle, the fold, and the router.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use nstestkit::eval::{render_table, run_all};
 

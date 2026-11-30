@@ -46,9 +46,7 @@
 //! cross-encoder is not that: it scores a pair jointly and its output is
 //! spread, which is why it can carry a cut where the embedder is only used
 //! for a margin between two texts that are both about the same turn.
-use crate::evaluate::{
-    ignores_question, reask_band, Evaluator, GradeError, SymbolicEvaluator, TurnGrade, TurnView,
-};
+use crate::evaluate::{reask_band, Evaluator, GradeError, SymbolicEvaluator, TurnGrade, TurnView};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 #[derive(Debug, Clone)]
@@ -528,12 +526,6 @@ impl Evaluator for LocalEvaluator {
             scorer: self.id(),
         })
     }
-}
-
-/// The lexical relevance rule, exposed so a run can report what the local
-/// scorer changed rather than only what it concluded.
-pub fn lexical_ignores_question(user: &str, reply: &str) -> bool {
-    ignores_question(user, reply)
 }
 
 #[cfg(test)]

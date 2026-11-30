@@ -1119,7 +1119,7 @@ mod tests {
     fn model_call(manifest: ContextManifest) -> EventKind {
         EventKind::ModelCall {
             usage: usage(),
-            manifest,
+            manifest: Box::new(manifest),
         }
     }
 

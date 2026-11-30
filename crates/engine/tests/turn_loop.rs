@@ -1,3 +1,4 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use nscore::*;
 use nsengine::dispatch::{panic_message, Dispatcher, ShardSlots, TurnFailure};
 use nsengine::script::*;
@@ -3166,7 +3167,7 @@ async fn budgeted_run(mode: BudgetMode, limit: u32, turns: u32) -> Vec<(Usage, C
         .iter()
         .filter(|ev| ev.turn == turns)
         .filter_map(|ev| match &ev.kind {
-            EventKind::ModelCall { usage, manifest } => Some((usage.clone(), manifest.clone())),
+            EventKind::ModelCall { usage, manifest } => Some((usage.clone(), (**manifest).clone())),
             _ => None,
         })
         .collect()
@@ -3474,7 +3475,7 @@ async fn a_turn_records_what_a_model_call_cost_and_was_shown() {
     let calls: Vec<(&Usage, &ContextManifest)> = events
         .iter()
         .filter_map(|ev| match &ev.kind {
-            EventKind::ModelCall { usage, manifest } => Some((usage, manifest)),
+            EventKind::ModelCall { usage, manifest } => Some((usage, &**manifest)),
             _ => None,
         })
         .collect();
@@ -4541,7 +4542,7 @@ async fn probed_turn(
     let manifests = events
         .iter()
         .filter_map(|ev| match &ev.kind {
-            EventKind::ModelCall { manifest, .. } => Some(manifest.clone()),
+            EventKind::ModelCall { manifest, .. } => Some((**manifest).clone()),
             _ => None,
         })
         .collect();
@@ -5971,7 +5972,7 @@ async fn every_manifest_of_a_turn_names_the_session_scope() {
         .iter()
         .filter_map(|ev| match &ev.kind {
             EventKind::ModelCall { usage, manifest } => {
-                Some((usage.role.clone(), manifest.clone()))
+                Some((usage.role.clone(), (**manifest).clone()))
             }
             _ => None,
         })

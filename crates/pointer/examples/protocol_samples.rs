@@ -1,5 +1,6 @@
 //! Prints one real sample of every message. `docs/pointer-protocol.md` is
 //! pasted from this output, so the contract cannot drift from the types.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // shortcut: lint debt, removed crate by crate in Phase 1
 use nspointer::geom::*;
 use nspointer::wire::*;
 

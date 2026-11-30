@@ -1,3 +1,4 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use nscore::*;
 use nsengine::script::{EchoTool, ScriptedEmitter};
 use nsengine::store::NoopConsolidator;

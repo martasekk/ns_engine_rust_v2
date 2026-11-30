@@ -58,7 +58,7 @@ impl Engine {
                 (self.clock)(),
                 EventKind::ModelCall {
                     usage,
-                    manifest: manifest.clone(),
+                    manifest: Box::new(manifest.clone()),
                 },
             );
             calls += 1;

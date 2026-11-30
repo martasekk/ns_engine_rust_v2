@@ -12,6 +12,7 @@
 //!
 //! Plan: `docs/plans/archive/2026-09-04-remote-pointer.md`.
 //! Wire contract, for whoever writes the agent: `docs/pointer-protocol.md`.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // shortcut: lint debt, removed crate by crate in Phase 1
 
 pub mod agent;
 pub mod backoff;

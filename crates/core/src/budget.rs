@@ -171,18 +171,6 @@ fn clamp_guidance(guidance: &mut Vec<String>, max: usize, report: &mut BudgetRep
     }
 }
 
-/// The blocks of a reply context, in characters.
-fn reply_chars(ctx: &crate::traits::ReplyContext) -> usize {
-    chars(&ctx.persona)
-        + facts_chars(&ctx.facts)
-        + summary_chars(ctx.summary.as_ref())
-        + window_chars(&ctx.window, &ctx.caps)
-        + chars(&ctx.user_text)
-        + lines_chars(&ctx.obligations)
-        + chars(&ctx.turn_trace)
-        + lines_chars(&ctx.guidance)
-}
-
 /// Whether a fact is one of the pinned core (M6 §6.5) and so out of reach of
 /// the fit. Prefix rather than a flag on `FactView` because the prefixes are
 /// configuration and the view is a projection; duplicating the decision into
@@ -311,89 +299,6 @@ pub fn fit_emitter(
         ctx.facts = facts;
         ctx.window = window;
         ctx.summary = summary;
-        ctx.obligations = obligations;
-        ctx.guidance = guidance;
-    }
-    report
-}
-
-/// The reply context's fit. Same order and the same exemptions, minus the
-/// trace: the replier's `turn_trace` is the material it narrates from, and
-/// the grounding interceptor flags a reply for stating anything absent from
-/// it — trimming it would manufacture the fabrications the interceptor then
-/// catches.
-pub fn fit_reply(
-    ctx: &mut crate::traits::ReplyContext,
-    limit: u32,
-    mode: BudgetMode,
-    pinned_prefixes: &[String],
-    guidance_max: usize,
-) -> BudgetReport {
-    let before = estimate_tokens(reply_chars(ctx));
-    let mut report = BudgetReport {
-        limit,
-        before,
-        after: before,
-        mode,
-        dropped: Vec::new(),
-    };
-    let mut facts = ctx.facts.clone();
-    let mut window = ctx.window.clone();
-    let summary = ctx.summary.clone();
-    let mut obligations = ctx.obligations.clone();
-    let mut guidance = ctx.guidance.clone();
-    clamp_guidance(&mut guidance, guidance_max, &mut report);
-    let fixed = chars(&ctx.persona)
-        + chars(&ctx.user_text)
-        + chars(&ctx.turn_trace)
-        + lines_chars(&guidance);
-    let total = |facts: &[crate::memory::FactView],
-                 window: &[crate::memory::TurnRecord],
-                 obligations: &[String]| {
-        estimate_tokens(
-            fixed
-                + facts_chars(facts)
-                + window_chars(window, &ctx.caps)
-                + summary_chars(summary.as_ref())
-                + lines_chars(obligations),
-        )
-    };
-    if limit > 0 {
-        while total(&facts, &window, &obligations) > limit && window.len() > 1 {
-            let record = window.remove(0);
-            report.dropped.push(Dropped {
-                block: "window".into(),
-                detail: format!("t{}", record.turn),
-                tokens: estimate_tokens(chars(&crate::memory::render_record(&record, &ctx.caps))),
-            });
-        }
-        while total(&facts, &window, &obligations) > limit && !obligations.is_empty() {
-            let o = obligations.pop().expect("not empty");
-            report.dropped.push(Dropped {
-                block: "obligations".into(),
-                detail: o.chars().take(40).collect(),
-                tokens: estimate_tokens(chars(&o) + 3),
-            });
-        }
-        while total(&facts, &window, &obligations) > limit {
-            let Some(at) = facts
-                .iter()
-                .rposition(|f| !is_pinned(&f.key, pinned_prefixes))
-            else {
-                break;
-            };
-            let fact = facts.remove(at);
-            report.dropped.push(Dropped {
-                block: "facts".into(),
-                detail: fact.key.clone(),
-                tokens: estimate_tokens(chars(&crate::memory::render_fact(&fact))),
-            });
-        }
-    }
-    report.after = total(&facts, &window, &obligations);
-    if mode == BudgetMode::Enforce {
-        ctx.facts = facts;
-        ctx.window = window;
         ctx.obligations = obligations;
         ctx.guidance = guidance;
     }

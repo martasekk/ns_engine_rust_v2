@@ -1,4 +1,5 @@
 //! The shell surface: parsing, and what each command does to the wire.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use nspointer::cli::{parse, run, Cmd};
 use nspointer::mock::MockPointer;

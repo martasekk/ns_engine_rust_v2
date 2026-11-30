@@ -269,10 +269,10 @@ mod tests {
                 Timestamp(turn as u64),
                 EventKind::ModelCall {
                     usage: usage(),
-                    manifest: ContextManifest {
+                    manifest: Box::new(ContextManifest {
                         scope: scope.map(|s| s.to_string()),
                         ..manifest(keys)
-                    },
+                    }),
                 },
             );
             self
@@ -468,11 +468,11 @@ mod tests {
                 Timestamp(turn as u64),
                 EventKind::ModelCall {
                     usage: usage(),
-                    manifest: ContextManifest {
+                    manifest: Box::new(ContextManifest {
                         guidance: 1,
                         note_hashes: vec![hash.clone()],
                         ..Default::default()
-                    },
+                    }),
                 },
             );
             log.append(

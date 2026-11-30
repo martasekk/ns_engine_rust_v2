@@ -779,10 +779,10 @@ mod tests {
                     tools_tokens: 0,
                     cached_tokens: 0,
                 },
-                manifest: nscore::ContextManifest {
+                manifest: Box::new(nscore::ContextManifest {
                     tier: Some(tier),
                     ..Default::default()
-                },
+                }),
             },
         );
     }

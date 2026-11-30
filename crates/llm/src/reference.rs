@@ -73,10 +73,3 @@ pub const ANSWER_INSTRUCTION: &str =
      not an answer. State no outcome, value or name that does not appear above; if \
      something failed or was refused, say so plainly. Do not invent tool results, \
      names, or numbers. Plain text, no markdown.";
-
-/// Whether this turn has any reference material at all: no facts, no
-/// summary, and no `recall` in the trace, which is the one action that goes
-/// looking for material the context did not carry.
-pub fn memory_is_silent(facts: &[FactView], summary: Option<&SessionSummary>, trace: &str) -> bool {
-    facts.is_empty() && summary.is_none() && !trace.lines().any(|l| l.contains("recall"))
-}

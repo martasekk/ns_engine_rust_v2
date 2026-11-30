@@ -246,10 +246,6 @@ impl SessionState {
     }
 }
 
-pub fn state_summary(s: &SessionState) -> String {
-    format!("turn {}, {} messages", s.turn, s.history.len())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
