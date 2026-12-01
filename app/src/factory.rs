@@ -1638,6 +1638,11 @@ mod tests {
 
     // ---- DS-7: the catalogue tools ----
 
+    /// The shop key the fixture's `[datastore.source]` names. Since the
+    /// owner's fallback (2026-12-01) the live check reads the shop with it
+    /// when `[datastore.live_stock]` is absent, so startup needs it too.
+    const SHOP_KEY: &str = "NS_TEST_SHOP_KEY_2026_12_01";
+
     /// A config whose `[datastore]` names `key_env` and points at `url`, read
     /// the way startup reads it: through the tenant loader.
     fn with_datastore(root: &std::path::Path, id: &str, key_env: &str, url: &str) -> AppConfig {
@@ -1648,7 +1653,7 @@ mod tests {
             format!(
                 "[datastore]\nurl = {url:?}\nkey_env = {key_env:?}\n\
                  [datastore.source]\nkind = \"prestashop\"\nurl = \"https://www.shop.example\"\n\
-                 key_env = \"NS_PRESTASHOP_KEY\"\ncurrency = \"CZK\"\n\
+                 key_env = {SHOP_KEY:?}\ncurrency = \"CZK\"\n\
                  page_url = \"https://www.shop.example\"\n"
             ),
         )
@@ -1690,6 +1695,7 @@ mod tests {
     async fn build_tools_registers_the_three_catalogue_tools_even_when_the_service_is_down() {
         let root = tempfile::tempdir().expect("tempdir");
         std::env::set_var("NS_TEST_DATASTORE_KEY_SET_2026_12_01", "search-secret");
+        std::env::set_var(SHOP_KEY, "shop-secret");
         let cfg = with_datastore(
             root.path(),
             "acme",
@@ -1712,7 +1718,7 @@ mod tests {
         let cfg = with_datastore(root.path(), "acme", "ACME_SEARCH", "http://127.0.0.1:1");
         let ds = cfg.datastore.as_ref().expect("read");
         let secrets = nsdatastore::Secrets::load(&root.path().join(".env"), |name| {
-            (name == "ACME_SEARCH").then(|| "search-secret".to_string())
+            (name == "ACME_SEARCH" || name == SHOP_KEY).then(|| "search-secret".to_string())
         })
         .expect("secrets");
         let empty = serde_json::json!({ "hits": [], "estimatedTotalHits": 0 });

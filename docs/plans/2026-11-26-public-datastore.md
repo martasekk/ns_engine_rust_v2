@@ -1787,3 +1787,15 @@ with it in v1.58.0, which the docs did not confirm. Needs an embedding provider 
     so it registers no catalogue tools (nor does `budget`). The settings page (`app/src/admin`) does not list the section's key
     variables among the secrets it shows (outside DS-7's files). The health probe waits up to 3 s for a service
     that drops packets. The live index still needs `init` or a full sync (for `id` filterable) before DS-8.
+- 2026-12-01. **The owner's answer on the live check: "Fall back to shop".** Without `[datastore.live_stock]` the
+  chatbot's live check now reads the `[datastore.source]` shop with that section's own settings and key
+  (`DatastoreConfig::live_check`, which now returns the check itself, not an `Option`; `Catalogue::from_config`
+  passes it on). So the chatbot needs the shop key whenever `[datastore]` is present: a key set nowhere stops
+  startup naming it. With the section, its own address and key are used, as before. Tests: DS-7's
+  `the_live_check_is_off_without_its_section_and_needs_its_key_with_it` pinned the old choice; it is replaced by
+  `the_live_check_falls_back_to_the_source_shop_and_needs_the_key_it_reads_with` (the fallback needs the source's
+  key; with the section, the source's key alone is not enough). Three DS-7 fixtures gained the shop key in their
+  secrets (`from_config_reads_with_the_search_key_on_the_companys_indexes`, which now also shows the index is read
+  with the search key and never the shop's; the two `build_tools` and `datastore_tools` tests in `factory.rs`); no
+  assertion of theirs changed. `live_stock_is_off_unless_its_section_is_there` (`tenant.rs`) still passes, because
+  it checks the parsed field, but its name now reads wrong. The example's comment on the section says the same.

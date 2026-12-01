@@ -940,9 +940,17 @@ fn section() -> crate::config::DatastoreConfig {
 #[tokio::test]
 async fn from_config_reads_with_the_search_key_on_the_companys_indexes() {
     let dir = tempfile::tempdir().unwrap();
-    let secrets = Secrets::load(&dir.path().join(crate::config::ENV_FILE), |name| {
-        (name == "ACME_SEARCH").then(|| "search-secret".to_string())
-    })
+    // The shop key is there for the live check, which falls back to the
+    // source shop without `[datastore.live_stock]` (the owner, 2026-12-01);
+    // the index must still be read with the search key alone.
+    let secrets = Secrets::load(
+        &dir.path().join(crate::config::ENV_FILE),
+        |name| match name {
+            "ACME_SEARCH" => Some("search-secret".to_string()),
+            "NS_PRESTASHOP_KEY" => Some("shop-secret".to_string()),
+            _ => None,
+        },
+    )
     .unwrap();
     let transport = Arc::new(ScriptedTransport::new(vec![
         ScriptedTransport::reply(200, json!({ "status": "available" })),

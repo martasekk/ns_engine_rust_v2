@@ -77,9 +77,10 @@ impl Catalogue {
 
     /// The catalogue a company's `[datastore]` section describes: the search
     /// key `key_env` names, the indexes of `index_prefix`, and the live check
-    /// of `[datastore.live_stock]` when that is set. `transport` reaches the
-    /// index service at the section's `url`. A key set nowhere is
-    /// [`DatastoreError::MissingKey`] naming its variable. Sends nothing.
+    /// of [`DatastoreConfig::live_check`] (`[datastore.live_stock]`, else the
+    /// source shop). `transport` reaches the index service at the section's
+    /// `url`. A key set nowhere is [`DatastoreError::MissingKey`] naming its
+    /// variable. Sends nothing.
     pub fn from_config(
         cfg: &DatastoreConfig,
         secrets: &Secrets,
@@ -90,7 +91,7 @@ impl Catalogue {
         Ok(Self::new(
             MeiliClient::new(transport, key),
             &cfg.indexes()?,
-            live,
+            Some(live),
         ))
     }
 

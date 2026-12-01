@@ -303,10 +303,10 @@ recall_sessions = 3
 # damaged = { name = "B - VADA NA KRÁSE", warranty_months = 12 }
 #
 ## The live check: the shop is asked about the items a tool is about to show
-## (1.5 s at most). Without this section it is off and every stock shown is the
-## index's, with its age, so a shop of single pieces wants it. One shop key for
-## the importer and the chatbot for now (plan Q10); a key limited to products
-## and stock_availables can replace it here later.
+## (1.5 s at most). Without this section it asks the [datastore.source] shop with
+## that section's key, so the chatbot needs the shop key too. One shop key for
+## the importer and the chatbot for now (plan Q10); this section is where a key
+## limited to products and stock_availables, or another address, goes later.
 # [datastore.live_stock]
 # kind = "prestashop"
 # url = "https://www.repasovnik.cz"
