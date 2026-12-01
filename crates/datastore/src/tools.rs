@@ -27,8 +27,10 @@ pub const LIVE_CHECK_LIMIT: Duration = Duration::from_millis(1_500);
 
 /// A search's answer, header and every line included, in characters.
 const SEARCH_CAP: usize = 1_100;
-/// `get_product`'s summary; what does not fit goes into an artifact.
-const DETAIL_CAP: usize = 2_000;
+/// `get_product`'s summary; what does not fit goes into an artifact. D7's
+/// 1,100, like a search: the engine clips every tool result at 1,200, so a
+/// longer summary would be cut mid-word and its artifact line never seen.
+const DETAIL_CAP: usize = 1_100;
 const LIMIT_DEFAULT: u32 = 5;
 const LIMIT_MAX: u32 = 8;
 /// Sold items listed when nothing on offer matches.
@@ -507,6 +509,9 @@ impl Tool for SearchProducts {
         let on_offer = filters.onto(Filter::new().is_not("availability", "sold_out"));
         let page = c.search_products(&query, on_offer, limit).await?;
         let hits = page.hits;
+        if hits.is_empty() && page.skipped > 0 {
+            return Ok(output(unreadable(page.skipped)));
+        }
         if hits.is_empty() {
             let sold_filter = filters.onto(Filter::new().is("availability", "sold_out"));
             let sold = c.search_products(&query, sold_filter, SOLD_SHOWN).await?;
@@ -515,7 +520,7 @@ impl Tool for SearchProducts {
                 .iter()
                 .filter_map(|h| Some(sold_block(&h.doc, h.doc.gone_at()?)))
                 .collect();
-            return Ok(output(nothing_on_offer(&blocks, 0)));
+            return Ok(output(nothing_on_offer(&blocks, 0, 0)));
         }
 
         let products: Vec<&Product> = hits.iter().map(|h| &h.doc).collect();
@@ -530,7 +535,10 @@ impl Tool for SearchProducts {
                 .take(SOLD_SHOWN as usize)
                 .map(|h| sold_block(&h.doc, now))
                 .collect();
-            return Ok(output(nothing_on_offer(&blocks, gone.len())));
+            // Only one page was fetched: the rest of the matches may well be
+            // on offer, and the answer must not say otherwise.
+            let unfetched = page.estimated_total.saturating_sub(hits.len() as u64);
+            return Ok(output(nothing_on_offer(&blocks, gone.len(), unfetched)));
         }
 
         let blocks: Vec<String> = kept
@@ -571,8 +579,14 @@ impl Tool for SearchProducts {
 }
 
 /// The answer when nothing on offer matches: the sold items that do, if any.
-fn nothing_on_offer(sold: &[String], just_sold: usize) -> String {
-    let head = if just_sold > 0 {
+/// `unfetched` counts the matches past the page that was read; when there are
+/// some, the answer says that more may match instead of that nothing does.
+fn nothing_on_offer(sold: &[String], just_sold: usize, unfetched: u64) -> String {
+    let head = if just_sold > 0 && unfetched > 0 {
+        format!(
+            "None of the first {just_sold} matches is on offer: they have just sold, the shop says. About {unfetched} more may match and were not looked at; a narrower search finds them."
+        )
+    } else if just_sold > 0 {
         format!("Nothing on offer matches: the {just_sold} items that matched have just sold, the shop says.")
     } else {
         "Nothing on offer matches.".to_string()
@@ -585,6 +599,15 @@ fn nothing_on_offer(sold: &[String], just_sold: usize) -> String {
         sold,
         &[],
         SEARCH_CAP,
+    )
+}
+
+/// The answer when the service found matches but none of them reads as a
+/// product: the catalogue holds something wrong, which is not the same as
+/// holding nothing.
+fn unreadable(skipped: u32) -> String {
+    format!(
+        "{skipped} matching items are in the catalogue but could not be read; the catalogue needs a look. Say so rather than that nothing matches."
     )
 }
 
@@ -634,7 +657,14 @@ impl Tool for GetProduct {
         let page = c
             .search_products("", Filter::new().is("id", id.as_str()), 1)
             .await?;
+        let skipped = page.skipped;
         let Some(hit) = page.hits.into_iter().next() else {
+            if skipped > 0 {
+                return Ok(output(format!(
+                    "The product with id {} is in the catalogue but its record could not be read; the catalogue needs a look.",
+                    id.as_str()
+                )));
+            }
             return Ok(output(format!(
                 "No product with id {} is in the catalogue: it never was, or it sold long enough ago to be removed.",
                 id.as_str()

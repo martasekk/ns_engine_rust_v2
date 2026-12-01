@@ -831,3 +831,87 @@ impl nscore::MemoryStore for ArtifactSink {
         Ok(vec![])
     }
 }
+
+// ---- the review of DS-6 ----
+
+/// The engine clips every tool result at 1,200 characters (D7 keeps tools at
+/// 1,100), so a typical item of about 1,900 must not come back whole.
+#[tokio::test]
+async fn a_typical_item_stays_within_d7_and_spills_into_an_artifact() {
+    let sink = Arc::new(ArtifactSink(Mutex::new(Vec::new())));
+    let typical = product(
+        "7",
+        json!({"description": "Bezdrátová sluchátka s mikrofonem. ".repeat(37).trim_end()}),
+    );
+    let (c, _) = catalogue(vec![page(vec![typical])], None);
+    let out = GetProduct::new(c)
+        .call(
+            &json!({"id": "7"}),
+            &ToolCtx {
+                session: SessionId("s".into()),
+                artifacts: Some(sink.clone()),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(out.summary.chars().count() <= 1_100, "{}", out.summary);
+    assert!(out.artifact.is_some());
+    assert!(out
+        .summary
+        .ends_with("stored with this result as an artifact.]"));
+}
+
+/// Only one page is fetched: when all of it has just sold but the service
+/// counts more matches, the answer must not say that nothing matches.
+#[tokio::test]
+async fn when_the_fetched_page_has_sold_but_more_match_it_says_so() {
+    let live = FixedStock::new(&[]);
+    let mut doc = product("1", json!({}));
+    doc["_formatted"] = json!({ "description": doc["description"].clone() });
+    let reply = ScriptedTransport::reply(200, json!({ "hits": [doc], "estimatedTotalHits": 40 }));
+    let (c, _) = catalogue(vec![reply], Some(live));
+    let out = SearchProducts::new(c)
+        .call(&json!({"query": "x"}), &ctx())
+        .await
+        .unwrap();
+    assert!(
+        out.summary.starts_with(
+            "None of the first 1 matches is on offer: they have just sold, the shop says."
+        ),
+        "{}",
+        out.summary
+    );
+    assert!(out.summary.contains("About 39 more may match"));
+    assert!(!out.summary.contains("Nothing on offer matches"));
+}
+
+/// A stored document that does not read as a product is not a missing one.
+#[tokio::test]
+async fn an_unreadable_record_is_not_reported_as_missing() {
+    let bad = || {
+        ScriptedTransport::reply(
+            200,
+            json!({ "hits": [{"id": "5"}], "estimatedTotalHits": 1 }),
+        )
+    };
+    let (c, _) = catalogue(vec![bad()], None);
+    let out = GetProduct::new(c)
+        .call(&json!({"id": "5"}), &ctx())
+        .await
+        .unwrap();
+    assert!(out.summary.contains("could not be read"), "{}", out.summary);
+    assert!(!out.summary.contains("never was"));
+
+    let (c, transport) = catalogue(vec![bad()], None);
+    let out = SearchProducts::new(c)
+        .call(&json!({"query": "x"}), &ctx())
+        .await
+        .unwrap();
+    assert!(
+        out.summary
+            .starts_with("1 matching items are in the catalogue but could not be read"),
+        "{}",
+        out.summary
+    );
+    assert_eq!(transport.sent().len(), 1, "no search for sold items");
+}
