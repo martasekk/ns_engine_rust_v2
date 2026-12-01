@@ -2146,6 +2146,31 @@ mod tests {
         }
     }
 
+    /// DS-7: the example's `[datastore]` is commented out, so the test above
+    /// never reads it. Uncommented, it must pass the datastore's own checks.
+    #[test]
+    fn config_example_datastore_section_checks_once_uncommented() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../config.example.toml");
+        let text = std::fs::read_to_string(path).expect("config.example.toml");
+        let section: String = text
+            .lines()
+            .skip_while(|l| l.trim_end() != "# [datastore]")
+            .take_while(|l| !l.trim().is_empty())
+            .map(|l| {
+                let l = l.strip_prefix('#').unwrap_or(l);
+                format!("{}\n", l.strip_prefix(' ').unwrap_or(l))
+            })
+            .collect();
+        let tenant = nsdatastore::TenantId::parse("repasovnik").expect("an id");
+        let ds = nsdatastore::DatastoreConfig::from_texts(&section, None, &tenant)
+            .expect("the example section checks");
+        assert_eq!(ds.index_prefix.as_str(), "repasovnik");
+        let nsdatastore::SourceConfig::PrestaShop(source) = &ds.source;
+        assert_eq!(source.order_lines(), nsdatastore::OrderLines::On);
+        assert!(source.condition("open_box").is_some());
+        assert!(ds.live_stock.is_some());
+    }
+
     /// M11 T0.1, the exit criterion: a bare `[llm.emitter]` produces today's
     /// request. All four fields default to None, and None folded onto a
     /// role's default shape is that shape.

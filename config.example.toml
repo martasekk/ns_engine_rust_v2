@@ -302,13 +302,16 @@ recall_sessions = 3
 # used = { name = "B - ZÁNOVNÍ, POUŽITÉ", warranty_months = 12 }
 # damaged = { name = "B - VADA NA KRÁSE", warranty_months = 12 }
 #
-# Optional: the live check, asking the shop about the items a tool is about to
-# show (1.5 s at most). Without it every stock shown is the index's, with its age.
+## The live check: the shop is asked about the items a tool is about to show
+## (1.5 s at most). Without this section it is off and every stock shown is the
+## index's, with its age, so a shop of single pieces wants it. One shop key for
+## the importer and the chatbot for now (plan Q10); a key limited to products
+## and stock_availables can replace it here later.
 # [datastore.live_stock]
 # kind = "prestashop"
 # url = "https://www.repasovnik.cz"
 # key_env = "NS_PRESTASHOP_KEY"
-#
+
 # For a shop of single pieces, add to the persona's text something like:
 # "Each item is a single piece. Say how many pieces are left, say that it can
 #  sell at any moment, and never promise to hold or reserve an item."
