@@ -649,3 +649,21 @@ when routing leans, the datastore plan when search leans.
   since `2524320`); (4) the `docs/plans/README.md` row in the main checkout. Waiting on the owner: the over-budget
   window that flakes on a loaded PC (RQ-4 log entry above), since closing it at the rerank's end changes an existing
   assertion.
+- 2026-12-01. **RQ-4 reviewed and the review applied** (`045397f`). The review of `5053d0c` and `3603fab` found the RC-3
+  log and `classify` sound and one must-fix: a `recall` result is one line with entries joined by `"; "`
+  (`recall_outcome`), so `shown_keys`, which matched only at a line's start, saw the first fact only and would score a
+  wrong reply on a two-facts question as a search miss (`miss-answered`) instead of `wrong-with-evidence`, pushing the
+  D6 lean toward "search". Fixed: an entry counts at the summary's start, a line's start or after `"; "` (not a split
+  on `"; "`, since a value may hold it); new tests use the engine's real format with the gold second, directly and
+  through `--score`. Also fixed: `--live` resolves the config as the terminal does (`tenant::load_set`, then
+  `serve::one_tenant`, so a `tenants/<id>.toml` overlay applies); it refuses to run unless the config's folder is the
+  current folder (relative `learned.toml`, secrets read from `.`); it refuses hybrid recall on (`[models] enabled` and
+  `[recall] hybrid`), since the seeded facts have no vectors and the run would silently be lexical; it refuses HTTP
+  tools, a `[pointer]` desktop or `NS_POINTER_ADDR` (D3: made-up questions must not reach a real shop or machine);
+  with `--first N` the projection names the question kinds it rests on (the shipped first five are all `direct`); and
+  a new test covers a call that fails after its window closed (seen by no later check, the `failure_since`
+  `shortcut:`), since the existing late-answer test checks an immediate failure. Left: finding 8, `std::fs` inside
+  async in `record_live`, the same pattern as RQ-2's `copy_pool`. Not done: scripting a `recall` action in the scripted
+  `--live` test (the review's optional extra). Verify on `045397f`: all steps passed, 1109 passed, 0 failed, 2 ignored;
+  two earlier runs while another session was building failed only the two known hybrid over-budget flakes, which
+  passed alone.
