@@ -40,7 +40,8 @@ pub(super) struct Offer<'a> {
     pub scope_holds_facts: bool,
     /// Whether a staged proposal is still confirmable this turn.
     pub active_pending: bool,
-    /// The flow's allowance for this turn; `None` means no flow, so no narrowing.
+    /// The flow's allowance; `None` means no flow, so no narrowing. Asked before the loop and again
+    /// after each fact write, so it moves only on the iteration after a write changed it.
     pub flow_tools: Option<&'a std::collections::BTreeSet<String>>,
 }
 

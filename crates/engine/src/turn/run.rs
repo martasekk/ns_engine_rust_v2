@@ -169,25 +169,12 @@ impl Engine {
                     }
             };
 
-        // The flow's view of this turn (docs/flows-spec.md). Asked once before the loop and held, like the
-        // two store questions above, and it fails open the same way: a store error leaves the turn un-narrowed.
-        // shortcut: a fact remembered mid-turn counts from the next turn; recompute per iteration if a flow
-        // ever needs it sooner.
-        let flow_offer: Option<nscore::flow::FlowOffer> = match &self.cfg.flow {
-            Some(flow) => match self.parts.memory.facts(&scope, "").await {
-                Ok(facts) => {
-                    let filled: std::collections::BTreeSet<String> =
-                        facts.into_iter().map(|f| f.key).collect();
-                    Some(flow.offer(&filled))
-                }
-                Err(_) => None,
-            },
-            None => None,
-        };
-        let flow_note: Option<String> = match (&self.cfg.flow, &flow_offer) {
-            (Some(flow), Some(offer)) => flow.note(offer),
-            _ => None,
-        };
+        // The flow's view of this turn (docs/flows-spec.md): the registered tools it offers and the details
+        // it still needs. Asked here, before the loop, and again after every fact write inside it (step h),
+        // so the detail that fills the last role unlocks its action on the very next iteration. A store error
+        // here fails open like the two store questions above: the turn is not narrowed.
+        let mut flow_offer = self.flow_view(&scope).await;
+        let mut flow_note = self.flow_note(flow_offer.as_ref());
 
         // What this turn accumulates as it goes: the refusals the emitter is
         // shown, the actions it may no longer propose, the calls that really
@@ -442,8 +429,10 @@ impl Engine {
                 // all. It widens to the *full* set for the rest of the turn
                 // rather than adding one name, because a task that needed
                 // `pointer_scroll` needs whatever comes after it too — and
-                // it is the one legitimate mid-turn change to the `tools`
-                // array, so it happens once and never again.
+                // it is the one legitimate mid-turn change to the route's
+                // selection, so it happens once and never again. (The other
+                // mid-turn change to the registered tools is the flow's
+                // offer, after a fact write: step h.)
                 //
                 // A tool already refused this turn is excluded: widening
                 // would not make it legal, and the loop would spin.
@@ -504,7 +493,16 @@ impl Engine {
                 );
                 book.rejections
                     .push(format!("illegal action: {}", proposal.action));
-                book.denied.insert(proposal.action.clone());
+                // A registered tool the flow hides is refused but not denied. It is already missing from
+                // the array, so denying it changes nothing now and would keep it hidden after a fact write
+                // unlocks it later in this turn (step h).
+                let flow_hidden = registered
+                    && flow_offer
+                        .as_ref()
+                        .is_some_and(|o| !o.tools.contains(&proposal.action));
+                if !flow_hidden {
+                    book.denied.insert(proposal.action.clone());
+                }
                 continue;
             }
 
@@ -633,7 +631,27 @@ impl Engine {
                 None => self.run_tool(&mut cx).await,
             };
             match step {
-                Step::Again => continue,
+                Step::Again => {
+                    // h. A fact write may fill or empty a role, so the flow is asked again. The offer is
+                    // replaced only when it changed: a write that unlocks nothing (or failed) leaves the
+                    // `tools` array byte for byte the same. A turn that started un-narrowed (no flow, or
+                    // a store error) stays so, and a store error here keeps the offer already shown
+                    // rather than widening the array halfway through the turn.
+                    if flow_offer.is_some()
+                        && matches!(
+                            proposal.action.as_str(),
+                            REMEMBER_FACT | FORGET_FACT | FORGET_ALL
+                        )
+                    {
+                        if let Some(fresh) = self.flow_view(&scope).await {
+                            if flow_offer.as_ref() != Some(&fresh) {
+                                flow_note = self.flow_note(Some(&fresh));
+                                flow_offer = Some(fresh);
+                            }
+                        }
+                    }
+                    continue;
+                }
                 Step::Settled(policy) => {
                     settled = Some(policy);
                     break;
@@ -733,6 +751,24 @@ impl Engine {
             .await?;
         Ok(text)
     }
+
+    /// The flow's offer for the facts `scope` holds now. `None` when there is no flow, or when the
+    /// store could not say which facts it holds.
+    async fn flow_view(&self, scope: &str) -> Option<nscore::flow::FlowOffer> {
+        let flow = self.cfg.flow.as_ref()?;
+        let facts = self.parts.memory.facts(scope, "").await.ok()?;
+        let filled: std::collections::BTreeSet<String> = facts.into_iter().map(|f| f.key).collect();
+        Some(flow.offer(&filled))
+    }
+
+    /// The flow's "still needed" line for `offer`, when something is still needed.
+    fn flow_note(&self, offer: Option<&nscore::flow::FlowOffer>) -> Option<String> {
+        match (&self.cfg.flow, offer) {
+            (Some(flow), Some(offer)) => flow.note(offer),
+            _ => None,
+        }
+    }
+
     /// Runs the engine on its channel until the channel closes: every
     /// message goes to its session's mailbox, a session runs one turn at a
     /// time, `worker_slots` sessions run at once, a quiet channel runs the

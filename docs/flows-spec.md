@@ -27,8 +27,11 @@ one chunk at a time (log: `docs/haiku-trial-log.md`).
   - if required roles are missing, one guidance line goes first in the emitter's guidance, naming each
     missing role and the fact key to remember it under.
   - `IntentIs` never holds in v2 (v2 has no intent classifier); a flow using it gets a save-time warning.
-  - Held fixed for the turn, like `scope_holds_facts`. A fact remembered mid-turn counts from the next
-    turn. Store error: fail open (no narrowing, no note) — same rule as the existing store questions.
+  - Asked again after each `remember_fact`, `forget_fact` or `forget_all` in the turn, so a detail stored
+    mid-turn unlocks its action on the next iteration. The offer is replaced only when it changed. A
+    registered tool the flow hides is refused as illegal but not denied for the turn, so it can still be
+    offered once unlocked. Store error before the loop: fail open (no narrowing, no note), same rule as
+    the existing store questions; store error mid-turn: the offer already shown stays.
 - **Editor.** v1's `admin_ui.html` (working-tree copy, which has the `[hidden]` fix) becomes
   `app/src/admin/flows.html`, served at `GET /flows` by `ns-app admin`, with v1's six endpoints under
   `/api/flows…` and v2's per-run token. The settings page gets a "Flows" link that carries the token.

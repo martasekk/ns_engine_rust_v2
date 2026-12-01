@@ -1,6 +1,6 @@
 # A flow's offer follows facts written mid-turn (1 Dec 2026)
 
-State: **proposed, waiting for approval.** Branch `claude/unruffled-goodall-dc8656`, cut from main at `6a0e14a`.
+State: **approved 1 Dec 2026 (all five steps); built 1 Dec on this branch, not merged.** Branch `claude/unruffled-goodall-dc8656`, cut from main at `6a0e14a`.
 
 ## Why
 
@@ -95,8 +95,6 @@ Commands: `cargo check -p ns-engine` and `cargo test -p ns-engine --test flow`, 
   a store error before the loop fails open, a store error mid-turn keeps the previous offer.
 - `docs/plans/README.md`: a row for this plan.
 
-## Open question for the owner
+## Decision
 
-- Step 4 (no deny for a flow-hidden tool) is what makes test 2 pass. Without it, a model that tries the tool
-  before storing the detail still loses it for the rest of the turn. It is a few lines in the same branch. Leave
-  it out if you want this change limited to the recompute.
+- Step 4 (no deny for a flow-hidden tool): approved with the rest on 1 Dec.

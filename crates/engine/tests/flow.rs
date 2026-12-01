@@ -282,3 +282,150 @@ async fn remembering_the_named_key_unlocks_the_action_next_turn() {
         "{guidance:?}"
     );
 }
+
+/// Plays a fixed list of proposals, one per emitter call, then answers
+/// directly. Records the legal names and guidance of every call.
+struct Script {
+    steps: Vec<(&'static str, serde_json::Value)>,
+    seen: Seen,
+}
+#[async_trait::async_trait]
+impl Emitter for Script {
+    async fn propose(
+        &self,
+        ctx: EmitterContext,
+        legal: &LegalActionSet,
+    ) -> Result<Proposal, EmitError> {
+        let names = legal.actions.iter().map(|a| a.name.clone()).collect();
+        let n = {
+            let mut seen = self.seen.lock().unwrap();
+            seen.push((names, ctx.guidance.clone()));
+            seen.len() - 1
+        };
+        let (action, args) = self
+            .steps
+            .get(n)
+            .cloned()
+            .unwrap_or(("respond_directly", serde_json::json!({})));
+        Ok(Proposal {
+            rationale: "".into(),
+            action: action.into(),
+            args,
+        })
+    }
+}
+
+/// Runs one turn of `city_flow` with nothing stored, driven by `steps`.
+/// Returns what each emitter call saw and the turn's events.
+async fn scripted_turn(
+    steps: Vec<(&'static str, serde_json::Value)>,
+) -> (Vec<(Vec<String>, Vec<String>)>, Vec<Event>) {
+    let store = Arc::new(InMemoryStore::new());
+    let seen: Seen = Default::default();
+    let mut b = HarnessBuilder::new();
+    b.set_emitter(Box::new(Script {
+        steps,
+        seen: seen.clone(),
+    }));
+    b.set_memory(store.clone());
+    b.set_channel(Box::new(NullChannel));
+    b.set_consolidator(Box::new(NoopConsolidator));
+    b.add_tool(Arc::new(EchoTool::new()));
+    b.add_tool(Arc::new(OtherTool::new()));
+    let cfg = EngineConfig {
+        flow: Some(Arc::new(city_flow())),
+        ..EngineConfig::default()
+    };
+    let e = Engine::with_clock(b.build().unwrap(), cfg, Box::new(|| Timestamp(42)));
+    let sid = SessionId("flow".into());
+    e.run_turn(Incoming {
+        session: sid.clone(),
+        text: "I live in Prague, say hi".into(),
+    })
+    .await
+    .unwrap();
+    let events = store.load(&sid).await.unwrap();
+    let seen = seen.lock().unwrap().clone();
+    (seen, events)
+}
+
+/// Did `action` run and return `Ok` in these events?
+fn ran_ok(events: &[Event], action: &str) -> bool {
+    events.iter().any(|e| match &e.kind {
+        EventKind::ToolReturned {
+            call,
+            outcome: ToolOutcome::Ok { .. },
+        } => events.iter().any(|c| {
+            c.id == *call
+                && matches!(&c.kind, EventKind::ToolCalled { action: a, .. } if a == action)
+        }),
+        _ => false,
+    })
+}
+
+fn rejected_illegal(events: &[Event], action: &str) -> usize {
+    events
+        .iter()
+        .filter(|e| {
+            matches!(&e.kind, EventKind::Rejected {
+                reason: RejectReason::IllegalAction { action: a },
+                ..
+            } if a == action)
+        })
+        .count()
+}
+
+#[tokio::test]
+async fn remembering_the_last_detail_unlocks_its_action_in_the_same_turn() {
+    let (seen, events) = scripted_turn(vec![
+        (
+            "remember_fact",
+            serde_json::json!({"key": "user.city", "value": "Prague"}),
+        ),
+        ("echo", serde_json::json!({"text": "hi"})),
+    ])
+    .await;
+    assert!(seen.len() >= 3, "{seen:?}");
+
+    // Call 1: the city is missing, so echo is hidden and the flow says so.
+    let (names, guidance) = &seen[0];
+    assert!(!names.contains(&"echo".to_string()), "{names:?}");
+    assert!(
+        guidance[0].starts_with("Flow f: still needed: city"),
+        "{guidance:?}"
+    );
+
+    // Call 2, same turn: the city is stored, so echo is offered and the note is gone.
+    let (names, guidance) = &seen[1];
+    assert!(names.contains(&"echo".to_string()), "{names:?}");
+    assert!(!names.contains(&"other".to_string()), "{names:?}");
+    assert!(
+        !guidance.iter().any(|g| g.starts_with("Flow ")),
+        "{guidance:?}"
+    );
+
+    assert!(ran_ok(&events, "remember_fact"), "{events:#?}");
+    assert!(ran_ok(&events, "echo"), "{events:#?}");
+    assert_eq!(rejected_illegal(&events, "echo"), 0, "{events:#?}");
+}
+
+#[tokio::test]
+async fn a_tool_tried_before_its_detail_is_offered_once_the_detail_is_stored() {
+    let (seen, events) = scripted_turn(vec![
+        ("echo", serde_json::json!({"text": "hi"})),
+        (
+            "remember_fact",
+            serde_json::json!({"key": "user.city", "value": "Prague"}),
+        ),
+        ("echo", serde_json::json!({"text": "hi"})),
+    ])
+    .await;
+    assert!(seen.len() >= 4, "{seen:?}");
+
+    // The first try was refused: the flow still hid echo.
+    assert_eq!(rejected_illegal(&events, "echo"), 1, "{events:#?}");
+    // After the city is stored, echo is offered again and runs.
+    let (names, _) = &seen[2];
+    assert!(names.contains(&"echo".to_string()), "{names:?}");
+    assert!(ran_ok(&events, "echo"), "{events:#?}");
+}
