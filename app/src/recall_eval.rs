@@ -2246,6 +2246,24 @@ pub enum LiveError {
     Tenant(String),
     #[error("the engine was not built: {0}")]
     Startup(String),
+    #[error(
+        "--live runs from the config's folder, and {config_dir} is not the current folder \
+         {cwd}: the engine reads a relative `learned.toml` and the secrets (the key file) from \
+         the current folder, so a run from here would use other guidance or another key. Run it \
+         from {config_dir}."
+    )]
+    WrongFolder { config_dir: String, cwd: String },
+    #[error(
+        "the config turns hybrid recall on ([models] enabled and [recall] hybrid): --live seeds \
+         the facts without vectors, so every search would silently be lexical. Run it on a \
+         config with hybrid off."
+    )]
+    HybridRecall,
+    #[error(
+        "the config reaches outside: {0}. The eval's questions are made-up data and must not \
+         reach a real shop or machine (plan D3); run it on a copy of the config without them."
+    )]
+    ReachesOutside(String),
     #[error("question `{id}`: the turn failed: {source}")]
     Turn {
         id: QuestionId,
@@ -2386,6 +2404,31 @@ fn token_lines(spent: &[(QuestionId, Tokens)], fixture_len: usize) -> String {
     )
 }
 
+/// Under the projection, which kinds of question it rests on, when `--first`
+/// left some out: the fixture opens with `direct` questions, and a
+/// two-facts or unanswerable one may take another model call.
+fn projection_basis(fixture: &Fixture, spent: &[(QuestionId, Tokens)]) -> String {
+    if spent.len() >= fixture.questions.len() {
+        return String::new();
+    }
+    let mut kinds: Vec<(&'static str, usize)> = Vec::new();
+    for (id, _) in spent {
+        let Some(q) = fixture.questions.iter().find(|q| &q.id == id) else {
+            continue;
+        };
+        match kinds.iter_mut().find(|(label, _)| *label == q.kind.label()) {
+            Some((_, n)) => *n += 1,
+            None => kinds.push((q.kind.label(), 1)),
+        }
+    }
+    let listed: Vec<String> = kinds.iter().map(|(l, n)| format!("{l} {n}")).collect();
+    format!(
+        "  (projected from the first {} only, kinds: {}; other kinds may cost more)\n",
+        spent.len(),
+        listed.join(", ")
+    )
+}
+
 /// `ns-app eval-recall --live`: the shipped fixture through the engine
 /// `build_engine` makes from `--config`, a fresh store per question.
 pub async fn run_live(args: &LiveArgs) -> i32 {
@@ -2406,10 +2449,13 @@ async fn run_live_inner(args: &LiveArgs) -> Result<(), LiveError> {
         .filter(|p| !p.as_os_str().is_empty())
         .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
     // Refused here, before anything is seeded or dialled.
-    live_tenant(&text, &root, None)?;
+    let cwd = std::env::current_dir().map_err(RunError::from)?;
+    check_config_folder(&root, &cwd)?;
+    let env = LiveEnv::from_process();
+    live_tenant(&text, &root, None, &env)?;
     let fixture = parse_fixture(SHIPPED_FIXTURE).map_err(RunError::from)?;
     let spent = record_live(&fixture, args.first, &args.out, |db: PathBuf| {
-        let tenant = live_tenant(&text, &root, Some(&db));
+        let tenant = live_tenant(&text, &root, Some(&db), &env);
         async move {
             let tenant = tenant?;
             let mode = crate::factory::Mode::Cli {
@@ -2423,6 +2469,7 @@ async fn run_live_inner(args: &LiveArgs) -> Result<(), LiveError> {
     })
     .await?;
     print!("{}", token_lines(&spent, fixture.questions.len()));
+    print!("{}", projection_basis(&fixture, &spent));
     println!(
         "recorded under {}; score with `ns-app eval-recall --score {}`",
         args.out.display(),
@@ -2431,19 +2478,97 @@ async fn run_live_inner(args: &LiveArgs) -> Result<(), LiveError> {
     Ok(())
 }
 
-/// The config as `main` resolves it for the terminal (the base config, then
-/// `NS_PROVIDER` / `NS_MODEL`), with its store moved to `db`.
+/// The environment `main` reads for the terminal and `--live` reads the
+/// same way: held apart so the config logic is tested without touching the
+/// process's variables.
+#[derive(Debug, Default)]
+struct LiveEnv {
+    provider: Option<String>,
+    model: Option<String>,
+    pointer_addr: Option<String>,
+}
+
+impl LiveEnv {
+    fn from_process() -> Self {
+        LiveEnv {
+            provider: crate::env_override("NS_PROVIDER"),
+            model: crate::env_override("NS_MODEL"),
+            pointer_addr: crate::env_override("NS_POINTER_ADDR"),
+        }
+    }
+}
+
+/// `--live` runs in the config's folder or not at all: the engine reads a
+/// relative `evolution.learned_path` (`learned.toml`) and `main` loads the
+/// secrets from the current folder, so a run from elsewhere would measure
+/// other guidance or bill another key without a word.
+fn check_config_folder(root: &Path, cwd: &Path) -> Result<(), LiveError> {
+    let canonical = |p: &Path| {
+        p.canonicalize().map_err(|source| LiveError::Read {
+            path: p.display().to_string(),
+            source,
+        })
+    };
+    let (config_dir, here) = (canonical(root)?, canonical(cwd)?);
+    if config_dir == here {
+        Ok(())
+    } else {
+        Err(LiveError::WrongFolder {
+            config_dir: config_dir.display().to_string(),
+            cwd: here.display().to_string(),
+        })
+    }
+}
+
+/// What `--live` refuses in a resolved config: hybrid recall, which the
+/// seeded facts (written without vectors) would silently turn lexical; and
+/// anything that reaches outside, because the questions are made-up data
+/// and must not reach a real shop or machine (plan D3).
+fn refuse_for_live(cfg: &crate::config::AppConfig, env: &LiveEnv) -> Result<(), LiveError> {
+    if cfg.models.enabled && cfg.recall.hybrid {
+        return Err(LiveError::HybridRecall);
+    }
+    let mut reaches = Vec::new();
+    if !cfg.http_components.is_empty() {
+        let names: Vec<&str> = cfg
+            .http_components
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        reaches.push(format!("HTTP tools ({})", names.join(", ")));
+    }
+    if let Some(target) = cfg.pointer_target(env.pointer_addr.clone()) {
+        reaches.push(format!(
+            "a desktop through [pointer] or NS_POINTER_ADDR ({}), with its pointer actions \
+             and its compose-box channel",
+            target.addr
+        ));
+    }
+    if reaches.is_empty() {
+        Ok(())
+    } else {
+        Err(LiveError::ReachesOutside(reaches.join("; ")))
+    }
+}
+
+/// The config as `main` resolves it for the terminal (the tenant set, so a
+/// `tenants/<id>.toml` overlay applies, narrowed to its one tenant; then
+/// `NS_PROVIDER` / `NS_MODEL`), checked by [`refuse_for_live`], with its
+/// store moved to `db`.
 fn live_tenant(
     text: &str,
     root: &Path,
     db: Option<&Path>,
+    env: &LiveEnv,
 ) -> Result<crate::tenant::TenantConfig, LiveError> {
-    let mut tenant = crate::tenant::load_base(text, root, LIVE_TENANT)
+    let set = crate::tenant::load_set(text, root, LIVE_TENANT)
         .map_err(|e| LiveError::Tenant(e.to_string()))?;
-    tenant.app.llm.apply_overrides(
-        crate::env_override("NS_PROVIDER"),
-        crate::env_override("NS_MODEL"),
-    );
+    let mut tenant = crate::serve::one_tenant(set).map_err(LiveError::Tenant)?;
+    tenant
+        .app
+        .llm
+        .apply_overrides(env.provider.clone(), env.model.clone());
+    refuse_for_live(&tenant.app, env)?;
     if let Some(db) = db {
         tenant.app.store.path = db.display().to_string();
     }
@@ -2500,7 +2625,7 @@ fn outcome_label(o: Outcome) -> &'static str {
 }
 
 /// The gold keys the turn put in front of the model: in any `ModelCall`
-/// manifest, or on a `from memory, <key> is <value>` line of a tool result
+/// manifest, or as a `from memory, <key> is <value>` entry of a tool result
 /// (`recall_outcome`, `crates/engine/src/turn/retrieval.rs`).
 fn shown_keys(events: &[nscore::Event], gold: &[String]) -> HashSet<String> {
     let mut seen = HashSet::new();
@@ -2519,20 +2644,28 @@ fn shown_keys(events: &[nscore::Event], gold: &[String]) -> HashSet<String> {
                 outcome: nscore::ToolOutcome::Ok { output },
                 ..
             } => {
-                for line in output.summary.lines() {
-                    // The exact prefix, because keys hold dots and values
-                    // may hold " is ".
-                    seen.extend(
-                        gold.iter()
-                            .filter(|k| line.starts_with(&format!("from memory, {k} is ")))
-                            .cloned(),
-                    );
-                }
+                seen.extend(
+                    gold.iter()
+                        .filter(|k| recall_entry_shown(&output.summary, k))
+                        .cloned(),
+                );
             }
             _ => {}
         }
     }
     seen
+}
+
+/// Whether a tool result holds the `from memory, <key> is ` entry: at the
+/// start of the summary, at the start of a line, or after the `"; "` that
+/// `recall_outcome` joins its one-line entries with. The exact prefix,
+/// because keys hold dots and values may hold " is "; not a split on
+/// `"; "`, because a value may hold that too.
+fn recall_entry_shown(summary: &str, key: &str) -> bool {
+    let entry = format!("from memory, {key} is ");
+    summary.starts_with(&entry)
+        || summary.contains(&format!("\n{entry}"))
+        || summary.contains(&format!("; {entry}"))
 }
 
 /// One recorded question, scored.
@@ -4180,6 +4313,71 @@ text = "What is my password?"
         assert!(failing.failure_since(from, "q".into()).is_err());
     }
 
+    /// A query embed that fails only after a while.
+    /// A query embed that fails only when the test releases it, so the test
+    /// decides when "late" is, without timing.
+    struct GatedFailure {
+        started: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl TextEncoder for GatedFailure {
+        fn model(&self) -> &str {
+            "fake"
+        }
+
+        async fn embed(
+            &self,
+            _texts: &[String],
+            _kind: &str,
+        ) -> Result<Vec<Vec<f32>>, nscore::StoreError> {
+            self.started.notify_one();
+            self.release.notified().await;
+            Err(nscore::StoreError::Io("fake: refused late".into()))
+        }
+
+        async fn rerank(
+            &self,
+            _query: &str,
+            _docs: &[String],
+            _k: usize,
+        ) -> Result<Vec<(usize, f32)>, nscore::StoreError> {
+            Ok(Vec::new())
+        }
+    }
+
+    /// A call that fails after its question's window closed: the failure is
+    /// filled in place in the window it started in, and the next window's
+    /// check never sees it (the `shortcut:` on `Observed::failure_since`).
+    #[tokio::test]
+    async fn a_late_failure_is_seen_by_no_later_check() {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let observed = Arc::new(Observed::new(Arc::new(GatedFailure {
+            started: started.clone(),
+            release: release.clone(),
+        })));
+        let from = observed.mark();
+        let task = {
+            let observed = observed.clone();
+            tokio::spawn(async move { observed.embed(&["q".to_string()], "query").await })
+        };
+        started.notified().await;
+        // The question's own check, run while the call is pending: clean.
+        assert!(observed.failure_since(from, "q".into()).is_ok());
+        assert_eq!(observed.since(from)[0].answer, Answer::Pending);
+        let next = observed.mark();
+        release.notify_one();
+        assert!(task.await.unwrap().is_err());
+        // The next question's check does not see it.
+        assert!(observed.since(next).is_empty());
+        assert!(observed.failure_since(next, "next".into()).is_ok());
+        // It sits, failed, in the window that made the call.
+        assert!(matches!(observed.since(from)[0].answer, Answer::Failed(_)));
+        assert!(observed.failure_since(from, "q".into()).is_err());
+    }
+
     /// `--local` with nothing listening: refused before any question, exit
     /// 2, no ledger created and an existing one left byte for byte.
     #[tokio::test]
@@ -4644,6 +4842,103 @@ answers = [["odesláno"], ["PPL"]]
         assert_eq!(scored.outcome, Some(Outcome::RightUnshown));
     }
 
+    /// The engine's own `recall` format: one line, entries joined by `"; "`
+    /// (`recall_outcome`). A gold key in second place counts; a key that
+    /// only begins with it, or the entry inside a value, still does not.
+    #[test]
+    fn shown_counts_a_recall_entry_after_the_first() {
+        let gold = vec!["order.2.status".to_string(), "order.2.carrier".to_string()];
+        let joined = [recall_result(
+            2,
+            "from memory, order.2.status is odesláno; from memory, order.2.carrier is PPL",
+        )];
+        let seen = shown_keys(&joined, &gold);
+        assert!(seen.contains("order.2.status"), "{seen:?}");
+        assert!(seen.contains("order.2.carrier"), "{seen:?}");
+
+        let carrier = vec!["order.2.carrier".to_string()];
+        let near = [recall_result(
+            2,
+            "from memory, shop.returns.days is 14; from memory, order.2.carrier_old is DPD; \
+             from memory, note is from memory, order.2.carrier",
+        )];
+        assert!(shown_keys(&near, &carrier).is_empty());
+        let second = [recall_result(
+            2,
+            "from memory, shop.returns.days is 14; from memory, order.2.carrier is PPL",
+        )];
+        assert_eq!(
+            shown_keys(&second, &carrier),
+            HashSet::from(["order.2.carrier".to_string()])
+        );
+    }
+
+    /// Made-up recorded files whose gold only reaches the model second in
+    /// a `"; "`-joined `recall` result: `a` (need any) answered right, `c`
+    /// (need all) answered wrong.
+    fn joined_recall_runs(dir: &Path) {
+        let recorded = |id: &str, reply: &str, events| Recorded {
+            id: id.into(),
+            reply: reply.into(),
+            events,
+            tokens: Tokens::default(),
+        };
+        write_recorded(
+            dir,
+            &recorded(
+                "a",
+                "Odeslali jsme ji 12. 3.",
+                vec![
+                    model_call(1, &[], 0, 0),
+                    recall_result(
+                        3,
+                        "from memory, shop.returns.days is 14; \
+                         from memory, order.1.status is odesláno 12. 3.",
+                    ),
+                ],
+            ),
+        );
+        write_recorded(
+            dir,
+            &recorded(
+                "c",
+                "Odešla v pondělí s DPD.",
+                vec![
+                    model_call(1, &[], 0, 0),
+                    recall_result(
+                        3,
+                        "from memory, order.2.status is odesláno; \
+                         from memory, order.2.carrier is PPL",
+                    ),
+                ],
+            ),
+        );
+        write_recorded(
+            dir,
+            &recorded("b", "I cannot know that.", vec![model_call(1, &[], 0, 0)]),
+        );
+    }
+
+    /// Through `--score`: the gold in second place is shown, so a wrong
+    /// reply is the reply's error (`wrong-with-evidence`), not a miss.
+    #[test]
+    fn score_counts_gold_after_the_first_recall_entry() {
+        let fixture = parse_fixture(SCORED).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        joined_recall_runs(dir.path());
+        let verdicts = dir.path().join("verdicts.toml");
+        std::fs::write(&verdicts, "[verdict]\nb = \"abstained\"\nc = \"wrong\"\n").unwrap();
+        let report = score_report(&fixture, dir.path(), Some(&verdicts)).unwrap();
+        assert!(
+            report.contains("  a        direct         shown    right\n"),
+            "{report}"
+        );
+        assert!(
+            report.contains("  c        two-facts      shown    wrong-with-evidence\n"),
+            "{report}"
+        );
+    }
+
     /// A verdict for a question that was not recorded, a verdict word the
     /// file does not know, a recorded file of a question the fixture does
     /// not have and an empty folder are refused.
@@ -4707,6 +5002,171 @@ answers = [["odesláno"], ["PPL"]]
             ),
             "{lines}"
         );
+    }
+
+    /// With `--first`, the projection names the kinds it rests on; the
+    /// shipped fixture's first five are all `direct`. A full run adds
+    /// nothing.
+    #[test]
+    fn the_projection_names_the_kinds_it_rests_on() {
+        let t = Tokens::default();
+        let fixture = parse_fixture(SCORED).unwrap();
+        let two = [("a".into(), t), ("b".into(), t)];
+        assert_eq!(
+            projection_basis(&fixture, &two),
+            "  (projected from the first 2 only, kinds: direct 1, unanswerable 1; \
+             other kinds may cost more)\n"
+        );
+        let all: Vec<(QuestionId, Tokens)> = fixture
+            .questions
+            .iter()
+            .map(|q| (q.id.clone(), t))
+            .collect();
+        assert_eq!(projection_basis(&fixture, &all), "");
+
+        let shipped = parse_fixture(SHIPPED_FIXTURE).unwrap();
+        let five: Vec<(QuestionId, Tokens)> = shipped
+            .questions
+            .iter()
+            .take(5)
+            .map(|q| (q.id.clone(), t))
+            .collect();
+        let basis = projection_basis(&shipped, &five);
+        assert!(basis.contains("first 5 only, kinds: direct 5;"), "{basis}");
+    }
+
+    /// A folder with `config_text` as `config.toml` and each overlay as
+    /// `tenants/<id>.toml`.
+    fn live_root(config_text: &str, overlays: &[(&str, &str)]) -> tempfile::TempDir {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("config.toml"), config_text).unwrap();
+        if !overlays.is_empty() {
+            let dir = root.path().join(crate::tenant::TENANT_DIR);
+            std::fs::create_dir_all(&dir).unwrap();
+            for (id, text) in overlays {
+                std::fs::write(dir.join(format!("{id}.toml")), text).unwrap();
+            }
+        }
+        root
+    }
+
+    const LIVE_BASE: &str = "[persona]\ntext = \"the base persona\"\n";
+
+    /// `--live` resolves the config as the terminal does: a
+    /// `tenants/<id>.toml` overlay wins over the base, the store moves to
+    /// the question's file, and two overlays are refused as the terminal
+    /// refuses them.
+    #[test]
+    fn live_tenant_applies_the_tenant_overlay() {
+        let env = LiveEnv::default();
+        let plain = live_root(LIVE_BASE, &[]);
+        let base = live_tenant(LIVE_BASE, plain.path(), None, &env).unwrap();
+        assert_eq!(base.app.persona.text, "the base persona");
+
+        let shop = live_root(
+            LIVE_BASE,
+            &[(
+                "shop",
+                "[persona]\ntext = \"the shop persona\"\n[store]\npath = \"ns-shop.sqlite\"\n",
+            )],
+        );
+        let db = shop.path().join("q-live.sqlite");
+        let tenant = live_tenant(LIVE_BASE, shop.path(), Some(&db), &env).unwrap();
+        assert_eq!(tenant.id, "shop");
+        assert_eq!(tenant.app.persona.text, "the shop persona");
+        assert_eq!(tenant.app.store.path, db.display().to_string());
+
+        let two = live_root(
+            LIVE_BASE,
+            &[
+                ("one", "[store]\npath = \"ns-one.sqlite\"\n"),
+                ("two", "[store]\npath = \"ns-two.sqlite\"\n"),
+            ],
+        );
+        assert!(matches!(
+            live_tenant(LIVE_BASE, two.path(), None, &env),
+            Err(LiveError::Tenant(_))
+        ));
+    }
+
+    /// `--live` runs only from the config's folder, and says why.
+    #[test]
+    fn live_refuses_a_config_outside_the_current_folder() {
+        let config_dir = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        check_config_folder(config_dir.path(), config_dir.path()).unwrap();
+        check_config_folder(&config_dir.path().join("."), config_dir.path()).unwrap();
+        let refused = check_config_folder(config_dir.path(), elsewhere.path()).unwrap_err();
+        assert!(
+            matches!(refused, LiveError::WrongFolder { .. }),
+            "{refused}"
+        );
+        let said = refused.to_string();
+        assert!(said.contains("learned.toml"), "{said}");
+        assert!(said.contains("secrets"), "{said}");
+    }
+
+    /// Hybrid recall on is refused: the seeded facts have no vectors, so the
+    /// run would be lexical without a word. Hybrid named without `[models]`
+    /// is inert and passes.
+    #[test]
+    fn live_refuses_hybrid_recall() {
+        let env = LiveEnv::default();
+        let hybrid = "[models]\nenabled = true\n[recall]\nhybrid = true\n";
+        let root = live_root(hybrid, &[]);
+        let refused = live_tenant(hybrid, root.path(), None, &env).err().unwrap();
+        assert!(matches!(refused, LiveError::HybridRecall), "{refused}");
+        assert!(refused.to_string().contains("lexical"), "{refused}");
+
+        let inert = "[recall]\nhybrid = true\n";
+        let root = live_root(inert, &[]);
+        live_tenant(inert, root.path(), None, &env).unwrap();
+    }
+
+    /// HTTP tools, from the base or an overlay, a `[pointer]` desktop and
+    /// an `NS_POINTER_ADDR` desktop are refused (plan D3).
+    #[test]
+    fn live_refuses_tools_and_desktops() {
+        let env = LiveEnv::default();
+        let tool = r#"
+[[http_component]]
+name = "check_stock"
+description = "Check stock"
+url = "https://example.test/stock"
+side_effect = "Pure"
+args_schema = { type = "object", properties = { product = { type = "string" } }, required = ["product"] }
+"#;
+        let root = live_root(tool, &[]);
+        let refused = live_tenant(tool, root.path(), None, &env).err().unwrap();
+        assert!(matches!(refused, LiveError::ReachesOutside(_)), "{refused}");
+        let said = refused.to_string();
+        assert!(said.contains("check_stock"), "{said}");
+        assert!(said.contains("D3"), "{said}");
+
+        let overlay = format!("[store]\npath = \"ns-shop.sqlite\"\n{tool}");
+        let root = live_root(LIVE_BASE, &[("shop", &overlay)]);
+        assert!(matches!(
+            live_tenant(LIVE_BASE, root.path(), None, &env),
+            Err(LiveError::ReachesOutside(_))
+        ));
+
+        let pointer = "[pointer]\naddr = \"desktop.local:7373\"\n";
+        let root = live_root(pointer, &[]);
+        let refused = live_tenant(pointer, root.path(), None, &env).err().unwrap();
+        assert!(
+            refused.to_string().contains("desktop.local:7373"),
+            "{refused}"
+        );
+
+        let root = live_root(LIVE_BASE, &[]);
+        let from_env = LiveEnv {
+            pointer_addr: Some("10.0.0.2:7373".into()),
+            ..LiveEnv::default()
+        };
+        assert!(matches!(
+            live_tenant(LIVE_BASE, root.path(), None, &from_env),
+            Err(LiveError::ReachesOutside(_))
+        ));
     }
 
     /// `--live` end to end on a scripted emitter, no network: one engine per
