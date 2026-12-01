@@ -2,7 +2,7 @@
 
 **Date:** 2026-11-26. **State:** started on the owner's "start" (section 5 points 1, 2, 4 and 5 taken as approved; the paid
 pass stays his to start); the plan is not reviewed; RQ-1 and RQ-2 done on branch `retrieval-eval` (`0e238cd`, `7937978`, review fixes `0e73ea6`), not
-merged, not pushed; **RQ-3 done and reviewed (`aa517fa`, review fixes `b51ecd8`, on `retrieval-eval`, gates green)**: with nsmodels on this PC five of six questions ran past the shipped 800 ms budget, so its hybrid column is not a clean hybrid number. A second way to run that arm, through a hosted encoder (`--remote`, branch `remote-encoder` on top of `retrieval-eval`: the encoder `e8b45a4`, the arm `b9e7159`, review fixes `e1f3d16`, gates green, not merged, not pushed), gave a clean one: 50/52 against 22/52 lexical (Log, 22:50 UTC to 23:20 UTC). **RQ-4 built (`3603fab`, gates green, not run against a provider)**: `--live` and `--score`. **RQ-4 run on 2026-12-01** (smoke and full pass on Jev Router, $0.36 for 60): the draft verdicts give 30 errors, all search (Log). Next: the owner confirms the draft verdicts, then RQ-6.
+merged, not pushed; **RQ-3 done and reviewed (`aa517fa`, review fixes `b51ecd8`, on `retrieval-eval`, gates green)**: with nsmodels on this PC five of six questions ran past the shipped 800 ms budget, so its hybrid column is not a clean hybrid number. A second way to run that arm, through a hosted encoder (`--remote`, branch `remote-encoder` on top of `retrieval-eval`: the encoder `e8b45a4`, the arm `b9e7159`, review fixes `e1f3d16`, gates green, not merged, not pushed), gave a clean one: 50/52 against 22/52 lexical (Log, 22:50 UTC to 23:20 UTC). **RQ-4 built (`3603fab`, gates green, not run against a provider)**: `--live` and `--score`. **RQ-4 run on 2026-12-01** (smoke and full pass on Jev Router, $0.36 for 60): with the owner's verdicts, 30 errors, all search, lean: search (Log). Next: RQ-6.
 **Base:** `main` at `cbdc0ae`. **Rules:** `~/.claude/CLAUDE.md`, `~/.claude/rules/rust.md`.
 **Step ids:** `RQ-<n>`. **Branch for the work:** `retrieval-eval` (commit per step after its gates pass; no push).
 **Related:** `2026-11-26-classifier-router.md` (a lookup routed to a tier without tools is one of the outcomes
@@ -699,3 +699,7 @@ when routing leans, the datastore plan when search leans.
   confirmation of the draft verdicts (m044 is the arguable one), then RQ-6 (read the table, write the next work
   into the plans it changes). Seen, not changed: substring answer matching overcounts (m041); a word-boundary match
   would stop it, but that changes how `--score` decides, which is the owner's call.
+- 2026-12-01. **The owner's verdicts.** Smoke m001: "right" (`eval-runs/smoke-jev/verdicts.toml`; the smoke
+  then scores 5 right, 0 errors). Full pass: the draft verdicts accepted as they are
+  (`eval-runs/full-jev/verdicts.toml`); scored again with them, the table is the draft's: 30 errors, all search,
+  **lean: search**. RQ-4's acceptance is met. Next: RQ-6.
