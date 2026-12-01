@@ -710,10 +710,7 @@ pub(crate) async fn build_tools(
     if let Some(ds) = &cfg.datastore {
         // `main` has already read this `.env` into the environment; reading it
         // again here keeps the datastore's own order (environment, then file).
-        let secrets = nsdatastore::Secrets::from_process(
-            &std::path::Path::new(".").join(nsdatastore::ENV_FILE),
-        )
-        .map_err(datastore_error)?;
+        let secrets = datastore_secrets()?;
         let transport =
             Arc::new(nsdatastore::ReqwestTransport::new(&ds.url).map_err(datastore_error)?);
         tools.extend(datastore_tools(ds, &secrets, transport).await?);
@@ -723,6 +720,36 @@ pub(crate) async fn build_tools(
 
 fn datastore_error(e: nsdatastore::DatastoreError) -> StartupError {
     StartupError::Config(format!("[datastore] {e}"))
+}
+
+/// The datastore's keys: the environment, then the `.env` in the folder
+/// `ns-app` runs from (beside `config.toml`).
+pub(crate) fn datastore_secrets() -> Result<nsdatastore::Secrets, StartupError> {
+    nsdatastore::Secrets::from_process(&std::path::Path::new(".").join(nsdatastore::ENV_FILE))
+        .map_err(datastore_error)
+}
+
+/// DS-7 review, finding 2: every company's datastore keys (the search key and
+/// the key the live check reads the shop with), read while the ports are
+/// still free. `serve` builds a company's engine at its first message, so
+/// without this a missing key would quarantine that company then, and its
+/// customer would get no reply; refused here instead, naming the company and
+/// the variable, as `shard_platforms` does for WhatsApp. Sends nothing.
+pub(crate) fn shard_datastore_keys(
+    set: &[TenantConfig],
+    secrets: &nsdatastore::Secrets,
+) -> Result<(), StartupError> {
+    for tenant in set {
+        let Some(ds) = &tenant.app.datastore else {
+            continue;
+        };
+        let named = |e: nsdatastore::DatastoreError| {
+            StartupError::Config(format!("tenant {:?} [datastore] {e}", tenant.id))
+        };
+        secrets.key(&ds.key_env).map_err(named)?;
+        ds.live_check(secrets).map_err(named)?;
+    }
+    Ok(())
 }
 
 /// DS-7: the three catalogue tools of one company's `[datastore]`, over
@@ -1668,6 +1695,50 @@ mod tests {
 
     fn tool_names(tools: &[Arc<dyn Tool>]) -> Vec<String> {
         tools.iter().map(|t| t.spec().name.clone()).collect()
+    }
+
+    /// DS-7 review, finding 2: `serve` checks every company's catalogue keys
+    /// before the bind, naming the company and the variable, and a company
+    /// without `[datastore]` needs none.
+    #[test]
+    fn serve_refuses_a_company_whose_catalogue_keys_are_missing_before_the_bind() {
+        let root = tempfile::tempdir().expect("tempdir");
+        with_datastore(root.path(), "acme", "ACME_SEARCH", "http://127.0.0.1:1");
+        std::fs::write(
+            root.path()
+                .join(crate::tenant::TENANT_DIR)
+                .join("beta.toml"),
+            // Its own files, so it does not clash with acme's defaults.
+            "[store]\npath = \"beta.sqlite\"\n\
+             [evolution]\nlearned_path = \"beta-learned.toml\"\nledger_path = \"beta-ledger.jsonl\"\n",
+        )
+        .expect("a company without a catalogue");
+        let set = crate::tenant::load_set("", root.path(), "local").expect("loads");
+        assert_eq!(set.len(), 2);
+        let env = root.path().join(".env");
+        let with = |names: &'static [&'static str]| {
+            nsdatastore::Secrets::load(&env, |name| {
+                names.contains(&name).then(|| "a-secret".to_string())
+            })
+            .expect("secrets")
+        };
+        let refused = |secrets: &nsdatastore::Secrets| match shard_datastore_keys(&set, secrets) {
+            Ok(()) => panic!("a missing key passed the check"),
+            Err(e) => e.to_string(),
+        };
+
+        let err = refused(&with(&[]));
+        assert!(err.contains("\"acme\""), "{err}");
+        assert!(err.contains("ACME_SEARCH"), "{err}");
+        // The search key alone is not enough: the live check needs the shop's.
+        let err = refused(&with(&["ACME_SEARCH"]));
+        assert!(err.contains("\"acme\""), "{err}");
+        assert!(err.contains(SHOP_KEY), "{err}");
+        assert!(shard_datastore_keys(&set, &with(&["ACME_SEARCH", SHOP_KEY])).is_ok());
+
+        let plain = tempfile::tempdir().expect("tempdir");
+        let alone = crate::tenant::load_set("", plain.path(), "local").expect("loads");
+        assert!(shard_datastore_keys(&alone, &with(&[])).is_ok());
     }
 
     /// The acceptance test for a missing key: startup stops, naming the

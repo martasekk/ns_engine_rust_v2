@@ -1825,3 +1825,13 @@ with it in v1.58.0, which the docs did not confirm. Needs an embedding provider 
     index entry) not done in this pass.
   - Gate: `node scripts/verify.mjs` "verify: all steps passed in 29s." (fmt per package, check-deps, lint-debt
     ratchet 13 of 13, clippy `-D warnings`, workspace tests ok; ns-datastore lib 309 passed, ns-app 248 passed).
+- 2026-12-01. **DS-7 review finding 2, on the owner's "Yes, add it"** (`app/src/serve.rs` is outside DS-7's files,
+  so it waited for that yes). `serve` now checks every company's catalogue keys before the bind, right after the
+  WhatsApp accounts (`factory::shard_platforms`): `factory::shard_datastore_keys` reads the search key and builds
+  the live check (`DatastoreConfig::live_check`, which reads the shop key and sends nothing) for each company with
+  `[datastore]`, and refuses startup naming the company and the variable. Before, `serve` built a company's engine
+  at its first message, so a missing key quarantined that company and its customer got no reply.
+  `factory::datastore_secrets` is the one place both this check and `build_tools` read the keys from (environment,
+  then `.env` in the run folder). Test: `serve_refuses_a_company_whose_catalogue_keys_are_missing_before_the_bind`
+  (no keys: names acme and the search key; search key only: names the shop key; both: passes; a company without
+  `[datastore]` needs none). No existing test changed. Not run: `ns-app serve` by hand.

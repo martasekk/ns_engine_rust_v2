@@ -129,6 +129,14 @@ pub(crate) async fn serve_shard(mut set: Vec<tenant::TenantConfig>, max_requests
         )
         .exit()
     }
+    // Every company's catalogue keys, also while the ports are free: a
+    // company's engine is built at its first message, and a key missing
+    // then would leave that customer without a reply.
+    if let Err(e) = factory::datastore_secrets()
+        .and_then(|secrets| factory::shard_datastore_keys(&set, &secrets))
+    {
+        e.exit()
+    }
     // One socket serves the whole process, so the bind is the caller's and
     // not the factory's (plan A1): a shard building one engine per company
     // would otherwise reach for the same address once per tenant.
