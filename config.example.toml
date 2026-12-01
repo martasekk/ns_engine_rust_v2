@@ -8,12 +8,12 @@
 #
 #   whole config   [llm] provider = "ollama"
 #   one run        NS_PROVIDER=ollama [NS_MODEL=qwen2.5:3b] ns-app
-#   one role       [llm.summarizer] model = "mistral:mistral-small-latest"
+#   one role       [llm.summarizer] model = "ollama:qwen2.5:3b"
 #
 # A preset supplies base_url, api_key_env, a default model, the provider's
 # request spacing and whether Anthropic cache breakpoints survive the hop.
 # Any of those can be overridden field by field below. Presets ship for:
-# openrouter, mistral, ollama, lmstudio, llamacpp, openai, groq — anything
+# openrouter, ollama, lmstudio, llamacpp, openai, groq — anything
 # else works too, by spelling out base_url (the protocol is POST
 # {base_url}/v1/chat/completions with OpenAI-style function tools).
 #
@@ -26,10 +26,6 @@ provider = "openrouter"
 # endpoint ignores `think`, so qwen3 spends its whole output budget on
 # reasoning (minutes on CPU).
 #   provider = "ollama"
-
-# Free Experiment tier, ~1 req/s; requests are spaced 1100 ms apart
-# automatically. min_interval_ms = 0 turns the spacing off.
-#   provider = "mistral"
 
 # Per-role overrides. Unset fields fall back to [llm]; the summarizer falls
 # back to the emitter. Each role may sit on a different provider.

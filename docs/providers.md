@@ -43,7 +43,7 @@ provider = "ollama"
 
 ```bash
 # just this run, no edit
-NS_PROVIDER=mistral cargo run -p ns-app
+NS_PROVIDER=openrouter cargo run -p ns-app
 NS_PROVIDER=ollama NS_MODEL=qwen2.5:7b cargo run -p ns-app
 ```
 
@@ -52,7 +52,7 @@ NS_PROVIDER=ollama NS_MODEL=qwen2.5:7b cargo run -p ns-app
 [llm]
 provider = "ollama"                              # emitter + summarizer local
 [llm.summarizer]
-model = "mistral:mistral-small-latest"           # the summarizer in the cloud
+model = "openrouter:openrouter/free"             # the summarizer in the cloud
 ```
 
 Only a **known provider name** counts as a `provider:` prefix, so model ids
@@ -77,14 +77,13 @@ that holds its key. Local providers need no key at all.
 | Name | Endpoint | Key env | Default model | Notes |
 | --- | --- | --- | --- | --- |
 | `openrouter` | `https://openrouter.ai/api` | `OPENROUTER_API_KEY` | `openrouter/free` | Many models behind one key. Free tier: 20 req/min, 50 req/day (1000/day once $10 of credit has ever been bought). The only provider that forwards Anthropic prompt-cache breakpoints. |
-| `mistral` | `https://api.mistral.ai` | `MISTRAL_API_KEY` | `mistral-small-latest` | Free "Experiment" tier ≈ 1 req/s, 500K tokens/min. Does function calling. Requests are spaced 1100 ms apart automatically — it 429s on bursts otherwise. |
 | `ollama` | `http://localhost:11434` | `OLLAMA_API_KEY` (optional) | `qwen2.5:3b` | Local, unlimited, no key. Pick a **non-thinking** model: Ollama's OpenAI endpoint ignores `think:false`, so qwen3 spends its whole output budget reasoning (minutes per turn on CPU). |
 | `lmstudio` | `http://localhost:1234` | `LMSTUDIO_API_KEY` (optional) | — | Local. Model id is whatever LM Studio has loaded. |
 | `llamacpp` | `http://localhost:8080` | `LLAMACPP_API_KEY` (optional) | — | Local. Start `llama-server` with `--jinja` or tool calls won't parse. |
 | `openai` | `https://api.openai.com` | `OPENAI_API_KEY` | — | Name the model explicitly; the catalogue moves. |
 | `groq` | `https://api.groq.com/openai` | `GROQ_API_KEY` | — | Fast, but the free tier is ~6K tokens/min per model — tight for this harness's context. |
 
-Run end-to-end on this box: **ollama** and **mistral** (2026-09-03);
+Run end-to-end on this box: **ollama** (2026-09-03);
 **openrouter** is what the harness was originally built against. The rest
 are endpoint definitions following the same protocol — treat a first run on
 them as a smoke test.
@@ -113,14 +112,14 @@ Then `[llm] provider = "ollama"` and run. No key, no quota, no network.
 ## 5. Setup: a cloud provider
 
 ```bash
-export MISTRAL_API_KEY=...        # the variable the preset names
+export OPENROUTER_API_KEY=...     # the variable the preset names
 cargo run -p ns-app -- providers  # confirm it shows "set"
 cargo run -p ns-app
 ```
 
 Put the `export` in your shell profile, never in a file in this repo.
 (`~/.bashrc` returns early for non-interactive shells, so scripts need
-`MISTRAL_API_KEY=$(bash -ic 'echo $MISTRAL_API_KEY' 2>/dev/null) cargo run …`.)
+`OPENROUTER_API_KEY=$(bash -ic 'echo $OPENROUTER_API_KEY' 2>/dev/null) cargo run …`.)
 
 ## 6. A provider that isn't a preset
 
@@ -169,7 +168,7 @@ has to be good at the hard half.
   stay cheap:
   ```toml
   [llm]
-  provider = "mistral"
+  provider = "openrouter"
   [llm.summarizer]
   model = "ollama:qwen2.5:3b"
   ```

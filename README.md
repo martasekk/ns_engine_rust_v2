@@ -117,7 +117,7 @@ cargo run -p ns-app -- evolve --dry-run
 
 API keys never live in the config file. A provider names the *environment
 variable* that holds its key (`api_key_env`), and the same pattern covers the
-pointer token (`token_env`). Presets ship for openrouter, mistral, ollama,
+pointer token (`token_env`). Presets ship for openrouter, ollama,
 lmstudio, llamacpp, openai and groq; anything speaking OpenAI-style
 `POST {base_url}/v1/chat/completions` with function tools works by spelling
 out `base_url`. `NS_PROVIDER` / `NS_MODEL` override for a single run.
