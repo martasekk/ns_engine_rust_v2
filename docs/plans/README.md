@@ -12,6 +12,7 @@ live plans for one topic: extend the existing one.
 |---|---|---|---|
 | `2026-11-30-architecture-cleanup.md` | Brings the workspace under the owner's guardrails (`docs/rust-guardrails.md`): one `node scripts/verify.mjs`, a dependency-direction check, the lint ratchet, the project `CLAUDE.md`, then the app split and the carried-over findings. Replaces the rules-rebuild plan (archived 30 Nov) | Approved 30 Nov; Phase 0 (the harness) built on branch `architecture-cleanup`, not merged | Phases 1-8, each with its own plan and approval; Phases 1 (engine, llm, testkit, app), 2, 3 and 7 wait until `retrieval-eval` and `remote-encoder` land or close |
 | `2026-11-26-recall-cost.md` | Three places where a turn pays the encoder for nothing: every counted use of a fact is embedded again, the same hybrid search runs two or three times a turn, and the search budget does not end a slow call | Approved 27 Nov; RC-1 to RC-3 built on branch `recall-cost` and merged into main 27 Nov | Left: the items of section 5; a before-and-after eval run needs `remote-encoder` |
+| `2026-12-01-flow-offer-mid-turn.md` | A flow's tool offer and "still needed" note are recomputed after `remember_fact`/`forget_fact`/`forget_all` inside a turn, so a tool unlocked by the last detail can run in the same turn | Proposed 1 Dec; waiting for approval | Everything: the engine change, two tests in `crates/engine/tests/flow.rs`, the line in `docs/flows-spec.md` |
 
 ## Not in this folder yet
 
