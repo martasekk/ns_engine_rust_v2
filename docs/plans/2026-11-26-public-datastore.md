@@ -1724,3 +1724,13 @@ with it in v1.58.0, which the docs did not confirm. Needs an embedding provider 
   review of DS-6 (`d2680c7`) by an agent that did not write it; (2) DS-7; (3) the `docs/plans/README.md` row in
   the main checkout. The builder's open choices are in its log entry above (the 1,100-character cap shows about two
   hits of five; `get_product`'s 2,000-character summary; `search_info`'s 3 entries).
+- 2026-12-01. **DS-6 reviewed by a second agent and the review applied** (`e9b7aa4`). Must-fix: `get_product`'s
+  summary cap was 2,000 against D7's 1,100; the engine clips every tool result at 1,200, so a typical item (about
+  1,900 characters) came back cut mid-word and a larger one's artifact line was never seen. Now 1,100. Should-fix:
+  when every fetched hit has just sold but the service counts more, the answer says more may match. Nit applied: an
+  unreadable match is reported as unreadable, not missing. Left: a live answer without a count shows the index's
+  count as checked just now (no source gives that today); a rejected or unauthorised request reads as an outage, so
+  **the live index needs `init` or a full sync (which makes `id` filterable) before DS-7's tools are used against
+  it**, or every `get_product` looks like an outage. The builder's open choices: the 1,100 search cap (about two
+  hits of five) and `search_info`'s three entries are fine; the 2,000 detail cap was not. Three new tests, no
+  existing assertion changed. Verify: all steps passed in 111s. Next: DS-7, whose plan waits on the owner's yes.
