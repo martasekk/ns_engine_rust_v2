@@ -2,7 +2,7 @@
 
 **Date:** 2026-11-26, reworked the same day after the owner's answers, and reviewed that evening. **State:** DS-1,
 DS-2, DS-3, DS-4a to DS-4c and DS-5a to DS-5c done (commits `54be3c5`, `0f9d0f7`, `61a24c5`, `7cf319a`, `45fa011`, `31ce433`, `8fc1d65`, `fad65d9`, the review fixes `cdf5844`, `d7fb907`, `c144f6b` and the fixes from DS-5c's review `d23c1b4` on `datastore`);
-Meilisearch v1.58.0 runs locally and holds the shop's catalogue from the manual run of 2026-11-26 (5,156 items, not refreshed since); **DS-6 done on 2026-11-30 (`d2680c7`): the three tools, and `id` a filterable field of the products index; DS-7 is next** (see the log, 30 Nov; the fix pass on `sync/decide.rs` from DS-5a's review is in, `cdf5844`; Q12, Q13 and Q14 are taken on their recommended answers, to be confirmed by the owner; see the log). The plan was reviewed on 2026-11-26 (last log entry): its 8 must-fix
+Meilisearch v1.58.0 runs locally and holds the shop's catalogue from the manual run of 2026-11-26 (5,156 items, not refreshed since); **DS-6 done on 2026-11-30 (`d2680c7`): the three tools, and `id` a filterable field of the products index; DS-7 done on 2026-12-01 (`1d99c61`, wiring and configuration; see its log entry); next: a review of DS-7, then DS-8 after an `init` or full sync of the live index** (see the log, 30 Nov; the fix pass on `sync/decide.rs` from DS-5a's review is in, `cdf5844`; Q12, Q13 and Q14 are taken on their recommended answers, to be confirmed by the owner; see the log). The plan was reviewed on 2026-11-26 (last log entry): its 8 must-fix
 and 12 should-fix items are written into sections 2 and 4 and into DS-4 and DS-5, which are now six steps
 (DS-4a to DS-4c, DS-5a to DS-5c). Q11 is answered; three of the fixes rest on answers the owner has not
 confirmed (Q12 to Q14).
@@ -877,7 +877,7 @@ Acceptance: filter-building tests including a category containing quotes; a loop
 the output never exceeds the cap and never ends mid-hit; the live check removing a hit, timing out, and absent;
 the sold-items line; the empty and failure cases.
 
-### DS-7. Wiring and configuration
+### DS-7. Wiring and configuration (done 2026-12-01, `1d99c61`)
 Depends on: DS-6, DS-5b. Files: `app/Cargo.toml`, `app/src/{config.rs,factory.rs,tenant.rs}`, `config.example.toml`.
 The section's fields, defaults and checks are code of DS-5b (`crates/datastore/src/config.rs`); this step makes
 `app` read `[datastore]` through it and wires the tools. The section:
