@@ -363,6 +363,33 @@ impl MeiliClient {
         }
     }
 
+    /// Whether `index` can be searched with this client's key: a search for
+    /// nothing that asks for no hits (`limit: 0`, which [`SearchQuery`] never
+    /// sends). Unlike [`health`](Self::health) it fails on a key the service
+    /// refuses ([`DatastoreError::Auth`]) and on an index that is not there
+    /// ([`DatastoreError::MissingIndex`]), as well as on a service that is
+    /// down or slow. Bounded like a search.
+    pub async fn probe(&self, index: &IndexUid) -> Result<(), DatastoreError> {
+        let path = format!("/indexes/{}/search", index.as_str());
+        let body = json!({ "q": "", "limit": 0 });
+        let response = self
+            .send(
+                Method::Post,
+                &path,
+                Some(&body),
+                SEARCH_TIMEOUT,
+                Some(index),
+            )
+            .await?;
+        if response.body.get("hits").is_some_and(Value::is_array) {
+            Ok(())
+        } else {
+            Err(DatastoreError::Unavailable {
+                reason: "a search was answered without a list of hits".into(),
+            })
+        }
+    }
+
     pub async fn search<T: DeserializeOwned>(
         &self,
         index: &IndexUid,
@@ -871,6 +898,35 @@ mod tests {
         ));
         assert_eq!(transport.sent()[0].method, Method::Get);
         assert_eq!(transport.sent()[0].path, "/health");
+    }
+
+    #[tokio::test]
+    async fn a_probe_searches_the_index_for_no_hits_and_names_a_refused_key_or_a_missing_index() {
+        let (client, transport) = client(vec![
+            ScriptedTransport::reply(200, json!({"hits": [], "estimatedTotalHits": 12})),
+            ScriptedTransport::reply(403, json!({"code": "invalid_api_key", "message": "no"})),
+            ScriptedTransport::reply(404, json!({"code": "index_not_found", "message": "no"})),
+            ScriptedTransport::reply(200, json!({"status": "available"})),
+        ]);
+        assert_eq!(client.probe(&index()).await, Ok(()));
+        assert!(matches!(
+            client.probe(&index()).await,
+            Err(DatastoreError::Auth { .. })
+        ));
+        assert!(matches!(
+            client.probe(&index()).await,
+            Err(DatastoreError::MissingIndex { index }) if index == "acme_products"
+        ));
+        assert!(matches!(
+            client.probe(&index()).await,
+            Err(DatastoreError::Unavailable { .. })
+        ));
+        let sent = &transport.sent()[0];
+        assert_eq!(sent.method, Method::Post);
+        assert_eq!(sent.path, "/indexes/acme_products/search");
+        assert_eq!(sent.key, "test-key");
+        assert_eq!(sent.timeout, SEARCH_TIMEOUT);
+        assert_eq!(sent.body, Some(json!({"q": "", "limit": 0})));
     }
 
     #[tokio::test]

@@ -268,11 +268,18 @@ recall_sessions = 3
 # this same section) and searched by search_products, get_product and
 # search_info. Absent means none of the three is registered. Per tenant and
 # overlayable: `tenants/<id>.toml` lays its own [datastore] over this one, and
-# the index names start with `index_prefix`, the tenant id unless set. Keys
-# are named by variable, read from the environment and then `.env`; a key set
-# nowhere stops startup naming the variable, and an index service that does
-# not answer is a warning (the tools stay registered). See the [router] note
-# above. The example is repasovnik.cz, a shop of single pieces.
+# the index names start with `index_prefix`, the tenant id unless set. With a
+# `tenants/` folder, do not set `index_prefix` here: every company that leaves
+# it out would share it, and two companies on one prefix are refused at
+# startup. Put [datastore] in `tenants/<id>.toml` instead. With no `tenants/`
+# folder the tenant id is `local`, so set `index_prefix` to the tenant the
+# importer was run with (`ns-datastore ... --tenant repasovnik`). Keys are
+# named by variable, read from the environment and then `.env`; a key set
+# nowhere stops startup naming the variable. At startup one empty search of
+# the products index, with the search key, checks the service, the key and
+# the prefix; one that fails is a warning (the tools stay registered). See
+# the [router] note above. The example is repasovnik.cz, a shop of single
+# pieces.
 # [datastore]
 # url = "http://127.0.0.1:7700"
 # key_env = "NS_DATASTORE_KEY"                # default; the chatbot's search-only key

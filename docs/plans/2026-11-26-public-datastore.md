@@ -1799,3 +1799,29 @@ with it in v1.58.0, which the docs did not confirm. Needs an embedding provider 
   with the search key and never the shop's; the two `build_tools` and `datastore_tools` tests in `factory.rs`); no
   assertion of theirs changed. `live_stock_is_off_unless_its_section_is_there` (`tenant.rs`) still passes, because
   it checks the parsed field, but its name now reads wrong. The example's comment on the section says the same.
+- 2026-12-01. **DS-7 reviewed and the review applied** (review of `8b90a4b..9e4aea0`; findings 1, 3, 4 and 8).
+  - Fixed, 1: two companies on one index prefix (usually an `index_prefix` in the base, which every overlay that
+    leaves it out keeps) are refused in `load_set`, beside `check_private_paths`, by `check_index_prefixes`:
+    `TenantError::IndexPrefixClash` names both tenants and the prefix. The example says: with `tenants/`, do not
+    set `index_prefix` in the base; with no `tenants/`, the tenant id is `local`.
+  - Fixed, 3: the startup probe is now `MeiliClient::probe` / `Catalogue::probe` (replacing DS-7's
+    `Catalogue::health`): `POST /indexes/<prefix>_products/search` with `{"q": "", "limit": 0}` and the search key,
+    3 s at most, so a refused key and a missing index or wrong prefix warn too. Still a warning; the tools stay
+    registered.
+  - Fixed, 4: `DatastoreConfig::live_target` (crate-private) returns the live check's settings and key variable;
+    `live_check` reads the key and connects.
+  - Fixed, 8: `live_stock_is_off_unless_its_section_is_there` renamed
+    `the_parsed_live_stock_is_none_without_its_section`; assertions unchanged.
+  - Tests added: `two_companies_on_one_index_prefix_are_refused_naming_both` (`tenant.rs`),
+    `a_probe_searches_the_index_for_no_hits_and_names_a_refused_key_or_a_missing_index` (`meili.rs`),
+    `the_live_check_asks_the_live_stock_shop_with_its_key_else_the_source_shop_with_its_own` (`config.rs`),
+    `from_config_without_the_shop_key_names_its_variable` (`tools/tests.rs`). Changed, only where the probe's request
+    changed (both DS-7's own): `from_config_reads_with_the_search_key_on_the_companys_indexes` and
+    `the_catalogue_tools_search_the_tenants_own_indexes` script a search reply instead of `/health` and assert the
+    first request is the `limit: 0` search of the products index. No test from before `8b90a4b` changed.
+  - Left: 2 (check the datastore keys before the bind in `serve_shard`) touches `serve.rs`, outside DS-7's files,
+    and waits on the owner; until then a missing key in `serve` shows at the company's first message. 5 (probe per
+    build in `serve`), 6 (router note per build, without the tenant), 7 (`info = false` unused) and 9 (plans
+    index entry) not done in this pass.
+  - Gate: `node scripts/verify.mjs` "verify: all steps passed in 29s." (fmt per package, check-deps, lint-debt
+    ratchet 13 of 13, clippy `-D warnings`, workspace tests ok; ns-datastore lib 309 passed, ns-app 248 passed).

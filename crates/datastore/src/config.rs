@@ -503,15 +503,20 @@ impl DatastoreConfig {
     /// [`DatastoreError::MissingKey`] naming the variable. Builds a client
     /// and sends nothing.
     pub fn live_check(&self, secrets: &Secrets) -> Result<Arc<dyn StockCheck>, DatastoreError> {
+        let (settings, key_env) = self.live_target()?;
+        let key = secrets.key(&key_env)?;
+        Ok(Arc::new(PrestaShopSource::connect(settings, key)?))
+    }
+
+    /// Where [`live_check`](Self::live_check) asks and the variable of the
+    /// key it asks with, without reading the key: kept apart so a test can
+    /// pin the address and the variable of both cases.
+    pub(crate) fn live_target(&self) -> Result<(PrestaShopSettings, EnvName), DatastoreError> {
         let Some(live) = &self.live_stock else {
-            let key = secrets.key(&self.source.key_env()?)?;
             return match &self.source {
-                SourceConfig::PrestaShop(source) => {
-                    Ok(Arc::new(PrestaShopSource::connect(source.clone(), key)?))
-                }
+                SourceConfig::PrestaShop(source) => Ok((source.clone(), self.source.key_env()?)),
             };
         };
-        let key = secrets.key(&live.key_env)?;
         match (live.kind, &self.source) {
             // The live check reads products and stock rows by id only, so the
             // source's currency and page address are carried over for the
@@ -523,7 +528,7 @@ impl DatastoreConfig {
                     source.currency().clone(),
                     source.page_url(),
                 )?;
-                Ok(Arc::new(PrestaShopSource::connect(settings, key)?))
+                Ok((settings, live.key_env.clone()))
             }
         }
     }
@@ -975,6 +980,24 @@ key_env = "ACME_LIVE"
         })
         .unwrap();
         assert!(on.live_check(&keyed).is_ok());
+    }
+
+    /// Review of DS-7, finding 4: where the live check asks and which key
+    /// it needs, pinned for both cases, so swapping the section's address
+    /// for the source's turns a test red.
+    #[test]
+    fn the_live_check_asks_the_live_stock_shop_with_its_key_else_the_source_shop_with_its_own() {
+        let source_url = "https://www.shop.example";
+        let fallback = DatastoreConfig::from_texts(BASE, None, &tenant()).unwrap();
+        let (settings, key_env) = fallback.live_target().unwrap();
+        assert_eq!(settings.url(), source_url);
+        assert_eq!(key_env.as_str(), "NS_PRESTASHOP_KEY");
+
+        let on = DatastoreConfig::from_texts(&format!("{BASE}{LIVE}"), None, &tenant()).unwrap();
+        let (settings, key_env) = on.live_target().unwrap();
+        assert_eq!(settings.url(), "https://live.shop.example");
+        assert_eq!(settings.key_env(), "NS_LIVE_KEY");
+        assert_eq!(key_env.as_str(), "NS_LIVE_KEY");
     }
 
     /// `tenant.rs`'s `an_absent_overlay_key_keeps_the_base_value`, on this

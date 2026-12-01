@@ -953,21 +953,42 @@ async fn from_config_reads_with_the_search_key_on_the_companys_indexes() {
     )
     .unwrap();
     let transport = Arc::new(ScriptedTransport::new(vec![
-        ScriptedTransport::reply(200, json!({ "status": "available" })),
+        page(vec![]),
         page(vec![]),
         page(vec![]),
     ]));
     let catalogue = Catalogue::from_config(&section(), &secrets, transport.clone()).unwrap();
-    catalogue.health().await.unwrap();
+    catalogue.probe().await.unwrap();
     let tools = catalogue.into_tools();
     tools[0]
         .call(&json!({"query": "sluchátka"}), &ctx())
         .await
         .unwrap();
     let sent = transport.sent();
-    assert_eq!(sent[0].path, "/health");
+    // The startup probe: a search for no hits on the company's own index.
+    assert_eq!(sent[0].path, "/indexes/acme2_products/search");
+    assert_eq!(sent[0].body, Some(json!({"q": "", "limit": 0})));
     assert_eq!(sent[1].path, "/indexes/acme2_products/search");
     assert!(sent.iter().all(|s| s.key == "search-secret"));
+}
+
+/// Review of DS-7, finding 4: without `[datastore.live_stock]` the live
+/// check needs the source's shop key, and a missing one is an error naming
+/// it, not a catalogue that silently never checks stock.
+#[test]
+fn from_config_without_the_shop_key_names_its_variable() {
+    let dir = tempfile::tempdir().unwrap();
+    let secrets = Secrets::load(&dir.path().join(crate::config::ENV_FILE), |name| {
+        (name == "ACME_SEARCH").then(|| "search-secret".to_string())
+    })
+    .unwrap();
+    let transport = Arc::new(ScriptedTransport::new(vec![]));
+    let err = Catalogue::from_config(&section(), &secrets, transport.clone())
+        .err()
+        .map(|e| e.to_string())
+        .unwrap();
+    assert!(err.contains("NS_PRESTASHOP_KEY"), "{err}");
+    assert!(transport.sent().is_empty());
 }
 
 #[test]

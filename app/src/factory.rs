@@ -727,9 +727,12 @@ fn datastore_error(e: nsdatastore::DatastoreError) -> StartupError {
 
 /// DS-7: the three catalogue tools of one company's `[datastore]`, over
 /// `transport`. A key set nowhere is a startup error naming its variable, as
-/// for a model role. An index service that does not answer is a warning and
-/// the tools stay registered, as for the desktop: it may be back by the first
-/// question, and until then each tool answers that it is unavailable.
+/// for a model role. The probe is one search for no hits on the company's
+/// products index with the search key (3 s at most), so it also catches a key
+/// the service refuses and a prefix with no index behind it. One that fails is
+/// a warning and the tools stay registered, as for the desktop: it may be
+/// fixed by the first question, and until then each tool answers that it is
+/// unavailable.
 pub(crate) async fn datastore_tools(
     ds: &nsdatastore::DatastoreConfig,
     secrets: &nsdatastore::Secrets,
@@ -737,12 +740,13 @@ pub(crate) async fn datastore_tools(
 ) -> Result<Vec<Arc<dyn Tool>>, StartupError> {
     let catalogue =
         nsdatastore::Catalogue::from_config(ds, secrets, transport).map_err(datastore_error)?;
-    if let Err(e) = catalogue.health().await {
+    if let Err(e) = catalogue.probe().await {
         eprintln!(
-            "datastore: {} does not answer ({e});\ndatastore: search_products, get_product and \
-             search_info stay registered and answer that the catalogue is unavailable until it \
-             does.",
-            ds.url
+            "datastore: {} does not answer a search of the products index of prefix {:?} \
+             ({e});\ndatastore: search_products, get_product and search_info stay registered \
+             and answer that the catalogue is unavailable until it does.",
+            ds.url,
+            ds.index_prefix.as_str()
         );
     }
     Ok(catalogue.into_tools())
@@ -1723,10 +1727,7 @@ mod tests {
         .expect("secrets");
         let empty = serde_json::json!({ "hits": [], "estimatedTotalHits": 0 });
         let transport = Arc::new(nsdatastore::ScriptedTransport::new(vec![
-            nsdatastore::ScriptedTransport::reply(
-                200,
-                serde_json::json!({ "status": "available" }),
-            ),
+            nsdatastore::ScriptedTransport::reply(200, empty.clone()),
             nsdatastore::ScriptedTransport::reply(200, empty.clone()),
             nsdatastore::ScriptedTransport::reply(200, empty.clone()),
             nsdatastore::ScriptedTransport::reply(200, empty),
@@ -1750,8 +1751,14 @@ mod tests {
             .call(&serde_json::json!({ "query": "reklamace" }), &ctx)
             .await
             .expect("an empty answer");
-        let paths: Vec<String> = transport.sent().into_iter().map(|s| s.path).collect();
-        assert_eq!(paths[0], "/health");
+        let sent = transport.sent();
+        // The startup probe: a search for no hits, on the tenant's own index.
+        assert_eq!(
+            sent[0].body,
+            Some(serde_json::json!({ "q": "", "limit": 0 }))
+        );
+        let paths: Vec<String> = sent.into_iter().map(|s| s.path).collect();
+        assert_eq!(paths[0], "/indexes/acme_products/search");
         assert_eq!(paths[1], "/indexes/acme_products/search");
         assert_eq!(
             paths.last().map(String::as_str),

@@ -220,6 +220,16 @@ pub(crate) enum TenantError {
     /// `nsdatastore::DatastoreConfig`, does not check: an unknown `kind`, a
     /// missing `[datastore.source]`, a bad address or duration.
     Datastore { tenant: String, detail: String },
+    /// Review of DS-7, finding 1: two companies whose `[datastore]` name one
+    /// index prefix would search one catalogue, and live-check one shop with
+    /// its key. The usual cause is an `index_prefix` set in the base config,
+    /// which every overlay that leaves it out keeps. Both are named, as for
+    /// [`Self::PathClash`].
+    IndexPrefixClash {
+        a: String,
+        b: String,
+        prefix: String,
+    },
 }
 
 impl std::fmt::Display for TenantError {
@@ -285,6 +295,12 @@ impl std::fmt::Display for TenantError {
                  two companies would share one {what}."
             ),
             Self::Datastore { tenant, detail } => write!(f, "tenant {tenant:?}: {detail}"),
+            Self::IndexPrefixClash { a, b, prefix } => write!(
+                f,
+                "tenants {a:?} and {b:?} both resolve to the datastore.index_prefix {prefix:?} — \
+                 two companies would share one catalogue. With a tenants/ folder, leave \
+                 index_prefix out of config.toml and set [datastore] in tenants/<id>.toml."
+            ),
         }
     }
 }
@@ -337,6 +353,7 @@ pub(crate) fn load_set(
         set.push(load_one(base_text, root, id)?);
     }
     check_private_paths(&set)?;
+    check_index_prefixes(&set)?;
     Ok(set)
 }
 
@@ -693,6 +710,27 @@ fn check_private_paths(set: &[TenantConfig]) -> Result<(), TenantError> {
                     path: raw.to_string(),
                 });
             }
+        }
+    }
+    Ok(())
+}
+
+/// Review of DS-7, finding 1: no two companies with a catalogue on one
+/// index prefix. The H9 check above, for the indexes a company must have to
+/// itself; a company with no `[datastore]` has none and is skipped.
+fn check_index_prefixes(set: &[TenantConfig]) -> Result<(), TenantError> {
+    let mut seen: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+    for t in set {
+        let Some(ds) = &t.app.datastore else {
+            continue;
+        };
+        let prefix = ds.index_prefix.as_str();
+        if let Some(first) = seen.insert(prefix, &t.id) {
+            return Err(TenantError::IndexPrefixClash {
+                a: first.to_string(),
+                b: t.id.clone(),
+                prefix: prefix.to_string(),
+            });
         }
     }
     Ok(())
@@ -1410,7 +1448,7 @@ mod tests {
     }
 
     #[test]
-    fn live_stock_is_off_unless_its_section_is_there() {
+    fn the_parsed_live_stock_is_none_without_its_section() {
         let root = tempfile::tempdir().expect("tempdir");
         let off = load_base(&format!("{BASE}{DATASTORE}"), root.path(), "local").expect("loads");
         assert_eq!(off.app.datastore.expect("read").live_stock, None);
@@ -1424,6 +1462,44 @@ mod tests {
         assert_eq!(live.kind, nsdatastore::SourceKind::PrestaShop);
         assert_eq!(live.url, "https://www.shop.example");
         assert_eq!(live.key_env.as_str(), "NS_PRESTASHOP_KEY");
+    }
+
+    /// Review of DS-7, finding 1: a prefix set in the base is every
+    /// company's, so two companies would search one catalogue. Refused,
+    /// naming both and the prefix; the same two on their own prefixes load.
+    #[test]
+    fn two_companies_on_one_index_prefix_are_refused_naming_both() {
+        let own = |id: &str| {
+            format!(
+                "[store]\npath = \"{id}.sqlite\"\n\
+                 [evolution]\nlearned_path = \"{id}-learned.toml\"\n\
+                 ledger_path = \"{id}-ledger.jsonl\"\n"
+            )
+        };
+        let (acme, beta) = (own("acme"), own("beta"));
+        let root = tenants(&[("acme", acme.as_str()), ("beta", beta.as_str())]);
+        // The base names the prefix; neither overlay says anything about it.
+        let shared = DATASTORE.replace(
+            "[datastore]\n",
+            "[datastore]\n        index_prefix = \"repasovnik\"\n",
+        );
+        let err = load_set(&format!("{BASE}{shared}"), root.path(), "local")
+            .err()
+            .map(|e| e.to_string())
+            .expect("refused");
+        assert!(err.contains("\"acme\""), "{err}");
+        assert!(err.contains("\"beta\""), "{err}");
+        assert!(err.contains("\"repasovnik\""), "{err}");
+        assert!(err.contains("index_prefix"), "{err}");
+
+        // Each on its own prefix (the tenant id, by default): loads.
+        let set = load_set(&format!("{BASE}{DATASTORE}"), root.path(), "local").expect("loads");
+        let prefixes: Vec<&str> = set
+            .iter()
+            .filter_map(|t| t.app.datastore.as_ref())
+            .map(|d| d.index_prefix.as_str())
+            .collect();
+        assert_eq!(prefixes, ["acme", "beta"]);
     }
 
     #[test]

@@ -95,9 +95,12 @@ impl Catalogue {
         ))
     }
 
-    /// Whether the index service answers (`GET /health`).
-    pub async fn health(&self) -> Result<(), DatastoreError> {
-        self.client.health().await
+    /// Whether the products index answers a search with the search key
+    /// ([`MeiliClient::probe`]): catches a service that is down, a key it
+    /// refuses and a prefix with no index behind it, where `GET /health`
+    /// would catch only the first. One request, bounded like a search.
+    pub async fn probe(&self) -> Result<(), DatastoreError> {
+        self.client.probe(&self.products).await
     }
 
     pub fn with_live_limit(mut self, limit: Duration) -> Self {
