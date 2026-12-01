@@ -190,6 +190,44 @@
     #objform, #objedit { max-height: calc(100vh - 220px); }
   }
 
+  /* ---- lane map: details → gates → tools, laid out by the page, not by hand ---- */
+  #lanes { position: fixed; top: 64px; left: 274px; right: 12px; bottom: 12px; overflow: auto; }
+  /* On a wide window the lanes end where an open inspector or chat begins; on a narrower one the
+     panel lies over the last lane, as it lies over the canvas, and closing it shows the lane again. */
+  @media (min-width: 1100px) {
+    body:has(#right:not([hidden])) #lanes, body:has(#chat:not([hidden])) #lanes { right: 384px; }
+  }
+  #lanesin { position: relative; min-width: 480px; padding: 4px 4px 12px; min-height: calc(100% - 44px); }
+  #lanesvg { position: absolute; left: 0; top: 0; width: 100%; height: 100%; overflow: visible;
+    pointer-events: none; }
+  #lanesvg path { fill: none; stroke: var(--nodeline); stroke-width: 1.5; }
+  #lanesvg path.miss { stroke-dasharray: 5 4; }
+  #lanesvg path.on { stroke: var(--accent); stroke-width: 2.5; }
+  #lanesvg path.off { opacity: .15; }
+  .lanegrid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0 56px;
+    position: relative; }
+  .lane h3 { font-size: 11px; color: var(--dim); text-transform: uppercase; letter-spacing: .05em;
+    margin: 4px 0 8px; font-weight: normal; }
+  .lbox { background: var(--node); border: 1px solid var(--nodeline); border-radius: 10px;
+    padding: 7px 10px; margin-bottom: 12px; cursor: pointer; user-select: none; }
+  .lbox b { display: block; font-size: 13px; overflow-wrap: anywhere; }
+  .lbox small { display: block; color: var(--dim); font-size: 11px; overflow-wrap: anywhere; }
+  .lbox small.key { font-family: ui-monospace, monospace; }
+  .lbox small.val { color: var(--ok); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .lbox small.warn { color: var(--warn); }
+  .lbox.sel { border-color: var(--accent); }
+  .lbox.focus { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+  .lbox.dim { opacity: .3; }
+  .lbox.have, .lbox.live { border-color: var(--ok); }
+  .lbox.need { border-color: var(--warn); }
+  .lbox.idle { opacity: .45; }
+  .lane .ladd { font-size: 12px; padding: 3px 8px; background: none; border-style: dashed; color: var(--dim); }
+  .lane .ladd:hover { color: var(--text); }
+  #lanenotrun { font-size: 12px; color: var(--dim); margin-top: 8px; }
+  #usedby { position: sticky; bottom: 0; background: var(--panel); border: 1px solid var(--line);
+    border-radius: 8px; padding: 6px 12px; font-size: 13px; margin: 0 4px; }
+  #usedby.hint { color: var(--dim); }
+
   /* ---- test chat: same place as the inspector; one of the two is open at a time ---- */
   #chat { top: 64px; right: 12px; bottom: 12px; width: 360px;
     display: flex; flex-direction: column; padding: 12px; gap: 8px; }
@@ -256,8 +294,9 @@
   <div id="tree"></div>
   <div class="foot">
     <button onclick="newFlow()">+ flow</button>
-    <button onclick="fitView()">fit view</button>
-    <button onclick="autoLayout(true); fitView()">auto-layout</button>
+    <button id="mapbtn" onclick="setMapMode(mapMode === 'lanes' ? 'canvas' : 'lanes')">canvas view</button>
+    <button class="canvasonly" onclick="fitView()">fit view</button>
+    <button class="canvasonly" onclick="autoLayout(true); fitView()">auto-layout</button>
   </div>
 </div>
 
@@ -275,6 +314,8 @@
 <div id="report"></div>
 
 <div id="viewport"><div id="world"><svg id="edges"></svg></div></div>
+
+<div id="lanes" hidden><div id="lanesin"></div><div id="usedby" class="hint"></div></div>
 
 <div id="right" class="panel" hidden>
   <div id="modetoggle"><b id="mode-ui" onclick="setMode('ui')">UI</b><b id="mode-json"
@@ -676,6 +717,7 @@ function select(s) {
   if (s && chatOpen) toggleChat();
   renderTree();
   renderInspector();
+  if (flow && mapMode === 'lanes') drawLanes();
   document.querySelectorAll('.node').forEach(n =>
     n.classList.toggle('sel', s && s.kind === 'action' && n.dataset.name === s.name));
 }
@@ -1341,6 +1383,7 @@ window.addEventListener('keydown', (e) => {
 
   if (e.key === 'Escape') {
     if (pendingConnect) { pendingConnect = null; report({ errors: [], warnings: [] }); }
+    if (laneFocus) { laneFocus = null; drawLanes(); }
     hideCtx();
     return;
   }
@@ -1473,6 +1516,8 @@ function autoLayout(force) {
 
 function drawGraph() {
   if (!flow) return;
+  applyMapMode();
+  if (mapMode === 'lanes') { drawLanes(); return; }
   const world = $('world');
   world.querySelectorAll('.node').forEach(n => n.remove());
   autoLayout(false);
@@ -1793,6 +1838,255 @@ async function save() {
     report(failure(status, body, 'save'));
   }
 }
+
+// ================= lane map (the default view) =================
+// What v2 actually runs, left to right: the details a flow collects, the gate of each action (its
+// guard), and the tool that gate offers. Lines join a detail to every gate that names it (dashed: the
+// gate holds while the detail is missing) and a gate to its tool. The page lays it out, so nothing
+// overlaps and nothing is stored. Click a box to trace what it connects to; double-click to edit it.
+// The free canvas is still there ("canvas view") for the v1 parts and drag-to-connect.
+let mapMode = localStorage.getItem('flows:map') === 'canvas' ? 'canvas' : 'lanes';
+let laneFocus = null;        // 'r:<role>', 'g:<action>' or 't:<action>'
+let laneEdges = [];          // [from, to, kind] as last drawn
+
+function setMapMode(m) {
+  mapMode = m;
+  try { localStorage.setItem('flows:map', m); } catch {}
+  drawGraph();
+  if (m === 'canvas') fitView();
+}
+
+function applyMapMode() {
+  const lanes = mapMode === 'lanes' && !!flow;
+  $('lanes').hidden = !lanes;
+  $('viewport').hidden = lanes;
+  $('zoomhud').hidden = lanes || !flow;
+  $('mapbtn').textContent = mapMode === 'lanes' ? 'canvas view' : 'lane map';
+  document.querySelectorAll('.canvasonly').forEach(b => { b.hidden = lanes; });
+}
+
+function gateText(w) {
+  switch (w.when) {
+    case 'always': return 'always';
+    case 'never': return 'never';
+    case 'roles_filled': return 'when ' + (w.value || []).join(' + ') + ' filled';
+    case 'role_missing': return 'while ' + w.value + ' is missing';
+    case 'intent_is': return 'intent ' + w.value + ' (never holds in v2)';
+  }
+  return String(w.when);
+}
+
+function laneModel() {
+  const edges = [];
+  for (const a of flow.actions) {
+    const w = a.when || { when: 'always' };
+    if (w.when === 'roles_filled') for (const r of (w.value || [])) edges.push(['r:' + r, 'g:' + a.name, 'need']);
+    if (w.when === 'role_missing') edges.push(['r:' + w.value, 'g:' + a.name, 'miss']);
+    edges.push(['g:' + a.name, 't:' + a.name, 'opens']);
+  }
+  return edges;
+}
+
+// From a detail: everything it leads to. From a tool: everything it needs. From a gate: both sides.
+function traced(edges) {
+  if (!laneFocus) return null;
+  const s = new Set([laneFocus]);
+  const grow = forward => {
+    for (let grew = true; grew;) {
+      grew = false;
+      for (const [a, b] of edges) {
+        const [from, to] = forward ? [a, b] : [b, a];
+        if (s.has(from) && !s.has(to)) { s.add(to); grew = true; }
+      }
+    }
+  };
+  if (laneFocus.startsWith('r:')) grow(true);
+  else if (laneFocus.startsWith('t:')) grow(false);
+  else for (const [a, b] of edges) if (a === laneFocus || b === laneFocus) { s.add(a); s.add(b); }
+  return s;
+}
+
+function usedByText() {
+  if (!laneFocus) return null;
+  const name = laneFocus.slice(2);
+  if (laneFocus.startsWith('r:')) {
+    const needs = flow.actions.filter(a => a.when && a.when.when === 'roles_filled' && (a.when.value || []).includes(name));
+    const while_ = flow.actions.filter(a => a.when && a.when.when === 'role_missing' && a.when.value === name);
+    const tools = needs.map(a => `${a.component || '(no tool)'} via ${a.name}`);
+    let t = `${name} (key ${flow.roles[name]}) `;
+    if (tools.length) t += 'opens: ' + tools.join(', ');
+    if (while_.length) t += (tools.length ? '; ' : '') + 'keeps open while missing: ' + while_.map(a => a.component || a.name).join(', ');
+    if (!tools.length && !while_.length) t += flow.required_roles.includes(name)
+      ? 'opens no tool: it is only collected (required, so the model is told to ask for it)'
+      : 'is used by nothing: an orphan detail';
+    return t;
+  }
+  const a = flow.actions.find(x => x.name === name);
+  if (!a) return null;
+  const w = a.when || { when: 'always' };
+  const needs = w.when === 'roles_filled' ? (w.value || []).join(', ')
+    : w.when === 'role_missing' ? `${w.value} to be missing`
+    : w.when === 'always' ? 'nothing, it is always offered'
+    : w.when === 'never' ? 'nothing, it is never offered'
+    : 'an intent, which v2 never has';
+  return laneFocus.startsWith('t:')
+    ? `${a.component || '(no tool named)'} (action ${a.name}) needs: ${needs}`
+    : `gate of ${a.name}: offers ${a.component || '(no tool named)'} ${gateText(w)}`;
+}
+
+function laneBox(key, title, lines, onEdit) {
+  const d = document.createElement('div');
+  d.className = 'lbox';
+  d.dataset.key = key;
+  const b = document.createElement('b'); b.textContent = title; d.appendChild(b);
+  for (const [cls, text] of lines) {
+    if (!text) continue;
+    const s = document.createElement('small');
+    if (cls) s.className = cls;
+    s.textContent = text;
+    d.appendChild(s);
+  }
+  d.title = 'click to trace · double-click to edit';
+  d.onclick = (e) => { e.stopPropagation(); laneFocus = laneFocus === key ? null : key; drawLanes(); };
+  d.ondblclick = (e) => { e.stopPropagation(); onEdit(); };
+  return d;
+}
+
+function lane(title) {
+  const l = document.createElement('div');
+  l.className = 'lane';
+  const h = document.createElement('h3'); h.textContent = title; l.appendChild(h);
+  return l;
+}
+
+function addDetail() {
+  const r = (prompt('detail (role) name, like email:') || '').trim(); if (!r) return;
+  if (r in flow.roles) { report({ errors: [`${r} is already a detail of this flow`], warnings: [] }); return; }
+  const s = (prompt('fact key it is remembered under, like customer.email:', r) || '').trim(); if (!s) return;
+  flow.roles[r] = s;
+  if (confirm(`Is ${r} required? (The model is told to ask for a required detail until it has it.)`))
+    flow.required_roles.push(r);
+  dirty();
+}
+
+function drawLanes() {
+  if (!flow || mapMode !== 'lanes') return;
+  const edges = laneEdges = laneModel();
+  // A focus on a detail or action that is gone (renamed, deleted, another flow opened) is dropped.
+  if (laneFocus && !(laneFocus.startsWith('r:') ? laneFocus.slice(2) in flow.roles
+      : flow.actions.some(a => a.name === laneFocus.slice(2)))) laneFocus = null;
+  const live = chatOpen && tryState ? tryState : null;
+  const tr = traced(edges);
+  const inner = $('lanesin'); inner.innerHTML = '';
+  inner.onclick = () => { if (laneFocus) { laneFocus = null; drawLanes(); } };
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.id = 'lanesvg';
+  inner.appendChild(svg);
+  const grid = document.createElement('div'); grid.className = 'lanegrid';
+  inner.appendChild(grid);
+  const mark = (box, key) => {
+    if (tr && key === laneFocus) box.classList.add('focus');
+    else if (tr && !tr.has(key)) box.classList.add('dim');
+    return box;
+  };
+
+  const details = lane('Details to collect');
+  const selRoles = sel && (sel.kind === 'roles' || sel.kind === 'required');
+  for (const [role, slot] of Object.entries(flow.roles)) {
+    const required = flow.required_roles.includes(role);
+    const st = live && live.slots.find(s => s.role === role);
+    const box = laneBox('r:' + role, role, [
+      ['key', slot],
+      ['', required ? 'required' : 'optional'],
+      ['val', st && st.value != null ? '= ' + st.value : ''],
+    ], () => select({ kind: 'roles' }));
+    if (st && st.value != null) box.classList.add('have');
+    else if (st && required) box.classList.add('need');
+    if (selRoles) box.classList.add('sel');
+    details.appendChild(mark(box, 'r:' + role));
+  }
+  if (!Object.keys(flow.roles).length) {
+    const p = document.createElement('small'); p.className = 'muted'; p.textContent = 'none yet';
+    details.appendChild(p);
+  }
+  const addD = document.createElement('button'); addD.className = 'ladd'; addD.textContent = '+ detail';
+  addD.onclick = (e) => { e.stopPropagation(); addDetail(); };
+  details.appendChild(addD);
+
+  const gates = lane('Gates');
+  const tools = lane('Tools offered');
+  for (const a of flow.actions) {
+    const w = a.when || { when: 'always' };
+    const st = live && live.actions.find(x => x.name === a.name);
+    const isSel = sel && sel.kind === 'action' && sel.name === a.name;
+    const unknown = (w.when === 'roles_filled' ? (w.value || []) : w.when === 'role_missing' ? [w.value] : [])
+      .filter(r => !(r in flow.roles));
+    const g = laneBox('g:' + a.name, gateText(w), [
+      ['', 'action ' + a.name],
+      ['warn', unknown.length ? 'names no detail of this flow: ' + unknown.join(', ') : ''],
+      ['warn', w.when === 'intent_is' ? 'v2 has no intents: never offered' : ''],
+    ], () => select({ kind: 'action', name: a.name }));
+    const t = laneBox('t:' + a.name, a.component || '(no tool named)', [
+      ['', 'via ' + a.name],
+      ['warn', live && st && !st.in_sample_shop ? 'not in the sample shop' : ''],
+    ], () => select({ kind: 'action', name: a.name }));
+    if (st) { g.classList.add(st.holds ? 'live' : 'idle'); t.classList.add(st.holds ? 'live' : 'idle'); }
+    if (isSel) { g.classList.add('sel'); t.classList.add('sel'); }
+    gates.appendChild(mark(g, 'g:' + a.name));
+    tools.appendChild(mark(t, 't:' + a.name));
+  }
+  if (!flow.actions.length) {
+    const p = document.createElement('small'); p.className = 'muted';
+    p.textContent = 'no actions: the flow offers no tools, it only collects details';
+    gates.appendChild(p);
+  }
+  const addA = document.createElement('button'); addA.className = 'ladd'; addA.textContent = '+ action';
+  addA.onclick = (e) => { e.stopPropagation(); addAction(); };
+  gates.appendChild(addA);
+  grid.append(details, gates, tools);
+
+  // The v1 parts v2 keeps but does not run: counted here, edited from the list on the left.
+  const parts = [];
+  const nt = Object.keys(flow.templates || {}).length;
+  if (nt) parts.push(`${nt} template${nt > 1 ? 's' : ''}`);
+  if ((flow.fast_path || []).length) parts.push(`${flow.fast_path.length} fast-path rule${flow.fast_path.length > 1 ? 's' : ''}`);
+  if (flow.reply_template != null) parts.push('a reply template');
+  if (flow.follow_up_ms != null) parts.push('a follow-up timer');
+  if (parts.length) {
+    const n = document.createElement('div'); n.id = 'lanenotrun';
+    n.textContent = 'Stored from v1, not run by v2: ' + parts.join(', ') + ' (listed on the left).';
+    inner.appendChild(n);
+  }
+
+  const u = $('usedby');
+  const text = usedByText();
+  u.textContent = text || 'Click a box to trace what it connects to · double-click to edit it';
+  u.classList.toggle('hint', !text);
+  requestAnimationFrame(drawLaneEdges);
+}
+
+function drawLaneEdges() {
+  const svg = $('lanesvg'); const inner = $('lanesin');
+  if (!svg || !inner || $('lanes').hidden) return;
+  svg.innerHTML = '';
+  const base = inner.getBoundingClientRect();
+  const tr = traced(laneEdges);
+  for (const [from, to, kind] of laneEdges) {
+    const A = inner.querySelector(`.lbox[data-key="${CSS.escape(from)}"]`);
+    const B = inner.querySelector(`.lbox[data-key="${CSS.escape(to)}"]`);
+    if (!A || !B) continue;
+    const a = A.getBoundingClientRect(), b = B.getBoundingClientRect();
+    const x1 = a.right - base.left, y1 = a.top + a.height / 2 - base.top;
+    const x2 = b.left - base.left, y2 = b.top + b.height / 2 - base.top;
+    const p = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    p.setAttribute('d', `M${x1},${y1} C${x1 + 28},${y1} ${x2 - 28},${y2} ${x2},${y2}`);
+    const on = tr && tr.has(from) && tr.has(to);
+    p.setAttribute('class', [kind === 'miss' ? 'miss' : '', on ? 'on' : tr ? 'off' : ''].join(' ').trim());
+    svg.appendChild(p);
+  }
+}
+// The lanes change width when a side panel opens or the window is resized; the lines follow.
+new ResizeObserver(() => requestAnimationFrame(drawLaneEdges)).observe($('lanes'));
 
 // ================= test chat (right, in place of the inspector) =================
 // Each request carries the flow as it is in the editor, saved or not. The server runs one real engine

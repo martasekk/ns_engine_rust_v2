@@ -314,5 +314,14 @@ read once at the start of a turn (`crates/engine/src/turn/run.rs:172`, the `shor
 don't have access to the status". The customer has to write again before the lookup can run. Fixing it means
 recomputing the offer after a `remember_fact` inside the turn: an engine change, for the owner to decide.
 
-**Left:** the layout proposal (three lanes: details → gates → tools, with click-to-trace) waits for the owner's
-go-ahead; items 13-16 above; merging `flow-editor-fixes` and this branch.
+**Lane map (approved by the owner on 1 Dec 2026, "yes, build the map"; same branch).** The default view is now three
+lanes the page lays out itself: details to collect → gates (each action's guard) → tools offered. Lines join a detail
+to every gate that names it (dashed for `role_missing`) and a gate to its tool. Click a box to trace it: a detail
+lights everything it opens, a tool everything it needs, a gate both sides; the bar under the lanes says it in words,
+including "an orphan detail" for one nothing uses. Double-click opens the box in the inspector. With the test chat
+open, filled details, holding gates and offered tools turn green and the rest fade. The free canvas is still one click
+away ("canvas view" on the left, remembered per browser) for the v1 parts and drag-to-connect. Items 13, 14 and 16
+are canvas-only and do not occur in the lanes. Below 1100px an open inspector or chat lies over the last lane, as it
+lies over the canvas. Checked by `test-chat-check.mjs` steps 11-14 (trace, orphan, canvas toggle, 800px).
+
+**Left:** items 13-16 in the canvas view; merging `flow-editor-fixes` and this branch.
