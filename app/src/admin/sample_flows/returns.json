@@ -1,0 +1,34 @@
+{
+  "id": "returns",
+  "version": 1,
+  "roles": {
+    "email": "customer.email",
+    "order_number": "order.number",
+    "reason": "return.reason"
+  },
+  "required_roles": ["email", "order_number", "reason"],
+  "actions": [
+    {
+      "name": "check_order",
+      "component": "order_status",
+      "reads": [],
+      "writes": [],
+      "write_scope": "conversation",
+      "args": {},
+      "when": { "when": "roles_filled", "value": ["email", "order_number"] }
+    },
+    {
+      "name": "open_return",
+      "component": "request_return",
+      "reads": [],
+      "writes": [],
+      "write_scope": "conversation",
+      "args": {},
+      "when": { "when": "roles_filled", "value": ["email", "order_number", "reason"] }
+    }
+  ],
+  "fast_path": [],
+  "reply_template": null,
+  "templates": {},
+  "follow_up_ms": null
+}

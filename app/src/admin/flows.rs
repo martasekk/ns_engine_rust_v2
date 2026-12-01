@@ -470,6 +470,7 @@ mod tests {
         Arc::new(super::super::Admin {
             root: root.to_path_buf(),
             token: "the-token".into(),
+            chats: Default::default(),
         })
     }
 

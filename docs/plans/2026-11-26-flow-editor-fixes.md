@@ -282,3 +282,37 @@ script saves `trip_test` v2 and a flow named `demo`, and keeps its Edge profile 
 - A tab opened without `#token=` shows "Not authorised"; the token is kept per tab, so a new tab needs the link again.
 - The check for this branch is `node scripts/verify.mjs` (since 30 Nov). Stop the server first.
 - `cargo fmt --all` is known to fail on this PC (path too long); `verify.mjs` formats-checks per package.
+
+## 7. Test chat (branch `flow-test-chat`, 1 Dec 2026)
+
+**State:** built and committed on `flow-test-chat` (cut from `flow-editor-fixes` at `6c171b2`), worktree
+`C:\Users\Acemagic\ns_engine_rust_v2-flow-test-chat`, build folder `C:\Users\Acemagic\cargo-targets\flow-test-chat`.
+Not merged, not pushed. The owner approved the plan on 1 Dec 2026 ("yes build it").
+
+**What it is.** A "Test chat" button in the editor's top bar opens a panel where the inspector sits. The operator types
+as a customer; each message runs one real engine turn on the model `config.toml` names for the emitter, with the
+flow as it is in the editor (saved or not). The panel shows each detail (role) as filled, needed or optional; the
+tools the flow offers now; and per turn what was offered at the start, the engine's guidance line, what the model
+proposed, called and got back, and what is offered next turn. While the chat is open the map colours action nodes
+whose gate holds and fades the rest, and the memory node lists what it holds. A detail can be set or cleared by
+hand (click its chip), with no model call.
+
+| Where | What |
+|---|---|
+| `crates/components-std/src/sample_shop.rs` | `SampleShop` (new public type, approved): a made-up coffee shop "Zrnko", 4 customers on `@example.com`, 6 orders, tools `find_customer`, `order_status` (pure), `request_return` (irreversible, changes only that shop's in-memory copy). No socket, no file |
+| `app/src/admin/try_chat.rs` | `POST /api/try/turn`, `/state`, `/reset`, `/shop`, `/seed`, behind the token. Each chat: its own `InMemoryStore` and `SampleShop`; the sample tools are the only tools, so the configured tools (and the shop key in `.env`) are never built |
+| `app/src/admin/sample_flows/*.json` | `order_status` and `returns`, written by "load sample flows" only where no flow of that name exists |
+| `app/src/admin/flows.html` | the panel, the map colouring, the edit-to-chat refresh |
+
+**Checked.** `node scripts/verify.mjs` passed. 7 tests in `sample_shop`, 11 in `try_chat`. Browser check
+`test-chat-check.mjs` (shared notes folder of session `local_16a4d1d2…`): 10 of 10 with one live turn on
+`openrouter/free`, then 9 of 9 without it after the last page edit.
+
+**Found by the first live turn (not fixed, engine behaviour):** "Hi, where is my order ZR-1002?" with the email set.
+The model remembered `order.number`, but `order_status` was not offered in that turn because the flow's view is
+read once at the start of a turn (`crates/engine/src/turn/run.rs:172`, the `shortcut:` there). So it answered "I
+don't have access to the status". The customer has to write again before the lookup can run. Fixing it means
+recomputing the offer after a `remember_fact` inside the turn: an engine change, for the owner to decide.
+
+**Left:** the layout proposal (three lanes: details → gates → tools, with click-to-trace) waits for the owner's
+go-ahead; items 13-16 above; merging `flow-editor-fixes` and this branch.

@@ -190,6 +190,56 @@
     #objform, #objedit { max-height: calc(100vh - 220px); }
   }
 
+  /* ---- test chat: same place as the inspector; one of the two is open at a time ---- */
+  #chat { top: 64px; right: 12px; bottom: 12px; width: 360px;
+    display: flex; flex-direction: column; padding: 12px; gap: 8px; }
+  @media (max-width: 920px) { #chat { bottom: 52px; } }
+  #chat h3 { margin: 0; font-size: 13px; display: flex; align-items: center; gap: 6px;
+    white-space: nowrap; min-width: 0; }
+  #chat h3 .muted { font-weight: normal; font-size: 12px; overflow: hidden; text-overflow: ellipsis;
+    white-space: nowrap; }
+  #chat h3 b { margin-left: auto; font-weight: normal; color: var(--dim); cursor: pointer; padding: 0 4px; }
+  #chat h3 b:hover { color: var(--text); }
+  #slots { display: flex; flex-wrap: wrap; gap: 4px; }
+  #slots .slot { font-size: 12px; padding: 3px 9px; border-radius: 12px; cursor: pointer;
+    border: 1px dashed var(--line); color: var(--dim); max-width: 100%; overflow: hidden;
+    text-overflow: ellipsis; white-space: nowrap; }
+  #slots .slot.need { border-color: var(--warn); color: var(--warn); }
+  #slots .slot.have { border: 1px solid var(--ok); color: var(--ok); }
+  #slots .slot:hover { background: var(--line); }
+  #offer { font-size: 12px; color: var(--dim); }
+  #offer b { font-weight: normal; color: var(--text); }
+  #log { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 6px;
+    border-top: 1px solid var(--line); padding-top: 8px; min-height: 80px; }
+  #log .msg { padding: 6px 10px; border-radius: 10px; font-size: 13px; max-width: 88%;
+    white-space: pre-wrap; overflow-wrap: anywhere; }
+  #log .user { align-self: flex-end; background: var(--accent); color: #fff; }
+  #log .bot { align-self: flex-start; background: var(--node); border: 1px solid var(--nodeline); }
+  #log .sys { align-self: stretch; font-size: 12px; color: var(--dim); }
+  #log .sys.e { color: var(--err); }
+  #log details { font-size: 12px; color: var(--dim); align-self: stretch;
+    border-left: 2px solid var(--line); padding: 0 0 0 8px; }
+  #log details summary { cursor: pointer; }
+  #log details li { margin: 2px 0; overflow-wrap: anywhere; }
+  #log details li b { font-weight: normal; color: var(--text); }
+  #log details li.k-called b, #log details li.k-returned b { color: var(--accent); }
+  #log details li.k-rejected b, #log details li.k-failed b { color: var(--err); }
+  #log details li.k-confirm b { color: var(--warn); }
+  #log details ul { margin: 4px 0; padding-left: 16px; }
+  #chatform { display: flex; gap: 6px; }
+  #chatform input { flex: 1; min-width: 0; }
+  #chat .foot { display: flex; gap: 6px; flex-wrap: wrap; font-size: 12px; }
+  #chat .foot button { font-size: 12px; padding: 3px 8px; background: none; border-style: dashed;
+    color: var(--dim); }
+  #chat .foot button:hover { color: var(--text); }
+  #shopdata { font-size: 12px; color: var(--dim); max-height: 30vh; overflow-y: auto; }
+  #shopdata table { border-collapse: collapse; width: 100%; }
+  #shopdata td { padding: 1px 6px 1px 0; vertical-align: top; }
+  /* While the test chat is open the map shows which gates hold. */
+  .node.live { border-color: var(--ok); }
+  .node.idle { opacity: .45; }
+  .node .fill { color: var(--ok); font-size: 11px; }
+
   dialog { background: #1c1f26; color: var(--text); border: 1px solid var(--line);
            border-radius: 10px; }
   dialog::backdrop { background: rgba(0,0,0,.6); }
@@ -216,6 +266,8 @@
   <span class="muted" style="white-space:nowrap">latest v<span id="latest">?</span>
     → saves as v<span id="nextv">?</span></span>
   <span id="history"></span>
+  <button id="chatbtn" onclick="toggleChat()"
+    title="type as a customer and watch this flow drive the engine, against a made-up shop">Test chat</button>
   <button onclick="runValidate()">Validate</button>
   <button class="primary" onclick="save()"
     title="saves a new version; restart ns-app for companies running this flow to pick it up">Save</button>
@@ -237,6 +289,23 @@
     <button class="row-del" id="objdel" onclick="deleteObj()" hidden>delete</button>
   </div>
   <div class="hint" id="objhint"></div>
+</div>
+
+<div id="chat" class="panel" hidden>
+  <h3>Test chat <span class="muted" id="chatmodel"></span><b onclick="toggleChat()" title="close">✕</b></h3>
+  <div id="slots"></div>
+  <div id="offer"></div>
+  <div id="log"></div>
+  <form id="chatform" onsubmit="sendChat(event)">
+    <input id="chatin" autocomplete="off" placeholder="Where is my order ZR-1002?">
+    <button class="primary" id="chatsend">Send</button>
+  </form>
+  <div class="foot">
+    <button onclick="resetChat()" title="forget this chat's messages and details, and restock the sample shop">reset chat</button>
+    <button onclick="seedSamples()" title="adds the order_status and returns flows if they are not there yet">load sample flows</button>
+    <button onclick="toggleShop()">sample shop data</button>
+  </div>
+  <div id="shopdata" hidden></div>
 </div>
 
 <div id="zoomhud" hidden><b onclick="undo()" title="undo (Ctrl+Z)">↶</b><b onclick="redo()"
@@ -438,6 +507,7 @@ function renderAll() {
   renderTree();
   drawGraph();
   renderInspector();
+  scheduleTryState();
 }
 
 // ================= object tree (left) =================
@@ -538,6 +608,7 @@ function renderTree() {
 function refresh() {
   if (sel && !resolveSel(sel)) sel = null;
   renderTree(); drawGraph(); renderInspector();
+  scheduleTryState();   // an edit can change what the open test chat's flow offers
 }
 
 function dirty() {
@@ -600,6 +671,9 @@ function resolveSel(s) {
 
 function select(s) {
   sel = s;
+  // The inspector and the test chat share the right side: picking something to inspect closes the chat
+  // panel. The chat itself is kept, and "Test chat" brings it back.
+  if (s && chatOpen) toggleChat();
   renderTree();
   renderInspector();
   document.querySelectorAll('.node').forEach(n =>
@@ -627,7 +701,7 @@ function setMode(m) { inspectorMode = m; renderInspector(); }
 
 function renderInspector() {
   const r = $('right');
-  if (!sel) { r.hidden = true; return; }
+  if (!sel || chatOpen) { r.hidden = true; return; }
   const resolved = resolveSel(sel);
   if (!resolved) { r.hidden = true; return; }
   const [value, isText, hint, deletable] = resolved;
@@ -1404,13 +1478,27 @@ function drawGraph() {
   autoLayout(false);
 
   if (!layout[MEMORY]) layout[MEMORY] = { x: 20, y: 60 };
+  // With the test chat open, the map shows the chat's state: which details memory holds, and which
+  // actions' gates hold (green) or not (faded).
+  const live = chatOpen && tryState ? tryState : null;
   if (flow.actions.length || flow.reply_template != null) {
-    world.appendChild(nodeDiv(MEMORY, 'memory', '', 'remembered facts fill the roles', true));
+    const mem = nodeDiv(MEMORY, 'memory', '', 'remembered facts fill the roles', true);
+    if (live) {
+      const filled = live.slots.filter(s => s.value != null).map(s => s.role);
+      const f = document.createElement('div');
+      f.className = 'fill';
+      f.textContent = filled.length ? 'holds: ' + filled.join(', ') : 'holds nothing yet';
+      mem.insertBefore(f, mem.querySelector('.port'));
+    }
+    world.appendChild(mem);
   }
   for (const a of flow.actions) {
     const guard = a.when ? 'when ' + a.when.when + (a.when.value !== undefined ? `: ${JSON.stringify(a.when.value)}` : '') : '';
     const writes = (a.writes || []).length ? '→ ' + a.writes.join(', ') : '';
-    world.appendChild(nodeDiv(a.name, a.name, a.component, guard, false, writes));
+    const node = nodeDiv(a.name, a.name, a.component, guard, false, writes);
+    const state = live && live.actions.find(x => x.name === a.name);
+    if (state) node.classList.add(state.holds ? 'live' : 'idle');
+    world.appendChild(node);
   }
   // The terminal node: what the user hears.
   if (flow.actions.length || flow.reply_template != null) {
@@ -1704,6 +1792,189 @@ async function save() {
   } else {
     report(failure(status, body, 'save'));
   }
+}
+
+// ================= test chat (right, in place of the inspector) =================
+// Each request carries the flow as it is in the editor, saved or not. The server runs one real engine
+// turn on the configured model, with a made-up shop's three tools and nothing else, and answers with
+// what the flow made of the chat's memory before and after the turn (try_chat.rs).
+let chatOpen = false;
+let tryState = null;          // the server's last view: slots, actions, offered, missing, note
+let chatBusy = false;
+const chatId = 'c' + Math.random().toString(36).slice(2, 10);
+
+function toggleChat() {
+  chatOpen = !chatOpen;
+  $('chat').hidden = !chatOpen;
+  $('chatbtn').classList.toggle('primary', chatOpen);
+  if (chatOpen) {
+    if (sel) { sel = null; renderTree(); }
+    $('right').hidden = true;
+    refreshTryState();
+    $('chatin').focus();
+  } else {
+    tryState = null;
+    drawGraph();
+    renderInspector();
+  }
+}
+
+function chatLine(cls, text) {
+  const d = document.createElement('div');
+  d.className = 'msg ' + cls;
+  d.textContent = text;
+  $('log').appendChild(d);
+  $('log').scrollTop = $('log').scrollHeight;
+  return d;
+}
+
+// The flow's view of the chat: one chip per detail (filled, still needed, optional), then what that
+// leaves offered. Clicking a chip sets or clears the detail by hand, with no model call.
+function renderTryState() {
+  const slots = $('slots'); slots.innerHTML = '';
+  const offer = $('offer'); offer.innerHTML = '';
+  if (!tryState) return;
+  for (const s of tryState.slots) {
+    const c = document.createElement('span');
+    c.className = 'slot ' + (s.value != null ? 'have' : s.required ? 'need' : '');
+    c.textContent = s.value != null ? `${s.role} = ${s.value}` : s.role + (s.required ? ' · needed' : '');
+    c.title = `fact key ${s.slot} — click to set or clear it by hand`;
+    c.onclick = () => setSlot(s);
+    slots.appendChild(c);
+  }
+  if (!tryState.slots.length) slots.innerHTML = '<span class="muted" style="font-size:12px">this flow collects no details</span>';
+  const line = (label, text) => {
+    const d = document.createElement('div');
+    d.appendChild(document.createTextNode(label + ' '));
+    const b = document.createElement('b'); b.textContent = text; d.appendChild(b);
+    offer.appendChild(d);
+  };
+  line('tools offered now:', tryState.offered.join(', ') || 'none from the flow');
+  const off = tryState.actions.filter(a => !a.in_sample_shop).map(a => a.component);
+  if (off.length) line('not in the sample shop:', off.join(', '));
+}
+
+let tryTimer = null;
+function scheduleTryState() { clearTimeout(tryTimer); tryTimer = setTimeout(refreshTryState, 300); }
+
+async function refreshTryState(set) {
+  if (!chatOpen || !flow) return;
+  const body = { chat: chatId, flow };
+  if (set) body.set = set;
+  const { status, body: out } = await api('/api/try/state', { method: 'POST', body: JSON.stringify(body) });
+  if (status !== 200) {
+    tryState = null; renderTryState();
+    $('offer').textContent = failure(status, out, 'reading the chat').errors.join(' · ');
+  } else {
+    tryState = out; renderTryState();
+  }
+  drawGraph();
+}
+
+function setSlot(s) {
+  const v = prompt(`${s.role} (fact key ${s.slot}). Empty clears it.`, s.value || '');
+  if (v === null) return;
+  refreshTryState({ key: s.slot, value: v.trim() || null });
+}
+
+function stepList(steps) {
+  const ul = document.createElement('ul');
+  for (const s of steps) {
+    const li = document.createElement('li');
+    li.className = 'k-' + s.kind;
+    const b = document.createElement('b'); b.textContent = s.kind;
+    li.appendChild(b);
+    li.appendChild(document.createTextNode(' ' + s.text));
+    ul.appendChild(li);
+  }
+  return ul;
+}
+
+// What one turn did: the state the engine started from (that is what it used), what it did, and what
+// changed for the next turn. A detail remembered mid-turn counts only from the next turn.
+function turnDetails(out) {
+  const d = document.createElement('details');
+  const sum = document.createElement('summary');
+  const learned = out.after.slots.filter((s, i) => s.value != null && out.before.slots[i].value !== s.value)
+    .map(s => s.role);
+  const calls = out.steps.filter(s => s.kind === 'called').map(s => s.text.split(' ')[0]);
+  sum.textContent = `turn ${out.turn}` + (learned.length ? ` · learned ${learned.join(', ')}` : '')
+    + (calls.length ? ` · ran ${calls.join(', ')}` : ' · ran nothing');
+  d.appendChild(sum);
+  const p = (text) => { const e = document.createElement('div'); e.textContent = text; d.appendChild(e); };
+  p('offered at the start: ' + (out.before.offered.join(', ') || 'none from the flow'));
+  if (out.before.note) p('guidance the engine added: ' + out.before.note);
+  // Bookkeeping (model-call manifests, reply policy, drafts, sources) is counted, not listed.
+  const shown = out.steps.filter(s => s.kind !== 'other');
+  d.appendChild(stepList(shown));
+  if (shown.length < out.steps.length) p(`+ ${out.steps.length - shown.length} bookkeeping events`);
+  p('offered next turn: ' + (out.after.offered.join(', ') || 'none from the flow'));
+  return d;
+}
+
+async function sendChat(ev) {
+  ev.preventDefault();
+  const text = $('chatin').value.trim();
+  if (!text || chatBusy || !flow) return;
+  chatBusy = true; $('chatsend').disabled = true;
+  $('chatin').value = '';
+  chatLine('user', text);
+  const wait = chatLine('sys', 'the model is answering…');
+  const { status, body } = await api('/api/try/turn',
+    { method: 'POST', body: JSON.stringify({ chat: chatId, flow, text }) });
+  wait.remove();
+  chatBusy = false; $('chatsend').disabled = false;
+  if (status !== 200) {
+    chatLine('sys e', failure(status, body, 'the turn').errors.join(' · '));
+    return;
+  }
+  $('chatmodel').textContent = body.model;
+  chatLine('bot', body.reply);
+  $('log').appendChild(turnDetails(body));
+  $('log').scrollTop = $('log').scrollHeight;
+  tryState = body.after; renderTryState(); drawGraph();
+  if (!$('shopdata').hidden) loadShop();
+  $('chatin').focus();
+}
+
+async function resetChat() {
+  await api('/api/try/reset', { method: 'POST', body: JSON.stringify({ chat: chatId }) });
+  $('log').innerHTML = '';
+  chatLine('sys', 'new chat: nothing remembered, the sample shop restocked');
+  refreshTryState();
+  if (!$('shopdata').hidden) loadShop();
+}
+
+async function seedSamples() {
+  const { status, body } = await api('/api/try/seed', { method: 'POST', body: '{}' });
+  if (status !== 200) { report(failure(status, body, 'loading the sample flows')); return; }
+  report({ errors: [], warnings: [] }, body.written.length
+    ? `added ${body.written.join(', ')} — open one from the list`
+    : `already there: ${body.kept.join(', ')}`);
+  boot();
+}
+
+function toggleShop() {
+  $('shopdata').hidden = !$('shopdata').hidden;
+  if (!$('shopdata').hidden) loadShop();
+}
+
+async function loadShop() {
+  const { status, body } = await api('/api/try/shop', { method: 'POST', body: JSON.stringify({ chat: chatId }) });
+  const box = $('shopdata'); box.innerHTML = '';
+  if (status !== 200) { box.textContent = failure(status, body, 'the sample shop').errors[0]; return; }
+  const table = (rows) => {
+    const t = document.createElement('table');
+    for (const r of rows) {
+      const tr = document.createElement('tr');
+      for (const c of r) { const td = document.createElement('td'); td.textContent = c; tr.appendChild(td); }
+      t.appendChild(tr);
+    }
+    box.appendChild(t);
+  };
+  const head = document.createElement('div'); head.textContent = body.company; box.appendChild(head);
+  table(body.customers.map(c => [c.name, c.email]));
+  table(body.orders.map(o => [o.number, o.email.split('@')[0], o.state.replace('_', ' ')]));
 }
 
 $('settingslink').href = '/#token=' + encodeURIComponent(TOKEN);
