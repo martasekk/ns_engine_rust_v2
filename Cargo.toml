@@ -34,9 +34,17 @@ toml = "0.8"
 arc-swap = "1"
 strsim = "0.11"
 
-# Stub lints (~/.claude/rules/rust.md): restriction lints, so `-D warnings` alone misses them. Every member has
-# `[lints] workspace = true`; a new crate gets that line in its first commit.
+# Lints for every member (docs/rust-guardrails.md). Every member has `[lints] workspace = true`; a new crate gets
+# that line in its first commit. Restriction lints are listed by name, because `-D warnings` alone misses them.
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
 [workspace.lints.clippy]
 todo = "deny"
 unimplemented = "deny"
 dbg_macro = "deny"
+# Tests keep these through clippy.toml and the header of each file under tests/. A crate root that still has
+# them in non-test code carries `#![allow(...)] // shortcut: lint debt, ...`; scripts/verify.mjs caps how many.
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"

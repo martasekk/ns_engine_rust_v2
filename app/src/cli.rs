@@ -211,15 +211,20 @@ pub(crate) async fn run_oneshot(
     // (retrieval split eval, RQ-2). Without a flag, no key and no network: the
     // emitter is a scripted double, the store has no encoder and every database is
     // a throwaway file. `--remote` adds the hybrid arm through the `[llm]` provider.
+    // `--live --config <file>` (RQ-4) is the one form that spends: the
+    // configured model answers each question in a throwaway store, and
+    // `--score <dir>` reads what it recorded, offline.
     if args.get(1).map(String::as_str) == Some("eval-recall") {
-        let parsed = match recall_eval::parse_args(&args[2..]) {
-            Ok(p) => p,
+        let code = match recall_eval::parse_command(&args[2..]) {
+            Ok(recall_eval::Command::Coverage(parsed)) => recall_eval::run_cmd(&parsed).await,
+            Ok(recall_eval::Command::Live(parsed)) => recall_eval::run_live(&parsed).await,
+            Ok(recall_eval::Command::Score(parsed)) => recall_eval::run_score(&parsed),
             Err(e) => {
                 eprintln!("{e}");
-                std::process::exit(2);
+                2
             }
         };
-        std::process::exit(recall_eval::run_cmd(&parsed).await);
+        std::process::exit(code);
     }
 
     // `ns-app grade [--local] [--split dev|held|all]`: what an evaluator is

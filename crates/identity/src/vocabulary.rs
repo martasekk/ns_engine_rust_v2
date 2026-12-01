@@ -24,8 +24,6 @@ pub enum Trust {
     Anonymous,
     /// A credential signed by the tenant's own key checked out.
     Verified,
-    /// A platform (WhatsApp, Slack) vouched for the end user itself.
-    PlatformVerified,
 }
 
 /// The registered JWT claims this harness reads. `iss` is the tenant.

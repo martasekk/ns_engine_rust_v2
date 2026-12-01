@@ -116,7 +116,10 @@ pub enum EventKind {
     /// not change it.
     ModelCall {
         usage: crate::usage::Usage,
-        manifest: crate::usage::ContextManifest,
+        /// Boxed because it is by far the largest payload of any kind
+        /// (`clippy::large_enum_variant`); serde writes a `Box<T>` exactly as
+        /// a `T`, so stored logs read back unchanged.
+        manifest: Box<crate::usage::ContextManifest>,
     },
     /// What an evaluator made of one turn (M8 T2.3a, M9 T1.1).
     ///

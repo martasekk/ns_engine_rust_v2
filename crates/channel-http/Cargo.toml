@@ -19,8 +19,6 @@ base64 = { workspace = true }
 # The WebSocket handshake is defined in terms of SHA-1 and nothing else
 # (RFC 6455 §4.2.2); it is a fingerprint of a nonce, not a security claim.
 sha1 = "0.10"
-sha2 = { workspace = true }
-hmac = { workspace = true }
 reqwest = { workspace = true }
 
 [dev-dependencies]

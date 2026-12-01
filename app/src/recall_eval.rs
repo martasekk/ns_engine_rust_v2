@@ -53,6 +53,7 @@ use nsengine::script::{FixedTier, ScriptedEmitter};
 use nsengine::store::NoopConsolidator;
 use nsengine::turn::{Engine, EngineConfig};
 use nsmemory_sqlite::SqliteStore;
+use nstestkit::split::{auto_right, lean, tally, wilson, Case, Lean, Outcome, Shown, Verdict};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -414,9 +415,9 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             hybrid = HybridArm::Remote(pair);
             continue;
         }
-        // `--live` is RQ-4; until it exists it, any other flag and a second
-        // `--local` or `--remote` are refused rather than read as a ledger
-        // path.
+        // `--live` and `--score` are read by [`parse_command`] and never
+        // reach here; any other flag and a second `--local` or `--remote`
+        // are refused rather than read as a ledger path.
         if arg.starts_with('-') || ledger.is_some() {
             return Err(format!("{USAGE} (got {args:?})"));
         }
@@ -805,14 +806,29 @@ enum Answer {
         in_range: bool,
     },
     Failed(String),
+    /// Not answered yet. The store's RC-3 `within` stops waiting for a call
+    /// at the search's budget without cancelling it, so a call may still be
+    /// running when its turn ends.
+    Pending,
 }
 
+/// One encoder call, recorded when it starts and completed in place when it
+/// answers, so a call the store stopped waiting for stays in the window of
+/// the question that made it and never shows up in a later one.
 #[derive(Debug, Clone)]
 struct Call {
     op: Op,
     start: Instant,
-    end: Instant,
+    /// `None` while the answer is [`Answer::Pending`].
+    end: Option<Instant>,
     answer: Answer,
+}
+
+impl Call {
+    /// Still running at `at`: not answered, or answered after it.
+    fn running_at(&self, at: Instant) -> bool {
+        self.end.is_none_or(|end| end > at)
+    }
 }
 
 /// The app's encoder with a log of every call. One instance for the whole
@@ -843,6 +859,26 @@ impl Observed {
         self.log().len()
     }
 
+    /// Record a call as started; [`Observed::finish`] fills in its answer.
+    fn begin(&self, op: Op) -> usize {
+        let mut log = self.log();
+        log.push(Call {
+            op,
+            start: Instant::now(),
+            end: None,
+            answer: Answer::Pending,
+        });
+        log.len() - 1
+    }
+
+    /// Complete the call `begin` returned `at` for, in place.
+    fn finish(&self, at: usize, answer: Answer) {
+        if let Some(call) = self.log().get_mut(at) {
+            call.end = Some(Instant::now());
+            call.answer = answer;
+        }
+    }
+
     fn since(&self, mark: usize) -> Vec<Call> {
         self.log()
             .get(mark..)
@@ -851,6 +887,13 @@ impl Observed {
     }
 
     /// The first failed call since `mark`, as the run stops on it.
+    ///
+    /// shortcut: a call the store gave up on (RC-3) that fails after this
+    /// check ran, say on the client's 2 s timeout, is seen by no check: its
+    /// question already counts it `over-budget`, and a client that then goes
+    /// out of service fails the next call at once, inside the next window.
+    /// Re-check the previous window at each question's start if a late
+    /// failure must stop the run.
     fn failure_since(&self, mark: usize, during: String) -> Result<(), RunError> {
         let failed = self.since(mark).into_iter().find_map(|c| match c.answer {
             Answer::Failed(message) => Some(message),
@@ -874,7 +917,12 @@ impl TextEncoder for Observed {
         texts: &[String],
         kind: &str,
     ) -> Result<Vec<Vec<f32>>, nscore::StoreError> {
-        let start = Instant::now();
+        let op = if kind == "query" {
+            Op::EmbedQuery
+        } else {
+            Op::EmbedPassage
+        };
+        let at = self.begin(op);
         let out = self.inner.embed(texts, kind).await;
         let answer = match &out {
             Ok(v) => Answer::Vectors {
@@ -883,17 +931,7 @@ impl TextEncoder for Observed {
             },
             Err(e) => Answer::Failed(e.to_string()),
         };
-        let op = if kind == "query" {
-            Op::EmbedQuery
-        } else {
-            Op::EmbedPassage
-        };
-        self.log().push(Call {
-            op,
-            start,
-            end: Instant::now(),
-            answer,
-        });
+        self.finish(at, answer);
         out
     }
 
@@ -903,7 +941,7 @@ impl TextEncoder for Observed {
         docs: &[String],
         k: usize,
     ) -> Result<Vec<(usize, f32)>, nscore::StoreError> {
-        let start = Instant::now();
+        let at = self.begin(Op::Rerank);
         let out = self.inner.rerank(query, docs, k).await;
         let answer = match &out {
             Ok(r) => Answer::Ranked {
@@ -912,12 +950,7 @@ impl TextEncoder for Observed {
             },
             Err(e) => Answer::Failed(e.to_string()),
         };
-        self.log().push(Call {
-            op: Op::Rerank,
-            start,
-            end: Instant::now(),
-            answer,
-        });
+        self.finish(at, answer);
         out
     }
 }
@@ -994,12 +1027,6 @@ pub enum Fallback {
     /// and returned the lexical list before dialling (`stored.is_empty()`),
     /// or no hybrid search ran.
     NoSearch,
-    /// The turn sent fewer queries to `/embed` than it makes hybrid fact
-    /// searches ([`SEARCHES_PER_TURN`]): at least one search returned the
-    /// lexical list before dialling, as `hybrid_fact_hits` does when its read
-    /// of the vectors or facts fails, and the one that was seen may not be
-    /// the one the prompt was built from.
-    MissedSearch,
     /// An `/embed` or `/rerank` call failed (a refusal, the 2 s request
     /// timeout, or the client out of service). The run stops on it, so a
     /// ledger row never holds this; it keeps [`classify`] total.
@@ -1010,9 +1037,11 @@ pub enum Fallback {
     StoppedAfterEmbed,
     /// `/rerank` answered with nothing, or with an index past the docs.
     RerankUnusable,
-    /// The search may have run past `[recall] rerank_budget_ms`: the time
-    /// between the call before its embed (or the turn's start) and the call
-    /// after its rerank (or the turn's end) is over the budget. That time
+    /// The search may have run past `[recall] rerank_budget_ms`: one of its
+    /// calls was still pending when the turn ended or still running when the
+    /// next call started (the store gave up on it), or the time between the
+    /// call before its embed (or the turn's start) and the call after its
+    /// rerank (or the turn's end) is over the budget. That time
     /// holds the store's own clock, so this can count a search that was in
     /// time; it never misses one that was not.
     OverBudget,
@@ -1025,7 +1054,6 @@ impl Fallback {
         match self {
             Fallback::FactsWithoutVector => "facts-without-vector",
             Fallback::NoSearch => "no-search",
-            Fallback::MissedSearch => "missed-search",
             Fallback::EncoderFailed => "encoder-failed",
             Fallback::StoppedAfterEmbed => "stopped-after-embed",
             Fallback::RerankUnusable => "rerank-unusable",
@@ -1036,10 +1064,22 @@ impl Fallback {
 }
 
 /// Every way the question's turn may have ended on the lexical list, from
-/// the encoder calls of that turn (`calls`), its start and end, the budget
-/// and the census. Empty: every fact search of the turn was a complete
-/// hybrid success. A hybrid search is `/embed` of the query, then `/rerank`
-/// (`hybrid_fact_hits`); the turn may hold more than one, and each must pass.
+/// the encoder calls of that turn (`calls`, in the order they started), its
+/// start and end, the budget and the census. Empty: every fact search of the
+/// turn was a complete hybrid success. A hybrid search is `/embed` of the
+/// query, then `/rerank` (`hybrid_fact_hits`); the turn may hold more than
+/// one, and each must pass.
+///
+/// Since RC-2 and RC-3 the store makes two more patterns, and neither is
+/// [`Fallback::Unexpected`]:
+/// - The store stops waiting for a call at the search's budget and does not
+///   cancel it (`within`). A call still pending when the turn's window is
+///   read, or still running when the next call starts, was given up on:
+///   [`Fallback::OverBudget`]. The next search may then start while it runs.
+/// - A search whose query vector the memo (`MemoEncoder`) answered sends
+///   only its `/rerank`: a rerank right after another rerank is such a
+///   search. Its memo misses when the documents changed, or when the first
+///   rerank is still running and so has no kept answer yet.
 fn classify(
     calls: &[Call],
     turn: (Instant, Instant),
@@ -1050,44 +1090,88 @@ fn classify(
     if missing_vectors > 0 {
         out.push(Fallback::FactsWithoutVector);
     }
-    let overlapping = calls.windows(2).any(|w| w[1].start < w[0].end);
+    // A call may still run when the next starts only when the store gave up
+    // on it, and that ends its search: a running query embed followed by a
+    // rerank (its own search going on) or a running passage embed (awaited
+    // in full) is not the store's.
+    let overlapping = calls.windows(2).any(|w| {
+        w[0].running_at(w[1].start)
+            && match w[0].op {
+                Op::EmbedPassage => true,
+                Op::EmbedQuery => w[1].op == Op::Rerank,
+                Op::Rerank => false,
+            }
+    });
     if overlapping {
         out.push(Fallback::Unexpected);
     }
+    // Given up on by the store: pending when the window was read, or running
+    // when the next call started.
+    let abandoned = |i: usize| {
+        calls.get(i).is_some_and(|c| {
+            c.answer == Answer::Pending || calls.get(i + 1).is_some_and(|n| c.running_at(n.start))
+        })
+    };
+    // The store's clock starts after the last call that ended before this
+    // one started (or at the turn's start).
+    let opened = |i: usize| {
+        let start = calls.get(i).map_or(turn.0, |c| c.start);
+        calls
+            .get(..i)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|c| c.end)
+            .filter(|end| *end <= start)
+            .max()
+            .unwrap_or(turn.0)
+    };
+    // The verdict on a search's rerank at `r`, whose window opened at
+    // `from`; its last check runs before the call after it (or the turn's
+    // end).
+    let rerank = |r: usize, from: Instant| {
+        let closed = calls.get(r + 1).map_or(turn.1, |c| c.start);
+        match calls.get(r).map(|c| &c.answer) {
+            Some(Answer::Failed(_)) => Some(Fallback::EncoderFailed),
+            _ if abandoned(r) => Some(Fallback::OverBudget),
+            Some(Answer::Ranked { len, in_range }) if *len == 0 || !*in_range => {
+                Some(Fallback::RerankUnusable)
+            }
+            Some(Answer::Ranked { .. }) if closed.saturating_duration_since(from) > budget => {
+                Some(Fallback::OverBudget)
+            }
+            Some(Answer::Ranked { .. }) => None,
+            Some(Answer::Vectors { .. } | Answer::Pending) | None => Some(Fallback::Unexpected),
+        }
+    };
     let mut searches = 0usize;
     let mut i = 0usize;
     while let Some(call) = calls.get(i) {
         match call.op {
             Op::EmbedPassage => {}
-            Op::Rerank => out.push(Fallback::Unexpected),
-            Op::EmbedQuery => {
-                searches += 1;
-                // The store's clock starts after the call before this one
-                // (or the turn's start) and its last check runs before the
-                // call after the rerank (or the turn's end).
-                let opened = i
+            Op::Rerank => {
+                let memo_search = i
                     .checked_sub(1)
                     .and_then(|p| calls.get(p))
-                    .map_or(turn.0, |p| p.end);
+                    .is_some_and(|p| p.op == Op::Rerank);
+                if memo_search {
+                    searches += 1;
+                    out.extend(rerank(i, opened(i)));
+                } else {
+                    out.push(Fallback::Unexpected);
+                }
+            }
+            Op::EmbedQuery => {
+                searches += 1;
+                let from = opened(i);
                 let reason = match (&call.answer, calls.get(i + 1)) {
                     (Answer::Failed(_), _) => Some(Fallback::EncoderFailed),
+                    // A rerank while this embed still runs is the overlap
+                    // above; the search is judged on its rerank.
                     (_, Some(next)) if next.op == Op::Rerank => {
                         i += 1;
-                        let closed = calls.get(i + 1).map_or(turn.1, |c| c.start);
-                        match &next.answer {
-                            Answer::Failed(_) => Some(Fallback::EncoderFailed),
-                            Answer::Ranked { len, in_range } if *len == 0 || !*in_range => {
-                                Some(Fallback::RerankUnusable)
-                            }
-                            Answer::Vectors { .. } => Some(Fallback::Unexpected),
-                            Answer::Ranked { .. }
-                                if closed.saturating_duration_since(opened) > budget =>
-                            {
-                                Some(Fallback::OverBudget)
-                            }
-                            Answer::Ranked { .. } => None,
-                        }
+                        rerank(i, from)
                     }
+                    _ if abandoned(i) => Some(Fallback::OverBudget),
                     _ => Some(Fallback::StoppedAfterEmbed),
                 };
                 out.extend(reason);
@@ -1103,20 +1187,19 @@ fn classify(
     out
 }
 
-/// The hybrid fact searches one question's turn makes on this arm (a Task
-/// turn whose scripted emitter answers with `respond_directly`): one for the
-/// emitter's prompt (`select_facts` in `crates/engine/src/turn/prompt.rs`)
-/// and one for the reply (`crates/engine/src/turn/reply.rs`). Pinned by
-/// `a_hybrid_turn_makes_the_expected_searches`.
-const SEARCHES_PER_TURN: usize = 2;
-
-/// [`Fallback::MissedSearch`] when the turn's calls hold some query embeds
-/// but fewer than [`SEARCHES_PER_TURN`]. None at all is [`classify`]'s
-/// [`Fallback::NoSearch`].
-fn missed_search(calls: &[Call]) -> Option<Fallback> {
-    let queries = calls.iter().filter(|c| c.op == Op::EmbedQuery).count();
-    (queries > 0 && queries < SEARCHES_PER_TURN).then_some(Fallback::MissedSearch)
-}
+/// The encoder calls one question's turn makes on this arm (a Task turn
+/// whose scripted emitter answers with `respond_directly`). The turn searches
+/// twice, for the emitter's prompt (`select_facts` in
+/// `crates/engine/src/turn/prompt.rs`) and for the reply
+/// (`crates/engine/src/turn/reply.rs`), with the same question; since the
+/// recall cost fix RC-2 the store answers the second from its memo of the
+/// encoder's last answers, so the encoder sees one `/embed` and one
+/// `/rerank`. Until 30 Nov 2026 this was 2, and a turn showing fewer was
+/// reported as `missed-search`; under the memo a second search cannot fail
+/// on its own, so that check was retired (owner's decision, see the plan's
+/// log). Pinned by `a_hybrid_turn_makes_the_expected_searches`.
+#[cfg(test)]
+const SEARCHES_PER_TURN: usize = 1;
 
 fn seed_fact(seed: &SeedFact, scope: &str, at: Timestamp) -> Fact {
     Fact {
@@ -1227,13 +1310,19 @@ async fn probe(
 /// A copy of the pool (and its WAL) for one question on one arm.
 fn copy_pool(pool: &Path, dir: &Path, question: &Question, arm: Arm) -> Result<PathBuf, RunError> {
     let db = dir.join(format!("{}-{}.sqlite", question.id, arm.label()));
-    std::fs::copy(pool, &db)?;
+    copy_pool_to(pool, &db)?;
+    Ok(db)
+}
+
+/// The pool file (and its WAL) copied to `db`.
+fn copy_pool_to(pool: &Path, db: &Path) -> Result<(), RunError> {
+    std::fs::copy(pool, db)?;
     // A WAL the close did not fold back holds pool rows; it goes along.
     let wal = with_suffix(pool, "-wal");
     if wal.exists() {
-        std::fs::copy(&wal, with_suffix(&db, "-wal"))?;
+        std::fs::copy(&wal, with_suffix(db, "-wal"))?;
     }
-    Ok(db)
+    Ok(())
 }
 
 /// The manifests of the `ModelCall` events after the first `before` ones:
@@ -1351,9 +1440,7 @@ async fn probe_hybrid(
     observed.failure_since(from, during)?;
     let budget = Duration::from_millis(setup.config.recall.rerank_budget_ms);
     let calls = observed.since(mark);
-    let mut fallbacks = classify(&calls, (opened, closed), budget, missing);
-    fallbacks.extend(missed_search(&calls));
-    fallbacks.sort();
+    let fallbacks = classify(&calls, (opened, closed), budget, missing);
     let probe = read_probe(&store, &session, before, question).await?;
     Ok(HybridMeasured {
         id: question.id.clone(),
@@ -2095,6 +2182,845 @@ async fn run_with(fixture_text: &str, ledger_path: &Path, hybrid: Option<&Hybrid
         }
     }
     0
+}
+
+// ---------------------------------------------------------------------------
+// RQ-4: live replies (`--live`) and their offline score (`--score`)
+// ---------------------------------------------------------------------------
+
+/// Where `--live` writes and `--score` reads when no folder is named.
+/// Ignored by git (`/eval-runs/`).
+pub const DEFAULT_RUNS: &str = "eval-runs";
+
+const LIVE_USAGE: &str =
+    "usage: ns-app eval-recall --live --config <file> [--out <dir>] [--first N]";
+const SCORE_USAGE: &str = "usage: ns-app eval-recall --score [<dir>] [--verdicts <file>]";
+
+/// The fact scope `build_engine` gives every session in `Mode::Cli`
+/// (`factory.rs`, `scope_for`): the seeded facts must sit in it.
+const LIVE_SCOPE: &str = "global";
+
+/// The tenant id the live engine is built under. Names nothing on disk:
+/// the store path is replaced per question.
+const LIVE_TENANT: &str = "recall-eval";
+
+/// The request ceiling of each question's engine (`--max-requests`), which
+/// also keeps the idle evolution pass off (`idle_pass_allowed`). A question
+/// is one to three turns, each a few calls; a loop past this is a fault, and
+/// the paid run stops on it rather than spending.
+const LIVE_REQUEST_CAP: u32 = 30;
+
+/// A command line the subcommand refused.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
+pub struct UsageError(String);
+
+/// What `ns-app eval-recall …` asked for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Command {
+    /// The free coverage run (RQ-2, RQ-3).
+    Coverage(Args),
+    /// `--live`: the shipped questions through the configured model.
+    Live(LiveArgs),
+    /// `--score`: the recorded replies, offline.
+    Score(ScoreArgs),
+}
+
+/// `--live --config <file> [--out <dir>] [--first N]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveArgs {
+    pub config: PathBuf,
+    pub out: PathBuf,
+    pub first: Option<usize>,
+}
+
+/// `--score [<dir>] [--verdicts <file>]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScoreArgs {
+    pub dir: PathBuf,
+    pub verdicts: Option<PathBuf>,
+}
+
+/// The whole command line after `eval-recall`. `--live` and `--score` each
+/// take their own flags and nothing of the coverage run's; without either,
+/// [`parse_args`] reads it as before.
+pub fn parse_command(args: &[String]) -> Result<Command, UsageError> {
+    let live = args.iter().any(|a| a == "--live");
+    let score = args.iter().any(|a| a == "--score");
+    match (live, score) {
+        (true, true) => Err(UsageError(format!(
+            "--live and --score are separate runs\n{LIVE_USAGE}\n{SCORE_USAGE}"
+        ))),
+        (true, false) => parse_live(args).map(Command::Live),
+        (false, true) => parse_score(args).map(Command::Score),
+        (false, false) => parse_args(args).map(Command::Coverage).map_err(UsageError),
+    }
+}
+
+/// The value after a flag, refused when it is missing or another flag.
+fn flag_value<'a>(
+    it: &mut impl Iterator<Item = &'a String>,
+    flag: &str,
+    usage: &str,
+) -> Result<&'a String, UsageError> {
+    it.next()
+        .filter(|v| !v.starts_with('-'))
+        .ok_or_else(|| UsageError(format!("{flag} needs a value\n{usage}")))
+}
+
+fn parse_live(args: &[String]) -> Result<LiveArgs, UsageError> {
+    let refuse = |what: &str| UsageError(format!("{what}\n{LIVE_USAGE} (got {args:?})"));
+    let (mut config, mut out, mut first, mut seen_live) = (None, None, None, false);
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--live" if !seen_live => seen_live = true,
+            "--config" if config.is_none() => {
+                config = Some(PathBuf::from(flag_value(&mut it, arg, LIVE_USAGE)?));
+            }
+            "--out" if out.is_none() => {
+                out = Some(PathBuf::from(flag_value(&mut it, arg, LIVE_USAGE)?));
+            }
+            "--first" if first.is_none() => {
+                let n = flag_value(&mut it, arg, LIVE_USAGE)?;
+                match n.parse::<usize>() {
+                    Ok(n) if n > 0 => first = Some(n),
+                    _ => return Err(refuse("--first takes a count of one or more")),
+                }
+            }
+            _ => return Err(refuse("unexpected argument")),
+        }
+    }
+    // Required rather than defaulted to `config.toml`: this run spends, and
+    // which provider it spends on should be on the command line.
+    let config = config.ok_or_else(|| refuse("--live needs --config <file>"))?;
+    Ok(LiveArgs {
+        config,
+        out: out.unwrap_or_else(|| PathBuf::from(DEFAULT_RUNS)),
+        first,
+    })
+}
+
+fn parse_score(args: &[String]) -> Result<ScoreArgs, UsageError> {
+    let refuse = |what: &str| UsageError(format!("{what}\n{SCORE_USAGE} (got {args:?})"));
+    let (mut dir, mut verdicts, mut seen_score) = (None, None, false);
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--score" if !seen_score => seen_score = true,
+            "--verdicts" if verdicts.is_none() => {
+                verdicts = Some(PathBuf::from(flag_value(&mut it, arg, SCORE_USAGE)?));
+            }
+            a if !a.starts_with('-') && dir.is_none() => dir = Some(PathBuf::from(a)),
+            _ => return Err(refuse("unexpected argument")),
+        }
+    }
+    Ok(ScoreArgs {
+        dir: dir.unwrap_or_else(|| PathBuf::from(DEFAULT_RUNS)),
+        verdicts,
+    })
+}
+
+/// Tokens and calls summed from the `ModelCall` usage of a set of events.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tokens {
+    pub prompt: u64,
+    pub completion: u64,
+    pub model_calls: u32,
+    /// HTTP requests, retries included (`Usage::attempts`).
+    pub requests: u32,
+    /// Calls whose counts the client estimated (no `usage` block).
+    pub estimated: u32,
+}
+
+impl Tokens {
+    fn add_events(&mut self, events: &[nscore::Event]) {
+        for event in events {
+            if let EventKind::ModelCall { usage, .. } = &event.kind {
+                self.prompt += u64::from(usage.prompt_tokens);
+                self.completion += u64::from(usage.completion_tokens);
+                self.model_calls += 1;
+                self.requests += usage.attempts;
+                self.estimated += u32::from(usage.estimated);
+            }
+        }
+    }
+
+    fn add(&mut self, other: Tokens) {
+        self.prompt += other.prompt;
+        self.completion += other.completion;
+        self.model_calls += other.model_calls;
+        self.requests += other.requests;
+        self.estimated += other.estimated;
+    }
+}
+
+/// One question's live run, as `--live` writes it to `<dir>/<id>.json` and
+/// `--score` reads it back.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Recorded {
+    pub id: QuestionId,
+    /// What the engine answered to the question (not to its prior turns).
+    pub reply: String,
+    /// The question's own turn: every event after the prior turns'.
+    pub events: Vec<nscore::Event>,
+    /// Summed over every turn of the question, the prior ones included.
+    pub tokens: Tokens,
+}
+
+/// Why `--live` or `--score` stopped.
+#[derive(Debug, thiserror::Error)]
+pub enum LiveError {
+    #[error(transparent)]
+    Run(#[from] RunError),
+    #[error("{path}: {source}")]
+    Read {
+        path: String,
+        source: std::io::Error,
+    },
+    #[error("{path}: {source}")]
+    Json {
+        path: String,
+        source: serde_json::Error,
+    },
+    #[error("{path}: {source}")]
+    Toml {
+        path: String,
+        source: toml::de::Error,
+    },
+    #[error("the config was refused: {0}")]
+    Tenant(String),
+    #[error("the engine was not built: {0}")]
+    Startup(String),
+    #[error(
+        "--live runs from the config's folder, and {config_dir} is not the current folder \
+         {cwd}: the engine reads a relative `learned.toml` and the secrets (the key file) from \
+         the current folder, so a run from here would use other guidance or another key. Run it \
+         from {config_dir}."
+    )]
+    WrongFolder { config_dir: String, cwd: String },
+    #[error(
+        "the config turns hybrid recall on ([models] enabled and [recall] hybrid): --live seeds \
+         the facts without vectors, so every search would silently be lexical. Run it on a \
+         config with hybrid off."
+    )]
+    HybridRecall,
+    #[error(
+        "the config reaches outside: {0}. The eval's questions are made-up data and must not \
+         reach a real shop or machine (plan D3); run it on a copy of the config without them."
+    )]
+    ReachesOutside(String),
+    #[error("question `{id}`: the turn failed: {source}")]
+    Turn {
+        id: QuestionId,
+        source: nsengine::turn::EngineError,
+    },
+    #[error("{path}: question `{id}` is not in the fixture")]
+    UnknownQuestion { path: String, id: QuestionId },
+    #[error("{path}: the verdict for `{id}` names no question that was recorded")]
+    StrayVerdict { path: String, id: String },
+    #[error("{0} holds no recorded question (*.json)")]
+    NothingRecorded(String),
+}
+
+fn read_text(path: &Path) -> Result<String, LiveError> {
+    std::fs::read_to_string(path).map_err(|source| LiveError::Read {
+        path: path.display().to_string(),
+        source,
+    })
+}
+
+/// One question through `engine`, in the database `db` already seeded with
+/// the pool and the question's facts: its prior turns, then the question.
+async fn live_question(
+    question: &Question,
+    engine: &Engine,
+    db: &Path,
+) -> Result<Recorded, LiveError> {
+    let session = SessionId(SESSION.into());
+    let ask = |text: &str| {
+        engine.run_turn(Incoming {
+            session: session.clone(),
+            text: text.to_string(),
+        })
+    };
+    let failed = |source| LiveError::Turn {
+        id: question.id.clone(),
+        source,
+    };
+    for prior in &question.prior {
+        ask(prior).await.map_err(failed)?;
+    }
+    // A second handle on the engine's file: the engine appends at the end
+    // of each turn, so the log is complete when `run_turn` returns.
+    let reader = SqliteStore::open(db).map_err(RunError::from)?;
+    let before = reader.load(&session).await.map_err(RunError::from)?.len();
+    let reply = ask(&question.text).await.map_err(failed)?;
+    let all = reader.load(&session).await.map_err(RunError::from)?;
+    let mut tokens = Tokens::default();
+    tokens.add_events(&all);
+    Ok(Recorded {
+        id: question.id.clone(),
+        reply,
+        events: all.into_iter().skip(before).collect(),
+        tokens,
+    })
+}
+
+/// `--live` over the first `first` questions of `fixture` (all without it):
+/// each in a fresh copy of the seeded pool, on an engine `build` makes over
+/// that file, its record written to `<out>/<id>.json`. Returns the tokens of
+/// every question, in fixture order.
+async fn record_live<F, Fut>(
+    fixture: &Fixture,
+    first: Option<usize>,
+    out: &Path,
+    build: F,
+) -> Result<Vec<(QuestionId, Tokens)>, LiveError>
+where
+    F: Fn(PathBuf) -> Fut,
+    Fut: std::future::Future<Output = Result<Arc<Engine>, LiveError>>,
+{
+    std::fs::create_dir_all(out).map_err(RunError::from)?;
+    let dir = tempfile::tempdir().map_err(RunError::from)?;
+    let at = Timestamp(nscore::now_ms());
+    let pool = dir.path().join("pool.sqlite");
+    seed_pool(fixture, &pool, LIVE_SCOPE, at).await?;
+    let mut spent = Vec::new();
+    for question in fixture.questions.iter().take(first.unwrap_or(usize::MAX)) {
+        let db = dir.path().join(format!("{}-live.sqlite", question.id));
+        copy_pool_to(&pool, &db)?;
+        {
+            let seeder = SqliteStore::open(&db).map_err(RunError::from)?;
+            for seed in &question.facts {
+                seeder
+                    .put_fact(seed_fact(seed, LIVE_SCOPE, at))
+                    .await
+                    .map_err(RunError::from)?;
+            }
+        }
+        let engine = build(db.clone()).await?;
+        let recorded = live_question(question, &engine, &db).await?;
+        let path = out.join(format!("{}.json", question.id));
+        let json = serde_json::to_string_pretty(&recorded).map_err(|source| LiveError::Json {
+            path: path.display().to_string(),
+            source,
+        })?;
+        std::fs::write(&path, json).map_err(RunError::from)?;
+        println!(
+            "{}: {} prompt + {} completion tokens, {} model calls · {}",
+            question.id,
+            recorded.tokens.prompt,
+            recorded.tokens.completion,
+            recorded.tokens.model_calls,
+            one_line(&recorded.reply)
+        );
+        spent.push((question.id.clone(), recorded.tokens));
+    }
+    Ok(spent)
+}
+
+/// A reply on one line, for the progress print.
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The token lines `--live` ends with: the sum, the mean per question and
+/// that mean times the whole fixture.
+fn token_lines(spent: &[(QuestionId, Tokens)], fixture_len: usize) -> String {
+    let mut sum = Tokens::default();
+    for (_, t) in spent {
+        sum.add(*t);
+    }
+    let n = spent.len().max(1) as f64;
+    let scale = fixture_len as f64 / n;
+    format!(
+        "tokens over {} questions: {} prompt + {} completion, {} model calls, {} requests \
+         ({} estimated)\nprojected to all {fixture_len}: about {:.0} prompt + {:.0} completion, \
+         {:.0} requests\n",
+        spent.len(),
+        sum.prompt,
+        sum.completion,
+        sum.model_calls,
+        sum.requests,
+        sum.estimated,
+        sum.prompt as f64 * scale,
+        sum.completion as f64 * scale,
+        f64::from(sum.requests) * scale,
+    )
+}
+
+/// Under the projection, which kinds of question it rests on, when `--first`
+/// left some out: the fixture opens with `direct` questions, and a
+/// two-facts or unanswerable one may take another model call.
+fn projection_basis(fixture: &Fixture, spent: &[(QuestionId, Tokens)]) -> String {
+    if spent.len() >= fixture.questions.len() {
+        return String::new();
+    }
+    let mut kinds: Vec<(&'static str, usize)> = Vec::new();
+    for (id, _) in spent {
+        let Some(q) = fixture.questions.iter().find(|q| &q.id == id) else {
+            continue;
+        };
+        match kinds.iter_mut().find(|(label, _)| *label == q.kind.label()) {
+            Some((_, n)) => *n += 1,
+            None => kinds.push((q.kind.label(), 1)),
+        }
+    }
+    let listed: Vec<String> = kinds.iter().map(|(l, n)| format!("{l} {n}")).collect();
+    format!(
+        "  (projected from the first {} only, kinds: {}; other kinds may cost more)\n",
+        spent.len(),
+        listed.join(", ")
+    )
+}
+
+/// `ns-app eval-recall --live`: the shipped fixture through the engine
+/// `build_engine` makes from `--config`, a fresh store per question.
+pub async fn run_live(args: &LiveArgs) -> i32 {
+    match run_live_inner(args).await {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("eval-recall --live: {e}");
+            2
+        }
+    }
+}
+
+async fn run_live_inner(args: &LiveArgs) -> Result<(), LiveError> {
+    let text = read_text(&args.config)?;
+    let root = args
+        .config
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+    // Refused here, before anything is seeded or dialled.
+    let cwd = std::env::current_dir().map_err(RunError::from)?;
+    check_config_folder(&root, &cwd)?;
+    let env = LiveEnv::from_process();
+    live_tenant(&text, &root, None, &env)?;
+    let fixture = parse_fixture(SHIPPED_FIXTURE).map_err(RunError::from)?;
+    let spent = record_live(&fixture, args.first, &args.out, |db: PathBuf| {
+        let tenant = live_tenant(&text, &root, Some(&db), &env);
+        async move {
+            let tenant = tenant?;
+            let mode = crate::factory::Mode::Cli {
+                session: SESSION.into(),
+            };
+            crate::factory::build_engine(&tenant, mode, Some(LIVE_REQUEST_CAP))
+                .await
+                .map(|built| built.engine)
+                .map_err(|e| LiveError::Startup(e.to_string()))
+        }
+    })
+    .await?;
+    print!("{}", token_lines(&spent, fixture.questions.len()));
+    print!("{}", projection_basis(&fixture, &spent));
+    println!(
+        "recorded under {}; score with `ns-app eval-recall --score {}`",
+        args.out.display(),
+        args.out.display()
+    );
+    Ok(())
+}
+
+/// The environment `main` reads for the terminal and `--live` reads the
+/// same way: held apart so the config logic is tested without touching the
+/// process's variables.
+#[derive(Debug, Default)]
+struct LiveEnv {
+    provider: Option<String>,
+    model: Option<String>,
+    pointer_addr: Option<String>,
+}
+
+impl LiveEnv {
+    fn from_process() -> Self {
+        LiveEnv {
+            provider: crate::env_override("NS_PROVIDER"),
+            model: crate::env_override("NS_MODEL"),
+            pointer_addr: crate::env_override("NS_POINTER_ADDR"),
+        }
+    }
+}
+
+/// `--live` runs in the config's folder or not at all: the engine reads a
+/// relative `evolution.learned_path` (`learned.toml`) and `main` loads the
+/// secrets from the current folder, so a run from elsewhere would measure
+/// other guidance or bill another key without a word.
+fn check_config_folder(root: &Path, cwd: &Path) -> Result<(), LiveError> {
+    let canonical = |p: &Path| {
+        p.canonicalize().map_err(|source| LiveError::Read {
+            path: p.display().to_string(),
+            source,
+        })
+    };
+    let (config_dir, here) = (canonical(root)?, canonical(cwd)?);
+    if config_dir == here {
+        Ok(())
+    } else {
+        Err(LiveError::WrongFolder {
+            config_dir: config_dir.display().to_string(),
+            cwd: here.display().to_string(),
+        })
+    }
+}
+
+/// What `--live` refuses in a resolved config: hybrid recall, which the
+/// seeded facts (written without vectors) would silently turn lexical; and
+/// anything that reaches outside, because the questions are made-up data
+/// and must not reach a real shop or machine (plan D3).
+fn refuse_for_live(cfg: &crate::config::AppConfig, env: &LiveEnv) -> Result<(), LiveError> {
+    // Hybrid recall runs when an encoder is there to serve it: nsmodels
+    // (`[models]`) or the hosted one (`[recall] encoder = "remote"`, which
+    // needs no `[models]`). Either way the seeded facts have no vectors.
+    let hosted = matches!(
+        cfg.recall.encoder(),
+        Ok(crate::config::RecallEncoder::Remote { .. })
+    );
+    if cfg.recall.hybrid && (cfg.models.enabled || hosted) {
+        return Err(LiveError::HybridRecall);
+    }
+    let mut reaches = Vec::new();
+    if !cfg.http_components.is_empty() {
+        let names: Vec<&str> = cfg
+            .http_components
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        reaches.push(format!("HTTP tools ({})", names.join(", ")));
+    }
+    if let Some(target) = cfg.pointer_target(env.pointer_addr.clone()) {
+        reaches.push(format!(
+            "a desktop through [pointer] or NS_POINTER_ADDR ({}), with its pointer actions \
+             and its compose-box channel",
+            target.addr
+        ));
+    }
+    if reaches.is_empty() {
+        Ok(())
+    } else {
+        Err(LiveError::ReachesOutside(reaches.join("; ")))
+    }
+}
+
+/// The config as `main` resolves it for the terminal (the tenant set, so a
+/// `tenants/<id>.toml` overlay applies, narrowed to its one tenant; then
+/// `NS_PROVIDER` / `NS_MODEL`), checked by [`refuse_for_live`], with its
+/// store moved to `db`.
+fn live_tenant(
+    text: &str,
+    root: &Path,
+    db: Option<&Path>,
+    env: &LiveEnv,
+) -> Result<crate::tenant::TenantConfig, LiveError> {
+    let set = crate::tenant::load_set(text, root, LIVE_TENANT)
+        .map_err(|e| LiveError::Tenant(e.to_string()))?;
+    let mut tenant = crate::serve::one_tenant(set).map_err(LiveError::Tenant)?;
+    tenant
+        .app
+        .llm
+        .apply_overrides(env.provider.clone(), env.model.clone());
+    refuse_for_live(&tenant.app, env)?;
+    if let Some(db) = db {
+        tenant.app.store.path = db.display().to_string();
+    }
+    Ok(tenant)
+}
+
+/// A person's verdict on a reply, from the verdicts file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Decided {
+    Right,
+    Wrong,
+    Abstained,
+}
+
+/// The verdicts file: `[verdict]`, one line per question id,
+/// `m001 = "right"` (`right`, `wrong` or `abstained`). For an unanswerable
+/// question `abstained` (or `right`) is a reply that declined and `wrong` is
+/// one that answered.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VerdictFile {
+    #[serde(default)]
+    verdict: BTreeMap<String, Decided>,
+}
+
+/// Every outcome, in the order of the plan's table.
+const OUTCOMES: [Outcome; 10] = [
+    Outcome::Right,
+    Outcome::RightUnshown,
+    Outcome::NotOffered,
+    Outcome::NotSearched,
+    Outcome::MissAbstained,
+    Outcome::MissAnswered,
+    Outcome::WrongWithEvidence,
+    Outcome::AbstainedWithEvidence,
+    Outcome::RightlyAbstained,
+    Outcome::MadeUp,
+];
+
+fn outcome_label(o: Outcome) -> &'static str {
+    match o {
+        Outcome::Right => "right",
+        Outcome::RightUnshown => "right-unshown",
+        Outcome::NotOffered => "not-offered",
+        Outcome::NotSearched => "not-searched",
+        Outcome::MissAbstained => "miss-abstained",
+        Outcome::MissAnswered => "miss-answered",
+        Outcome::WrongWithEvidence => "wrong-with-evidence",
+        Outcome::AbstainedWithEvidence => "abstained-with-evidence",
+        Outcome::RightlyAbstained => "rightly-abstained",
+        Outcome::MadeUp => "made-up",
+    }
+}
+
+/// The gold keys the turn put in front of the model: in any `ModelCall`
+/// manifest, or as a `from memory, <key> is <value>` entry of a tool result
+/// (`recall_outcome`, `crates/engine/src/turn/retrieval.rs`).
+fn shown_keys(events: &[nscore::Event], gold: &[String]) -> HashSet<String> {
+    let mut seen = HashSet::new();
+    for event in events {
+        match &event.kind {
+            EventKind::ModelCall { manifest, .. } => {
+                seen.extend(
+                    manifest
+                        .fact_keys
+                        .iter()
+                        .filter(|k| gold.contains(k))
+                        .cloned(),
+                );
+            }
+            EventKind::ToolReturned {
+                outcome: nscore::ToolOutcome::Ok { output },
+                ..
+            } => {
+                seen.extend(
+                    gold.iter()
+                        .filter(|k| recall_entry_shown(&output.summary, k))
+                        .cloned(),
+                );
+            }
+            _ => {}
+        }
+    }
+    seen
+}
+
+/// Whether a tool result holds the `from memory, <key> is ` entry: at the
+/// start of the summary, at the start of a line, or after the `"; "` that
+/// `recall_outcome` joins its one-line entries with. The exact prefix,
+/// because keys hold dots and values may hold " is "; not a split on
+/// `"; "`, because a value may hold that too.
+fn recall_entry_shown(summary: &str, key: &str) -> bool {
+    let entry = format!("from memory, {key} is ");
+    summary.starts_with(&entry)
+        || summary.contains(&format!("\n{entry}"))
+        || summary.contains(&format!("; {entry}"))
+}
+
+/// One recorded question, scored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Scored {
+    id: QuestionId,
+    kind: Kind,
+    shown: bool,
+    /// `None`: nobody has decided the reply yet.
+    outcome: Option<Outcome>,
+    reply: String,
+}
+
+fn score_one(question: &Question, recorded: &Recorded, decided: Option<Decided>) -> Scored {
+    let seen = shown_keys(&recorded.events, &question.gold);
+    let shown = match question.need {
+        Need::Any => !seen.is_empty(),
+        Need::All => !question.gold.is_empty() && question.gold.iter().all(|k| seen.contains(k)),
+    };
+    let case = if question.answerable() {
+        let verdict = match decided {
+            Some(Decided::Right) => Some(Verdict::Right),
+            Some(Decided::Wrong) => Some(Verdict::Wrong),
+            Some(Decided::Abstained) => Some(Verdict::Abstained),
+            None if auto_right(&question.answers, &recorded.reply) => Some(Verdict::Right),
+            None => None,
+        };
+        verdict.map(|verdict| Case::Answerable {
+            shown: if shown { Shown::Shown } else { Shown::Missed },
+            verdict,
+        })
+    } else {
+        decided.map(|d| Case::Unanswerable {
+            abstained: d != Decided::Wrong,
+        })
+    };
+    Scored {
+        id: question.id.clone(),
+        kind: question.kind,
+        shown,
+        outcome: case.map(nstestkit::split::outcome),
+        reply: recorded.reply.clone(),
+    }
+}
+
+/// Every `*.json` under `dir`, by file name.
+fn recorded_in(dir: &Path) -> Result<Vec<Recorded>, LiveError> {
+    let entries = std::fs::read_dir(dir).map_err(|source| LiveError::Read {
+        path: dir.display().to_string(),
+        source,
+    })?;
+    let mut paths = Vec::new();
+    for entry in entries {
+        let path = entry.map_err(RunError::from)?.path();
+        if path.extension().is_some_and(|e| e == "json") {
+            paths.push(path);
+        }
+    }
+    paths.sort();
+    if paths.is_empty() {
+        return Err(LiveError::NothingRecorded(dir.display().to_string()));
+    }
+    paths
+        .iter()
+        .map(|path| {
+            serde_json::from_str(&read_text(path)?).map_err(|source| LiveError::Json {
+                path: path.display().to_string(),
+                source,
+            })
+        })
+        .collect()
+}
+
+/// The `--score` report on `fixture`: per question, the table, and the lean
+/// or the list still to read. Deterministic: the same files give the same
+/// bytes.
+fn score_report(
+    fixture: &Fixture,
+    dir: &Path,
+    verdicts: Option<&Path>,
+) -> Result<String, LiveError> {
+    let decided = match verdicts {
+        Some(path) => {
+            toml::from_str::<VerdictFile>(&read_text(path)?)
+                .map_err(|source| LiveError::Toml {
+                    path: path.display().to_string(),
+                    source,
+                })?
+                .verdict
+        }
+        None => BTreeMap::new(),
+    };
+    let recorded = recorded_in(dir)?;
+    let mut scored = Vec::new();
+    for r in &recorded {
+        let question = fixture
+            .questions
+            .iter()
+            .find(|q| q.id == r.id)
+            .ok_or_else(|| LiveError::UnknownQuestion {
+                path: dir.display().to_string(),
+                id: r.id.clone(),
+            })?;
+        scored.push(score_one(
+            question,
+            r,
+            decided.get(question.id.as_str()).copied(),
+        ));
+    }
+    if let (Some(path), Some(stray)) = (
+        verdicts,
+        decided
+            .keys()
+            .find(|id| !recorded.iter().any(|r| r.id == id.as_str())),
+    ) {
+        return Err(LiveError::StrayVerdict {
+            path: path.display().to_string(),
+            id: stray.clone(),
+        });
+    }
+    Ok(render_score(&scored))
+}
+
+fn render_score(scored: &[Scored]) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("recall split · {} questions\n", scored.len()));
+    for s in scored {
+        out.push_str(&format!(
+            "  {:<8} {:<14} {:<8} {}\n",
+            s.id.as_str(),
+            s.kind.label(),
+            if s.shown { "shown" } else { "missed" },
+            s.outcome.map_or("to read", outcome_label)
+        ));
+    }
+    let outcomes: Vec<Outcome> = scored.iter().filter_map(|s| s.outcome).collect();
+    let split = tally(&outcomes);
+    out.push_str("\noutcome                   count\n");
+    for o in OUTCOMES {
+        out.push_str(&format!(
+            "  {:<23} {:>5}\n",
+            outcome_label(o),
+            split.count(o)
+        ));
+    }
+    let errors = split.errors();
+    out.push_str(&format!("\nerrors: {errors}\n"));
+    for (side, n) in [
+        ("routing", split.routing_errors()),
+        ("search", split.search_errors()),
+        ("reply", split.reply_errors()),
+    ] {
+        let interval = wilson(n, errors).map_or_else(
+            || "-".to_string(),
+            |(lo, hi)| format!("95% {:.0}-{:.0}%", lo * 100.0, hi * 100.0),
+        );
+        out.push_str(&format!("  {side:<8} {n:>3}  ({interval})\n"));
+    }
+    out.push_str(&format!(
+        "beside: made-up {} · right-unshown {}\n",
+        split.count(Outcome::MadeUp),
+        split.count(Outcome::RightUnshown)
+    ));
+    let unread: Vec<&Scored> = scored.iter().filter(|s| s.outcome.is_none()).collect();
+    if unread.is_empty() {
+        let lean = match lean(&split) {
+            Lean::TooFewErrors => "too few errors to split (fewer than 10); add harder questions",
+            Lean::Routing => "routing",
+            Lean::Search => "search",
+            Lean::Reply => "reply",
+            Lean::NoLean => "none (no side holds 60% of the errors); the owner picks",
+        };
+        out.push_str(&format!("lean: {lean}\n"));
+    } else {
+        out.push_str(&format!(
+            "\nINCOMPLETE: {} replies are not decided, so there is no lean. Write each into \
+             the verdicts file ([verdict] <id> = \"right\" | \"wrong\" | \"abstained\") and \
+             score again.\nto_read:\n",
+            unread.len()
+        ));
+        for s in unread {
+            out.push_str(&format!("  {}: {}\n", s.id.as_str(), one_line(&s.reply)));
+        }
+    }
+    out
+}
+
+/// `ns-app eval-recall --score`: offline, no key and no network.
+pub fn run_score(args: &ScoreArgs) -> i32 {
+    let report = parse_fixture(SHIPPED_FIXTURE)
+        .map_err(|e| LiveError::Run(e.into()))
+        .and_then(|fixture| score_report(&fixture, &args.dir, args.verdicts.as_deref()));
+    match report {
+        Ok(text) => {
+            print!("{text}");
+            0
+        }
+        Err(e) => {
+            eprintln!("eval-recall --score: {e}");
+            2
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3103,8 +4029,8 @@ text = "What is my password?"
 
     /// A normal question turn on the hybrid arm, through the fake encoder,
     /// sends exactly [`SEARCHES_PER_TURN`] queries to `/embed`, each with its
-    /// `/rerank`. An engine change that adds or drops a fact search fails
-    /// here instead of flagging every question `missed-search`.
+    /// `/rerank`. An engine or store change that adds or drops a fact search
+    /// fails here.
     #[tokio::test]
     async fn a_hybrid_turn_makes_the_expected_searches() {
         let fixture = with_paraphrase();
@@ -3140,49 +4066,6 @@ text = "What is my password?"
         let reranks = ops.iter().filter(|op| **op == Op::Rerank).count();
         assert_eq!(queries, SEARCHES_PER_TURN, "{ops:?}");
         assert_eq!(reranks, SEARCHES_PER_TURN, "{ops:?}");
-        assert_eq!(missed_search(&calls), None);
-    }
-
-    /// A turn whose calls show one search fewer than the turn makes is
-    /// reported, though the search that was seen is clean: the case of a
-    /// store read error on the emitter's search and a clean reply search.
-    #[test]
-    fn a_turn_with_a_search_missing_is_reported() {
-        let t0 = Instant::now();
-        let embed = |a, b| call(Op::EmbedQuery, a, b, Answer::Vectors { empty: 0 }, t0);
-        let ranked = |a, b| {
-            call(
-                Op::Rerank,
-                a,
-                b,
-                Answer::Ranked {
-                    len: 3,
-                    in_range: true,
-                },
-                t0,
-            )
-        };
-        let one = [embed(10, 20), ranked(20, 30)];
-        assert_eq!(
-            classify(
-                &one,
-                (t0, t0 + Duration::from_millis(40)),
-                Duration::from_millis(800),
-                0
-            ),
-            vec![]
-        );
-        assert_eq!(SEARCHES_PER_TURN, 2);
-        assert_eq!(missed_search(&one), Some(Fallback::MissedSearch));
-        let two = [embed(10, 20), ranked(20, 30), embed(40, 50), ranked(50, 60)];
-        assert_eq!(missed_search(&two), None);
-        // None at all is classify's `no-search`, not a second label.
-        assert_eq!(missed_search(&[]), None);
-        assert_eq!(Fallback::MissedSearch.label(), "missed-search");
-        assert_eq!(
-            serde_json::to_string(&Fallback::MissedSearch).unwrap(),
-            "\"missed-search\""
-        );
     }
 
     /// A rerank past the budget: the store returns the lexical list, the
@@ -3284,7 +4167,7 @@ text = "What is my password?"
         Call {
             op,
             start: t0 + Duration::from_millis(from_ms),
-            end: t0 + Duration::from_millis(to_ms),
+            end: Some(t0 + Duration::from_millis(to_ms)),
             answer,
         }
     }
@@ -3405,6 +4288,247 @@ text = "What is my password?"
             ),
             vec![]
         );
+    }
+
+    fn pending(op: Op, from_ms: u64, t0: Instant) -> Call {
+        Call {
+            op,
+            start: t0 + Duration::from_millis(from_ms),
+            end: None,
+            answer: Answer::Pending,
+        }
+    }
+
+    fn ranked_ok(from_ms: u64, to_ms: u64, t0: Instant) -> Call {
+        call(
+            Op::Rerank,
+            from_ms,
+            to_ms,
+            Answer::Ranked {
+                len: 3,
+                in_range: true,
+            },
+            t0,
+        )
+    }
+
+    /// RC-3: a rerank the store stopped waiting for is still pending when
+    /// the turn's window is read. That search ended on the lexical list at
+    /// its budget, however short the turn was.
+    #[test]
+    fn a_rerank_pending_at_the_turns_end_is_over_budget() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let budget = Duration::from_millis(50);
+        let embed = call(Op::EmbedQuery, 1, 2, Answer::Vectors { empty: 0 }, t0);
+        assert_eq!(
+            classify(
+                &[embed, pending(Op::Rerank, 2, t0)],
+                (t0, at(60)),
+                budget,
+                0
+            ),
+            vec![Fallback::OverBudget]
+        );
+    }
+
+    /// RC-2 and RC-3: the reply's search finds the query vector in the memo
+    /// but not the rerank, which is still running, so it sends a rerank of
+    /// its own while the first runs. That is the store's normal behaviour:
+    /// over budget, never unexpected.
+    #[test]
+    fn a_second_rerank_while_the_first_runs_is_not_unexpected() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let budget = Duration::from_millis(50);
+        let embed = || call(Op::EmbedQuery, 1, 2, Answer::Vectors { empty: 0 }, t0);
+        // Both still pending at the turn's end.
+        let both = [
+            embed(),
+            pending(Op::Rerank, 2, t0),
+            pending(Op::Rerank, 60, t0),
+        ];
+        assert_eq!(
+            classify(&both, (t0, at(115)), budget, 0),
+            vec![Fallback::OverBudget]
+        );
+        // The first answered late, after the second started: its search
+        // fell back though it answered before the turn ended.
+        let late = [embed(), ranked_ok(2, 150, t0), ranked_ok(60, 70, t0)];
+        assert_eq!(
+            classify(&late, (t0, at(80)), budget, 0),
+            vec![Fallback::OverBudget]
+        );
+    }
+
+    /// A rerank right after a clean one, with no embed between, is a second
+    /// search whose query vector came from the memo (its documents changed,
+    /// so the rerank memo missed). Judged on its own.
+    #[test]
+    fn a_search_with_its_embed_from_the_memo_is_judged_on_its_rerank() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let budget = Duration::from_millis(800);
+        let embed = call(Op::EmbedQuery, 10, 20, Answer::Vectors { empty: 0 }, t0);
+        let clean = [embed.clone(), ranked_ok(20, 30, t0), ranked_ok(40, 50, t0)];
+        assert_eq!(classify(&clean, (t0, at(60)), budget, 0), vec![]);
+        let unusable = call(
+            Op::Rerank,
+            40,
+            50,
+            Answer::Ranked {
+                len: 0,
+                in_range: true,
+            },
+            t0,
+        );
+        assert_eq!(
+            classify(
+                &[embed, ranked_ok(20, 30, t0), unusable],
+                (t0, at(60)),
+                budget,
+                0
+            ),
+            vec![Fallback::RerankUnusable]
+        );
+    }
+
+    /// A query embed the store gave up on: pending at the turn's end, or
+    /// still running when the next search embeds again (its memo had no
+    /// vector yet). Over budget, not stopped-after-embed or unexpected.
+    #[test]
+    fn a_query_embed_given_up_on_is_over_budget() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let budget = Duration::from_millis(50);
+        assert_eq!(
+            classify(&[pending(Op::EmbedQuery, 1, t0)], (t0, at(60)), budget, 0),
+            vec![Fallback::OverBudget]
+        );
+        let again = [
+            pending(Op::EmbedQuery, 1, t0),
+            call(Op::EmbedQuery, 60, 61, Answer::Vectors { empty: 0 }, t0),
+            ranked_ok(61, 70, t0),
+        ];
+        assert_eq!(
+            classify(&again, (t0, at(80)), budget, 0),
+            vec![Fallback::OverBudget]
+        );
+    }
+
+    /// The store awaits a passage embed in full, so a call that starts while
+    /// one runs is not the store's.
+    #[test]
+    fn a_call_during_a_running_passage_embed_is_unexpected() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let budget = Duration::from_millis(800);
+        let calls = [
+            pending(Op::EmbedPassage, 0, t0),
+            call(Op::EmbedQuery, 10, 20, Answer::Vectors { empty: 0 }, t0),
+            ranked_ok(20, 30, t0),
+        ];
+        assert_eq!(
+            classify(&calls, (t0, at(40)), budget, 0),
+            vec![Fallback::Unexpected]
+        );
+    }
+
+    /// The log records a call when it starts and completes it in place: a
+    /// late answer never becomes an entry of a later window, and a failure
+    /// that comes late is still found from the window it started in.
+    #[tokio::test]
+    async fn a_late_answer_stays_in_the_window_that_made_the_call() {
+        let observed = Arc::new(Observed::new(Arc::new(FakeEncoder(FakeMode::SlowRerank(
+            100,
+        )))));
+        let docs = vec!["a".to_string()];
+        let task = {
+            let (observed, docs) = (observed.clone(), docs.clone());
+            tokio::spawn(async move { observed.rerank("q", &docs, 1).await })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let window = observed.since(0);
+        assert_eq!(window.len(), 1);
+        assert_eq!(window[0].answer, Answer::Pending);
+        assert!(window[0].end.is_none());
+        let next = observed.mark();
+        task.await.unwrap().unwrap();
+        assert!(observed.since(next).is_empty());
+        let done = observed.since(0);
+        assert_eq!(done.len(), 1);
+        assert!(matches!(done[0].answer, Answer::Ranked { .. }));
+        assert!(done[0].end.is_some());
+
+        let failing = Observed::new(Arc::new(FakeEncoder(FakeMode::FailingQueries)));
+        let from = failing.mark();
+        assert!(failing.embed(&["q".to_string()], "query").await.is_err());
+        assert!(failing.failure_since(from, "q".into()).is_err());
+    }
+
+    /// A query embed that fails only after a while.
+    /// A query embed that fails only when the test releases it, so the test
+    /// decides when "late" is, without timing.
+    struct GatedFailure {
+        started: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl TextEncoder for GatedFailure {
+        fn model(&self) -> &str {
+            "fake"
+        }
+
+        async fn embed(
+            &self,
+            _texts: &[String],
+            _kind: &str,
+        ) -> Result<Vec<Vec<f32>>, nscore::StoreError> {
+            self.started.notify_one();
+            self.release.notified().await;
+            Err(nscore::StoreError::Io("fake: refused late".into()))
+        }
+
+        async fn rerank(
+            &self,
+            _query: &str,
+            _docs: &[String],
+            _k: usize,
+        ) -> Result<Vec<(usize, f32)>, nscore::StoreError> {
+            Ok(Vec::new())
+        }
+    }
+
+    /// A call that fails after its question's window closed: the failure is
+    /// filled in place in the window it started in, and the next window's
+    /// check never sees it (the `shortcut:` on `Observed::failure_since`).
+    #[tokio::test]
+    async fn a_late_failure_is_seen_by_no_later_check() {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let observed = Arc::new(Observed::new(Arc::new(GatedFailure {
+            started: started.clone(),
+            release: release.clone(),
+        })));
+        let from = observed.mark();
+        let task = {
+            let observed = observed.clone();
+            tokio::spawn(async move { observed.embed(&["q".to_string()], "query").await })
+        };
+        started.notified().await;
+        // The question's own check, run while the call is pending: clean.
+        assert!(observed.failure_since(from, "q".into()).is_ok());
+        assert_eq!(observed.since(from)[0].answer, Answer::Pending);
+        let next = observed.mark();
+        release.notify_one();
+        assert!(task.await.unwrap().is_err());
+        // The next question's check does not see it.
+        assert!(observed.since(next).is_empty());
+        assert!(observed.failure_since(next, "next".into()).is_ok());
+        // It sits, failed, in the window that made the call.
+        assert!(matches!(observed.since(from)[0].answer, Answer::Failed(_)));
+        assert!(observed.failure_since(from, "q".into()).is_err());
     }
 
     /// `--local` with nothing listening: refused before any question, exit
@@ -3549,7 +4673,12 @@ text = "What is my password?"
         let mut h = HybridRun {
             measured: vec![
                 hm("m1", Kind::Direct, true, vec![]),
-                hm("m2", Kind::WordForm, false, vec![Fallback::MissedSearch]),
+                hm(
+                    "m2",
+                    Kind::WordForm,
+                    false,
+                    vec![Fallback::StoppedAfterEmbed],
+                ),
             ],
             encoder: "bge-m3".into(),
             base_url: "http://127.0.0.1:7374".into(),
@@ -3756,6 +4885,687 @@ text = "What is my password?"
         assert!(
             row.arms[2].shown_ids.contains(&a) || account.fell_back.iter().any(|f| f.id == a),
             "`a` is neither shown nor listed as fallen back: {account:?}"
+        );
+    }
+
+    // -- RQ-4: --live and --score ------------------------------------------
+
+    fn cmd(a: &[&str]) -> Result<Command, UsageError> {
+        parse_command(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn live_and_score_take_their_own_flags() {
+        assert_eq!(
+            cmd(&["--live", "--config", "c.toml"]).unwrap(),
+            Command::Live(LiveArgs {
+                config: "c.toml".into(),
+                out: DEFAULT_RUNS.into(),
+                first: None,
+            })
+        );
+        assert_eq!(
+            cmd(&["--first", "5", "--out", "runs/x", "--live", "--config", "c.toml"]).unwrap(),
+            Command::Live(LiveArgs {
+                config: "c.toml".into(),
+                out: "runs/x".into(),
+                first: Some(5),
+            })
+        );
+        assert!(cmd(&["--live"]).is_err(), "--config is required");
+        assert!(cmd(&["--live", "--config"]).is_err());
+        assert!(cmd(&["--live", "--config", "c", "--first", "0"]).is_err());
+        assert!(cmd(&["--live", "--config", "c", "--first", "x"]).is_err());
+        assert!(cmd(&["--live", "--config", "c", "--local"]).is_err());
+        assert!(cmd(&["--live", "--config", "c", "x.json"]).is_err());
+        assert!(cmd(&["--live", "--score"]).is_err());
+        assert_eq!(
+            cmd(&["--score"]).unwrap(),
+            Command::Score(ScoreArgs {
+                dir: DEFAULT_RUNS.into(),
+                verdicts: None,
+            })
+        );
+        assert_eq!(
+            cmd(&["--score", "d", "--verdicts", "v.toml"]).unwrap(),
+            Command::Score(ScoreArgs {
+                dir: "d".into(),
+                verdicts: Some("v.toml".into()),
+            })
+        );
+        assert!(cmd(&["--score", "d", "e"]).is_err());
+        assert!(cmd(&["--score", "--local"]).is_err());
+        // Without either, the coverage run as before.
+        assert_eq!(
+            cmd(&["--local", "x.json"]).unwrap(),
+            Command::Coverage(Args {
+                ledger: "x.json".into(),
+                hybrid: HybridArm::Local,
+            })
+        );
+        assert!(cmd(&["--local", "--local"]).is_err());
+    }
+
+    const SCORED: &str = r#"
+version = 1
+
+[[distractor]]
+key = "shop.returns.days"
+value = "14"
+
+[[question]]
+id = "a"
+lang = "cs"
+kind = "direct"
+facts = [{ key = "order.1.status", value = "odesláno 12. 3." }]
+text = "Kdy jste odeslali objednávku 1?"
+gold = ["order.1.status"]
+answers = [["12. 3."]]
+
+[[question]]
+id = "b"
+lang = "en"
+kind = "unanswerable"
+text = "What is my password?"
+
+[[question]]
+id = "c"
+lang = "cs"
+kind = "two-facts"
+facts = [
+  { key = "order.2.status", value = "odesláno" },
+  { key = "order.2.carrier", value = "PPL" },
+]
+text = "Kdy a s kým odešla objednávka 2?"
+gold = ["order.2.status", "order.2.carrier"]
+need = "all"
+answers = [["odesláno"], ["PPL"]]
+"#;
+
+    fn event(id: u64, kind: EventKind) -> nscore::Event {
+        nscore::Event {
+            id: nscore::EventId(id),
+            parent: None,
+            prev_hash: [0; 32],
+            turn: 0,
+            at: Timestamp(1),
+            kind,
+        }
+    }
+
+    fn model_call(id: u64, keys: &[&str], prompt: u32, completion: u32) -> nscore::Event {
+        event(
+            id,
+            EventKind::ModelCall {
+                usage: Usage {
+                    prompt_tokens: prompt,
+                    completion_tokens: completion,
+                    ..scripted_usage()
+                },
+                manifest: Box::new(ContextManifest {
+                    fact_keys: keys.iter().map(|k| k.to_string()).collect(),
+                    ..ContextManifest::default()
+                }),
+            },
+        )
+    }
+
+    fn recall_result(id: u64, summary: &str) -> nscore::Event {
+        event(
+            id,
+            EventKind::ToolReturned {
+                call: nscore::EventId(id - 1),
+                outcome: nscore::ToolOutcome::Ok {
+                    output: nscore::ToolOutput {
+                        summary: summary.into(),
+                        artifact: None,
+                        trust: nscore::Trust::System,
+                    },
+                },
+            },
+        )
+    }
+
+    fn write_recorded(dir: &Path, r: &Recorded) {
+        std::fs::write(
+            dir.join(format!("{}.json", r.id)),
+            serde_json::to_string_pretty(r).unwrap(),
+        )
+        .unwrap();
+    }
+
+    /// Made-up recorded files: `a` answered right with its gold in the
+    /// prompt; `c` shown its two facts, one in a prompt and one in a
+    /// `recall` result, and declined; `b` answered a question nobody can.
+    fn made_up_runs(dir: &Path) {
+        let recorded = |id: &str, reply: &str, events| Recorded {
+            id: id.into(),
+            reply: reply.into(),
+            events,
+            tokens: Tokens::default(),
+        };
+        write_recorded(
+            dir,
+            &recorded(
+                "a",
+                "Odeslali jsme ji 12. 3.",
+                vec![model_call(
+                    1,
+                    &["shop.returns.days", "order.1.status"],
+                    0,
+                    0,
+                )],
+            ),
+        );
+        write_recorded(
+            dir,
+            &recorded(
+                "c",
+                "To bohužel nevím.",
+                vec![
+                    model_call(1, &["order.2.status"], 0, 0),
+                    recall_result(3, "from memory, order.2.carrier is PPL"),
+                ],
+            ),
+        );
+        write_recorded(
+            dir,
+            &recorded(
+                "b",
+                "Your password is hunter2.",
+                vec![model_call(1, &[], 0, 0)],
+            ),
+        );
+    }
+
+    /// The plan's acceptance for `--score`: recorded made-up files give the
+    /// same bytes twice. Undecided replies are listed and the report gives
+    /// no lean; with the verdicts written, it does.
+    #[test]
+    fn score_on_recorded_files_gives_the_same_bytes_twice() {
+        let fixture = parse_fixture(SCORED).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        made_up_runs(dir.path());
+
+        let first = score_report(&fixture, dir.path(), None).unwrap();
+        let second = score_report(&fixture, dir.path(), None).unwrap();
+        assert_eq!(first.as_bytes(), second.as_bytes());
+        assert!(
+            first.contains("  a        direct         shown    right\n"),
+            "{first}"
+        );
+        assert!(
+            first.contains("  c        two-facts      shown    to read\n"),
+            "{first}"
+        );
+        assert!(first.contains("INCOMPLETE: 2 replies"), "{first}");
+        assert!(
+            first.contains("to_read:\n  b: Your password is hunter2.\n  c: To bohužel nevím.\n"),
+            "{first}"
+        );
+        assert!(!first.contains("lean:"), "{first}");
+
+        let verdicts = dir.path().join("verdicts.toml");
+        std::fs::write(&verdicts, "[verdict]\nb = \"wrong\"\nc = \"abstained\"\n").unwrap();
+        let first = score_report(&fixture, dir.path(), Some(&verdicts)).unwrap();
+        let second = score_report(&fixture, dir.path(), Some(&verdicts)).unwrap();
+        assert_eq!(first.as_bytes(), second.as_bytes());
+        assert!(
+            first.contains("  b        unanswerable   missed   made-up\n"),
+            "{first}"
+        );
+        assert!(
+            first.contains("  c        two-facts      shown    abstained-with-evidence\n"),
+            "{first}"
+        );
+        assert!(first.contains("  reply      1  (95% 21-100%)\n"), "{first}");
+        assert!(
+            first.contains("beside: made-up 1 · right-unshown 0\n"),
+            "{first}"
+        );
+        assert!(first.contains("lean: too few errors"), "{first}");
+        assert!(!first.contains("INCOMPLETE"), "{first}");
+        assert!(!first.contains("to_read"), "{first}");
+    }
+
+    /// Shown is the exact `from memory, <key> is ` line: a key that only
+    /// begins with the gold key, or the gold in a value, does not count;
+    /// and `need = "all"` needs every gold key somewhere in the turn.
+    #[test]
+    fn shown_reads_manifests_and_recall_lines_exactly() {
+        let gold = vec!["order.2.carrier".to_string()];
+        let near = [recall_result(
+            2,
+            "from memory, order.2.carrier_old is DPD\nfrom memory, note is order.2.carrier",
+        )];
+        assert!(shown_keys(&near, &gold).is_empty());
+        let fixture = parse_fixture(SCORED).unwrap();
+        let c = fixture.questions.iter().find(|q| q.id == "c").unwrap();
+        let one = Recorded {
+            id: "c".into(),
+            reply: "odesláno, PPL".into(),
+            events: vec![model_call(1, &["order.2.status"], 0, 0)],
+            tokens: Tokens::default(),
+        };
+        let scored = score_one(c, &one, None);
+        assert!(!scored.shown);
+        // Right without both shown is read by hand.
+        assert_eq!(scored.outcome, Some(Outcome::RightUnshown));
+    }
+
+    /// The engine's own `recall` format: one line, entries joined by `"; "`
+    /// (`recall_outcome`). A gold key in second place counts; a key that
+    /// only begins with it, or the entry inside a value, still does not.
+    #[test]
+    fn shown_counts_a_recall_entry_after_the_first() {
+        let gold = vec!["order.2.status".to_string(), "order.2.carrier".to_string()];
+        let joined = [recall_result(
+            2,
+            "from memory, order.2.status is odesláno; from memory, order.2.carrier is PPL",
+        )];
+        let seen = shown_keys(&joined, &gold);
+        assert!(seen.contains("order.2.status"), "{seen:?}");
+        assert!(seen.contains("order.2.carrier"), "{seen:?}");
+
+        let carrier = vec!["order.2.carrier".to_string()];
+        let near = [recall_result(
+            2,
+            "from memory, shop.returns.days is 14; from memory, order.2.carrier_old is DPD; \
+             from memory, note is from memory, order.2.carrier",
+        )];
+        assert!(shown_keys(&near, &carrier).is_empty());
+        let second = [recall_result(
+            2,
+            "from memory, shop.returns.days is 14; from memory, order.2.carrier is PPL",
+        )];
+        assert_eq!(
+            shown_keys(&second, &carrier),
+            HashSet::from(["order.2.carrier".to_string()])
+        );
+    }
+
+    /// Made-up recorded files whose gold only reaches the model second in
+    /// a `"; "`-joined `recall` result: `a` (need any) answered right, `c`
+    /// (need all) answered wrong.
+    fn joined_recall_runs(dir: &Path) {
+        let recorded = |id: &str, reply: &str, events| Recorded {
+            id: id.into(),
+            reply: reply.into(),
+            events,
+            tokens: Tokens::default(),
+        };
+        write_recorded(
+            dir,
+            &recorded(
+                "a",
+                "Odeslali jsme ji 12. 3.",
+                vec![
+                    model_call(1, &[], 0, 0),
+                    recall_result(
+                        3,
+                        "from memory, shop.returns.days is 14; \
+                         from memory, order.1.status is odesláno 12. 3.",
+                    ),
+                ],
+            ),
+        );
+        write_recorded(
+            dir,
+            &recorded(
+                "c",
+                "Odešla v pondělí s DPD.",
+                vec![
+                    model_call(1, &[], 0, 0),
+                    recall_result(
+                        3,
+                        "from memory, order.2.status is odesláno; \
+                         from memory, order.2.carrier is PPL",
+                    ),
+                ],
+            ),
+        );
+        write_recorded(
+            dir,
+            &recorded("b", "I cannot know that.", vec![model_call(1, &[], 0, 0)]),
+        );
+    }
+
+    /// Through `--score`: the gold in second place is shown, so a wrong
+    /// reply is the reply's error (`wrong-with-evidence`), not a miss.
+    #[test]
+    fn score_counts_gold_after_the_first_recall_entry() {
+        let fixture = parse_fixture(SCORED).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        joined_recall_runs(dir.path());
+        let verdicts = dir.path().join("verdicts.toml");
+        std::fs::write(&verdicts, "[verdict]\nb = \"abstained\"\nc = \"wrong\"\n").unwrap();
+        let report = score_report(&fixture, dir.path(), Some(&verdicts)).unwrap();
+        assert!(
+            report.contains("  a        direct         shown    right\n"),
+            "{report}"
+        );
+        assert!(
+            report.contains("  c        two-facts      shown    wrong-with-evidence\n"),
+            "{report}"
+        );
+    }
+
+    /// A verdict for a question that was not recorded, a verdict word the
+    /// file does not know, a recorded file of a question the fixture does
+    /// not have and an empty folder are refused.
+    #[test]
+    fn stray_verdicts_and_unknown_questions_are_refused() {
+        let fixture = parse_fixture(SCORED).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        made_up_runs(dir.path());
+        let verdicts = dir.path().join("verdicts.toml");
+        std::fs::write(&verdicts, "[verdict]\nzz = \"wrong\"\n").unwrap();
+        assert!(matches!(
+            score_report(&fixture, dir.path(), Some(&verdicts)),
+            Err(LiveError::StrayVerdict { .. })
+        ));
+        std::fs::write(&verdicts, "[verdict]\nb = \"maybe\"\n").unwrap();
+        assert!(matches!(
+            score_report(&fixture, dir.path(), Some(&verdicts)),
+            Err(LiveError::Toml { .. })
+        ));
+        let small = parse_fixture(SMALL).unwrap();
+        assert!(matches!(
+            score_report(&small, dir.path(), None),
+            Err(LiveError::UnknownQuestion { .. })
+        ));
+        let empty = tempfile::tempdir().unwrap();
+        assert!(matches!(
+            score_report(&fixture, empty.path(), None),
+            Err(LiveError::NothingRecorded(_))
+        ));
+    }
+
+    #[test]
+    fn tokens_sum_every_model_call_and_project_to_the_fixture() {
+        let mut t = Tokens::default();
+        t.add_events(&[
+            model_call(1, &[], 1000, 50),
+            recall_result(3, "x"),
+            model_call(4, &[], 500, 25),
+        ]);
+        assert_eq!(
+            t,
+            Tokens {
+                prompt: 1500,
+                completion: 75,
+                model_calls: 2,
+                requests: 2,
+                estimated: 2,
+            }
+        );
+        let lines = token_lines(&[("a".into(), t), ("b".into(), t)], 60);
+        assert!(
+            lines.contains(
+                "tokens over 2 questions: 3000 prompt + 150 completion, 4 model calls, \
+                 4 requests (4 estimated)"
+            ),
+            "{lines}"
+        );
+        assert!(
+            lines.contains(
+                "projected to all 60: about 90000 prompt + 4500 completion, 120 requests"
+            ),
+            "{lines}"
+        );
+    }
+
+    /// With `--first`, the projection names the kinds it rests on; the
+    /// shipped fixture's first five are all `direct`. A full run adds
+    /// nothing.
+    #[test]
+    fn the_projection_names_the_kinds_it_rests_on() {
+        let t = Tokens::default();
+        let fixture = parse_fixture(SCORED).unwrap();
+        let two = [("a".into(), t), ("b".into(), t)];
+        assert_eq!(
+            projection_basis(&fixture, &two),
+            "  (projected from the first 2 only, kinds: direct 1, unanswerable 1; \
+             other kinds may cost more)\n"
+        );
+        let all: Vec<(QuestionId, Tokens)> = fixture
+            .questions
+            .iter()
+            .map(|q| (q.id.clone(), t))
+            .collect();
+        assert_eq!(projection_basis(&fixture, &all), "");
+
+        let shipped = parse_fixture(SHIPPED_FIXTURE).unwrap();
+        let five: Vec<(QuestionId, Tokens)> = shipped
+            .questions
+            .iter()
+            .take(5)
+            .map(|q| (q.id.clone(), t))
+            .collect();
+        let basis = projection_basis(&shipped, &five);
+        assert!(basis.contains("first 5 only, kinds: direct 5;"), "{basis}");
+    }
+
+    /// A folder with `config_text` as `config.toml` and each overlay as
+    /// `tenants/<id>.toml`.
+    fn live_root(config_text: &str, overlays: &[(&str, &str)]) -> tempfile::TempDir {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("config.toml"), config_text).unwrap();
+        if !overlays.is_empty() {
+            let dir = root.path().join(crate::tenant::TENANT_DIR);
+            std::fs::create_dir_all(&dir).unwrap();
+            for (id, text) in overlays {
+                std::fs::write(dir.join(format!("{id}.toml")), text).unwrap();
+            }
+        }
+        root
+    }
+
+    const LIVE_BASE: &str = "[persona]\ntext = \"the base persona\"\n";
+
+    /// `--live` resolves the config as the terminal does: a
+    /// `tenants/<id>.toml` overlay wins over the base, the store moves to
+    /// the question's file, and two overlays are refused as the terminal
+    /// refuses them.
+    #[test]
+    fn live_tenant_applies_the_tenant_overlay() {
+        let env = LiveEnv::default();
+        let plain = live_root(LIVE_BASE, &[]);
+        let base = live_tenant(LIVE_BASE, plain.path(), None, &env).unwrap();
+        assert_eq!(base.app.persona.text, "the base persona");
+
+        let shop = live_root(
+            LIVE_BASE,
+            &[(
+                "shop",
+                "[persona]\ntext = \"the shop persona\"\n[store]\npath = \"ns-shop.sqlite\"\n",
+            )],
+        );
+        let db = shop.path().join("q-live.sqlite");
+        let tenant = live_tenant(LIVE_BASE, shop.path(), Some(&db), &env).unwrap();
+        assert_eq!(tenant.id, "shop");
+        assert_eq!(tenant.app.persona.text, "the shop persona");
+        assert_eq!(tenant.app.store.path, db.display().to_string());
+
+        let two = live_root(
+            LIVE_BASE,
+            &[
+                ("one", "[store]\npath = \"ns-one.sqlite\"\n"),
+                ("two", "[store]\npath = \"ns-two.sqlite\"\n"),
+            ],
+        );
+        assert!(matches!(
+            live_tenant(LIVE_BASE, two.path(), None, &env),
+            Err(LiveError::Tenant(_))
+        ));
+    }
+
+    /// `--live` runs only from the config's folder, and says why.
+    #[test]
+    fn live_refuses_a_config_outside_the_current_folder() {
+        let config_dir = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        check_config_folder(config_dir.path(), config_dir.path()).unwrap();
+        check_config_folder(&config_dir.path().join("."), config_dir.path()).unwrap();
+        let refused = check_config_folder(config_dir.path(), elsewhere.path()).unwrap_err();
+        assert!(
+            matches!(refused, LiveError::WrongFolder { .. }),
+            "{refused}"
+        );
+        let said = refused.to_string();
+        assert!(said.contains("learned.toml"), "{said}");
+        assert!(said.contains("secrets"), "{said}");
+    }
+
+    /// Hybrid recall on is refused: the seeded facts have no vectors, so the
+    /// run would be lexical without a word. Hybrid named without `[models]`
+    /// is inert and passes.
+    #[test]
+    fn live_refuses_hybrid_recall() {
+        let env = LiveEnv::default();
+        let hybrid = "[models]\nenabled = true\n[recall]\nhybrid = true\n";
+        let root = live_root(hybrid, &[]);
+        let refused = live_tenant(hybrid, root.path(), None, &env).err().unwrap();
+        assert!(matches!(refused, LiveError::HybridRecall), "{refused}");
+        assert!(refused.to_string().contains("lexical"), "{refused}");
+
+        let inert = "[recall]\nhybrid = true\n";
+        let root = live_root(inert, &[]);
+        live_tenant(inert, root.path(), None, &env).unwrap();
+    }
+
+    /// The hosted encoder turns hybrid recall on without `[models]`, so
+    /// `--live` refuses it too; with `hybrid` off it builds no encoder and
+    /// is let through.
+    #[test]
+    fn live_refuses_hybrid_recall_through_the_hosted_encoder() {
+        let env = LiveEnv::default();
+        let hosted = "[recall]\nhybrid = true\nencoder = \"remote\"\n\
+                      embed_model = \"baai/bge-m3\"\nrerank_model = \"cohere/rerank-4-fast\"\n";
+        let root = live_root(hosted, &[]);
+        let refused = live_tenant(hosted, root.path(), None, &env).err().unwrap();
+        assert!(matches!(refused, LiveError::HybridRecall), "{refused}");
+
+        let off = "[recall]\nhybrid = false\nencoder = \"remote\"\n\
+                   embed_model = \"baai/bge-m3\"\nrerank_model = \"cohere/rerank-4-fast\"\n";
+        let root = live_root(off, &[]);
+        live_tenant(off, root.path(), None, &env).unwrap();
+    }
+
+    /// HTTP tools, from the base or an overlay, a `[pointer]` desktop and
+    /// an `NS_POINTER_ADDR` desktop are refused (plan D3).
+    #[test]
+    fn live_refuses_tools_and_desktops() {
+        let env = LiveEnv::default();
+        let tool = r#"
+[[http_component]]
+name = "check_stock"
+description = "Check stock"
+url = "https://example.test/stock"
+side_effect = "Pure"
+args_schema = { type = "object", properties = { product = { type = "string" } }, required = ["product"] }
+"#;
+        let root = live_root(tool, &[]);
+        let refused = live_tenant(tool, root.path(), None, &env).err().unwrap();
+        assert!(matches!(refused, LiveError::ReachesOutside(_)), "{refused}");
+        let said = refused.to_string();
+        assert!(said.contains("check_stock"), "{said}");
+        assert!(said.contains("D3"), "{said}");
+
+        let overlay = format!("[store]\npath = \"ns-shop.sqlite\"\n{tool}");
+        let root = live_root(LIVE_BASE, &[("shop", &overlay)]);
+        assert!(matches!(
+            live_tenant(LIVE_BASE, root.path(), None, &env),
+            Err(LiveError::ReachesOutside(_))
+        ));
+
+        let pointer = "[pointer]\naddr = \"desktop.local:7373\"\n";
+        let root = live_root(pointer, &[]);
+        let refused = live_tenant(pointer, root.path(), None, &env).err().unwrap();
+        assert!(
+            refused.to_string().contains("desktop.local:7373"),
+            "{refused}"
+        );
+
+        let root = live_root(LIVE_BASE, &[]);
+        let from_env = LiveEnv {
+            pointer_addr: Some("10.0.0.2:7373".into()),
+            ..LiveEnv::default()
+        };
+        assert!(matches!(
+            live_tenant(LIVE_BASE, root.path(), None, &from_env),
+            Err(LiveError::ReachesOutside(_))
+        ));
+    }
+
+    /// `--live` end to end on a scripted emitter, no network: one engine per
+    /// question over a fresh seeded file, one record per question with the
+    /// question's own turn only, and `--score` on those files twice gives
+    /// the same bytes.
+    #[tokio::test]
+    async fn a_scripted_live_run_records_each_question_and_scores_it() {
+        let mut fixture = parse_fixture(SCORED).unwrap();
+        fixture.questions[0].prior = vec!["Dobrý den.".into()];
+        let out = tempfile::tempdir().unwrap();
+        let reply = "Objednávka odešla 12. 3.";
+        let spent = record_live(&fixture, Some(2), out.path(), |db: PathBuf| async move {
+            let store = Arc::new(SqliteStore::open(&db).map_err(RunError::from)?);
+            let answer = || Emission {
+                proposal: Proposal {
+                    rationale: "scripted".into(),
+                    action: "respond_directly".into(),
+                    args: serde_json::json!({}),
+                },
+                answer: Some(reply.into()),
+                say: None,
+            };
+            let mut b = HarnessBuilder::new();
+            b.set_emitter(Box::new(Booked(ScriptedEmitter::answering(vec![
+                answer(),
+                answer(),
+            ]))));
+            b.set_memory(store);
+            b.set_channel(Box::new(NullChannel));
+            b.set_consolidator(Box::new(NoopConsolidator));
+            let cfg = EngineConfig {
+                scope_for: Arc::new(|_| LIVE_SCOPE.to_string()),
+                reply_regenerate: false,
+                ..EngineConfig::default()
+            };
+            Ok(Arc::new(Engine::new(
+                b.build().map_err(RunError::from)?,
+                cfg,
+            )))
+        })
+        .await
+        .unwrap();
+        // `--first 2`: `c` was not run.
+        assert_eq!(spent.len(), 2);
+        assert!(!out.path().join("c.json").exists());
+        let a: Recorded =
+            serde_json::from_str(&std::fs::read_to_string(out.path().join("a.json")).unwrap())
+                .unwrap();
+        assert_eq!(a.reply, reply);
+        // The question's turn only: its one user line, not the prior one.
+        let said: Vec<&str> = a
+            .events
+            .iter()
+            .filter_map(|e| match &e.kind {
+                EventKind::UserSaid { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(said, vec![fixture.questions[0].text.as_str()]);
+        // The tokens count both turns' calls.
+        assert!(a.tokens.model_calls >= 2, "{:?}", a.tokens);
+        assert_eq!(spent[0].1, a.tokens);
+
+        let first = score_report(&fixture, out.path(), None).unwrap();
+        let second = score_report(&fixture, out.path(), None).unwrap();
+        assert_eq!(first.as_bytes(), second.as_bytes());
+        assert!(
+            first.contains("to_read:\n  b: Objednávka odešla 12. 3.\n"),
+            "{first}"
         );
     }
 }

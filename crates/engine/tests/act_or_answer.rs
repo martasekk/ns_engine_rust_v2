@@ -4,6 +4,7 @@
 //! every one of them needs the same chat-tier harness with a counting
 //! replier and a usage-recording emitter probe, and that harness is the
 //! subject here.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use nscore::*;
 use nsengine::script::*;

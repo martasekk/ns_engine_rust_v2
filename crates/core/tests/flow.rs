@@ -1,3 +1,4 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use nscore::flow::{ActionDecl, FlowDef, FlowError, Guard, WriteScope};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
