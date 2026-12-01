@@ -434,6 +434,7 @@ async fn turn(admin: &super::Admin, bytes: &[u8]) -> Result<serde_json::Value, T
     let model = (admin.chats.model)(&admin.root)?;
     let describe = model.describe.clone();
     let chat = admin.chats.chat(&id).await;
+    // tokio Mutex held across the turn's awaits on purpose: it serializes this one chat's turns.
     let _serial = chat.turn.lock().await;
     let session = session_of(&id);
     let scope = scope_of(&session);
@@ -469,6 +470,7 @@ async fn state(admin: &super::Admin, bytes: &[u8]) -> Result<serde_json::Value, 
     let id = chat_id(&body)?;
     let flow = flow_of(&body)?;
     let chat = admin.chats.chat(&id).await;
+    // tokio Mutex held across the store's awaits on purpose: a hand edit never lands mid-turn.
     let _serial = chat.turn.lock().await;
     let scope = scope_of(&session_of(&id));
     if let Some(set) = body.get("set") {
