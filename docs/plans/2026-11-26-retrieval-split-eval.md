@@ -639,3 +639,13 @@ when routing leans, the datastore plan when search leans.
   own end, so the window could close there, but that changes an existing assertion and waits on the owner. Also
   accepted with a `shortcut:` comment on `Observed::failure_since`: a call the store gave up on that fails after its
   question's check is seen by no check. Verify on `3603fab`: all steps passed, 1101 passed, 0 failed, 2 ignored.
+- 2026-12-01. **Paused at the owner's word after RQ-4.** The builder was cut off by the usage limit after its last
+  commit (`c8b9ab0`) and before its report; its commits were checked against its log entry above, without building:
+  only `app/src/cli.rs`, `app/src/recall_eval.rs` and this plan changed; the assertions removed are the owner-approved
+  `missed-search` retirement (RC-2) and nothing else; `a_slow_rerank_is_a_counted_fallback` is unchanged; its verify on
+  `3603fab` passed (1101 passed, 0 failed, 2 ignored). Not done yet, in this order when work resumes: (1) a review of
+  `5053d0c` and `3603fab` by an agent that did not write them; (2) the five-question smoke (`--first 5`) and its table,
+  then the owner's yes for the full paid pass; (3) bring `remote-encoder` up to date with this branch (it is behind
+  since `2524320`); (4) the `docs/plans/README.md` row in the main checkout. Waiting on the owner: the over-budget
+  window that flakes on a loaded PC (RQ-4 log entry above), since closing it at the rerank's end changes an existing
+  assertion.
