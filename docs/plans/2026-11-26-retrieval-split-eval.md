@@ -667,3 +667,15 @@ when routing leans, the datastore plan when search leans.
   `--live` test (the review's optional extra). Verify on `045397f`: all steps passed, 1109 passed, 0 failed, 2 ignored;
   two earlier runs while another session was building failed only the two known hybrid over-budget flakes, which
   passed alone.
+
+- 2026-12-01. **RQ-4's five-question smoke, on the owner's "use jev"**: OpenRouter's `typesafe/jev-router` (it picks
+  a model per request; the engine records the model it asked for, so which model answered is not known). Config:
+  only `[llm] provider = "openrouter"` and `[llm.emitter] model`, no tools, no persona, no hybrid, in
+  `eval-runs/smoke-jev/` (ignored by git). With `OPENROUTER_API_KEY` unset it stopped at startup naming the variable
+  and wrote nothing. Live: m001 to m005 (all `direct`), one model call each; 3,367 prompt + 760 completion tokens;
+  projected to all 60: about 40,404 + 9,120 (from direct questions only). Spend read from the key before and after:
+  $0.0284 (other use of the same key in those minutes would be counted too), so about $0.34 for 60 at this rate.
+  The earlier estimate of 1.1 million input tokens assumed the shop bot's full prompt; this config's prompt is about
+  650 tokens. Score: all five shown; m002 to m005 right; m001 ("Objednávku 2231 jsme odeslali 12. března kurýrem
+  DoDveří.", gold `odesláno 12. 3. kurýrem DoDveří`) is under `to_read`, because the month is spelled out; its
+  verdict is the owner's. Next: that verdict, then the owner's yes for the full pass (Q1, Q4).
