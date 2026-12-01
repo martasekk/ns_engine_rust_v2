@@ -613,6 +613,7 @@ dependencies = [
  "ns-channel-tcp",
  "ns-components-std",
  "ns-core",
+ "ns-datastore",
  "ns-engine",
  "ns-evolution",
  "ns-identity",

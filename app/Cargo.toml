@@ -21,6 +21,7 @@ ns-memory-sqlite = { path = "../crates/memory-sqlite" }
 ns-evolution = { path = "../crates/evolution" }
 ns-testkit = { path = "../crates/testkit" }
 ns-pointer = { path = "../crates/pointer" }
+ns-datastore = { path = "../crates/datastore" }
 arc-swap = { workspace = true }
 tokio = { workspace = true }
 serde_json = { workspace = true }

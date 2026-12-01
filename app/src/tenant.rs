@@ -216,6 +216,10 @@ pub(crate) enum TenantError {
         what: &'static str,
         path: String,
     },
+    /// DS-7: the company's `[datastore]` section, read by
+    /// `nsdatastore::DatastoreConfig`, does not check: an unknown `kind`, a
+    /// missing `[datastore.source]`, a bad address or duration.
+    Datastore { tenant: String, detail: String },
 }
 
 impl std::fmt::Display for TenantError {
@@ -280,6 +284,7 @@ impl std::fmt::Display for TenantError {
                 "tenants {a:?} and {b:?} both resolve to the {key} {path:?} — \
                  two companies would share one {what}."
             ),
+            Self::Datastore { tenant, detail } => write!(f, "tenant {tenant:?}: {detail}"),
         }
     }
 }
@@ -365,6 +370,7 @@ pub(crate) fn load_overlay(
         .to_string();
     let mut app = overlay(base_text, overlay_text, id, &shown)?;
     resolve_library(&mut app, base_text, overlay_text, root, id)?;
+    app.datastore = resolve_datastore(base_text, Some(overlay_text), id)?;
     Ok(TenantConfig {
         id: id.to_string(),
         app,
@@ -379,10 +385,35 @@ pub(crate) fn load_base(
 ) -> Result<TenantConfig, TenantError> {
     let mut app = AppConfig::parse(base_text).map_err(TenantError::Base)?;
     resolve_library(&mut app, base_text, base_text, root, default_id)?;
+    app.datastore = resolve_datastore(base_text, None, default_id)?;
     Ok(TenantConfig {
         id: default_id.to_string(),
         app,
     })
+}
+
+/// DS-7: the company's `[datastore]`, read by `crates/datastore`'s own code
+/// (plan Q12) from the base text and the overlay's, so the importer and the
+/// chatbot lay one over the other by the same rule. `None` when neither file
+/// has the section. The company id is the default index prefix, so it is
+/// checked as one, but only for a company that has the section.
+fn resolve_datastore(
+    base_text: &str,
+    overlay_text: Option<&str>,
+    id: &str,
+) -> Result<Option<nsdatastore::DatastoreConfig>, TenantError> {
+    let fail = |e: nsdatastore::DatastoreError| TenantError::Datastore {
+        tenant: id.to_string(),
+        detail: e.to_string(),
+    };
+    let has_section =
+        |text: &str| toml::from_str::<toml::Table>(text).is_ok_and(|t| t.contains_key("datastore"));
+    if !has_section(base_text) && !overlay_text.is_some_and(has_section) {
+        return Ok(None);
+    }
+    let tenant = nsdatastore::TenantId::parse(id).map_err(fail)?;
+    nsdatastore::DatastoreConfig::from_texts_if_present(base_text, overlay_text, &tenant)
+        .map_err(fail)
 }
 
 /// Turns the names in `[library]` into the things they name.
@@ -1283,5 +1314,127 @@ mod tests {
         let set = load_set(BASE, root.path(), "local").expect("its own slots are overlayable");
         assert_eq!(set[0].app.engine.slots_for(false).unwrap(), 2);
         assert_eq!(set[0].app.engine.slots_for(true).unwrap(), 7);
+    }
+
+    // ---- DS-7: [datastore], read through crates/datastore ----
+
+    const DATASTORE: &str = r#"
+        [datastore]
+        url = "http://127.0.0.1:7700"
+        [datastore.source]
+        kind = "prestashop"
+        url = "https://www.shop.example"
+        key_env = "NS_PRESTASHOP_KEY"
+        currency = "CZK"
+        page_url = "https://www.shop.example"
+    "#;
+
+    const LIVE_STOCK: &str = r#"
+        [datastore.live_stock]
+        kind = "prestashop"
+        url = "https://www.shop.example"
+        key_env = "NS_PRESTASHOP_KEY"
+    "#;
+
+    #[test]
+    fn a_datastore_section_in_the_base_is_read_with_the_company_id_as_its_prefix() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let t = load_base(&format!("{BASE}{DATASTORE}"), root.path(), "local").expect("loads");
+        let ds = t.app.datastore.expect("the section is read");
+        assert_eq!(ds.url, "http://127.0.0.1:7700");
+        assert_eq!(ds.key_env.as_str(), "NS_DATASTORE_KEY");
+        assert_eq!(ds.index_prefix.as_str(), "local");
+        // Every other section is the app's, untouched by the new one.
+        assert_eq!(t.app.persona.text, "the shared persona");
+    }
+
+    #[test]
+    fn no_datastore_section_means_no_catalogue() {
+        let root = tenants(&[("acme", "[persona]\ntext = \"acme\"\n")]);
+        let set = load_set(BASE, root.path(), "local").expect("loads");
+        assert!(set[0].app.datastore.is_none());
+        let bare = tempfile::tempdir().expect("tempdir");
+        let t = load_base(BASE, bare.path(), "local").expect("loads");
+        assert!(t.app.datastore.is_none());
+    }
+
+    #[test]
+    fn the_tenant_overlay_wins_over_the_base_datastore() {
+        let root = tenants(&[
+            (
+                "acme",
+                "[datastore]\nindex_prefix = \"acme_shop\"\nkeep_sold_days = 3\n\
+                 [datastore.source]\norder_lines = true\n",
+            ),
+            ("beta", "[persona]\ntext = \"beta\"\n"),
+        ]);
+        // One at a time: the two share the base's store path, which the set
+        // refuses and which is not what this test is about.
+        let base = format!("{BASE}{DATASTORE}");
+        let set = [
+            load_one(&base, root.path(), "acme").expect("acme loads"),
+            load_one(&base, root.path(), "beta").expect("beta loads"),
+        ];
+        let acme = set[0].app.datastore.as_ref().expect("acme's");
+        assert_eq!(acme.index_prefix.as_str(), "acme_shop");
+        assert_eq!(acme.keep_sold_days, 3);
+        // Absent from the overlay: the base's.
+        assert_eq!(acme.url, "http://127.0.0.1:7700");
+        let nsdatastore::SourceConfig::PrestaShop(source) = &acme.source;
+        assert_eq!(source.order_lines(), nsdatastore::OrderLines::On);
+        // A company with nothing to say about it gets the base's, on its own prefix.
+        let beta = set[1].app.datastore.as_ref().expect("beta's");
+        assert_eq!(beta.index_prefix.as_str(), "beta");
+        assert_eq!(beta.keep_sold_days, 7);
+    }
+
+    #[test]
+    fn a_datastore_only_in_one_overlay_reaches_that_company_alone() {
+        let root = tenants(&[
+            ("acme", DATASTORE),
+            ("beta", "[persona]\ntext = \"beta\"\n"),
+        ]);
+        let set = [
+            load_one(BASE, root.path(), "acme").expect("acme loads"),
+            load_one(BASE, root.path(), "beta").expect("beta loads"),
+        ];
+        assert_eq!(
+            set[0]
+                .app
+                .datastore
+                .as_ref()
+                .map(|d| d.index_prefix.as_str()),
+            Some("acme")
+        );
+        assert!(set[1].app.datastore.is_none());
+    }
+
+    #[test]
+    fn live_stock_is_off_unless_its_section_is_there() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let off = load_base(&format!("{BASE}{DATASTORE}"), root.path(), "local").expect("loads");
+        assert_eq!(off.app.datastore.expect("read").live_stock, None);
+        let on = load_base(
+            &format!("{BASE}{DATASTORE}{LIVE_STOCK}"),
+            root.path(),
+            "local",
+        )
+        .expect("loads");
+        let live = on.app.datastore.expect("read").live_stock.expect("on");
+        assert_eq!(live.kind, nsdatastore::SourceKind::PrestaShop);
+        assert_eq!(live.url, "https://www.shop.example");
+        assert_eq!(live.key_env.as_str(), "NS_PRESTASHOP_KEY");
+    }
+
+    #[test]
+    fn a_datastore_section_that_does_not_check_stops_the_company_by_name() {
+        let bad = DATASTORE.replace("\"prestashop\"", "\"woocommerce\"");
+        let root = tenants(&[("acme", bad.as_str())]);
+        let err = load_set(BASE, root.path(), "local")
+            .err()
+            .map(|e| e.to_string())
+            .expect("refused");
+        assert!(err.contains("acme"), "{err}");
+        assert!(err.contains("datastore.source.kind"), "{err}");
     }
 }

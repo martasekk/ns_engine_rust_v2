@@ -9,11 +9,12 @@
 //! the shop cannot be asked or does not answer in time, the answer says how
 //! old the index's stock reading is instead of promising anything.
 
-use crate::config::IndexNames;
+use crate::config::{DatastoreConfig, IndexNames, Secrets};
 use crate::contract::{Availability, InfoDoc, InfoKind, Money, Product, ProductId, UnixSeconds};
 use crate::error::DatastoreError;
 use crate::meili::{Excerpt, Filter, Hit, IndexUid, MeiliClient, SearchPage, SearchQuery};
 use crate::shop::{Stock, StockCheck};
+use crate::transport::SearchTransport;
 use async_trait::async_trait;
 use nscore::{ActionSpec, SideEffect, Tool, ToolCtx, ToolError, ToolOutput, Trust};
 use serde_json::{json, Value};
@@ -72,6 +73,30 @@ impl Catalogue {
             live_limit: LIVE_CHECK_LIMIT,
             clock: Box::new(|| UnixSeconds::new(nscore::now_ms() / 1_000)),
         }
+    }
+
+    /// The catalogue a company's `[datastore]` section describes: the search
+    /// key `key_env` names, the indexes of `index_prefix`, and the live check
+    /// of `[datastore.live_stock]` when that is set. `transport` reaches the
+    /// index service at the section's `url`. A key set nowhere is
+    /// [`DatastoreError::MissingKey`] naming its variable. Sends nothing.
+    pub fn from_config(
+        cfg: &DatastoreConfig,
+        secrets: &Secrets,
+        transport: Arc<dyn SearchTransport>,
+    ) -> Result<Self, DatastoreError> {
+        let key = secrets.key(&cfg.key_env)?;
+        let live = cfg.live_check(secrets)?;
+        Ok(Self::new(
+            MeiliClient::new(transport, key),
+            &cfg.indexes()?,
+            live,
+        ))
+    }
+
+    /// Whether the index service answers (`GET /health`).
+    pub async fn health(&self) -> Result<(), DatastoreError> {
+        self.client.health().await
     }
 
     pub fn with_live_limit(mut self, limit: Duration) -> Self {

@@ -915,3 +915,62 @@ async fn an_unreadable_record_is_not_reported_as_missing() {
     );
     assert_eq!(transport.sent().len(), 1, "no search for sold items");
 }
+
+// ---- built from the configuration (DS-7) ----
+
+const SECTION: &str = r#"
+[datastore]
+url = "http://search.example:7700"
+key_env = "ACME_SEARCH"
+index_prefix = "acme2"
+
+[datastore.source]
+kind = "prestashop"
+url = "https://www.shop.example"
+key_env = "NS_PRESTASHOP_KEY"
+currency = "CZK"
+page_url = "https://www.shop.example"
+"#;
+
+fn section() -> crate::config::DatastoreConfig {
+    let tenant = crate::config::TenantId::parse("acme").unwrap();
+    crate::config::DatastoreConfig::from_texts(SECTION, None, &tenant).unwrap()
+}
+
+#[tokio::test]
+async fn from_config_reads_with_the_search_key_on_the_companys_indexes() {
+    let dir = tempfile::tempdir().unwrap();
+    let secrets = Secrets::load(&dir.path().join(crate::config::ENV_FILE), |name| {
+        (name == "ACME_SEARCH").then(|| "search-secret".to_string())
+    })
+    .unwrap();
+    let transport = Arc::new(ScriptedTransport::new(vec![
+        ScriptedTransport::reply(200, json!({ "status": "available" })),
+        page(vec![]),
+        page(vec![]),
+    ]));
+    let catalogue = Catalogue::from_config(&section(), &secrets, transport.clone()).unwrap();
+    catalogue.health().await.unwrap();
+    let tools = catalogue.into_tools();
+    tools[0]
+        .call(&json!({"query": "sluchátka"}), &ctx())
+        .await
+        .unwrap();
+    let sent = transport.sent();
+    assert_eq!(sent[0].path, "/health");
+    assert_eq!(sent[1].path, "/indexes/acme2_products/search");
+    assert!(sent.iter().all(|s| s.key == "search-secret"));
+}
+
+#[test]
+fn from_config_without_the_search_key_names_its_variable() {
+    let dir = tempfile::tempdir().unwrap();
+    let secrets = Secrets::load(&dir.path().join(crate::config::ENV_FILE), |_| None).unwrap();
+    let transport = Arc::new(ScriptedTransport::new(vec![]));
+    let err = Catalogue::from_config(&section(), &secrets, transport.clone())
+        .err()
+        .map(|e| e.to_string())
+        .unwrap();
+    assert!(err.contains("ACME_SEARCH"), "{err}");
+    assert!(transport.sent().is_empty());
+}

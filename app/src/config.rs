@@ -74,7 +74,21 @@ pub struct AppConfig {
     /// from the file itself.
     #[serde(skip)]
     pub resolved_flow: Option<nscore::flow::FlowDef>,
+    /// `[datastore]` — this company's searchable catalogue (public datastore
+    /// plan, DS-7). Read by `nsdatastore::DatastoreConfig` and never by serde
+    /// here, so the importer and the chatbot cannot read one section two ways
+    /// (Q12); filled in by `tenant::load_base` and `tenant::load_overlay`, like
+    /// `resolved_flow`. `None` means no catalogue tools.
+    #[serde(skip)]
+    pub datastore: Option<nsdatastore::DatastoreConfig>,
 }
+
+/// The startup line for a catalogue behind the router: the chat tier carries
+/// only `[router] chat_tools`, so a question asked as chat never sees search.
+pub(crate) const DATASTORE_ROUTER_NOTE: &str =
+    "datastore: [router] enabled = true, so search_products, \
+     get_product and search_info are not offered on chat-tier turns; set [router] enabled = false \
+     to offer them on every turn.";
 
 /// [http] — `ns-app serve`'s HTTP endpoint (`nschannel_http`): the way in
 /// for anything that is not a raw socket.
@@ -1761,6 +1775,14 @@ impl AppConfig {
             }),
             (None, None) => None,
         }
+    }
+
+    /// DS-7: the one line startup prints when this company has a catalogue
+    /// and the router is on. A warning, not a refusal: the router has its
+    /// own plan (`2026-11-26-classifier-router.md`), and until it lands the
+    /// operator chooses between the router and search on every turn.
+    pub fn datastore_router_note(&self) -> Option<&'static str> {
+        (self.datastore.is_some() && self.router.enabled).then_some(DATASTORE_ROUTER_NOTE)
     }
 }
 

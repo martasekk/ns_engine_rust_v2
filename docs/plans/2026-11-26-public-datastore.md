@@ -1734,3 +1734,49 @@ with it in v1.58.0, which the docs did not confirm. Needs an embedding provider 
   it**, or every `get_product` looks like an outage. The builder's open choices: the 1,100 search cap (about two
   hits of five) and `search_info`'s three entries are fine; the 2,000 detail cap was not. Three new tests, no
   existing assertion changed. Verify: all steps passed in 111s. Next: DS-7, whose plan waits on the owner's yes.
+- 2026-12-01. **DS-7 done** (one commit on `datastore`, the owner's "yes, start DS-7" of the same day; ten files:
+  `app/{Cargo.toml,src/config.rs,src/factory.rs,src/tenant.rs}`, `config.example.toml`,
+  `crates/datastore/src/{config.rs,tools.rs,tools/tests.rs}`, `Cargo.lock`, this file).
+  - **Reading.** `AppConfig` gains `datastore: Option<nsdatastore::DatastoreConfig>`, `#[serde(skip)]` like
+    `resolved_flow`: serde never reads the section. `tenant::load_base` and `tenant::load_overlay` fill it through
+    `DatastoreConfig::from_texts_if_present(base, overlay, tenant)` (Q12), so the overlay rule is the datastore's
+    copy of `tenant.rs`'s; the company id is the default prefix. A section that does not check stops that company
+    (`TenantError::Datastore`, naming the tenant and the field). A company id that is not a valid `TenantId` is
+    refused only when the company has the section.
+  - **Tools.** `build_tools` (when `cfg.datastore` is set) reads keys through `Secrets::from_process` on `./.env`
+    (the file `main` already loads; environment first) and hands a `ReqwestTransport` to the new
+    `factory::datastore_tools(ds, secrets, transport)`: `Catalogue::from_config`, then `health()`; a failure there
+    prints two `datastore:` lines and the three tools stay registered. A key set nowhere (the search key, or the
+    live stock key) is `StartupError::Config("[datastore] the key variable X is set neither ...")`.
+  - **Live check.** On only with `[datastore.live_stock]` (choice: absent means off, as the acceptance's "live
+    stock on and off" reads; Q10's one shop key is then written as that section's `key_env`). It is a
+    `PrestaShopSource` at the section's `url`, with the source's currency and page address carried over.
+  - **Router.** `AppConfig::datastore_router_note()` gives the one line when `[datastore]` is there and
+    `[router] enabled = true`; `build_engine` prints it to stderr after `build_tools`.
+  - **Example.** `config.example.toml` has the section commented out (as `[pointer]`), repasovnik.cz with
+    `order_lines = true`, its seven condition grades, an optional live stock section, the persona sentence for
+    single pieces, and the router note in `[router]`.
+  - **New public items** in `crates/datastore`: `DatastoreConfig::from_texts_if_present`,
+    `DatastoreConfig::live_check`, `Catalogue::from_config`, `Catalogue::health`. In `app` (crate-private):
+    `AppConfig::datastore`, `AppConfig::datastore_router_note`, `DATASTORE_ROUTER_NOTE`, `TenantError::Datastore`,
+    `factory::datastore_tools`. No dependency new to the workspace (`ns-datastore` is new to `app`, as approved).
+  - **Tests added (14).** ns-datastore: `an_optional_reader_gets_none_without_the_section_and_the_same_checks_with_it`,
+    `the_live_check_is_off_without_its_section_and_needs_its_key_with_it`,
+    `from_config_reads_with_the_search_key_on_the_companys_indexes`,
+    `from_config_without_the_search_key_names_its_variable`. ns-app `tenant.rs` (config parse):
+    `a_datastore_section_in_the_base_is_read_with_the_company_id_as_its_prefix` (present),
+    `no_datastore_section_means_no_catalogue` (absent), `the_tenant_overlay_wins_over_the_base_datastore`,
+    `a_datastore_only_in_one_overlay_reaches_that_company_alone`, `live_stock_is_off_unless_its_section_is_there`
+    (on and off), `a_datastore_section_that_does_not_check_stops_the_company_by_name`. ns-app `factory.rs`:
+    `a_datastore_whose_key_is_set_nowhere_stops_startup_naming_the_variable` (the startup test),
+    `build_tools_registers_the_three_catalogue_tools_even_when_the_service_is_down` (127.0.0.1:1, the warning),
+    `the_catalogue_tools_search_the_tenants_own_indexes` (scripted transport: `/indexes/acme_products/search`,
+    `/indexes/acme_info/search`), `the_router_note_is_printed_only_for_a_catalogue_behind_the_router`. No existing
+    assertion changed.
+  - Gate: `node scripts/verify.mjs` "verify: all steps passed in 91s." (ns-datastore lib 306 passed, 1 ignored;
+    ns-app 246 passed, 1 ignored).
+  - Not done or not verified: nothing ran against the live Meilisearch or the shop; no `ns-app` was started by
+    hand. The one-shot `ns-app evolve` builds tools from the bare `config.toml` (as it does for `resolved_flow`),
+    so it registers no catalogue tools. The settings page (`app/src/admin`) does not list the section's key
+    variables among the secrets it shows (outside DS-7's files). The health probe waits up to 3 s for a service
+    that drops packets. The live index still needs `init` or a full sync (for `id` filterable) before DS-8.

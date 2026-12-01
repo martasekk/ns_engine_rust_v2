@@ -34,7 +34,10 @@
 use crate::contract::Currency;
 use crate::error::DatastoreError;
 use crate::meili::IndexUid;
-use crate::shop::{check_address, check_env_name, ConditionGrade, OrderLines, PrestaShopSettings};
+use crate::shop::{
+    check_address, check_env_name, ConditionGrade, OrderLines, PrestaShopSettings,
+    PrestaShopSource, StockCheck,
+};
 use crate::sync::KeepSold;
 use crate::transport::ApiKey;
 use serde::Deserialize;
@@ -42,6 +45,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Where the overlays are, beside the base file.
@@ -364,6 +368,18 @@ impl DatastoreConfig {
         overlay: Option<&str>,
         tenant: &TenantId,
     ) -> Result<Self, DatastoreError> {
+        Self::from_texts_if_present(base, overlay, tenant)?
+            .ok_or_else(|| invalid("datastore", "the section is missing"))
+    }
+
+    /// As [`from_texts`](Self::from_texts), for a reader to whom the section
+    /// is optional (the chatbot): `None` when neither text has `[datastore]`,
+    /// and the same checks as `from_texts` when either has.
+    pub fn from_texts_if_present(
+        base: &str,
+        overlay: Option<&str>,
+        tenant: &TenantId,
+    ) -> Result<Option<Self>, DatastoreError> {
         let mut merged = section(base, "config")?;
         let over = match overlay {
             Some(text) => section(text, "tenant overlay")?,
@@ -375,9 +391,11 @@ impl DatastoreConfig {
                 None => merged = Some(over),
             }
         }
-        let merged = merged.ok_or_else(|| invalid("datastore", "the section is missing"))?;
+        let Some(merged) = merged else {
+            return Ok(None);
+        };
         let raw: RawSection = merged.try_into().map_err(section_error)?;
-        Self::check(raw, tenant)
+        Self::check(raw, tenant).map(Some)
     }
 
     /// Reads `config` and, when `tenants/<tenant>.toml` exists beside it, that
@@ -475,6 +493,34 @@ impl DatastoreConfig {
     /// The names of this company's indexes.
     pub fn indexes(&self) -> Result<IndexNames, DatastoreError> {
         IndexNames::new(&self.index_prefix)
+    }
+
+    /// The chatbot's live stock check: the shop `[datastore.live_stock]`
+    /// names, read with the key its `key_env` names. `None` when the section
+    /// is absent; a key set nowhere is [`DatastoreError::MissingKey`] naming
+    /// the variable. Builds a client and sends nothing.
+    pub fn live_check(
+        &self,
+        secrets: &Secrets,
+    ) -> Result<Option<Arc<dyn StockCheck>>, DatastoreError> {
+        let Some(live) = &self.live_stock else {
+            return Ok(None);
+        };
+        let key = secrets.key(&live.key_env)?;
+        match (live.kind, &self.source) {
+            // The live check reads products and stock rows by id only, so the
+            // source's currency and page address are carried over for the
+            // settings' sake and its conditions are not needed.
+            (SourceKind::PrestaShop, SourceConfig::PrestaShop(source)) => {
+                let settings = PrestaShopSettings::new(
+                    &live.url,
+                    live.key_env.as_str(),
+                    source.currency().clone(),
+                    source.page_url(),
+                )?;
+                Ok(Some(Arc::new(PrestaShopSource::connect(settings, key)?)))
+            }
+        }
     }
 }
 
@@ -854,6 +900,56 @@ key_env = "ACME_LIVE"
             .unwrap_err()
             .to_string();
         assert!(err.contains("datastore.source"), "{err}");
+    }
+
+    #[test]
+    fn an_optional_reader_gets_none_without_the_section_and_the_same_checks_with_it() {
+        let none =
+            DatastoreConfig::from_texts_if_present("[serve]\nlisten = \"x\"\n", None, &tenant())
+                .unwrap();
+        assert_eq!(none, None);
+        let none = DatastoreConfig::from_texts_if_present(
+            "",
+            Some("[persona]\ntext = \"x\"\n"),
+            &tenant(),
+        )
+        .unwrap();
+        assert_eq!(none, None);
+        let some = DatastoreConfig::from_texts_if_present(BASE, None, &tenant()).unwrap();
+        assert_eq!(
+            some,
+            Some(DatastoreConfig::from_texts(BASE, None, &tenant()).unwrap())
+        );
+        // Only in the overlay is present too.
+        let some = DatastoreConfig::from_texts_if_present("", Some(BASE), &tenant()).unwrap();
+        assert_eq!(
+            some.map(|c| c.index_prefix.as_str().to_string()),
+            Some("acme".into())
+        );
+        let no_source = "[datastore]\nurl = \"http://127.0.0.1:7700\"\n";
+        let err = DatastoreConfig::from_texts_if_present(no_source, None, &tenant())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("datastore.source"), "{err}");
+    }
+
+    const LIVE: &str = "\n[datastore.live_stock]\nkind = \"prestashop\"\nurl = \"https://live.shop.example\"\nkey_env = \"NS_LIVE_KEY\"\n";
+
+    #[test]
+    fn the_live_check_is_off_without_its_section_and_needs_its_key_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty = Secrets::load(&dir.path().join(ENV_FILE), |_| None).unwrap();
+        let off = DatastoreConfig::from_texts(BASE, None, &tenant()).unwrap();
+        assert!(off.live_check(&empty).unwrap().is_none());
+
+        let on = DatastoreConfig::from_texts(&format!("{BASE}{LIVE}"), None, &tenant()).unwrap();
+        let err = on.live_check(&empty).err().map(|e| e.to_string()).unwrap();
+        assert!(err.contains("NS_LIVE_KEY"), "{err}");
+        let keyed = Secrets::load(&dir.path().join(ENV_FILE), |name| {
+            (name == "NS_LIVE_KEY").then(|| "live-secret".to_string())
+        })
+        .unwrap();
+        assert!(on.live_check(&keyed).unwrap().is_some());
     }
 
     /// `tenant.rs`'s `an_absent_overlay_key_keeps_the_base_value`, on this

@@ -230,6 +230,9 @@ show_budget_line = false
 # Empty lists keep the built-in cues (English and Czech, since this runs on
 # a Czech desktop and "co jsem" is how the question is actually asked).
 [router]
+# With a [datastore] (below), `enabled = true` means search_products, get_product
+# and search_info are not offered on chat-tier turns, and startup says so;
+# `enabled = false` offers them on every turn.
 enabled = true
 # recall_cues = ["before", "earlier", "last time", "co jsem", "minule"]
 # task_cues = ["click", "type", "open", "klikni", "otevři"]
@@ -259,6 +262,56 @@ recall_sessions = 3
 # moves just this role onto a local model:
 # [llm.summarizer]
 # model = "ollama:qwen2.5:3b"
+
+# A company's searchable catalogue: its products and its public information
+# in a Meilisearch index, filled by the importer (`ns-datastore`, which reads
+# this same section) and searched by search_products, get_product and
+# search_info. Absent means none of the three is registered. Per tenant and
+# overlayable: `tenants/<id>.toml` lays its own [datastore] over this one, and
+# the index names start with `index_prefix`, the tenant id unless set. Keys
+# are named by variable, read from the environment and then `.env`; a key set
+# nowhere stops startup naming the variable, and an index service that does
+# not answer is a warning (the tools stay registered). See the [router] note
+# above. The example is repasovnik.cz, a shop of single pieces.
+# [datastore]
+# url = "http://127.0.0.1:7700"
+# key_env = "NS_DATASTORE_KEY"                # default; the chatbot's search-only key
+# import_key_env = "NS_DATASTORE_IMPORT_KEY"  # default; read by the importer only
+# index_prefix = "repasovnik"                 # default: the tenant id
+# info = true                                 # default; search_info's index
+# keep_sold_days = 7                          # default; sold items still found, marked sold
+# quick_every = "1m"                          # default; importer: what changed
+# compare_every = "30m"                       # default; importer: the whole active list
+# full_sync_at = "01:00"                      # default, UTC; importer: everything
+#
+# [datastore.source]                          # the shop the importer reads
+# kind = "prestashop"                         # the only place a platform is named
+# url = "https://www.repasovnik.cz"
+# key_env = "NS_PRESTASHOP_KEY"
+# currency = "CZK"
+# page_url = "https://www.repasovnik.cz"
+# order_lines = true                          # default false; the shop key must read order lines
+# stock_list_every = "5m"                     # default
+#
+# [datastore.source.conditions]               # the shop's condition value -> grade and warranty
+# new = { name = "A - NOVÉ", warranty_months = 24 }
+# open_box = { name = "A - ROZBALENÉ", warranty_months = 24 }
+# showroom_product = { name = "B - PŘEDVÁDĚCÍ Z VÝSTAV A VELETRHŮ", warranty_months = 12 }
+# new_with_defects = { name = "A - NOVÉ ROZBALENÉ S DROBNOU VADOU", warranty_months = 12 }
+# refurbished = { name = "B - SERVISOVANÉ", warranty_months = 12 }
+# used = { name = "B - ZÁNOVNÍ, POUŽITÉ", warranty_months = 12 }
+# damaged = { name = "B - VADA NA KRÁSE", warranty_months = 12 }
+#
+# Optional: the live check, asking the shop about the items a tool is about to
+# show (1.5 s at most). Without it every stock shown is the index's, with its age.
+# [datastore.live_stock]
+# kind = "prestashop"
+# url = "https://www.repasovnik.cz"
+# key_env = "NS_PRESTASHOP_KEY"
+#
+# For a shop of single pieces, add to the persona's text something like:
+# "Each item is a single piece. Say how many pieces are left, say that it can
+#  sell at any moment, and never promise to hold or reserve an item."
 
 # External HTTP endpoints exposed as tools (Windmill/n8n escape hatch).
 # [[http_component]]
