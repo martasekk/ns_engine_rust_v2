@@ -1,8 +1,9 @@
 # Flow pause: a side question leaves the flow, and the conversation can come back (2 Dec 2026)
 
 State: **approved 2 Dec** (the owner: "One more fable review, then go, dont wait"), after two Fable reviews (both
-approve with changes, all taken in). The approval covers the public items and the test changes below. FC-1 measures
-before any code. Branch `flow-closing`, stacked on
+approve with changes, all taken in). The approval covers the public items and the test changes below. FC-1 measured
+on 2 Dec and missed two bars; the **amendment after FC-1** (a `closing` option for Jev, the tail clip, no hint) was
+approved by the owner on 3 Dec ("Yes") and overrides the Design where they differ. Branch `flow-closing`, stacked on
 `flow-handoffs`, which is stacked on `company-map`; none is in `main` yet. Step ids `FC-<n>`. Rules: `CLAUDE.md`,
 `docs/rust-guardrails.md`.
 Related: `2026-12-02-flow-switching.md` (the switch rule this changes, and FS-2, the Jev measurement reused here),
@@ -91,15 +92,15 @@ this plan" is the larger cousin of this).
     them;
   - the pause is re-derived from the log wherever `flow_note` is rebuilt: at the start of the turn, after
     `hand_off`, and at step h. So an edge into the paused flow drops the line in the same turn;
-  - the paused flow's missing roles come from `flow_view`'s read, or from one extra `facts()` read when no flow is
-    on (the general-bot path reads nothing today). If that read fails, there is no nudge. Known limit: step h
+  - the paused flow's missing roles come from one `facts()` read of its own, made only while a pause is live (the
+    general-bot path reads nothing today). If that read fails, there is no nudge. Known limit: step h
     refreshes the note only when the active flow's offer changed, so a paused flow's detail stored mid-turn leaves
     the line stale until the next turn.
-- **A hint for Jev (adopted only if FC-1 shows it helps).** While a pause is live, the paused flow's option text
+- **A hint for Jev: dropped by FC-1** (D5; it brought declines back and fixed nothing). While a pause is live, the paused flow's option text
   gains "The customer was in the middle of this and was asked for: <roles>." It does not depend on the model's reply
   surviving the 300-character cut. Replay is unaffected, since answers are recorded.
-- **"That's all, thank you"** needs no rule of its own. It goes to rest, the nudge's bounds stop an offer after a
-  goodbye, and the pause runs out.
+- **"That's all, thank you"**: replaced by the amendment after FC-1. Jev's `closing` option takes it to rest and
+  pauses nothing.
 - **Replay:** `RecordedClassifier` needs no change, and `normalize` compares `why`. The pause is a pure function of
   the log. The known limit stays: "waiting" reads the store, so a fact put there outside the log can differ on
   replay.
@@ -112,7 +113,7 @@ this plan" is the larger cousin of this).
 | D2 | How long a pause lasts | **Turns T to T+2** after the interruption at T (owner chose "a few turns"). |
 | D3 | Depth | **One paused flow.** A stack is the sub-flows idea, left out. |
 | D4 | A side question that belongs to another flow | **Switches there, as today**; the flow left is paused if it waited. |
-| D5 | Jev's option hint | **Decided by FC-1's numbers.** |
+| D5 | Jev's option hint | **Dropped** (FC-1: it brought "no thanks" back into the flow, and did not fix the cut-off offer). |
 
 ## New public items (approval needed before code)
 
@@ -271,8 +272,9 @@ Files: `app/src/admin/flows.html`, `app/src/admin/try_chat.rs`.
 ## Progress
 
 - [ ] FC-1 measure: run 2 Dec, **two bars missed** (closings, continue); re-tested on a fresh set the same day; a
-  `closing` option and a tail clip proposed (see "Proposed amendment"); waiting for the owner, no code yet
-- [ ] FC-2 the rule
+  `closing` option and a tail clip proposed; the owner approved them 3 Dec
+- [x] FC-2 the rule: done 3 Dec (`ns-core` tests and clippy pass; the full verify runs with FC-3, since the engine
+  test it flips lands there)
 - [ ] FC-3 the turn
 - [ ] FC-4 the editor and a live check
 
@@ -379,9 +381,9 @@ Files: `app/src/admin/flows.html`, `app/src/admin/try_chat.rs`.
     (split between `closing` and the flow, about 0.5 each), and a bare "yes"/"ano" at T+2 after a reply that asked
     nothing.
   - Cost of all re-test runs: about $0.035. Scripts and answers: the session's temp folder, `fc1/`.
-  - Proposed amendment below, waiting for the owner.
+  - Proposed amendment below. The owner approved it on 3 Dec: "Yes".
 
-## Proposed amendment after FC-1 (waiting for the owner)
+## Amendment after FC-1 (approved by the owner, 3 Dec)
 
 - **A `closing` option for Jev**, beside `general`, with the text above. A confident `closing` leads to rest like
   `general`, but **pauses nothing**: the flow left is `Ended`, so there is no nudge and no offer after a goodbye or a
@@ -398,3 +400,6 @@ Files: `app/src/admin/flows.html`, `app/src/admin/try_chat.rs`.
   `closing` at rest keeps the rest flow; `closing` while a pause is live clears nothing by itself (the pause runs
   out), and the nudge's bounds stop the offer; a flow id `closing` is refused; `turns_before` keeps a long line's
   tail.
+- 2026-12-03. FC-2 built: `decide` returns `Interrupted` when a non-rest flow that waits is left, `closing` ends a
+  flow with nothing paused; `CLOSING`, `Pause`, `PAUSE_TURNS` and `FlowWhy::Interrupted` added; the two approved core
+  flips made; `crates/core/tests/flow_pause.rs` added; `docs/flows-spec.md` updated.

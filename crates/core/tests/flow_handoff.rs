@@ -292,11 +292,11 @@ fn decide_puts_the_rest_flow_on_where_no_flow_would_be() {
             decided(Some("triage"), FlowWhy::Ended),
         ),
         (
-            "general keeps a flow that waits",
+            "general interrupts a flow that waits: to rest (flow-closing plan)",
             Some("returns"),
             Some(answer(&[(GENERAL, 900), ("returns", 100)])),
             true,
-            decided(Some("returns"), FlowWhy::KeptWaiting),
+            decided(Some("triage"), FlowWhy::Interrupted),
         ),
         (
             "a confident flow switches away from rest",

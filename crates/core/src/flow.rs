@@ -128,6 +128,31 @@ pub const GENERAL: &str = "general";
 /// has none. No flow may take this id.
 pub const REST: &str = "rest";
 
+/// The classifier's option for a customer ending the conversation or dropping what they were doing
+/// (flow-closing plan, the amendment after FC-1). It leads to the rest node like [`GENERAL`], but
+/// pauses nothing. No flow may take this id.
+pub const CLOSING: &str = "closing";
+
+/// How many turns a pause lasts: a flow interrupted on turn T is paused on T, T+1 and T+2.
+pub const PAUSE_TURNS: u32 = 3;
+
+/// A flow left by a side question while it still waited for a detail (flow-closing plan): the
+/// conversation may come back to it for a few turns. One at a time.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Pause {
+    pub flow: String,
+    /// The turn of the interruption.
+    pub since: u32,
+}
+
+impl Pause {
+    /// Whether the pause still holds on `turn`: from the interruption's own turn for [`PAUSE_TURNS`]
+    /// turns.
+    pub fn live_at(&self, turn: u32) -> bool {
+        turn >= self.since && turn - self.since < PAUSE_TURNS
+    }
+}
+
 /// What a flow allows on one turn: the registered tools it offers, and the required roles still unfilled.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct FlowOffer {
@@ -160,8 +185,8 @@ pub enum FlowError {
         first: String,
         second: String,
     },
-    /// A flow named `general` or `rest`: the classifier's option for "no flow", and an edge's name
-    /// for the rest node.
+    /// A flow named `general`, `closing` or `rest`: the classifier's options for "no flow" and for
+    /// a customer who is done, and an edge's name for the rest node.
     #[error("a flow may not be named {0}: that name is reserved")]
     ReservedFlowId(String),
     /// An edge of an action leads to the flow it belongs to.
@@ -235,14 +260,21 @@ pub enum FlowWhy {
     Switched,
     /// A confident answer named what was already the case: the flow on, or general with none on.
     Unchanged,
-    /// A confident `general` while the flow on still waits for a detail: kept.
+    /// The customer is answering a confirmation the flow on asked for, so nothing was asked and the
+    /// flow stays (classifier-router D3). Serialized `kept_waiting`, its name from before the
+    /// flow-closing plan, when a confident `general` also kept a flow that waited for a detail.
     KeptWaiting,
     /// No option reached the threshold: whatever was on stays.
     KeptLowConfidence,
-    /// No answer (an error, a timeout) or one naming no flow of the set: whatever was on stays.
+    /// No answer (an error, a timeout), one naming no flow of the set, or a store that could not
+    /// say whether the flow on waits when that changed the outcome: whatever was on stays.
     KeptOnError,
-    /// A confident `general` while the flow on waits for nothing: no flow is on now.
+    /// A confident `general` while the flow on waits for nothing, or a confident `closing`: the
+    /// rest node is on now, and nothing is paused.
     Ended,
+    /// A confident `general` or another flow while the flow on (not the rest flow) still waits for a
+    /// detail: the conversation moves, and the flow left is paused (flow-closing plan).
+    Interrupted,
     /// No classifier is configured, so nothing was asked.
     NoClassifier,
     /// An edge of the flow on fired after its action's tool returned (handoffs plan). Nothing was
@@ -251,12 +283,12 @@ pub enum FlowWhy {
 }
 
 impl FlowSet {
-    /// The flows a company runs. Disabled flows are left out; a flow named [`GENERAL`] or [`REST`]
-    /// and two flows with one id are refused.
+    /// The flows a company runs. Disabled flows are left out; a flow named [`GENERAL`], [`CLOSING`]
+    /// or [`REST`] and two flows with one id are refused.
     pub fn new(flows: Vec<FlowDef>) -> Result<Self, FlowError> {
         let mut by_id = BTreeMap::new();
         for flow in flows {
-            if flow.id == GENERAL || flow.id == REST {
+            if [GENERAL, CLOSING, REST].contains(&flow.id.as_str()) {
                 return Err(FlowError::ReservedFlowId(flow.id));
             }
             if by_id.contains_key(&flow.id) {
@@ -409,9 +441,15 @@ impl FlowSet {
         ))
     }
 
-    /// The live rule of the flow-switching plan. `on` is the flow on before this turn, `answer` the
-    /// classifier's (None after an error or a timeout), `waiting` whether the flow on still needs a
-    /// detail, and `min` the confidence an answer must reach to change anything.
+    /// The live rule of the flow-switching plan, as the flow-closing plan changed it. `on` is the
+    /// flow on before this turn, `answer` the classifier's (None after an error or a timeout),
+    /// `waiting` whether the flow on still needs a detail, and `min` the confidence an answer must
+    /// reach to change anything.
+    ///
+    /// A confident `general` or another flow moves the conversation even while the flow on waits;
+    /// leaving a waiting flow is then `Interrupted`, and the engine pauses it. The rest flow is never
+    /// interrupted (resting is no task to come back to). A confident `closing` ends the flow on with
+    /// nothing paused.
     pub fn decide(
         &self,
         on: Option<&str>,
@@ -436,16 +474,21 @@ impl FlowSet {
         if p < min {
             return keep(FlowWhy::KeptLowConfidence);
         }
+        // Leaving a flow that still waits for a detail pauses it, unless it is the rest flow.
+        let interrupts = waiting && on.is_some() && on.as_deref() != rest;
         // The rest flow is reached through `general`, not as an option of its own; an answer that
         // names it (an older log) means the same.
-        if top == GENERAL || Some(top) == rest {
-            return match (on.as_deref(), waiting) {
-                (None, _) => keep(FlowWhy::Unchanged),
-                (Some(id), _) if Some(id) == rest => keep(FlowWhy::Unchanged),
-                (Some(_), true) => keep(FlowWhy::KeptWaiting),
-                (Some(_), false) => FlowDecision {
+        if top == GENERAL || top == CLOSING || Some(top) == rest {
+            return match on.as_deref() {
+                None => keep(FlowWhy::Unchanged),
+                Some(id) if Some(id) == rest => keep(FlowWhy::Unchanged),
+                Some(_) => FlowDecision {
                     on: rest.map(str::to_string),
-                    why: FlowWhy::Ended,
+                    why: if interrupts && top != CLOSING {
+                        FlowWhy::Interrupted
+                    } else {
+                        FlowWhy::Ended
+                    },
                 },
             };
         }
@@ -457,7 +500,11 @@ impl FlowSet {
         }
         FlowDecision {
             on: Some(top.to_string()),
-            why: FlowWhy::Switched,
+            why: if interrupts {
+                FlowWhy::Interrupted
+            } else {
+                FlowWhy::Switched
+            },
         }
     }
 }

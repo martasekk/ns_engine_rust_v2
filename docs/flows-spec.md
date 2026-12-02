@@ -54,13 +54,23 @@ one chunk at a time (log: `docs/haiku-trial-log.md`).
     refused; `forget` lists the target's roles to clear on the way (not allowed with `rest`);
   - the rest node is the general bot, or the flow a company names (`FlowSet::with_rest`). With one, `decide` puts
     it on wherever no flow would be on, the classifier's `general` (or an answer naming the rest flow) means it,
-    and it is left out of the capabilities line. `general` and `rest` are reserved flow ids;
+    and it is left out of the capabilities line. `general`, `closing` and `rest` are reserved flow ids;
   - an edge to a flow the set does not hold, a `forget` role the target lacks, a rest flow the set does not hold,
     and the rest flow handing off to `rest` are warnings (`FlowSet::warnings`), not errors. Such an edge still
     wins when it is the first to match: nothing switches, and the edges after it are not tried. A forget of a
     role the target lacks is skipped.
   The engine fires edges and rests on a rest flow only for a set of two or more flows (FH-2); production runs
   one flow, so it is unchanged.
+- **Pause** (since 3 Dec 2026, `docs/plans/2026-12-02-flow-closing.md`). `decide` no longer keeps a flow that
+  waits for a detail:
+  - a confident `general` or another flow leaves it, recorded `interrupted`; the engine pauses the flow left
+    (`nscore::flow::Pause`, one at a time) for `PAUSE_TURNS` = 3 turns, and while the pause is live the note of
+    whatever is on offers once to continue it. Naming the paused flow brings it back, with its details;
+  - the rest flow is never interrupted, and an edge (`handed_off`) pauses nothing;
+  - the classifier has a third kind of option, `closing` (the customer ends the conversation or drops what they
+    were doing): it leads to the rest node like `general`, recorded `ended`, and pauses nothing. `closing` is a
+    reserved flow id too;
+  - `kept_waiting` now means only a confirmation the flow asked for, answered on the next turn.
 - **Editor.** v1's `admin_ui.html` (working-tree copy, which has the `[hidden]` fix) becomes
   `app/src/admin/flows.html`, served at `GET /flows` by `ns-app admin`, with v1's six endpoints under
   `/api/flows…` and v2's per-run token. The settings page gets a "Flows" link that carries the token.
