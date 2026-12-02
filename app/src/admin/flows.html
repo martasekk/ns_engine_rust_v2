@@ -477,8 +477,8 @@ async function boot() {
       hint.className = 'muted';
       hint.style.marginTop = '6px';
       hint.textContent = 'Start with "+ flow". "load sample flows" in the test chat adds two flows; ' +
-        'until flow switching is built, a company with two does not start or save its settings, ' +
-        'so delete one folder in tenants/' + COMPANY + '/flows/ when you are done trying them.';
+        'until flow switching is built, a company with two does not start, so delete one folder ' +
+        'in tenants/' + COMPANY + '/flows/ when you are done trying them.';
       list.appendChild(hint);
     }
   }
@@ -488,7 +488,7 @@ async function boot() {
     warn.className = 'muted';
     warn.style.cssText = 'margin-top:6px; color: var(--bad, #c55)';
     warn.textContent = `${COMPANY} has ${body.flows.length} flows. Until flow switching is built, ` +
-      `ns-app does not start it and its Settings cannot be saved. The test chat still runs each. ` +
+      `ns-app does not start it (its Settings still save). The test chat still runs each. ` +
       `To get back to one, delete the others' folders in tenants/${COMPANY}/flows/ by hand.`;
     list.appendChild(warn);
   }

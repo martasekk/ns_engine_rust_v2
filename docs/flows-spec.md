@@ -21,7 +21,7 @@ one chunk at a time (log: `docs/haiku-trial-log.md`).
 - **A company's own flows** (since 2 Dec 2026, `docs/plans/2026-12-02-flow-switching.md`, FS-1). A company
   may instead keep its flows in `tenants/<company>/flows/<id>/<version>.json`, edited from the Flows tab of
   its page in the settings. One flow there runs on every turn, like `[library] flow`. Until flow switching
-  (FS-5) is built, more than one, or one beside a `[library] flow`, stops startup with the company named.
+  (FS-5) is built, more than one, or one beside a `[library] flow`, stops startup with the company named. Its settings still save: the settings page does not check a company's own flows.
 - **What a flow does in a turn** (engine). Before the loop, once per turn, the engine reads the fact keys
   in the turn's scope (`memory.facts(&scope, "")`). A role is *filled* when the fact key its slot names
   exists. Then:

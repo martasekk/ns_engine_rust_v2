@@ -351,11 +351,17 @@ pub(crate) fn load_one(
         tenant: id.to_string(),
         path: shown,
     })?;
-    load_overlay(base_text, &overlay_text, root, id)
+    let mut tenant = load_overlay(base_text, &overlay_text, root, id)?;
+    resolve_own_flows(&mut tenant.app, root, id)?;
+    Ok(tenant)
 }
 
 /// One tenant from an overlay already in hand: [`load_one`] after the read,
 /// and what the settings page runs on an overlay before it writes it.
+///
+/// The company's own flows (`tenants/<id>/flows/`) are not looked at here, only in [`load_one`]:
+/// a company whose flows keep it from starting can still have its settings saved, and startup is
+/// where it is refused (owner, 2 Dec 2026, flow-switching plan FS-1).
 pub(crate) fn load_overlay(
     base_text: &str,
     overlay_text: &str,
@@ -383,6 +389,7 @@ pub(crate) fn load_base(
 ) -> Result<TenantConfig, TenantError> {
     let mut app = AppConfig::parse(base_text).map_err(TenantError::Base)?;
     resolve_library(&mut app, base_text, base_text, root, default_id)?;
+    resolve_own_flows(&mut app, root, default_id)?;
     Ok(TenantConfig {
         id: default_id.to_string(),
         app,
@@ -519,7 +526,7 @@ fn resolve_library(
         };
         app.resolved_flow = Some(validated(flow, id, name)?);
     }
-    resolve_own_flows(app, root, id)
+    Ok(())
 }
 
 /// The flow, or the company refused with every error `validate` finds in it.

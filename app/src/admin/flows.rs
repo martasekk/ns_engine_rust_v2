@@ -170,7 +170,7 @@ fn save_flow(root: &std::path::Path, id: &str, company: Option<&str>, body: &[u8
             if count > 1 {
                 warnings.push(format!(
                     "{company} now has {count} flows. Until flow switching is built, ns-app does not \
-                     start {company} and its Settings cannot be saved; the test chat still runs each flow. \
+                     start {company} (its Settings still save); the test chat still runs each flow. \
                      To get back to one, delete the others' folders in tenants/{company}/flows/ by hand"
                 ));
             }

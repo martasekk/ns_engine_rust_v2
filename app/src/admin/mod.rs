@@ -1596,6 +1596,75 @@ mod tests {
         assert_eq!(acme["reach"], serde_json::json!(["a token it signs"]));
     }
 
+    /// FS-1, owner 2 Dec: a company whose flows keep it from starting (two of them, D5) can still
+    /// have its settings saved. The refusal stays where it belongs, at startup, and the list says it.
+    #[tokio::test]
+    async fn a_company_with_two_flows_can_still_save_its_settings() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[llm]\nprovider = \"openrouter\"\nemitter = { model = \"house/model\" }\n",
+        )
+        .expect("the config");
+        let admin = admin(dir.path());
+        route(
+            &admin,
+            &request(
+                "POST",
+                "/api/company",
+                Some("the-token"),
+                r#"{"id":"acme"}"#,
+            ),
+        )
+        .await;
+        for id in ["orders", "returns"] {
+            let saved = route(
+                &admin,
+                &request(
+                    "POST",
+                    &format!("/api/flows/{id}?company=acme"),
+                    Some("the-token"),
+                    &flow_body(id, 1),
+                ),
+            )
+            .await;
+            assert_eq!(
+                saved.status,
+                200,
+                "{}",
+                String::from_utf8_lossy(&saved.body)
+            );
+        }
+
+        let saved = route(
+            &admin,
+            &request(
+                "POST",
+                "/api/settings",
+                Some("the-token"),
+                r#"{"company":"acme","values":{"llm.emitter.model":"theirs/model"}}"#,
+            ),
+        )
+        .await;
+        assert_eq!(
+            saved.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&saved.body)
+        );
+        let text = std::fs::read_to_string(dir.path().join("tenants").join("acme.toml"))
+            .expect("the overlay");
+        assert!(text.contains("theirs/model"), "{text}");
+
+        // Startup still refuses it, and the company list still says why.
+        let state = route(&admin, &request("GET", "/api/state", Some("the-token"), "")).await;
+        let answered: serde_json::Value = serde_json::from_slice(&state.body).expect("json");
+        let problem = answered["summaries"][0]["problem"]
+            .as_str()
+            .expect("a problem");
+        assert!(problem.contains("2 flows"), "{problem}");
+    }
+
     /// A company that asks for nothing of its own runs the process's model,
     /// and the row says so rather than making it look chosen.
     #[tokio::test]
