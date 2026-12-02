@@ -22,6 +22,12 @@ one chunk at a time (log: `docs/haiku-trial-log.md`).
   may instead keep its flows in `tenants/<company>/flows/<id>/<version>.json`, edited from the Flows tab of
   its page in the settings. One flow there runs on every turn, like `[library] flow`. Until flow switching
   (FS-5) is built, more than one, or one beside a `[library] flow`, stops startup with the company named. Its settings still save: the settings page does not check a company's own flows.
+- **Description, disabled, and the general bot** (FS-3). A flow may carry `description` (what it handles, in a
+  sentence) and `disabled` (kept, not run). Both are left out of the file when empty or false, so v1 files
+  round-trip unchanged. A disabled flow does not count towards the one-flow limit. In the engine,
+  `EngineConfig::flows` holds a set (`FlowSet`): a set of one behaves as `EngineConfig::flow`; with more than
+  one and none on, the bot is general: its first guidance line lists what each flow handles, and it is
+  offered no registered tool that only a flow names. `FlowSet::decide` is the switching rule FS-5 will run.
 - **What a flow does in a turn** (engine). Before the loop, once per turn, the engine reads the fact keys
   in the turn's scope (`memory.facts(&scope, "")`). A role is *filled* when the fact key its slot names
   exists. Then:

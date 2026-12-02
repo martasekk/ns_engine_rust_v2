@@ -238,6 +238,11 @@ pub struct EngineConfig {
     /// The company's flow (docs/flows-spec.md): narrows which registered tools are offered and names the
     /// details still to collect. `None` — every config without `[library] flow` — changes nothing.
     pub flow: Option<std::sync::Arc<nscore::flow::FlowDef>>,
+    /// The company's flows as a set (flow-switching plan, FS-3). A set of one behaves as `flow` does.
+    /// With more than one, none is on until the classifier switches one on (FS-5), and while none is
+    /// on the bot is the company's general assistant: it is told what the flows handle and offered no
+    /// tool that only a flow names. Set this or `flow`; when both are set, this one is used.
+    pub flows: Option<std::sync::Arc<nscore::flow::FlowSet>>,
 }
 
 impl Default for EngineConfig {
@@ -292,6 +297,7 @@ impl Default for EngineConfig {
             exemplars_max: 0,
             max_requests: None,
             flow: None,
+            flows: None,
         }
     }
 }

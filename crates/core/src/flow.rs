@@ -69,7 +69,18 @@ pub struct FlowDef {
     /// None means no follow-up.
     #[serde(default)]
     pub follow_up_ms: Option<i64>,
+    /// What this flow handles, in a sentence: shown to the general bot as something it can help
+    /// with, and to the classifier as this flow's option. Not in v1 files, and left out of the JSON
+    /// when empty, so a v1 file round-trips unchanged.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    /// A flow kept on disk but not run: [`FlowSet::new`] leaves it out. Left out of the JSON when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disabled: bool,
 }
+
+/// The option that is no flow: the company's general bot. No flow may take this id.
+pub const GENERAL: &str = "general";
 
 /// What a flow allows on one turn: the registered tools it offers, and the required roles still unfilled.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
@@ -103,6 +114,182 @@ pub enum FlowError {
         first: String,
         second: String,
     },
+    /// A flow named `general`, which is the classifier's option for "no flow".
+    #[error("a flow may not be named {0}: that name is the general bot's")]
+    ReservedFlowId(String),
+    /// Two flows of one set with the same id.
+    #[error("two flows are named {0}")]
+    DuplicateFlowId(String),
+}
+
+/// A company's flows, by id. At most one is on at a time; with none on, the bot is the company's
+/// general assistant (flow-switching plan, "How it would behave").
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct FlowSet {
+    flows: BTreeMap<String, FlowDef>,
+}
+
+/// Which flow is on after a turn's decision, and why.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct FlowDecision {
+    pub on: Option<String>,
+    pub why: FlowWhy,
+}
+
+/// Why a [`FlowDecision`] came out as it did.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FlowWhy {
+    /// A confident answer named a flow other than the one on.
+    Switched,
+    /// A confident answer named what was already the case: the flow on, or general with none on.
+    Unchanged,
+    /// A confident `general` while the flow on still waits for a detail: kept.
+    KeptWaiting,
+    /// No option reached the threshold: whatever was on stays.
+    KeptLowConfidence,
+    /// No answer (an error, a timeout) or one naming no flow of the set: whatever was on stays.
+    KeptOnError,
+    /// A confident `general` while the flow on waits for nothing: no flow is on now.
+    Ended,
+    /// No classifier is configured, so nothing was asked.
+    NoClassifier,
+}
+
+impl FlowSet {
+    /// The flows a company runs. Disabled flows are left out; a flow named [`GENERAL`] and two flows
+    /// with one id are refused.
+    pub fn new(flows: Vec<FlowDef>) -> Result<Self, FlowError> {
+        let mut by_id = BTreeMap::new();
+        for flow in flows {
+            if flow.id == GENERAL {
+                return Err(FlowError::ReservedFlowId(flow.id));
+            }
+            if by_id.contains_key(&flow.id) {
+                return Err(FlowError::DuplicateFlowId(flow.id));
+            }
+            if !flow.disabled {
+                by_id.insert(flow.id.clone(), flow);
+            }
+        }
+        Ok(Self { flows: by_id })
+    }
+
+    pub fn get(&self, id: &str) -> Option<&FlowDef> {
+        self.flows.get(id)
+    }
+
+    /// The flow ids, in order.
+    pub fn ids(&self) -> impl Iterator<Item = &str> {
+        self.flows.keys().map(String::as_str)
+    }
+
+    pub fn len(&self) -> usize {
+        self.flows.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.flows.is_empty()
+    }
+
+    /// The flow that is on without being asked: the only one, when there is exactly one.
+    pub fn sole(&self) -> Option<&FlowDef> {
+        match self.flows.values().collect::<Vec<_>>().as_slice() {
+            [only] => Some(only),
+            _ => None,
+        }
+    }
+
+    /// Every tool some flow of the set offers. The general bot is offered none of them.
+    pub fn flow_tools(&self) -> BTreeSet<String> {
+        self.flows
+            .values()
+            .flat_map(|f| f.actions.iter().map(|a| a.component.clone()))
+            .collect()
+    }
+
+    /// What the general bot is offered: the registered tools no flow names, and nothing missing.
+    pub fn general_offer(&self, registered: &[String]) -> FlowOffer {
+        let only_flows = self.flow_tools();
+        FlowOffer {
+            tools: registered
+                .iter()
+                .filter(|t| !only_flows.contains(*t))
+                .cloned()
+                .collect(),
+            missing: Vec::new(),
+        }
+    }
+
+    /// The general bot's guidance line: one entry per flow, with its description when it has one.
+    /// `None` for an empty set.
+    pub fn capabilities(&self) -> Option<String> {
+        if self.flows.is_empty() {
+            return None;
+        }
+        let list = self
+            .flows
+            .values()
+            .map(|f| {
+                if f.description.trim().is_empty() {
+                    format!("- {}", f.id)
+                } else {
+                    format!("- {}: {}", f.id, f.description.trim())
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        Some(format!(
+            "Besides general questions, this assistant handles:\n{list}\nAnswer anything else as the \
+             company's general assistant."
+        ))
+    }
+
+    /// The live rule of the flow-switching plan. `on` is the flow on before this turn, `answer` the
+    /// classifier's (None after an error or a timeout), `waiting` whether the flow on still needs a
+    /// detail, and `min` the confidence an answer must reach to change anything.
+    pub fn decide(
+        &self,
+        on: Option<&str>,
+        answer: Option<&crate::Classification>,
+        waiting: bool,
+        min: crate::Permille,
+    ) -> FlowDecision {
+        // A flow taken out of the set since it was switched on is off.
+        let on = on
+            .filter(|id| self.flows.contains_key(*id))
+            .map(str::to_string);
+        let keep = |why| FlowDecision {
+            on: on.clone(),
+            why,
+        };
+        let Some((top, p)) = answer.and_then(crate::Classification::top) else {
+            return keep(FlowWhy::KeptOnError);
+        };
+        if p < min {
+            return keep(FlowWhy::KeptLowConfidence);
+        }
+        if top == GENERAL {
+            return match (&on, waiting) {
+                (None, _) => keep(FlowWhy::Unchanged),
+                (Some(_), true) => keep(FlowWhy::KeptWaiting),
+                (Some(_), false) => FlowDecision {
+                    on: None,
+                    why: FlowWhy::Ended,
+                },
+            };
+        }
+        if on.as_deref() == Some(top) {
+            return keep(FlowWhy::Unchanged);
+        }
+        if !self.flows.contains_key(top) {
+            return keep(FlowWhy::KeptOnError);
+        }
+        FlowDecision {
+            on: Some(top.to_string()),
+            why: FlowWhy::Switched,
+        }
+    }
 }
 
 /// True when remember_fact can store a fact under `s`. The rule mirrors the key check in

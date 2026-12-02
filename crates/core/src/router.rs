@@ -128,6 +128,65 @@ impl Depth {
     }
 }
 
+/// A probability in thousandths, 0..=1000. A classifier's answer is kept in these rather than in
+/// floats, because it is recorded in the hashed event log, where a float's last digit would make
+/// two equal answers hash apart (classifier-router plan, D8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Permille(u16);
+
+impl Permille {
+    /// `None` above 1000.
+    pub fn new(value: u16) -> Option<Self> {
+        (value <= 1000).then_some(Self(value))
+    }
+
+    /// From a probability in 0.0..=1.0, rounded to the nearest thousandth. `None` outside that
+    /// range and for NaN.
+    pub fn from_probability(p: f64) -> Option<Self> {
+        if !(0.0..=1.0).contains(&p) {
+            return None;
+        }
+        // In range, so the product is in 0.0..=1000.0 and the cast cannot truncate.
+        Self::new((p * 1000.0).round() as u16)
+    }
+
+    pub fn get(self) -> u16 {
+        self.0
+    }
+}
+
+/// A classifier's answer: a probability for each option it was given. The option keys are the
+/// caller's; this only checks that the answer is a distribution (servers round, so a sum within 5 of
+/// 1000 is accepted).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Classification {
+    probabilities: std::collections::BTreeMap<String, Permille>,
+}
+
+impl Classification {
+    /// `None` for no options, or for probabilities that do not sum to 1000 ± 5.
+    pub fn new(probabilities: std::collections::BTreeMap<String, Permille>) -> Option<Self> {
+        let sum: u32 = probabilities.values().map(|p| u32::from(p.get())).sum();
+        (!probabilities.is_empty() && sum.abs_diff(1000) <= 5).then_some(Self { probabilities })
+    }
+
+    pub fn probabilities(&self) -> &std::collections::BTreeMap<String, Permille> {
+        &self.probabilities
+    }
+
+    /// The most likely option and its probability. On a tie, the first key in order wins, so the
+    /// same answer always picks the same option.
+    pub fn top(&self) -> Option<(&str, Permille)> {
+        self.probabilities.iter().fold(
+            None,
+            |best: Option<(&str, Permille)>, (key, p)| match best {
+                Some((_, bp)) if bp >= *p => best,
+                _ => Some((key.as_str(), *p)),
+            },
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

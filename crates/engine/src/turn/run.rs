@@ -752,20 +752,41 @@ impl Engine {
         Ok(text)
     }
 
-    /// The flow's offer for the facts `scope` holds now. `None` when there is no flow, or when the
+    /// The flow that is on: the set's only flow, or `cfg.flow` when there is no set. With a set of
+    /// several, none until the classifier switches one on (flow-switching plan, FS-5).
+    fn active_flow(&self) -> Option<&nscore::flow::FlowDef> {
+        match &self.cfg.flows {
+            Some(set) => set.sole(),
+            None => self.cfg.flow.as_deref(),
+        }
+    }
+
+    /// The flow's offer for the facts `scope` holds now. With a set and no flow on, the general bot's
+    /// offer: every registered tool no flow names. `None` when there is no flow at all, or when the
     /// store could not say which facts it holds.
     async fn flow_view(&self, scope: &str) -> Option<nscore::flow::FlowOffer> {
-        let flow = self.cfg.flow.as_ref()?;
+        let Some(flow) = self.active_flow() else {
+            let set = self.cfg.flows.as_ref()?;
+            let registered: Vec<String> = self
+                .parts
+                .tools
+                .iter()
+                .map(|t| t.spec().name.clone())
+                .collect();
+            return Some(set.general_offer(&registered));
+        };
         let facts = self.parts.memory.facts(scope, "").await.ok()?;
         let filled: std::collections::BTreeSet<String> = facts.into_iter().map(|f| f.key).collect();
         Some(flow.offer(&filled))
     }
 
-    /// The flow's "still needed" line for `offer`, when something is still needed.
+    /// The guidance line the flow adds: the flow's "still needed" line for `offer` when something is
+    /// still needed, or, with a set and no flow on, what the general bot can help with.
     fn flow_note(&self, offer: Option<&nscore::flow::FlowOffer>) -> Option<String> {
-        match (&self.cfg.flow, offer) {
-            (Some(flow), Some(offer)) => flow.note(offer),
-            _ => None,
+        let offer = offer?;
+        match self.active_flow() {
+            Some(flow) => flow.note(offer),
+            None => self.cfg.flows.as_ref()?.capabilities(),
         }
     }
 

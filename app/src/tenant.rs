@@ -562,10 +562,24 @@ fn resolve_own_flows(app: &mut AppConfig, root: &Path, id: &str) -> Result<(), T
         tenant: id.to_string(),
         detail,
     };
-    let own = crate::flowlib::list(&own_root).map_err(refuse)?;
-    let Some(first) = own.first() else {
+    // The newest version of each flow, without the disabled ones: those are kept, not run (D2).
+    let mut own = Vec::new();
+    for summary in crate::flowlib::list(&own_root).map_err(refuse)? {
+        match crate::flowlib::load(&own_root, &summary.id, None) {
+            Ok(Some(flow)) if !flow.disabled => own.push(flow),
+            Ok(_) => {}
+            Err(detail) => {
+                return Err(TenantError::MalformedFlow {
+                    tenant: id.to_string(),
+                    name: summary.id,
+                    detail,
+                })
+            }
+        }
+    }
+    if own.is_empty() {
         return Ok(());
-    };
+    }
     let folder = own_root
         .join(crate::flowlib::FLOW_DIR)
         .display()
@@ -589,18 +603,10 @@ fn resolve_own_flows(app: &mut AppConfig, root: &Path, id: &str) -> Result<(), T
             own.len()
         )));
     }
-    let flow = match crate::flowlib::load(&own_root, &first.id, None) {
-        Ok(Some(flow)) => flow,
-        Ok(None) => return Ok(()),
-        Err(detail) => {
-            return Err(TenantError::MalformedFlow {
-                tenant: id.to_string(),
-                name: first.id.clone(),
-                detail,
-            })
-        }
-    };
-    app.resolved_flow = Some(validated(flow, id, first.id.clone())?);
+    if let Some(flow) = own.pop() {
+        let name = flow.id.clone();
+        app.resolved_flow = Some(validated(flow, id, name)?);
+    }
     Ok(())
 }
 
@@ -975,6 +981,20 @@ mod tests {
             text.contains("acme") && text.contains("orders") && text.contains("returns"),
             "got {text}"
         );
+    }
+
+    /// FS-3 (D2). A disabled flow is kept on disk and not run, so it does not count towards D5.
+    #[test]
+    fn a_disabled_flow_does_not_count() {
+        let root = tenants(&[("acme", "")]);
+        let acme = company_flow_root(root.path(), "acme");
+        crate::flowlib::put(&acme, &named_flow("orders", 1)).expect("orders");
+        let mut off = named_flow("returns", 1);
+        off.disabled = true;
+        crate::flowlib::put(&acme, &off).expect("returns, disabled");
+        let set = load_set(BASE, root.path(), "local").expect("one flow runs");
+        let flow = set[0].app.resolved_flow.as_ref().expect("orders runs");
+        assert_eq!(flow.id, "orders");
     }
 
     /// FS-1. A shared `[library] flow` and flows of its own: refused, since only one can run.

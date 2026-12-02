@@ -647,6 +647,8 @@ pub(crate) async fn build_engine(
         // M12 T6.1: no ceiling unless this run asked for one.
         max_requests,
         flow: cfg.resolved_flow.clone().map(Arc::new),
+        // A company runs at most one flow until switching is built (flow-switching plan, D5, FS-5).
+        flows: None,
     };
     let engine = Arc::new(Engine::new(parts, engine_cfg));
     println!("ns-harness — {}", emitter_target.describe());

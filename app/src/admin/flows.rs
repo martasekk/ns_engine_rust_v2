@@ -246,6 +246,8 @@ const KNOWN_KEYS: &[&str] = &[
     "reply_template",
     "templates",
     "follow_up_ms",
+    "description",
+    "disabled",
 ];
 
 pub(super) fn check_flow(body: &serde_json::Value) -> Report {
