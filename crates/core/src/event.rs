@@ -142,6 +142,17 @@ pub enum EventKind {
         by: String,
         revision: String,
     },
+    /// Which of the company's flows is on after this turn's decision, why, and the classifier's
+    /// answer it was decided on (flow-switching plan, FS-4). A recorded value like [`EventKind::Graded`]:
+    /// a later turn and a replay read the last one instead of asking the classifier again. Unlike a
+    /// grade it is behaviour, since the flow on decides which tools the turn is offered, so replay
+    /// compares `on` and `why` (not the probabilities, which a replay reads back unchanged anyway).
+    FlowDecided {
+        on: Option<String>,
+        why: crate::flow::FlowWhy,
+        /// Empty when nothing was asked or no answer came.
+        probabilities: std::collections::BTreeMap<String, crate::router::Permille>,
+    },
 }
 
 /// One evaluator's verdict on one turn, in the only vocabulary the log keeps.

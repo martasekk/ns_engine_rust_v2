@@ -401,6 +401,13 @@ pub fn render_turn(events: &[Event], turn: u32) -> String {
                 unreachable!("filtered above")
             }
             EventKind::UserSaid { text } => format!("UserSaid: {text}"),
+            // FS-4: which flow the turn ran in shapes what it could do, so a proposer sees it.
+            EventKind::FlowDecided { on, why, .. } => {
+                format!(
+                    "FlowDecided: {} ({why:?})",
+                    on.as_deref().unwrap_or("no flow")
+                )
+            }
             // M13 T4.1: part of what the turn did, and worth mining — a turn
             // that told the user it was about to look something up is a
             // pattern, not noise.

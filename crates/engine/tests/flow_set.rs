@@ -219,3 +219,61 @@ async fn a_set_of_one_flow_behaves_as_that_flow_alone() {
         assert_eq!(alone, in_set, "city known: {city_known}");
     }
 }
+
+/// A recorded flow decision (FS-4) with one probability, so two can differ only there.
+fn decision(on: Option<&str>, why: nscore::flow::FlowWhy, returns: u16) -> EventKind {
+    EventKind::FlowDecided {
+        on: on.map(str::to_string),
+        why,
+        probabilities: std::collections::BTreeMap::from([(
+            "returns".to_string(),
+            Permille::new(returns).unwrap(),
+        )]),
+    }
+}
+
+#[test]
+fn the_flow_on_is_the_last_recorded_decision() {
+    use nscore::flow::FlowWhy;
+    use nsengine::state::fold;
+    let mut log = EventLog::new(SessionId("s".into()));
+    log.append(1, Timestamp(1), EventKind::UserSaid { text: "hi".into() });
+    assert_eq!(fold(log.events()).active_flow, None);
+    log.append(
+        1,
+        Timestamp(2),
+        decision(Some("returns"), FlowWhy::Switched, 1000),
+    );
+    assert_eq!(fold(log.events()).active_flow.as_deref(), Some("returns"));
+    log.append(
+        2,
+        Timestamp(3),
+        decision(Some("returns"), FlowWhy::KeptLowConfidence, 400),
+    );
+    assert_eq!(fold(log.events()).active_flow.as_deref(), Some("returns"));
+    log.append(3, Timestamp(4), decision(None, FlowWhy::Ended, 0));
+    assert_eq!(fold(log.events()).active_flow, None);
+}
+
+#[test]
+fn a_replay_compares_which_flow_was_on_and_why_but_not_the_probabilities() {
+    use nscore::flow::FlowWhy;
+    use nsengine::replay::normalize;
+    let shape = |kind: EventKind| {
+        let mut log = EventLog::new(SessionId("s".into()));
+        log.append(1, Timestamp(1), kind);
+        normalize(log.events())
+    };
+    let a = shape(decision(Some("returns"), FlowWhy::Switched, 950));
+    assert_eq!(
+        a.len(),
+        1,
+        "the decision is behaviour, not infrastructure: {a:?}"
+    );
+    assert_eq!(a, shape(decision(Some("returns"), FlowWhy::Switched, 990)));
+    assert_ne!(
+        a,
+        shape(decision(Some("order_status"), FlowWhy::Switched, 950))
+    );
+    assert_ne!(a, shape(decision(Some("returns"), FlowWhy::Unchanged, 950)));
+}

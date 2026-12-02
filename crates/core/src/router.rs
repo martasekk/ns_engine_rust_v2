@@ -134,6 +134,22 @@ impl Depth {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Permille(u16);
 
+/// Written as a plain number, as `{"returns":950}` in a recorded decision.
+impl Serialize for Permille {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_u16(self.0)
+    }
+}
+
+/// Read back through [`Permille::new`], so a log edited to say 1001 does not load.
+impl<'de> Deserialize<'de> for Permille {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let value = u16::deserialize(d)?;
+        Permille::new(value)
+            .ok_or_else(|| serde::de::Error::custom(format!("{value} thousandths is above 1000")))
+    }
+}
+
 impl Permille {
     /// `None` above 1000.
     pub fn new(value: u16) -> Option<Self> {

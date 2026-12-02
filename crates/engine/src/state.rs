@@ -25,6 +25,9 @@ pub struct SessionState {
     pub confirmed_this_turn_of: Option<u32>,
     /// DedupeGate substrate: action names that have ToolCalled this session.
     pub fired_tags: HashSet<String>,
+    /// The company flow that is on: the `on` of the last `FlowDecided` (flow-switching plan, FS-4).
+    /// `None` with no decision yet, or after one that ended a flow.
+    pub active_flow: Option<String>,
 }
 
 /// `remember_fact user.age=17` from the call's classified args; `action` for
@@ -203,6 +206,8 @@ pub fn fold(events: &[Event]) -> SessionState {
             | EventKind::ReplyCited { .. }
             | EventKind::ModelCall { .. }
             | EventKind::Graded { .. } => {}
+            // Which flow is on, not something the turn did: no `did:` line.
+            EventKind::FlowDecided { on, .. } => s.active_flow = on.clone(),
             EventKind::Summarized { summary } => {
                 s.summary = Some(summary.clone());
                 s.summaries += 1;

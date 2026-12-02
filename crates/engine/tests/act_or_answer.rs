@@ -123,6 +123,7 @@ fn kind_name(k: &EventKind) -> &'static str {
         EventKind::Summarized { .. } => "Summarized",
         EventKind::ModelCall { .. } => "ModelCall",
         EventKind::Graded { .. } => "Graded",
+        EventKind::FlowDecided { .. } => "FlowDecided",
     }
 }
 

@@ -64,6 +64,11 @@ fn normalize_kind(kind: &EventKind) -> String {
             unreachable!("filtered by normalize")
         }
         EventKind::UserSaid { text } => format!("UserSaid {text}"),
+        // FS-4: which flow is on decides the turn's tools, so it is behaviour. The probabilities are
+        // left out: a replay reads the recorded answer back, and comparing them would only repeat it.
+        EventKind::FlowDecided { on, why, .. } => {
+            format!("FlowDecided {} {why:?}", on.as_deref().unwrap_or("-"))
+        }
         // M13 T4.1: part of the replayed shape, not infrastructure. What the
         // model chose to tell the user mid-turn is behaviour, so a candidate
         // that changes whether a turn narrates itself has changed the turn

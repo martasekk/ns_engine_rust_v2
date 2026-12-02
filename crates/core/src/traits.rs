@@ -250,6 +250,45 @@ pub struct SummaryDraft {
     pub open: Vec<String>,
 }
 
+/// One question for a [`TurnClassifier`]: which of `options` the customer's latest message is about.
+pub struct ClassifyRequest<'a> {
+    /// The turns just before, oldest first, as (speaker, text): "customer" or "assistant".
+    pub conversation: &'a [(String, String)],
+    /// The customer's message being classified.
+    pub latest: &'a str,
+    pub instructions: &'a str,
+    /// Option key to the text that describes it. The answer has a probability for each key.
+    pub options: &'a std::collections::BTreeMap<String, String>,
+    /// Where the call is counted, as one more model call of the turn.
+    pub usage: Option<&'a crate::usage::UsageSink>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ClassifyError {
+    /// No answer within the classifier's time limit.
+    #[error("the classifier did not answer in time")]
+    Timeout,
+    /// The endpoint could not be reached, or answered with a status that may pass (429, 5xx).
+    #[error("the classifier is unavailable: {0}")]
+    Unavailable(String),
+    /// The endpoint refused the request (a 4xx other than 429): a key, model or request problem.
+    #[error("the classifier refused the request with status {status}: {detail}")]
+    Refused { status: u16, detail: String },
+    /// An answer came back that does not fit the question asked.
+    #[error("the classifier's answer does not fit the question: {0}")]
+    Malformed(String),
+}
+
+/// Answers one choice question about a turn with a probability per option (flow-switching plan FS-4,
+/// classifier-router JR-3). Its answers are recorded, so a replay reads them back instead of asking.
+#[async_trait]
+pub trait TurnClassifier: Send + Sync {
+    async fn classify(
+        &self,
+        req: &ClassifyRequest<'_>,
+    ) -> Result<crate::router::Classification, ClassifyError>;
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum SummarizeError {
     #[error("malformed: {0}")]
