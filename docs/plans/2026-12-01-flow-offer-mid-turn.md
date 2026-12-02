@@ -1,6 +1,6 @@
 # A flow's offer follows facts written mid-turn (1 Dec 2026)
 
-State: **approved 1 Dec 2026 (all five steps); built 1 Dec on this branch, not merged.** Branch `claude/unruffled-goodall-dc8656`, cut from main at `6a0e14a`.
+State: **approved 1 Dec 2026 (all five steps); built 1 Dec, merged into main 2 Dec (fast-forward).** Branch `claude/unruffled-goodall-dc8656`, cut from main at `6a0e14a`. Left: try the `order_status` case in the flow editor's test chat; then archive this plan.
 
 ## Why
 
