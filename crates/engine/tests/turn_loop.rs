@@ -1002,6 +1002,126 @@ async fn pending_confirmation_expires_after_one_turn() {
     )));
 }
 
+/// `wipe` behind a learned alias: the name the model gets wrong, and the
+/// rules a deployment learned to repair it.
+fn wype_alias() -> LearnedRules {
+    LearnedRules {
+        alias_action: vec![AliasAction {
+            from: "wype".into(),
+            to: "wipe".into(),
+        }],
+        ..Default::default()
+    }
+}
+
+fn engine_with_wipe_and_rules(
+    proposals: Vec<Proposal>,
+    store: Arc<InMemoryStore>,
+    rules: LearnedRules,
+) -> Engine {
+    let mut b = HarnessBuilder::new();
+    b.set_emitter(Box::new(ScriptedEmitter::new(proposals)));
+    b.set_memory(store);
+    b.set_channel(Box::new(NullChannel));
+    b.set_consolidator(Box::new(NoopConsolidator));
+    b.add_tool(Arc::new(WipeTool::new()));
+    let cfg = EngineConfig {
+        learned: rules_handle(rules),
+        ..EngineConfig::default()
+    };
+    Engine::with_clock(b.build().unwrap(), cfg, Box::new(|| Timestamp(42)))
+}
+
+/// Turn 1 of the aliased confirmation tests: the model proposes `wype`, the
+/// alias repairs it to `wipe`, and the irreversible tool stages itself.
+async fn stage_aliased_wipe(store: Arc<InMemoryStore>, sid: &SessionId) {
+    let e = engine_with_wipe_and_rules(
+        vec![Proposal {
+            rationale: "wipe".into(),
+            action: "wype".into(),
+            args: serde_json::json!({}),
+        }],
+        store,
+        wype_alias(),
+    );
+    e.run_turn(Incoming {
+        session: sid.clone(),
+        text: "wipe it".into(),
+    })
+    .await
+    .unwrap();
+}
+
+fn confirm_yes() -> Vec<Proposal> {
+    vec![Proposal {
+        rationale: "user confirmed".into(),
+        action: "confirm_pending".into(),
+        args: serde_json::json!({}),
+    }]
+}
+
+#[tokio::test]
+async fn confirming_a_call_staged_under_an_alias_runs_the_aliased_tool() {
+    // The staged proposal is read back from its raw `Proposed` event, which
+    // keeps the model's name. Without the alias applied again on "yes", the
+    // confirmed call looked up `wype`, which is not registered.
+    let store = Arc::new(InMemoryStore::new());
+    let sid = SessionId("cf-alias".into());
+    stage_aliased_wipe(store.clone(), &sid).await;
+    let e = engine_with_wipe_and_rules(confirm_yes(), store.clone(), wype_alias());
+    let reply = e
+        .run_turn(Incoming {
+            session: sid.clone(),
+            text: "yes".into(),
+        })
+        .await
+        .unwrap();
+    assert!(
+        reply.contains("wiped"),
+        "trace reply reports execution, got: {reply}"
+    );
+
+    let events = store.load(&sid).await.unwrap();
+    assert!(events
+        .iter()
+        .any(|ev| matches!(ev.kind, EventKind::Confirmed { .. })));
+    assert_eq!(tool_calls(&events, "wipe"), 1);
+    assert!(
+        events.iter().any(
+            |ev| matches!(&ev.kind, EventKind::Proposed { proposal } if proposal.action == "wype")
+        ),
+        "the Proposed event keeps the raw model name"
+    );
+    assert!(rejection_reasons(&events).is_empty());
+}
+
+#[tokio::test]
+async fn confirming_a_staged_call_whose_alias_is_gone_is_refused_not_a_panic() {
+    // The rules can be swapped between the turn that staged a call and the
+    // turn that confirms it. The staged name then names no registered tool,
+    // and the confirmed call is refused as illegal instead of panicking.
+    let store = Arc::new(InMemoryStore::new());
+    let sid = SessionId("cf-alias-gone".into());
+    stage_aliased_wipe(store.clone(), &sid).await;
+    let e = engine_with_wipe_and_rules(confirm_yes(), store.clone(), LearnedRules::default());
+    e.run_turn(Incoming {
+        session: sid.clone(),
+        text: "yes".into(),
+    })
+    .await
+    .unwrap();
+
+    let events = store.load(&sid).await.unwrap();
+    assert!(!events
+        .iter()
+        .any(|ev| matches!(ev.kind, EventKind::ToolCalled { .. })));
+    assert!(events.iter().any(|ev| matches!(
+        &ev.kind,
+        EventKind::Rejected { reason: RejectReason::IllegalAction { action }, .. }
+            if action == "wype"
+    )));
+}
+
 #[tokio::test]
 async fn remember_fact_stores_classified_fact_and_recall_bumps_uses() {
     let store = Arc::new(InMemoryStore::new());

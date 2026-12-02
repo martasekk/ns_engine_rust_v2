@@ -19,20 +19,27 @@ use nscore::{
 impl Engine {
     /// Run the registered tool this proposal names.
     ///
-    /// Legality was checked before the call, so the tool exists. Everything
-    /// after that is the gate: a malformed call is refused but keeps the
-    /// action legal (the emitter can repair the arguments), a denied one
-    /// leaves the schema for the rest of the turn, and an irreversible one
-    /// stages itself and ends the turn on the question.
+    /// Legality was checked before the call, so the tool normally exists.
+    /// Everything after that is the gate: a malformed call is refused but
+    /// keeps the action legal (the emitter can repair the arguments), a
+    /// denied one leaves the schema for the rest of the turn, and an
+    /// irreversible one stages itself and ends the turn on the question.
     pub(super) async fn run_tool(&self, cx: &mut Ctx<'_>) -> Step {
-        // g0. find the tool (legality guaranteed it exists)
-        let tool = self
+        // g0. find the tool. Legality judged the proposal the model made; a
+        // confirmed call is the one staged on an earlier turn, and the rules
+        // or the registered tools may have changed since then. A name that no
+        // longer resolves is refused as illegal rather than trusted.
+        let Some(tool) = self
             .parts
             .tools
             .iter()
             .find(|t| t.spec().name == cx.proposal.action)
-            .expect("legality checked above")
-            .clone();
+            .cloned()
+        else {
+            let action = cx.proposal.action.clone();
+            let line = format!("illegal action: {action} is not a registered tool");
+            return cx.refuse(RejectReason::IllegalAction { action }, line);
+        };
 
         // g1. schema validation (spec M5 §3.2): malformed args are rejected
         // before classification; the action stays legal so the emitter can
