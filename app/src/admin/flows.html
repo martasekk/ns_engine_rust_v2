@@ -2250,8 +2250,9 @@ const WHY = {
   kept_waiting: 'kept: the flow still waits for a detail',
   kept_low_confidence: 'kept: no option reached the threshold',
   kept_on_error: 'kept: Jev did not answer',
-  ended: 'ended: back to the general bot',
-  no_classifier: 'no classifier: stays general',
+  ended: 'ended: back to the rest node',
+  no_classifier: 'no classifier: nothing switches',
+  handed_off: 'handed off: an edge of the flow fired after its tool returned',
 };
 
 function mapBox(key, title, lines, cls) {

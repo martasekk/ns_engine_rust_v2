@@ -145,8 +145,10 @@ impl RecordedClassifier {
     ///
     /// A decision asked the classifier exactly when it carries an answer, or when it says no answer
     /// came (`KeptOnError` is the only outcome of a failed call). The others asked nothing: no
-    /// classifier, or a confirmation turn kept by rule. They are skipped here, so the queue stays in
-    /// step with the turns that do ask.
+    /// classifier, a confirmation turn kept by rule, or an edge that handed the turn to another flow
+    /// (`HandedOff`, handoffs plan: the replayed turn reaches the same edge from the recorded tool
+    /// outcome and the replayed details). They are skipped here, so the queue stays in step with the
+    /// turns that do ask.
     fn from(recorded: &[Event]) -> Option<Self> {
         let answers: VecDeque<Option<nscore::Classification>> = recorded
             .iter()

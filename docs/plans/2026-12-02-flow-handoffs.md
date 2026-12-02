@@ -328,7 +328,7 @@ Files: `crates/components-std/src/sample_shop.rs`, `app/src/admin/sample_flows/`
 ## Progress
 
 - [x] FH-1 the format (2 Dec; verify passed, 1,551 tests)
-- [ ] FH-2 the turn loop and replay
+- [x] FH-2 the turn loop and replay (2 Dec; verify passed, 1,561 tests)
 - [ ] FH-3 the editor, the test chat and the map
 - [ ] FH-4 a sample graph and a live check
 
@@ -359,3 +359,17 @@ Files: `crates/components-std/src/sample_shop.rs`, `app/src/admin/sample_flows/`
   knows which flows it holds), and `general_offer` does not leave the rest flow out (leaving it out would have
   offered the rest flow's tools past its own gates). `conflicting_writers` needed no change: it reads action gates
   only, and `role_is` is refused there. `node scripts/verify.mjs`: all steps passed in 132 s, 1,551 tests, 0 failed.
+- 2026-12-02. FH-2 done in `crates/engine/src/turn/run.rs`: `decide_flow` treats no flow on as the rest flow before
+  asking whether it waits, and leaves the rest flow out of Jev's options; resting on a flow adds the general bot's
+  tools and the capabilities line; after a registered tool returns, `hand_off` fires the flow on's edge (forgets
+  recorded as `forget_fact` calls, `FlowDecided { HandedOff }`, flush), then the offer and note are recomputed; a
+  flow with `role_is` edges gets a line naming the values they look for. All of it only for sets of two or more.
+  Replay needed only a doc line. The editor's decision labels gained `handed_off`; `ended` and `no_classifier` no
+  longer say "general". Tests: `crates/engine/tests/flow_handoff.rs`, 10 tests, 6 of them replayed with no
+  divergence. Differences from the plan text: the outcome is read from the turn's last `ToolReturned` instead of
+  changing `run_tool` (`tools.rs` and `config.rs` untouched: the rest flow travels in the `FlowSet`); the allowed
+  values are named in the flow's note only, not also in `remember_fact`'s description; plan tests 3 (an action's
+  gate, a flow not on) and 10 (a store error at handoff time) are not engine tests: the first two cannot be reached
+  through the loop (the tool is not offered) and are covered in core, and the store has no failure double. The
+  miner and trace readers pair calls by event id, not by proposal, so engine-made forgets need nothing there.
+  `node scripts/verify.mjs`: all steps passed in 98 s, 1,561 tests, 0 failed.
