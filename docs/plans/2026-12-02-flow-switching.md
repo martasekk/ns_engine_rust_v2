@@ -1,0 +1,124 @@
+# One bot per company: a general chatbot that switches flows on with Jev (2 Dec 2026)
+
+State: **draft, not approved.** Nothing built. Branch `flow-switching`, cut from main at the merge of the flow editor
+and its test chat. Step ids `FS-<n>`. Rules: `CLAUDE.md`, `docs/rust-guardrails.md`.
+Related: `2026-11-26-classifier-router.md` (the Jev router, on branch `architecture-cleanup`; JR-1 merged, JR-2
+onwards wait on approvals). This plan reuses its client, its recorded event and its replay rule and does not repeat
+them. `2026-11-26-flow-editor-fixes.md` (the editor and the test chat this builds on).
+
+## What the owner asked for (2 Dec 2026)
+
+- "What if I want a general bot, and want to activate the returns flow only when the customer asks about orders,
+  and before that, the bot gets only context of what it can do?" and "I want it to behave like a general chatbot on
+  the outside."
+- Switching flows on: "use the jev or other jev-like classifier".
+- The model: "company model. I would want to merge the two pages, or rather include the editor in the company, and
+  the whole flows settings should be for the one bot. If they want multiple bots, it would show an empty, yet to be
+  filled editor."
+
+## Today
+
+- A company runs at most one flow: `[library] flow = "<id>"`, loaded from the shared `flows/<id>/<v>.json` at
+  startup (`app/src/tenant.rs`, `resolve_library`). It is on for every turn: its tools are the only registered
+  tools offered, and its "still needed" line leads the guidance (`crates/engine/src/turn/run.rs`, `flow_view`).
+- `Guard::IntentIs` exists in the format but never holds: v2 has no intent classifier (`crates/core/src/flow.rs`).
+- The flow editor is its own page (`/flows`), linked from the settings page. Flows are not per company.
+- The test chat runs the open flow on the emitter of the base `config.toml`, not on a company's model
+  (`app/src/admin/try_chat.rs`, `configured_model`).
+- The settings page already edits a company's model (`llm.emitter.model` in the company form,
+  `app/src/admin/schema.rs`).
+
+## How it would behave
+
+- **No flow on (the outside).** The bot is the company's general chatbot. Besides its persona it gets one guidance
+  block, "What you can help with", one line per flow from the flow's new `description`. It is not offered any tool
+  that only a flow names. Tools no flow names (for example `get_time`) are offered as today.
+- **Switching on.** At the start of each turn, before the emitter is called, Jev is asked one `choice` question:
+  which of `general` and the company's flows this message is about. The options' texts are the flow descriptions.
+  The answer is recorded as an event, so a replay reads it back and never asks again (classifier-router D1).
+- **Which flow is on** is a pure function of the recorded answers:
+  - a different flow at or above `min_confidence` switches to it;
+  - `general` at or above it switches the flow off, but only when the active flow is not waiting for a detail
+    (its "still needed" line is empty). "jana@example.com" in answer to "what is your email?" keeps the flow on;
+  - anything below the threshold, an error or a timeout keeps whatever was on (fail safe: never drop a flow halfway
+    because the classifier was slow).
+- **While a flow is on** it works as today: its tools, its "still needed" line, and the mid-turn recompute after a
+  fact write. Details are facts, so `customer.email` remembered in `order_status` is already filled when `returns`
+  switches on.
+- **One bot per company.** The editor moves into the company's page as a "Flows" tab. A company's flows are its
+  own; a new company opens an empty editor with "load sample flows". The test chat runs the company's whole flow
+  set, with the classifier, on the company's model, and shows per turn which flow is on and Jev's probabilities.
+
+## Decisions to take (owner)
+
+| # | Question | Proposed |
+|---|---|---|
+| D1 | Where a company's flows live | `tenants/<company>/flows/<flow>/<version>.json`, beside `tenants/<company>.toml`. The shared `flows/` and `[library] flow` keep working for a company that still names one, so nothing running breaks |
+| D2 | Which flows a company runs | Every flow in its folder. No list to keep in step; a flow is switched off by deleting it or by a `disabled` flag (FS-1) |
+| D3 | What Jev sees | The current message and the two turns before it, as in classifier-router section 2, plus the option texts. One call per turn, also when the router's tier question is asked: two questions in the same call |
+| D4 | Hosted Jev for customer messages | Classifier-router Q1, still open. Without a yes, FS-5 onwards stays off in production and runs only in the test chat |
+| D5 | When no classifier is configured | The old rule: a company with exactly one flow keeps it on for every turn (today's behaviour); with several flows and no classifier, startup fails with the company named |
+
+## New public items (approval needed before code)
+
+- `nscore::flow::FlowDef`: `description: String` (`#[serde(default)]`, so every v1 file still loads; the v1 editor
+  would drop it on save) and `disabled: bool` (same).
+- `nscore::flow::FlowSet` (the company's flows by id, with `active(&[FlowSwitch]) -> Option<&FlowDef>`, the pure
+  rule above) and `nscore::flow::FlowSwitch` (one recorded answer).
+- The recorded answer: either a field on classifier-router's `EventKind::Routed` (`flow: Option<FlowChoice>`) when
+  both plans are built together, or its own `EventKind::FlowClassified { probabilities, chosen }` when FS lands
+  first. Old logs stay readable; a binary built before this cannot read a log that has the new event.
+- Engine config: `flows: Option<Arc<FlowSet>>` replaces `flow: Option<Arc<FlowDef>>`.
+- No new dependency. The Jev client is classifier-router JR-6 (`crates/llm/src/decide.rs` on the existing
+  `HttpTransport`).
+
+## Steps
+
+Each step: its own tests first, `node scripts/verify.mjs` green, one commit on `flow-switching`, the log below.
+
+### FS-1. The editor inside the company page (app only, no engine change)
+Files: `app/src/admin/{page.html,flows.html,flows.rs,mod.rs,try_chat.rs}`, `app/src/flowlib.rs`, `app/src/tenant.rs`.
+The company page gets a Flows tab that holds today's editor, scoped to that company (D1). `/flows` stays as a
+redirect. The test chat builds its model from the company's resolved `[llm]` (D: company model), and the tab shows
+that model with a link to the field that sets it. A company with no flows shows the empty editor with "load sample
+flows". Startup loads a company's flow folder; with one flow it behaves as today (D5).
+Acceptance: endpoint tests per company (two companies, same flow id, separate files); a test that the test chat uses
+the company's model, not the base one; the existing flow editor and test chat tests unchanged and green.
+
+### FS-2. Does Jev pick the right flow in Czech? (no Rust, needs D4's key)
+Extends classifier-router JR-2. A throwaway Node script sends 60 made-up messages (45 Czech, 15 English) for
+`general`, `order_status` and `returns`, a third of them answers to a question the bot asked ("ZR-1002",
+"jana@example.com"), with the sample flows' descriptions as the options. Records probabilities and time.
+Acceptance, at a threshold that keeps 80% of messages above it: 95% of confident answers right; no confident
+answer switches a flow off while it waits for a detail (checked against the rule, not Jev alone); 95% within
+800 ms. Below that, stop and ask.
+
+### FS-3. Flows as a set, and the general bot (core and engine; no classifier yet)
+Files: `crates/core/src/flow.rs`, `crates/engine/src/turn/{config,run,prompt,legal}.rs`, `crates/engine/tests/flow.rs`.
+`FlowDef.description`, `disabled`, `FlowSet`, the pure `active` rule with table tests (switch, keep while waiting,
+low confidence keeps, error keeps). With no flow on: the "What you can help with" block and flow-only tools hidden.
+Acceptance: the six existing flow tests unchanged and green; new turn-loop tests for the general bot's offer and
+guidance; a one-flow company replays byte for byte as before.
+
+### FS-4. The classifier, recorded and replayed
+Classifier-router JR-3, JR-5 and JR-6, built with the flow question in them (or the `FlowClassified` event, see
+above). Same acceptance as there.
+
+### FS-5. Switching in the turn loop
+Files: `crates/engine/src/turn/{routing,run}.rs`. At turn start: ask (or read back), append the event, compute the
+active flow, then today's flow path. Tests with a scripted classifier: switch on, switch over with a detail carried,
+kept while waiting, kept on timeout, switched off on confident `general`.
+
+### FS-6. The test chat shows it, then a live check
+Files: `app/src/admin/{try_chat.rs,flows.html}`. Per turn: the flow on before and after, and Jev's probabilities.
+Live: the owner's case ("I want to return my coffee" from the general bot) on the company model, recorded here.
+
+## Not in this plan
+
+- Fast path, templates and follow-ups (stored, still not run by v2).
+- Several bots in one company. One company is one bot (owner, 2 Dec).
+- The tier routing of classifier-router (chat, lookup, recall, act). FS shares its call but does not need it.
+
+## Log
+
+- 2026-12-02. Drafted from the owner's answers. Not approved.
