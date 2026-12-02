@@ -270,8 +270,8 @@ Files: `app/src/admin/flows.html`, `app/src/admin/try_chat.rs`.
 
 ## Progress
 
-- [ ] FC-1 measure: run 2 Dec, **two bars missed** (closings, continue); stopped before code, waiting for the owner
-  (see Log)
+- [ ] FC-1 measure: run 2 Dec, **two bars missed** (closings, continue); re-tested on a fresh set the same day; a
+  `closing` option and a tail clip proposed (see "Proposed amendment"); waiting for the owner, no code yet
 - [ ] FC-2 the rule
 - [ ] FC-3 the turn
 - [ ] FC-4 the editor and a live check
@@ -348,3 +348,53 @@ Files: `app/src/admin/flows.html`, `app/src/admin/try_chat.rs`.
   - Stopped here, as FC-1 says, for the owner's call: build as planned and accept the two misses as fallbacks; amend
     the plan to the reworded `general` and the tail clip, checked first on repeated runs and a fresh set not used for
     tuning; or rethink closings.
+- 2026-12-02. The owner: "1 then 3" (re-test the variant, then rethink closings). A **fresh set** was written before
+  any of these runs and used for no tuning: 24 detail replies (stalling-heavy), 12 side questions, 24 closings, 40
+  returns (26 continue, 14 decline; after the offer, after a long reply, at T+2, after no offer), on new
+  conversations. No hint in any run (D5: dropped). Three candidates, each run several times (Jev's answers vary):
+
+  | | Detail left (0) | Side ≥ 0.7 | Closings ≥ 0.7 | Continue back | Decline back (0) |
+  |---|---|---|---|---|---|
+  | As planned, fresh set, 1 run | 0 of 24 | 11 of 12 | **10 of 24** | 24 of 26 | **2 of 14** |
+  | Reworded `general` + tail clip, first set, 4 runs | 0 of 48 | 22 of 24 | 15, 14, 15, 15 of 16 | 24, 23, 24, 23 of 26 | 0 of 14 |
+  | the same, fresh set, 3 runs | 0 of 24 | 11 of 12 | **18, 18, 17 of 24** | 26 of 26 | 0 of 14 |
+  | `closing` option + tail clip, first set, 3 runs | 0 of 48 | 21, 21, 22 of 24 | 14, 14, 14 of 16 | 23, 23, 23 of 26 | 0 of 14 |
+  | the same, fresh set, 3 runs | 0 of 24 | 11 of 12 | **23, 23, 22 of 24** | 26 of 26 | 0 of 14 |
+
+  - **The plan as written fails a harm bar on the fresh set**: "not now" / "teď ne" right after the offer brought
+    `returns` back (0.73, 0.8).
+  - **The reworded `general` does not generalize**: tuned on the first set's closings, it reached 17-18 of 24 fresh
+    ones ("nah, it's fine, I'll keep it", "let's leave it for now", "vyřeším to jindy" stayed in their flow).
+  - **The tail clip is what fixes continue**: every fresh continue message came back in every run with it; without
+    it, "yes please" after a long reply did not (0.41, 0.58).
+  - **A separate `closing` option** (Jev's text: "The customer ends the conversation or drops what they were doing:
+    a goodbye, "that's all", "never mind", "forget it", "I'll sort it out later".", with `general` unchanged) did
+    best on the fresh closings, 22-23 of 24. Its wording quotes phrases from the first set, so only the fresh
+    numbers count as held out. Across all six runs: no side question, detail reply or continue message at the pause
+    had `closing` on top; declines split between `closing` (38) and `general` (42); the only stray was "ok let's
+    finish it" after the pause had run out (0.63-0.72). FS-2's 60, re-asked with it: 60 of 60.
+  - Pooled per run (first set and fresh): closings 37, 37, 36 of 40 (90-93%); continue 49 of 52; side 32-33 of 36
+    (89-92%); detail 0 of 72; decline 0 of 28. On the first set alone, closings (14 of 16) and continue (23 of 26)
+    stay one under their bars in every run. The steady misses: "Dobře, díky, nashle" and "Už je to jedno, díky"
+    (split between `closing` and the flow, about 0.5 each), and a bare "yes"/"ano" at T+2 after a reply that asked
+    nothing.
+  - Cost of all re-test runs: about $0.035. Scripts and answers: the session's temp folder, `fc1/`.
+  - Proposed amendment below, waiting for the owner.
+
+## Proposed amendment after FC-1 (waiting for the owner)
+
+- **A `closing` option for Jev**, beside `general`, with the text above. A confident `closing` leads to rest like
+  `general`, but **pauses nothing**: the flow left is `Ended`, so there is no nudge and no offer after a goodbye or a
+  "never mind". A confident `general` still pauses a waiting flow (`Interrupted`). At rest, `closing` changes nothing.
+  This replaces the plan's "'That's all' needs no rule of its own".
+- **`turns_before` keeps the last 300 characters of a line, not the first** (only flow switching reads it), so an
+  offer at the end of a long reply reaches Jev.
+- **No option hint** (D5).
+- **New public item:** `nscore::flow::CLOSING` (`"closing"`), a reserved id like `GENERAL` and `REST`: `FlowSet::new`
+  refuses a flow under it (`ReservedFlowId`), and so does the editor's save check.
+- **Bars, restated for the build:** the harm bars (detail 0, decline 0) held in every run with this design; closings
+  and continue meet 90% pooled, not on the first set alone. The misses fall back to today's behaviour.
+- **Tests added on top of FC-2/FC-3's lists:** `closing` from a waiting flow ends it with no pause and no nudge;
+  `closing` at rest keeps the rest flow; `closing` while a pause is live clears nothing by itself (the pause runs
+  out), and the nudge's bounds stop the offer; a flow id `closing` is refused; `turns_before` keeps a long line's
+  tail.
