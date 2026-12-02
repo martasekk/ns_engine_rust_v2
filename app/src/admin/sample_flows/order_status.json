@@ -1,6 +1,7 @@
 {
   "id": "order_status",
   "version": 1,
+  "description": "The customer wants to know where one of their orders is: its status, whether it has shipped, its tracking number or when it will arrive. Also the details needed to look an order up, such as an order number or the email it was placed with.",
   "roles": {
     "email": "customer.email",
     "order_number": "order.number"

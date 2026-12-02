@@ -1,6 +1,7 @@
 {
   "id": "returns",
   "version": 1,
+  "description": "The customer wants to return, send back, exchange or get money back for something they received, or complains that an item arrived damaged, wrong, missing or faulty. Also the details needed for a return, such as which order or item and why.",
   "roles": {
     "email": "customer.email",
     "order_number": "order.number",

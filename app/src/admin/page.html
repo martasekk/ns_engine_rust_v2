@@ -382,10 +382,11 @@ function flowsSection(id) {
   return el("section", {},
     el("p", { class: "note" },
       "This company's flows, kept in tenants/" + id + "/flows/. With one flow, it is on for every " +
-      "turn. Until flow switching is built, a company with two or more flows does not start; its " +
-      "Settings still save, and the test chat below still runs each flow. Nothing on this page " +
-      "removes a flow: delete its folder, tenants/" + id +
-      "/flows/<flow>/, by hand. The test chat answers with this company's model" +
+      "turn. With more, the bot is general until a message is about one of them, and the test chat " +
+      "below switches between them with the Jev classifier (OPENROUTER_API_KEY). In production a " +
+      "company with two or more running flows does not start yet; its Settings still save. A flow " +
+      "is switched off under \"about\" in the editor, or removed by deleting tenants/" + id +
+      "/flows/<flow>/. The test chat answers with this company's model" +
       (summary && summary.model && summary.model !== "—" ? " (" + summary.model + ")" : "") +
       ", which is set in its Settings."),
     el("p", {}, el("a", { href: src, target: "_blank", rel: "noopener" }, "Open the editor in its own tab ↗")),

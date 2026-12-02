@@ -14,7 +14,8 @@ use std::sync::Arc;
 
 use nschannel_http::http::{Request, Response};
 use nscomponents_std::sample_shop::{SampleShop, SAMPLE_TOOL_NAMES};
-use nscore::flow::{FlowDef, Guard};
+use nscore::flow::{FlowDef, FlowSet, Guard};
+use nscore::TurnClassifier;
 use nscore::{
     Channel, ChannelError, Emitter, EventKind, Fact, HarnessBuilder, Incoming, MemoryStore,
     SchemaProfile, SessionId, Timestamp, ToolOutcome, Trust,
@@ -50,6 +51,21 @@ pub(crate) struct Model {
 
 /// Builds the model from the config it is handed (the company's, or the base one).
 type ModelFactory = Arc<dyn Fn(AppConfig) -> Result<Model, TryError> + Send + Sync>;
+
+/// The classifier a chat's turns are switched by, or `None` to keep a set of several flows general.
+type ClassifierFactory = Arc<dyn Fn() -> Option<Arc<dyn TurnClassifier>> + Send + Sync>;
+
+/// Jev on OpenRouter's Decisions API, when `OPENROUTER_API_KEY` is set (FS-2 measured it). Read per
+/// turn, so a key set in the vault while the editor is open takes effect on the next message.
+// shortcut: the key variable is fixed to OPENROUTER_API_KEY, not configurable; make it a setting when
+// a company needs Jev on another key.
+fn jev() -> Option<Arc<dyn TurnClassifier>> {
+    let key = std::env::var("OPENROUTER_API_KEY")
+        .ok()
+        .filter(|k| !k.is_empty())?;
+    let transport = Arc::new(nsllm::transport::ReqwestTransport::new());
+    Some(Arc::new(nsllm::decide::JevClient::new(transport, key)))
+}
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum TryError {
@@ -97,22 +113,30 @@ pub(crate) struct Chats {
     // Held only to look up, insert or remove a chat, never across a turn.
     open: tokio::sync::Mutex<HashMap<String, Arc<Chat>>>,
     model: ModelFactory,
+    classifier: ClassifierFactory,
     counter: std::sync::atomic::AtomicU64,
 }
 
 impl Default for Chats {
     fn default() -> Self {
-        Self::with_model(Arc::new(configured_model))
+        Self::with_model(Arc::new(configured_model)).with_classifier(Arc::new(jev))
     }
 }
 
 impl Chats {
+    /// Chats on `model`, with no classifier: a set of several flows stays general.
     pub(crate) fn with_model(model: ModelFactory) -> Self {
         Self {
             open: tokio::sync::Mutex::new(HashMap::new()),
             model,
+            classifier: Arc::new(|| None),
             counter: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    pub(crate) fn with_classifier(mut self, classifier: ClassifierFactory) -> Self {
+        self.classifier = classifier;
+        self
     }
 
     async fn chat(&self, id: &str) -> Arc<Chat> {
@@ -197,8 +221,15 @@ pub(super) async fn route(admin: &super::Admin, request: &Request) -> Option<Res
     };
     let company = request.query("company");
     let result = match request.path() {
-        "/api/try/turn" => turn(admin, company.as_deref(), &request.body).await,
-        "/api/try/state" => state(admin, &request.body).await,
+        "/api/try/turn" => turn(admin, company.as_deref(), &flow_root, &request.body).await,
+        "/api/try/state" => {
+            state(
+                admin,
+                company.as_ref().map(|_| flow_root.as_path()),
+                &request.body,
+            )
+            .await
+        }
         "/api/try/reset" => reset(admin, &request.body).await,
         "/api/try/shop" => shop(admin, &request.body).await,
         "/api/try/seed" => seed(&flow_root),
@@ -350,7 +381,12 @@ impl Channel for NoChannel {
     }
 }
 
-fn engine_for(chat: &Chat, flow: &FlowDef, model: Model) -> Result<Engine, TryError> {
+fn engine_for(
+    chat: &Chat,
+    set: &FlowSet,
+    model: Model,
+    classifier: Option<Arc<dyn TurnClassifier>>,
+) -> Result<Engine, TryError> {
     let mut b = HarnessBuilder::new();
     b.set_emitter(model.emitter);
     b.set_memory(chat.store.clone());
@@ -364,7 +400,10 @@ fn engine_for(chat: &Chat, flow: &FlowDef, model: Model) -> Result<Engine, TryEr
         persona: PERSONA.to_string(),
         scope_for: Arc::new(scope_of),
         schema_profile: model.schema_profile,
-        flow: Some(Arc::new(flow.clone())),
+        // The company's set (or the open flow alone), switched by the classifier (FS-5, FS-6). Only
+        // here, in the test chat, until hosted Jev is cleared for customer text (plan, D4).
+        flows: Some(Arc::new(set.clone())),
+        flow_classifier: classifier,
         ..EngineConfig::default()
     };
     Ok(Engine::new(parts, cfg))
@@ -419,6 +458,30 @@ fn steps(events: &[nscore::Event], turn: u32) -> Vec<serde_json::Value> {
             EventKind::Confirmed { .. } => ("confirmed", "the customer confirmed".to_string()),
             EventKind::Said { text } => ("said", text.clone()),
             EventKind::ReplyFailed { detail } => ("reply_failed", detail.clone()),
+            // FS-6: which flow the turn runs, why, and the classifier's answer, in hundredths.
+            EventKind::FlowDecided {
+                on,
+                why,
+                probabilities,
+            } => {
+                let answer = probabilities
+                    .iter()
+                    .map(|(k, p)| format!("{k} {:.2}", f64::from(p.get()) / 1000.0))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let why = serde_json::to_value(why)
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_string))
+                    .unwrap_or_default()
+                    .replace('_', " ");
+                let on = on.as_deref().unwrap_or("no flow (general)");
+                let text = if answer.is_empty() {
+                    format!("{on}: {why}")
+                } else {
+                    format!("{on}: {why} · {answer}")
+                };
+                ("flow", text)
+            }
             other => {
                 // Bookkeeping events (model calls, grading, summaries): named, not spelled out.
                 let name = serde_json::to_value(other)
@@ -440,6 +503,7 @@ fn steps(events: &[nscore::Event], turn: u32) -> Vec<serde_json::Value> {
 async fn turn(
     admin: &super::Admin,
     company: Option<&str>,
+    flow_root: &Path,
     bytes: &[u8],
 ) -> Result<serde_json::Value, TryError> {
     let body = body(bytes)?;
@@ -452,15 +516,18 @@ async fn turn(
         .filter(|t| !t.is_empty())
         .ok_or_else(|| TryError::BadRequest("`text` is empty".into()))?
         .to_string();
+    let set = flows_for(company.map(|_| flow_root), &flow)?;
     let model = (admin.chats.model)(model_config(&admin.root, company)?)?;
     let describe = model.describe.clone();
+    let classifier = (admin.chats.classifier)();
     let chat = admin.chats.chat(&id).await;
     // tokio Mutex held across the turn's awaits on purpose: it serializes this one chat's turns.
     let _serial = chat.turn.lock().await;
     let session = session_of(&id);
     let scope = scope_of(&session);
-    let before = flow_state(chat.store.as_ref(), &scope, &flow).await?;
-    let engine = engine_for(&chat, &flow, model)?;
+    let on_before = flow_on(chat.store.as_ref(), &session).await?;
+    let before = run_state(chat.store.as_ref(), &scope, &set, on_before.as_deref()).await?;
+    let engine = engine_for(&chat, &set, model, classifier)?;
     let reply = engine
         .run_turn(Incoming {
             session: session.clone(),
@@ -474,31 +541,129 @@ async fn turn(
         .await
         .map_err(|e| TryError::Store(e.to_string()))?;
     let turn = events.iter().map(|e| e.turn).max().unwrap_or(0);
-    let after = flow_state(chat.store.as_ref(), &scope, &flow).await?;
+    let on_after = nsengine::state::fold(&events).active_flow;
+    let after = run_state(chat.store.as_ref(), &scope, &set, on_after.as_deref()).await?;
+    // This turn's flow decision (FS-5), when the set had something to decide.
+    let decision = events
+        .iter()
+        .filter(|e| e.turn == turn)
+        .find_map(|e| match &e.kind {
+            EventKind::FlowDecided {
+                on,
+                why,
+                probabilities,
+            } => Some(serde_json::json!({
+                "on": on,
+                "why": why,
+                "probabilities": probabilities,
+            })),
+            _ => None,
+        });
     Ok(serde_json::json!({
         "reply": reply,
         "turn": turn,
         "model": describe,
+        "flows": set.ids().collect::<Vec<_>>(),
+        "flow": decision,
         "before": before,
         "after": after,
         "steps": steps(&events, turn),
     }))
 }
 
+/// The flows a chat runs. In a company's editor, every flow the company has, with the one open in
+/// the editor (saved or not) in place of its saved version; flows switched off are left out, as at
+/// startup. In the shared library's editor, the open flow alone, on even when it is switched off,
+/// since trying it is the point.
+fn flows_for(company_root: Option<&Path>, open: &FlowDef) -> Result<FlowSet, TryError> {
+    let Some(root) = company_root else {
+        let mut alone = open.clone();
+        alone.disabled = false;
+        return FlowSet::new(vec![alone]).map_err(|e| TryError::InvalidFlow(vec![e.to_string()]));
+    };
+    let mut flows = vec![open.clone()];
+    for summary in crate::flowlib::list(root).map_err(TryError::Store)? {
+        if summary.id == open.id {
+            continue;
+        }
+        if let Some(flow) =
+            crate::flowlib::load(root, &summary.id, None).map_err(TryError::Store)?
+        {
+            flows.push(flow);
+        }
+    }
+    FlowSet::new(flows).map_err(|e| TryError::InvalidFlow(vec![e.to_string()]))
+}
+
+/// Which flow the chat's last decision left on.
+async fn flow_on(store: &dyn MemoryStore, session: &SessionId) -> Result<Option<String>, TryError> {
+    let events = store
+        .load(session)
+        .await
+        .map_err(|e| TryError::Store(e.to_string()))?;
+    Ok(nsengine::state::fold(&events).active_flow)
+}
+
+/// What the flow that is on makes of the chat's memory (`flow_state`, plus `on`), or, with none on,
+/// the general bot's view: every fact as "other", the tools no flow names, and its guidance line.
+async fn run_state(
+    store: &dyn MemoryStore,
+    scope: &str,
+    set: &FlowSet,
+    on: Option<&str>,
+) -> Result<serde_json::Value, TryError> {
+    if let Some(flow) = on.and_then(|id| set.get(id)).or_else(|| set.sole()) {
+        let mut state = flow_state(store, scope, flow).await?;
+        state["on"] = serde_json::json!(flow.id);
+        return Ok(state);
+    }
+    let facts = store
+        .facts(scope, "")
+        .await
+        .map_err(|e| TryError::Store(e.to_string()))?;
+    let tools: Vec<String> = SAMPLE_TOOL_NAMES.iter().map(|t| t.to_string()).collect();
+    let offer = set.general_offer(&tools);
+    Ok(serde_json::json!({
+        "on": null,
+        "slots": [],
+        "actions": [],
+        "offered": offer.tools.iter().collect::<Vec<_>>(),
+        "missing": [],
+        "note": set.capabilities(),
+        "other_facts": facts
+            .iter()
+            .map(|f| serde_json::json!({ "key": f.key, "value": f.value }))
+            .collect::<Vec<_>>(),
+    }))
+}
+
 /// The flow's view of the chat, and optionally one detail set or cleared by hand first (no model call).
-async fn state(admin: &super::Admin, bytes: &[u8]) -> Result<serde_json::Value, TryError> {
+async fn state(
+    admin: &super::Admin,
+    company_root: Option<&Path>,
+    bytes: &[u8],
+) -> Result<serde_json::Value, TryError> {
     let body = body(bytes)?;
     let id = chat_id(&body)?;
     let flow = flow_of(&body)?;
+    let flows = flows_for(company_root, &flow)?;
     let chat = admin.chats.chat(&id).await;
     // tokio Mutex held across the store's awaits on purpose: a hand edit never lands mid-turn.
     let _serial = chat.turn.lock().await;
-    let scope = scope_of(&session_of(&id));
+    let session = session_of(&id);
+    let scope = scope_of(&session);
     if let Some(set) = body.get("set") {
+        // A key some flow of the chat names: the panel shows the chips of whichever flow is on.
+        let named = |k: &str| {
+            flows
+                .ids()
+                .filter_map(|id| flows.get(id))
+                .any(|f| f.roles.values().any(|s| s == k))
+        };
         let key = set
             .get("key")
             .and_then(|v| v.as_str())
-            .filter(|k| flow.roles.values().any(|s| s == k))
+            .filter(|k| named(k))
             .ok_or_else(|| {
                 TryError::BadRequest("`set.key` must be one of the flow's fact keys".into())
             })?;
@@ -524,7 +689,8 @@ async fn state(admin: &super::Admin, bytes: &[u8]) -> Result<serde_json::Value, 
             }
         }
     }
-    flow_state(chat.store.as_ref(), &scope, &flow).await
+    let on = flow_on(chat.store.as_ref(), &session).await?;
+    run_state(chat.store.as_ref(), &scope, &flows, on.as_deref()).await
 }
 
 async fn reset(admin: &super::Admin, bytes: &[u8]) -> Result<serde_json::Value, TryError> {
@@ -894,5 +1060,158 @@ mod tests {
         let out = json_of(&post(&admin, "/api/try/shop", serde_json::json!({ "chat": "s" })).await);
         assert_eq!(out["customers"].as_array().unwrap().len(), 4);
         assert_eq!(out["orders"].as_array().unwrap().len(), 6);
+    }
+    // ---- FS-6: a company's chat runs its whole flow set ----
+
+    /// A classifier that gives the same answer every time, in thousandths per option.
+    struct Says(std::collections::BTreeMap<String, nscore::Permille>);
+
+    #[async_trait::async_trait]
+    impl nscore::TurnClassifier for Says {
+        async fn classify(
+            &self,
+            _req: &nscore::ClassifyRequest<'_>,
+        ) -> Result<nscore::Classification, nscore::ClassifyError> {
+            nscore::Classification::new(self.0.clone())
+                .ok_or_else(|| nscore::ClassifyError::Malformed("test answer".into()))
+        }
+    }
+
+    fn always(general: u16, order_status: u16, returns: u16) -> ClassifierFactory {
+        let p = |v: u16| nscore::Permille::new(v).unwrap();
+        let says: Arc<dyn nscore::TurnClassifier> =
+            Arc::new(Says(std::collections::BTreeMap::from([
+                ("general".to_string(), p(general)),
+                ("order_status".to_string(), p(order_status)),
+                ("returns".to_string(), p(returns)),
+            ])));
+        Arc::new(move || Some(says.clone()))
+    }
+
+    /// A company `acme` whose folder holds both sample flows.
+    fn company_with_samples(root: &Path) {
+        std::fs::create_dir_all(root.join("tenants")).unwrap();
+        std::fs::write(root.join("tenants").join("acme.toml"), "").unwrap();
+        let own = crate::tenant::company_flow_root(root, "acme");
+        for (_, text) in SAMPLE_FLOWS {
+            crate::flowlib::put(&own, &serde_json::from_str(text).unwrap()).unwrap();
+        }
+    }
+
+    fn admin_with(root: &Path, classifier: ClassifierFactory) -> Arc<super::super::Admin> {
+        Arc::new(super::super::Admin {
+            root: root.to_path_buf(),
+            token: "the-token".into(),
+            chats: Chats::with_model(scripted(vec![])).with_classifier(classifier),
+        })
+    }
+
+    #[test]
+    fn the_sample_flows_say_what_they_handle() {
+        for (id, text) in SAMPLE_FLOWS {
+            let flow: FlowDef = serde_json::from_str(text).unwrap();
+            assert!(!flow.description.trim().is_empty(), "{id}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_company_chat_runs_its_whole_set_and_shows_the_switch() {
+        let dir = tempfile::tempdir().unwrap();
+        company_with_samples(dir.path());
+        let admin = admin_with(dir.path(), always(0, 0, 1000));
+        // The editor has order_status open; the classifier sends the customer to returns.
+        let response = post(
+            &admin,
+            "/api/try/turn?company=acme",
+            serde_json::json!({ "chat": "set", "flow": order_flow(), "text": "Chci vrátit kávu." }),
+        )
+        .await;
+        assert_eq!(
+            response.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&response.body)
+        );
+        let out = json_of(&response);
+        assert_eq!(out["flows"], serde_json::json!(["order_status", "returns"]));
+        assert_eq!(out["flow"]["on"], "returns");
+        assert_eq!(out["flow"]["why"], "switched");
+        assert_eq!(out["flow"]["probabilities"]["returns"], 1000);
+        assert_eq!(
+            out["before"]["on"],
+            serde_json::Value::Null,
+            "general before the first turn"
+        );
+        assert_eq!(out["after"]["on"], "returns");
+        let roles: Vec<&str> = out["after"]["slots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["role"].as_str().unwrap())
+            .collect();
+        assert!(
+            roles.contains(&"reason"),
+            "the state shown is the returns flow's: {roles:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn without_a_classifier_a_company_chat_stays_general() {
+        let dir = tempfile::tempdir().unwrap();
+        company_with_samples(dir.path());
+        let admin = admin_with(dir.path(), Arc::new(|| None));
+        let response = post(
+            &admin,
+            "/api/try/turn?company=acme",
+            serde_json::json!({ "chat": "gen", "flow": order_flow(), "text": "Dobrý den" }),
+        )
+        .await;
+        assert_eq!(
+            response.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&response.body)
+        );
+        let out = json_of(&response);
+        assert_eq!(out["flow"]["why"], "no_classifier");
+        assert_eq!(out["after"]["on"], serde_json::Value::Null);
+        assert!(
+            out["after"]["note"]
+                .as_str()
+                .unwrap()
+                .contains("Besides general questions"),
+            "{}",
+            out["after"]
+        );
+        let offered = out["after"]["offered"].as_array().unwrap();
+        assert!(
+            offered.is_empty(),
+            "every sample tool belongs to a flow: {offered:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_shared_library_chat_runs_the_open_flow_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let admin = admin_with(dir.path(), always(0, 0, 1000));
+        let response = post(
+            &admin,
+            "/api/try/turn",
+            serde_json::json!({ "chat": "one", "flow": order_flow(), "text": "Kde je ZR-1002?" }),
+        )
+        .await;
+        assert_eq!(
+            response.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&response.body)
+        );
+        let out = json_of(&response);
+        assert_eq!(
+            out["flow"],
+            serde_json::Value::Null,
+            "one flow: nothing to decide"
+        );
+        assert_eq!(out["after"]["on"], "order_status");
     }
 }

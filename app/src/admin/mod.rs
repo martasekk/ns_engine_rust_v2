@@ -1037,6 +1037,47 @@ mod tests {
         dir
     }
 
+    /// FS-6. A flow kept but switched off does not count towards "this company now has two flows".
+    #[tokio::test]
+    async fn a_switched_off_flow_does_not_count_in_the_save_warning() {
+        let dir = two_companies();
+        let admin = admin(dir.path());
+        let save = |id: &'static str, body: String| {
+            let admin = admin.clone();
+            async move {
+                route(
+                    &admin,
+                    &request(
+                        "POST",
+                        &format!("/api/flows/{id}?company=acme"),
+                        Some("the-token"),
+                        &body,
+                    ),
+                )
+                .await
+            }
+        };
+        assert_eq!(save("orders", flow_body("orders", 1)).await.status, 200);
+        let mut off: serde_json::Value = serde_json::from_str(&flow_body("returns", 1)).unwrap();
+        off["disabled"] = serde_json::json!(true);
+        let saved = save("returns", off.to_string()).await;
+        assert_eq!(saved.status, 200);
+        let body: serde_json::Value = serde_json::from_slice(&saved.body).unwrap();
+        assert!(
+            !body["warnings"].to_string().contains("now runs"),
+            "{}",
+            body["warnings"]
+        );
+        // A second flow that does run is warned about.
+        let saved = save("extra", flow_body("extra", 1)).await;
+        let body: serde_json::Value = serde_json::from_slice(&saved.body).unwrap();
+        assert!(
+            body["warnings"].to_string().contains("now runs 2 flows"),
+            "{}",
+            body["warnings"]
+        );
+    }
+
     /// FS-1 (D1). A company's flows are its own: the same id saved for two companies is two files,
     /// and each company's list shows only its own.
     #[tokio::test]

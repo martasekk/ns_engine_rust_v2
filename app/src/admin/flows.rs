@@ -27,7 +27,16 @@ pub(super) fn route(admin: &super::Admin, request: &Request) -> Option<Response>
     let root = root_buf.as_path();
     match (method, path) {
         ("GET", "/api/flows") => {
+            // With `?off=1`, also `off`: the flows kept but not run (FS-6), so the page can count the
+            // others. Asked for, rather than always sent, so the list's shape stays what it was.
+            let with_off = request.query("off").is_some();
             return Some(match flowlib::list(root) {
+                Ok(flows) if with_off => match flowlib::switched_off(root) {
+                    Ok(off) => {
+                        Response::json(200, &serde_json::json!({ "flows": flows, "off": off }))
+                    }
+                    Err(e) => server_error(e),
+                },
                 Ok(flows) => Response::json(200, &serde_json::json!({ "flows": flows })),
                 Err(e) => server_error(e),
             });
@@ -166,12 +175,17 @@ fn save_flow(root: &std::path::Path, id: &str, company: Option<&str>, body: &[u8
         Some(company) => {
             // D5 of the flow-switching plan: until the classifier switches between them, a company
             // with more than one flow does not start. Said at the save that makes it so.
-            let count = flowlib::list(root).map(|flows| flows.len()).unwrap_or(0);
+            // Flows kept but switched off do not run, so they do not count (FS-6).
+            let off = flowlib::switched_off(root).map(|o| o.len()).unwrap_or(0);
+            let count = flowlib::list(root)
+                .map(|flows| flows.len().saturating_sub(off))
+                .unwrap_or(0);
             if count > 1 {
                 warnings.push(format!(
-                    "{company} now has {count} flows. Until flow switching is built, ns-app does not \
-                     start {company} (its Settings still save); the test chat still runs each flow. \
-                     To get back to one, delete the others' folders in tenants/{company}/flows/ by hand"
+                    "{company} now runs {count} flows. The test chat switches between them; ns-app \
+                     does not start {company} with more than one until switching is cleared for \
+                     production (its Settings still save). To get back to one, switch the others off \
+                     (\"about\" in the editor) or delete their folders in tenants/{company}/flows/"
                 ));
             }
             format!("saved; restart ns-app for {company} to pick it up")

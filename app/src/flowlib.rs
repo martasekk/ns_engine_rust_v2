@@ -80,6 +80,18 @@ pub(crate) fn list(root: &Path) -> Result<Vec<FlowSummary>, String> {
     Ok(out)
 }
 
+/// The flows under `root/flows` whose newest version is switched off (`disabled`): kept on disk,
+/// listed, and not run.
+pub(crate) fn switched_off(root: &Path) -> Result<std::collections::BTreeSet<String>, String> {
+    let mut off = std::collections::BTreeSet::new();
+    for summary in list(root)? {
+        if load(root, &summary.id, None)?.is_some_and(|f| f.disabled) {
+            off.insert(summary.id);
+        }
+    }
+    Ok(off)
+}
+
 /// One version of a flow; `None` means the latest. A missing version is `Ok(None)`, not an error.
 pub(crate) fn load(root: &Path, id: &str, version: Option<u32>) -> Result<Option<FlowDef>, String> {
     let vs = versions(root, id)?;
@@ -140,6 +152,24 @@ mod tests {
         assert_eq!(list(root).unwrap(), Vec::<FlowSummary>::new());
         assert_eq!(versions(root, "x").unwrap(), Vec::<u32>::new());
         assert!(load(root, "x", None).unwrap().is_none());
+    }
+
+    /// FS-6. The list says which flows are kept but not run, so the editor can count the others.
+    #[test]
+    fn the_list_says_which_flows_are_off() {
+        let d = tempfile::tempdir().unwrap();
+        put(d.path(), &flow("on", 1)).unwrap();
+        let mut off = flow("off", 1);
+        off.disabled = true;
+        put(d.path(), &off).unwrap();
+        assert_eq!(
+            switched_off(d.path())
+                .unwrap()
+                .into_iter()
+                .collect::<Vec<_>>(),
+            ["off"]
+        );
+        assert_eq!(list(d.path()).unwrap().len(), 2, "both are still listed");
     }
 
     #[test]

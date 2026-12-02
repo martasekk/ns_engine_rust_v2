@@ -453,7 +453,7 @@ window.addEventListener('beforeunload', (e) => {
 
 // ================= flows =================
 async function boot() {
-  const { status, body } = await api('/api/flows');
+  const { status, body } = await api('/api/flows?off=1');
   if (status !== 200) { $('flowlist').textContent = failure(status, body, 'loading the flows').errors[0]; return; }
   const list = $('flowlist'); list.innerHTML = '';
   const row = (id, detail) => {
@@ -467,7 +467,7 @@ async function boot() {
     return div;
   };
   for (const f of body.flows)
-    row(f.id, 'v' + f.latest_version).onclick = () => { if (okToDiscard()) open(f.id); };
+    row(f.id, 'v' + f.latest_version + ((body.off || []).includes(f.id) ? ' · off' : '')).onclick = () => { if (okToDiscard()) open(f.id); };
   // A new flow is not on disk until its first save, so the server's list cannot show it as the open one.
   if (flow && latest === null && !body.flows.some(f => f.id === selectedId)) row(selectedId, 'not saved');
   if (!list.children.length) {
@@ -482,14 +482,17 @@ async function boot() {
       list.appendChild(hint);
     }
   }
-  // Flow-switching plan, D5: until the classifier switches between them, one flow per company.
-  if (COMPANY && body.flows.length > 1) {
+  // Flow-switching plan, D4 and D5: the classifier switches between flows in the test chat only, so in
+  // production a company runs at most one flow.
+  const running = body.flows.length - (body.off || []).length;
+  if (COMPANY && running > 1) {
     const warn = document.createElement('div');
     warn.className = 'muted';
     warn.style.cssText = 'margin-top:6px; color: var(--bad, #c55)';
-    warn.textContent = `${COMPANY} has ${body.flows.length} flows. Until flow switching is built, ` +
-      `ns-app does not start it (its Settings still save). The test chat still runs each. ` +
-      `To get back to one, delete the others' folders in tenants/${COMPANY}/flows/ by hand.`;
+    warn.textContent = `${COMPANY} runs ${running} flows. The test chat switches between them; ` +
+      `ns-app does not start a company with more than one until switching is cleared for production ` +
+      `(its Settings still save). To get back to one, switch the others off under "about", ` +
+      `or delete their folders in tenants/${COMPANY}/flows/.`;
     list.appendChild(warn);
   }
 }
@@ -639,6 +642,9 @@ function renderTree() {
 
   t.appendChild(treeGroup('flow'));
   t.appendChild(treeItem('whole document', `v${flow.version}`, { kind: 'root' }));
+  t.appendChild(treeItem('about',
+    (flow.disabled ? 'off · ' : '') + (flow.description ? flow.description.slice(0, 24) : 'no description'),
+    { kind: 'about' }));
 
   t.appendChild(treeGroup('actions', () => addAction()));
   for (const a of flow.actions)
@@ -713,6 +719,8 @@ function redo() {
 // ================= inspector (right) =================
 function resolveSel(s) {
   switch (s.kind) {
+    case 'about': return [{ description: flow.description || '', disabled: !!flow.disabled }, false,
+      'description: what this flow handles, in a sentence; the general bot is told it, and the classifier picks the flow by it · disabled: kept but not run', false];
     case 'root': return [flow, false,
       'the entire flow document — id and version included', false];
     case 'action': {
@@ -752,6 +760,7 @@ function select(s) {
 function selTitle(s) {
   switch (s.kind) {
     case 'root': return ['whole document', 'flow'];
+    case 'about': return ['about this flow', 'description, disabled'];
     case 'action': return ['action: ' + s.name, `actions[${s.name}]`];
     case 'template': return ['template: ' + s.key, `templates.${s.key}`];
     case 'fastpath': return ['fast-path rule ' + s.index, `fast_path[${s.index}]`];
@@ -836,6 +845,7 @@ function buildForm(form) {
     case 'required': buildRequiredForm(form); break;
     case 'reply': buildReplyForm(form); break;
     case 'followup': buildFollowupForm(form); break;
+    case 'about': buildAboutForm(form); break;
   }
 }
 
@@ -1086,6 +1096,30 @@ function buildFollowupForm(form) {
        : el('span', {}, '')));
 }
 
+// The flow's description and on/off (FS-6). Both fields are left out of the file when empty or off,
+// as the server writes them, so an untouched v1 flow stays byte for byte what it was.
+function setAbout(description, disabled) {
+  const d = (description || '').trim();
+  if (d) flow.description = d; else delete flow.description;
+  if (disabled) flow.disabled = true; else delete flow.disabled;
+  dirty();
+}
+
+function buildAboutForm(form) {
+  form.appendChild(frow('what it handles',
+    el('textarea', { rows: '4', value: flow.description || '',
+      placeholder: 'e.g. The customer wants to return or exchange something they received.',
+      onchange: e => setAbout(e.target.value, flow.disabled) })));
+  form.appendChild(frow('runs',
+    el('div', { class: 'check' },
+      el('input', { type: 'checkbox', checked: !flow.disabled,
+        onchange: e => setAbout(flow.description, !e.target.checked) }),
+      'on (unticked: kept, not run)')));
+  form.appendChild(el('div', { class: 'hint' },
+    'With several flows, the bot is general until a message is about one of them: it is told ' +
+    'what each flow handles from this text, and the classifier picks the flow by it.'));
+}
+
 function applyObj() {
   if (!sel) return;
   const raw = $('objedit').value;
@@ -1114,6 +1148,7 @@ function applyObj() {
     case 'required': flow.required_roles = v; break;
     case 'reply': flow.reply_template = v; break;
     case 'followup': flow.follow_up_ms = v; break;
+    case 'about': setAbout(v.description, v.disabled); break;
   }
   dirty();
   report({ errors: [], warnings: [] }, 'applied — not yet saved');
@@ -2163,13 +2198,16 @@ function renderTryState() {
     c.onclick = () => setSlot(s);
     slots.appendChild(c);
   }
-  if (!tryState.slots.length) slots.innerHTML = '<span class="muted" style="font-size:12px">this flow collects no details</span>';
+  if (!tryState.slots.length) slots.innerHTML = tryState.on === null
+    ? '<span class="muted" style="font-size:12px">no flow is on: the general bot answers</span>'
+    : '<span class="muted" style="font-size:12px">this flow collects no details</span>';
   const line = (label, text) => {
     const d = document.createElement('div');
     d.appendChild(document.createTextNode(label + ' '));
     const b = document.createElement('b'); b.textContent = text; d.appendChild(b);
     offer.appendChild(d);
   };
+  if ('on' in tryState) line('flow on now:', tryState.on || 'none (the general bot)');
   line('tools offered now:', tryState.offered.join(', ') || 'none from the flow');
   const off = tryState.actions.filter(a => !a.in_sample_shop).map(a => a.component);
   if (off.length) line('not in the sample shop:', off.join(', '));
@@ -2220,7 +2258,8 @@ function turnDetails(out) {
     .map(s => s.role);
   const calls = out.steps.filter(s => s.kind === 'called').map(s => s.text.split(' ')[0]);
   sum.textContent = `turn ${out.turn}` + (learned.length ? ` · learned ${learned.join(', ')}` : '')
-    + (calls.length ? ` · ran ${calls.join(', ')}` : ' · ran nothing');
+    + (calls.length ? ` · ran ${calls.join(', ')}` : ' · ran nothing')
+    + (out.flow ? ` · flow: ${out.flow.on || 'general'}` : '');
   d.appendChild(sum);
   const p = (text) => { const e = document.createElement('div'); e.textContent = text; d.appendChild(e); };
   p('offered at the start: ' + (out.before.offered.join(', ') || 'none from the flow'));
