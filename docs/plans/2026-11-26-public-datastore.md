@@ -1855,7 +1855,7 @@ with it in v1.58.0, which the docs did not confirm. Needs an embedding provider 
   - `an_item_sold_between_the_search_and_the_question_is_reported_sold`: turn 1's search shows the item with 1
     piece; the shop sells it; in turn 2, `get_product` asks the shop again and says
     "Status: SOLD, not available: the shop says so, checked just now."
-  - Reviewed by a second agent: no material findings.
+  - Reviewed by a second agent: no material findings. Merged into main on 2 Dec (fast-forward), on the owner’s "Yes, merge it".
   - Left for DS-8: the manual run in the REPL against the real index and a real model, with ten DS-1 questions and
     one item marked sold between the search and the question. It needs Q3 (which model replaces Ollama) and an
     `init` or full sync of the live index first (the index dates from 26 Nov).
