@@ -2,7 +2,7 @@
 
 **Date:** 2026-11-26. **State:** started on the owner's "start" (section 5 points 1, 2, 4 and 5 taken as approved; the paid
 pass stays his to start); the plan is not reviewed; RQ-1 and RQ-2 done on branch `retrieval-eval` (`0e238cd`, `7937978`, review fixes `0e73ea6`), not
-merged, not pushed; **RQ-3 done and reviewed (`aa517fa`, review fixes `b51ecd8`, on `retrieval-eval`, gates green)**: with nsmodels on this PC five of six questions ran past the shipped 800 ms budget, so its hybrid column is not a clean hybrid number. A second way to run that arm, through a hosted encoder (`--remote`, branch `remote-encoder` on top of `retrieval-eval`: the encoder `e8b45a4`, the arm `b9e7159`, review fixes `e1f3d16`, gates green, not merged, not pushed), gave a clean one: 50/52 against 22/52 lexical (Log, 22:50 UTC to 23:20 UTC). **RQ-4 built (`3603fab`, gates green, not run against a provider)**: `--live` and `--score`. Next: the five-question smoke (`--first 5`), run by the lead session, then the owner's yes for the full pass.
+merged, not pushed; **RQ-3 done and reviewed (`aa517fa`, review fixes `b51ecd8`, on `retrieval-eval`, gates green)**: with nsmodels on this PC five of six questions ran past the shipped 800 ms budget, so its hybrid column is not a clean hybrid number. A second way to run that arm, through a hosted encoder (`--remote`, branch `remote-encoder` on top of `retrieval-eval`: the encoder `e8b45a4`, the arm `b9e7159`, review fixes `e1f3d16`, gates green, not merged, not pushed), gave a clean one: 50/52 against 22/52 lexical (Log, 22:50 UTC to 23:20 UTC). **RQ-4 built (`3603fab`, gates green, not run against a provider)**: `--live` and `--score`. **RQ-4 run on 2026-12-01** (smoke and full pass on Jev Router, $0.36 for 60): with the owner's verdicts, 30 errors, all search, lean: search (Log). Next: RQ-6.
 **Base:** `main` at `cbdc0ae`. **Rules:** `~/.claude/CLAUDE.md`, `~/.claude/rules/rust.md`.
 **Step ids:** `RQ-<n>`. **Branch for the work:** `retrieval-eval` (commit per step after its gates pass; no push).
 **Related:** `2026-11-26-classifier-router.md` (a lookup routed to a tier without tools is one of the outcomes
@@ -673,3 +673,38 @@ when routing leans, the datastore plan when search leans.
   but on this branch the hosted encoder (`[recall] encoder = "remote"`) turns it on without `[models]`; `--live`
   now refuses both, with a new test. Every assertion missing from this branch's side is one `retrieval-eval` removed
   itself (checked line by line). Verify on the merge: all steps passed in 157s.
+- 2026-12-01. **RQ-4's five-question smoke, on the owner's "use jev"**: OpenRouter's `typesafe/jev-router` (it picks
+  a model per request; the engine records the model it asked for, so which model answered is not known). Config:
+  only `[llm] provider = "openrouter"` and `[llm.emitter] model`, no tools, no persona, no hybrid, in
+  `eval-runs/smoke-jev/` (ignored by git). With `OPENROUTER_API_KEY` unset it stopped at startup naming the variable
+  and wrote nothing. Live: m001 to m005 (all `direct`), one model call each; 3,367 prompt + 760 completion tokens;
+  projected to all 60: about 40,404 + 9,120 (from direct questions only). Spend read from the key before and after:
+  $0.0284 (other use of the same key in those minutes would be counted too), so about $0.34 for 60 at this rate.
+  The earlier estimate of 1.1 million input tokens assumed the shop bot's full prompt; this config's prompt is about
+  650 tokens. Score: all five shown; m002 to m005 right; m001 ("Objednávku 2231 jsme odeslali 12. března kurýrem
+  DoDveří.", gold `odesláno 12. 3. kurýrem DoDveří`) is under `to_read`, because the month is spelled out; its
+  verdict is the owner's. Next: that verdict, then the owner's yes for the full pass (Q1, Q4).
+- 2026-12-01. **RQ-4's full pass, on the owner's "yes do the 60 question pass, cap the spend on 2 dollars"** (Q1
+  answered: now; the model is Jev Router as in the smoke). Same config and binary as the smoke (`045397f`, the
+  verify build), in `eval-runs/full-jev/` (ignored by git). The cap was kept by a watcher
+  (`eval-runs/tools/spend-cap.mjs`) that read the key's usage every 5 s and would have killed the run at $1.90.
+  Live: all 60 questions, one model call each, 37,975 prompt + 16,415 completion tokens; spend read from the key
+  after 30 s to settle: $0.3606 (other use of the key in those minutes would count too). Score without verdicts:
+  21 right, 1 right-unshown, 38 under `to_read`, so INCOMPLETE. m001 this time said "12. 3." and scored right.
+  **Draft verdicts by the session, not yet confirmed by the owner** (`eval-runs/full-jev/draft-verdicts.toml`, 39
+  entries): every reply that declines is `abstained`; m027 `wrong` (gave opening hours 9 to 17, gold is weekdays
+  8 to 12); m044 `wrong` (the tracking number is right, but the carrier is "not available", and the question needs
+  both); m051 `right` (4,600 CZK, where the comma is not in the answer list); m041 `abstained` overriding the
+  automatic right, because its refusal contains "případně", which contains the answer string "pád" (the overcount
+  risk of section 8, seen for real). Scored with the draft: right 22, miss-abstained 28, miss-answered 2,
+  rightly-abstained 8 (all 8 unanswerable questions declined), made-up 0, wrong-with-evidence 0; errors 30:
+  routing 0 (95% 0 to 11%), search 30 (89 to 100%), reply 0 (0 to 11%); **lean: search**. Every miss is a question
+  that is not `direct` and whose gold the lexical search did not show; when the fact was shown, the reply was right
+  every time (22 of 22, with m051). This matches RQ-2's 22/52 lexical coverage. Not done: the owner's
+  confirmation of the draft verdicts (m044 is the arguable one), then RQ-6 (read the table, write the next work
+  into the plans it changes). Seen, not changed: substring answer matching overcounts (m041); a word-boundary match
+  would stop it, but that changes how `--score` decides, which is the owner's call.
+- 2026-12-01. **The owner's verdicts.** Smoke m001: "right" (`eval-runs/smoke-jev/verdicts.toml`; the smoke
+  then scores 5 right, 0 errors). Full pass: the draft verdicts accepted as they are
+  (`eval-runs/full-jev/verdicts.toml`); scored again with them, the table is the draft's: 30 errors, all search,
+  **lean: search**. RQ-4's acceptance is met. Next: RQ-6.
