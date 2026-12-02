@@ -270,7 +270,8 @@ Files: `app/src/admin/flows.html`, `app/src/admin/try_chat.rs`.
 
 ## Progress
 
-- [ ] FC-1 measure
+- [ ] FC-1 measure: run 2 Dec, **two bars missed** (closings, continue); stopped before code, waiting for the owner
+  (see Log)
 - [ ] FC-2 the rule
 - [ ] FC-3 the turn
 - [ ] FC-4 the editor and a live check
@@ -312,3 +313,38 @@ Files: `app/src/admin/flows.html`, `app/src/admin/try_chat.rs`.
   7. "resumed" keys on the decision's `on`, since a swap is recorded `Interrupted`.
 
   The owner then approved: "One more fable review, then go, dont wait".
+- 2026-12-02. FC-1 run (186 calls per run, about $0.005 each; script and raw answers in the session's temp folder,
+  `fc1/`). **The plan as written misses two bars**, so no code was started:
+
+  | Bar | As planned (today's `GENERAL_OPTION`, head clip) | Bar |
+  |---|---|---|
+  | detail replies leaving their flow | 0 of 48 | 0 |
+  | side questions reaching `general` ≥ 0.7 | 22 of 24 | 22 |
+  | closings reaching `general` ≥ 0.7 | **10 of 16** | 15 |
+  | continue messages back on `returns` (no hint / hint) | **22 of 26** / 22 of 26 | 24 |
+  | decline messages back on `returns` (no hint / hint) | 0 of 14 / **2 of 14** | 0 |
+  | FS-2's 60, re-asked in the engine's shape | 60 of 60 | 60 |
+
+  - The bars that guard against harm held (no detail reply left its flow, no decline resumed without the hint).
+    The misses fall back to today's behaviour: a missed closing stays in its flow, a missed continue stays at rest.
+  - Closings missed: "never mind, I'll sort it out later" and "Nechte to být, ozvu se později" went to `returns`
+    (0.84, 0.62), "Už je to jedno, díky" and "Nic, už nic nepotřebuju" to `arrange_pickup` (0.88, 0.8), "Forget it,
+    thanks anyway" to `general` 0.66, "Dobře, díky, nashle" split 0.44/0.56.
+  - Continue missed: a bare "yes"/"ano" after a reply over 300 characters (the offer, at its end, is cut off by the
+    head clip; `general` 0.82-0.84 even with the hint), and a bare "yes"/"ano" at T+2, where the last reply asked
+    nothing (`general` 0.62-0.72).
+  - **D5, the hint:** it did not help. It brought "no thanks"/"ne, díky" back into `returns` (0.71-0.73) and did not
+    fix the cut-off offer.
+  - Report only: after the pause runs out (T+3), a bare "ZR-1001" switches to `order_status` at about 0.85 (today's
+    behaviour too).
+  - **Variants tried afterwards (not approved, tuned on this same set):**
+    - clipping each line from its tail (keeps the offer): continue 24 of 26, everything else as planned;
+    - `general` reworded with "goodbyes, the customer dropping or putting off what they were doing" plus the tail
+      clip: closings 14 of 16, but 2 of 48 detail replies left ("hang on", "hmm moment");
+    - `general` reworded with "goodbyes or the customer saying they need nothing more" plus the tail clip: run 1
+      passed every bar (closings 15 of 16, continue 24 of 26, detail 0, decline 0, FS-2 60 of 60); run 2 missed two
+      by one (closings 14 of 16, continue 23 of 26 without the hint). Jev's answers vary between runs, and this
+      wording sits on the bar.
+  - Stopped here, as FC-1 says, for the owner's call: build as planned and accept the two misses as fallbacks; amend
+    the plan to the reworded `general` and the tail clip, checked first on repeated runs and a fresh set not used for
+    tuning; or rethink closings.
