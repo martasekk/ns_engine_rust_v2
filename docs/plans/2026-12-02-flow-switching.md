@@ -1,6 +1,6 @@
 # One bot per company: a general chatbot that switches flows on with Jev (2 Dec 2026)
 
-State: **approved 2 Dec 2026 (D1-D5 and the new public items, owner: "Approve, start FS-1"); FS-1 built 2 Dec, not merged; FS-2 next: it needs the owner's OK for the first paid call to hosted Jev, with made-up messages only (D4 is about real customer text and does not block it).** Branch `flow-switching`, cut from main at the merge of the flow editor
+State: **approved 2 Dec 2026 (D1-D5 and the new public items, owner: "Approve, start FS-1"); FS-1 built 2 Dec, not merged; FS-2 done 2 Dec: Jev passed at `min_confidence` 0.7. FS-3 next.** Branch `flow-switching`, cut from main at the merge of the flow editor
 and its test chat. Step ids `FS-<n>`. Rules: `CLAUDE.md`, `docs/rust-guardrails.md`.
 Related: `2026-11-26-classifier-router.md` (turn routing by the Jev classifier, on branch `architecture-cleanup`; JR-1 merged, JR-2
 onwards wait on approvals). This plan reuses its client, its recorded event and its replay rule and does not repeat
@@ -146,3 +146,13 @@ Live: the owner's case ("I want to return my coffee" from the general bot) on th
   - Tests: 9 new (4 in `tenant`, 4 in `admin`, 1 in `try_chat`); `cargo test -p ns-app` 256 passed. Browser (headless Edge over CDP, `fs1-check.mjs`, not committed): 10 of 10, from an empty company through "load sample flows" to the company list naming why it would not start.
 - 2026-12-02. **Found after the FS-1 commit (`97e78c3`): two flows lock a company out of its own page.** With two flows, `POST /api/settings` for the company answers 400 (the settings page loads the company before it writes, and D5 refuses it), and deleting a flow's only version answers 409. So after "load sample flows" the company neither starts nor saves its settings, and only deleting a folder by hand gets it back. The wording now says so in the Flows note, the editor's empty-state hint, its warning under the list and the save warning; the rule is unchanged. Whether Settings should save regardless (check a company's settings without its flows, keep the refusal at startup) is the owner's call.
 - 2026-12-02. **The owner's call: "Let Settings save".** A company's own flows are checked in `tenant::load_one` and `load_base` (startup and the company list), no longer in `load_overlay`, which is what a settings save runs. So a company with two flows saves its settings, still does not start, and its row still says why. Test: `a_company_with_two_flows_can_still_save_its_settings` (400 before, 200 after). The wording says Settings still save.
+- 2026-12-02. **FS-2 run**, on the owner's "Yes, run FS-2". `typesafe/jev-1.14` (answered as `jev-1.14-20261014`) on OpenRouter's Decisions API (`POST /api/alpha/decisions`, one `choice` question named `flow`, the three option texts as `criteria`; state = the two turns before and the latest message). 60 made-up messages, 45 Czech and 15 English, 20 per option, 25 of them answers to a question the bot had just asked. Script and raw answers: `%TEMP%claude-scratchs2` (`fs2-jev.mjs`, `results.json`), not committed. Spend $0.00136.
+
+  | `min_confidence` | above it | right among those | flow after the rule | dropped while waiting | wrong switch |
+  |---|---|---|---|---|---|
+  | 0.5 and 0.6 | 60/60 | 59/60 (98.3%) | 59/60 | 0 | 1 |
+  | **0.7** | **58/60 (97%)** | **58/58 (100%)** | **60/60** | **0** | **0** |
+  | 0.8 and 0.9 | 57/60 (95%) | 57/57 (100%) | 60/60 | 0 | 0 |
+
+  Latency: median 207 ms, p95 248 ms, max 364 ms, all 60 within 800 ms. Without a threshold: Czech 44/45, English 15/15. The one miss: "Je to ta s filtry, ZR-1002." in answer to "Pošlete mi prosím číslo objednávky." (order_status waiting) went to returns at 0.64; at 0.7 it keeps order_status. Below 0.7 also: "Ten samý co minule." (returns 0.62, kept). So the bar is met at 0.7, which becomes the proposed default for `min_confidence` in FS-3.
+  - Limits of this check: the set and the option texts were written by the same session, and almost every answer came back at 1.0, so the set is easier than real traffic. It has no message that mixes two topics ("where is ZR-1002, and I want to return the one before") and no slang or typos. FS-6's live check, and a set written by someone else, are the real test.
