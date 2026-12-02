@@ -1842,3 +1842,20 @@ with it in v1.58.0, which the docs did not confirm. Needs an embedding provider 
   has no such section. The test chat's `tenant::company_config` does not resolve `[datastore]`, so the editor's test
   chat runs without the catalogue tools. Left: DS-8 (needs Q3, and an `init` or full sync of the live index first),
   Q2, Q3, Q5 to Q7, and confirming Q12 to Q14.
+- 2026-12-02. **DS-8, first half (the scripted tests), on the owner's "Yes, write DS-8 tests"**, on branch
+  `ds-8-tests`. One new file, `app/tests/datastore.rs`, with no new public item or dependency. It runs the real
+  engine with the three real tools of the company `acme`; `ScriptedTransport` stands in for Meilisearch, and a shop
+  defined in the file stands in for the live check (its stock can change between turns).
+  - `the_live_check_drops_a_sold_hit_and_a_reply_quoting_the_other_is_grounded`: two hits, and the shop says one
+    has sold. The model is shown only the other (with "1 more matched but the shop says they have just sold"); the
+    reply quotes its price, 4404 CZK, and nothing is flagged.
+  - `a_reply_quoting_the_price_of_the_sold_hit_is_flagged`: the control for the test above. A reply quoting the
+    sold hit's 1299 CZK is flagged with exactly `["1299"]`, so the grounding check does read the tool output and
+    the sold hit never reached the model.
+  - `an_item_sold_between_the_search_and_the_question_is_reported_sold`: turn 1's search shows the item with 1
+    piece; the shop sells it; in turn 2, `get_product` asks the shop again and says
+    "Status: SOLD, not available: the shop says so, checked just now."
+  - Reviewed by a second agent: no material findings.
+  - Left for DS-8: the manual run in the REPL against the real index and a real model, with ten DS-1 questions and
+    one item marked sold between the search and the question. It needs Q3 (which model replaces Ollama) and an
+    `init` or full sync of the live index first (the index dates from 26 Nov).
