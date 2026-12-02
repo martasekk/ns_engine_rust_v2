@@ -28,6 +28,10 @@ pub struct SessionState {
     /// The company flow that is on: the `on` of the last `FlowDecided` (flow-switching plan, FS-4).
     /// `None` with no decision yet, or after one that ended a flow.
     pub active_flow: Option<String>,
+    /// The flow last interrupted while it waited for a detail, until a decision puts it on again or
+    /// another interruption replaces it (flow-closing plan). Kept raw: it may have run out or left the
+    /// set, which `Pause::live_at` and the set say.
+    pub paused: Option<nscore::flow::Pause>,
 }
 
 /// `remember_fact user.age=17` from the call's classified args; `action` for
@@ -207,7 +211,23 @@ pub fn fold(events: &[Event]) -> SessionState {
             | EventKind::ModelCall { .. }
             | EventKind::Graded { .. } => {}
             // Which flow is on, not something the turn did: no `did:` line.
-            EventKind::FlowDecided { on, .. } => s.active_flow = on.clone(),
+            // An interruption pauses the flow it left; any decision that puts the paused flow on
+            // again, whatever its reason, ends the pause (flow-closing plan). Whether a pause is still
+            // live is for its readers to say (`Pause::live_at`, and the flow still in the set).
+            EventKind::FlowDecided { on, why, .. } => {
+                if *why == nscore::flow::FlowWhy::Interrupted {
+                    if let Some(left) = s.active_flow.take() {
+                        s.paused = Some(nscore::flow::Pause {
+                            flow: left,
+                            since: e.turn,
+                        });
+                    }
+                }
+                if s.paused.as_ref().map(|p| Some(p.flow.as_str())) == Some(on.as_deref()) {
+                    s.paused = None;
+                }
+                s.active_flow = on.clone();
+            }
             EventKind::Summarized { summary } => {
                 s.summary = Some(summary.clone());
                 s.summaries += 1;
@@ -235,6 +255,18 @@ pub fn fold(events: &[Event]) -> SessionState {
 }
 
 impl SessionState {
+    /// The pause that holds on `turn` (flow-closing plan): one that has not run out, of a flow `set`
+    /// still holds. Every reader of the pause asks here: the turn's note and the test chat.
+    pub fn live_pause(
+        &self,
+        set: &nscore::flow::FlowSet,
+        turn: u32,
+    ) -> Option<&nscore::flow::Pause> {
+        self.paused
+            .as_ref()
+            .filter(|p| p.live_at(turn) && set.get(&p.flow).is_some())
+    }
+
     /// The last `k` completed turns, oldest first (M6 §4.1).
     pub fn window(&self, k: usize) -> Vec<TurnRecord> {
         let start = self.records.len().saturating_sub(k);

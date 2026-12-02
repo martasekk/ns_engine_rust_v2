@@ -144,7 +144,9 @@ impl RecordedClassifier {
     /// `None` when no recorded decision asked a classifier, so the replay asks none either.
     ///
     /// A decision asked the classifier exactly when it carries an answer, or when it says no answer
-    /// came (`KeptOnError` is the only outcome of a failed call). The others asked nothing: no
+    /// came (`KeptOnError` with no answer is the only outcome of a failed call; `KeptOnError` with
+    /// one is a store that could not say whether the flow on waited, flow-closing plan, and the
+    /// answer reads back like any other). The others asked nothing: no
     /// classifier, a confirmation turn kept by rule, or an edge that handed the turn to another flow
     /// (`HandedOff`, handoffs plan: the replayed turn reaches the same edge from the recorded tool
     /// outcome and the replayed details). They are skipped here, so the queue stays in step with the

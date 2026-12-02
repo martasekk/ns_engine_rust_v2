@@ -544,9 +544,13 @@ async fn the_rest_flow_is_on_at_the_start_and_keeps_the_general_bot_s_tools() {
         mentions(guidance, "Besides general questions") && !mentions(guidance, "- triage"),
         "{guidance:?}"
     );
-    // The rest flow is no option of Jev's own: `general` stands for it.
+    // The rest flow is no option of Jev's own: `general` stands for it. `closing` is the option for
+    // a customer who is done (flow-closing plan).
     let options = chat.jev.options.lock().unwrap()[0].clone();
-    assert_eq!(options, ["exchange", "general", "pickup", "returns"]);
+    assert_eq!(
+        options,
+        ["closing", "exchange", "general", "pickup", "returns"]
+    );
     chat.replays().await;
 }
 

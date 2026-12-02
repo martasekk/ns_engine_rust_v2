@@ -120,7 +120,8 @@ are rebuilt by replay from the replayed `remember_fact` calls, and the forgets a
 replay re-makes. The rest node changes only what `FlowSet::decide` returns, which replay re-runs. Edge decisions
 carry no probabilities, so `RecordedClassifier` skips them. Only `replay.rs`'s doc comment needs a line. Jev still
 decides at the start of each turn from the last `FlowDecided`; a flow handed to usually still needs a detail, so a
-confident `general` keeps it on (`kept_waiting`).
+confident `general` kept it on (`kept_waiting`). Since 3 Dec (`2026-12-02-flow-closing.md`) it leaves the flow,
+which is paused and offered back (`interrupted`).
 
 ### What a condition cannot see (a stated limit)
 
@@ -317,8 +318,9 @@ Files: `crates/components-std/src/sample_shop.rs`, `app/src/admin/sample_flows/`
 - **A back-edge without `forget`** re-enters a flow with its details filled. The editor warns; it does not refuse.
 - **`role_is` and free text.** Naming the allowed values in the note makes a match likely, not certain. A miss
   falls through to the next edge, and the trace says why.
-- **A rest flow that never stops needing a detail** keeps every `general` answer at rest (`kept_waiting`), which is
-  the point of resting there; a confident other flow still switches away.
+- **A rest flow that never stops needing a detail** answers every `general` at rest (`unchanged`; this line said
+  `kept_waiting` until 3 Dec, which the code never recorded at rest), which is the point of resting there; a confident other flow still
+  switches away, and the rest flow is never paused.
 - **Not checked by either review:** whether `crates/evolution/src/mine.rs` or trace readers assume every
   `ToolCalled` follows a `Proposed`; `turn/prompt.rs`, for where the combined note lands. Engine-made calls already
   exist (Deep-tier recall in `run.rs`), so probably fine; FH-2 reads them first and names any change in its report.

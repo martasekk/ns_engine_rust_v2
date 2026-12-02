@@ -275,7 +275,7 @@ Files: `app/src/admin/flows.html`, `app/src/admin/try_chat.rs`.
   `closing` option and a tail clip proposed; the owner approved them 3 Dec
 - [x] FC-2 the rule: done 3 Dec (`ns-core` tests and clippy pass; the full verify runs with FC-3, since the engine
   test it flips lands there)
-- [ ] FC-3 the turn
+- [x] FC-3 the turn: done 3 Dec (verify passed)
 - [ ] FC-4 the editor and a live check
 
 ## Log
@@ -403,3 +403,14 @@ Files: `app/src/admin/flows.html`, `app/src/admin/try_chat.rs`.
 - 2026-12-03. FC-2 built: `decide` returns `Interrupted` when a non-rest flow that waits is left, `closing` ends a
   flow with nothing paused; `CLOSING`, `Pause`, `PAUSE_TURNS` and `FlowWhy::Interrupted` added; the two approved core
   flips made; `crates/core/tests/flow_pause.rs` added; `docs/flows-spec.md` updated.
+- 2026-12-03. FC-3 built: `fold` keeps `paused` raw; `SessionState::live_pause` is the one helper its readers use;
+  `waiting_on` returns `Option<bool>` and `decide_flow` runs `decide` both ways when it is unknown; the nudge
+  (`pause_nudge`, its own `facts()` read only while a pause is live) is rebuilt with the note at the start, after a
+  handoff and at step h; Jev gets the `closing` option; `turns_before` keeps each line's last 300 characters; the
+  stale comments fixed (`waiting_on`, `KeptOnError`, `replay.rs`, the handoffs plan). Tests: the approved engine flip
+  (`general_interrupts_a_flow_that_waits_and_ends_one_that_does_not`, "Do you sell umbrellas?", the note is the
+  capabilities line plus the nudge), and `crates/engine/tests/flow_pause.rs` (10 cases, three of them replayed).
+  **Two assertions not on the approved list changed**, both only by the new option's key: the classifier's option
+  list in `crates/engine/tests/flow_set.rs` (`a_confident_answer_switches_a_flow_on_and_its_tool_is_offered`) and
+  `crates/engine/tests/flow_handoff.rs` (`the_rest_flow_is_on_at_the_start_and_keeps_the_general_bot_s_tools`) now
+  include `closing`. That is the approved `closing` option itself; nothing else in them changed.
