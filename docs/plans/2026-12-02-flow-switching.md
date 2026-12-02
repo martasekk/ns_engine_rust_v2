@@ -2,7 +2,7 @@
 
 State: **approved 2 Dec 2026 (D1-D5 and the new public items, owner: "Approve, start FS-1"); FS-1 built 2 Dec, not merged; FS-2 done 2 Dec: Jev passed at `min_confidence` 0.7. FS-1 to FS-6 built 2 Dec, live-checked on `openrouter/free`, merged into main 2 Dec (fast-forward).** Branch `flow-switching`, cut from main at the merge of the flow editor
 and its test chat. Step ids `FS-<n>`. Rules: `CLAUDE.md`, `docs/rust-guardrails.md`.
-Related: `2026-11-26-classifier-router.md` (turn routing by the Jev classifier, on branch `architecture-cleanup`; JR-1 merged, JR-2
+Related: `2026-11-26-classifier-router.md` (turn routing by the Jev classifier, on main since 2 Dec; JR-1 merged, JR-2
 onwards wait on approvals). This plan reuses its client, its recorded event and its replay rule and does not repeat
 them. `2026-11-26-flow-editor-fixes.md` (the editor and the test chat this builds on).
 

@@ -1,7 +1,7 @@
 # Classifier router: decide the kind of turn with a typed-decision model (Jev) instead of cue words
 
 **Date:** 2026-11-26. **State:** planned; not reviewed; JR-1 done (`3256877`, merged into `main` as `4998925` on
-27 Nov); JR-2 onwards wait on the approvals in section 5. Committed on branch `architecture-cleanup` on 30 Nov.
+27 Nov); JR-2 onwards wait on the approvals in section 5. Committed on branch `architecture-cleanup` on 30 Nov, merged into main 2 Dec. Since then, flow switching (`2026-12-02-flow-switching.md`, FS-4) built a Jev client (`crates/llm/src/decide.rs`) and a recorded classifier decision on main; JR-2 onwards should build on those rather than add a second client.
 **Base:** `main` at `cbdc0ae`. **Rules:** `~/.claude/CLAUDE.md`, `~/.claude/rules/rust.md`.
 **Step ids:** `JR-<n>`. **Branch for the work:** `classifier-router` (commit per step after its gates pass; no push).
 **Related:** `2026-11-26-public-datastore.md` (its DS-7 router workaround ends when JR-7 lands).

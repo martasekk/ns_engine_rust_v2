@@ -1835,3 +1835,10 @@ with it in v1.58.0, which the docs did not confirm. Needs an embedding provider 
   then `.env` in the run folder). Test: `serve_refuses_a_company_whose_catalogue_keys_are_missing_before_the_bind`
   (no keys: names acme and the search key; search key only: names the shop key; both: passes; a company without
   `[datastore]` needs none). No existing test changed. Not run: `ns-app serve` by hand.
+- 2026-12-02. **Merged into main**, on the owner's "merge them". Two conflicts, each an addition beside another one:
+  `tenant::load_base`, which now resolves the company's own flows (flow switching) and then `[datastore]`, and
+  `config.example.toml`, where the hosted-encoder `[recall]` example sits beside the `[datastore]` one. Without a
+  `[datastore]` section nothing changes: no tools are registered, and `serve`'s key check skips every company that
+  has no such section. The test chat's `tenant::company_config` does not resolve `[datastore]`, so the editor's test
+  chat runs without the catalogue tools. Left: DS-8 (needs Q3, and an `init` or full sync of the live index first),
+  Q2, Q3, Q5 to Q7, and confirming Q12 to Q14.
