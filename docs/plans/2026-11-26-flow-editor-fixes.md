@@ -327,3 +327,43 @@ are canvas-only and do not occur in the lanes. Below 1100px an open inspector or
 lies over the canvas. Checked by `test-chat-check.mjs` steps 11-14 (trace, orphan, canvas toggle, 800px).
 
 **Left:** items 13-16 in the canvas view; merging `flow-editor-fixes` and this branch.
+
+## 8. Company map (branch `company-map`, 2 Dec 2026)
+
+**Owner, 2 Dec:** "I don't understand what the flows are supposed to represent now, can you make it more visual? can
+the storage and memory be nodes as well, inputs could be from chat, or other trigger, maybe the reminders etc..? and
+it's nowhere shown how it behaves, also how do the flows connect to each other?" Shown a drawing and this proposal,
+the owner answered: "keep the whole engine for only one company, I will probably rather run multiple instances, then
+yes build the map". The one-company direction is recorded in `2026-11-30-architecture-cleanup.md` (log, 2 Dec). This
+step builds the map where the whole flow set already runs today, the company's Flows tab, and moves no files.
+
+**What it is.** A third view beside the lane map and the canvas, only in a company's editor (`?company=`), and the
+view that tab opens on. The open flow stays the one the lane map, the canvas and the test chat work on.
+- Inputs: "chat message", and a dashed "reminder" marked not built (`follow_up_ms` is stored; nothing wakes a
+  conversation).
+- The switch: Jev, the threshold the engine uses (`flow_min_confidence`, 0.70), whether a classifier is set
+  (`OPENROUTER_API_KEY`), and that switching runs in the test chat only: `ns-app` starts a company with at most one
+  running flow (flow-switching D4, D5).
+- Modes: the general bot and every flow of the company. The open flow is shown as edited, and switched-off flows are
+  greyed. Clicking a flow opens it in the lane map.
+- Tools: every tool a flow names, each linked to the flows that offer it, with the gate in its tooltip. Tools no flow
+  names hang off the general bot, and the test chat registers none today. A tool the sample shop does not have is
+  marked.
+- Memory: every fact key the flows name, marked "shared" when two or more flows use it. Hovering a key highlights
+  its flows, and hovering a flow highlights its keys. This is how flows connect, besides the switch.
+- Storage: the conversation log and the sample shop's data. There is no catalogue: the test chat does not resolve
+  `[datastore]`.
+- Live, with the test chat open, each turn lights up: the mode that is on, Jev's probability beside each mode, why
+  it decided that (in the switch), the tools called, and the memory values after the turn. A turn stepper re-shows
+  earlier turns of this chat.
+
+**Server.** One read-only endpoint, `POST /api/try/setup` (token and `?company=` as for the other `/api/try/`
+endpoints). It answers `{tools, min_confidence, classifier}`: the test chat's registered tools, the engine's
+threshold, and whether a classifier is set. It gets one admin test. Nothing else on the server changes.
+
+**Files:** `app/src/admin/flows.html`, `app/src/admin/try_chat.rs`. No new dependency, public type or engine change.
+
+**Check:** the admin test; `node scripts/verify.mjs`; a headless Edge check (not committed) on a company with the two
+sample flows. It checks that the map draws both flows, `customer.email` and `order.number` are marked shared, the
+switch says "test chat only" and 0.70, clicking a flow opens its lanes, and a recorded turn response lights the
+map. No model or classifier call is made.
