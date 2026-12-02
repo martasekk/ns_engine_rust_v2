@@ -1,7 +1,8 @@
 # Flow pause: a side question leaves the flow, and the conversation can come back (2 Dec 2026)
 
-State: **draft, reviewed by Fable (approve with changes, all taken in), waiting for the owner**. To approve: the
-public items and the test changes below. FC-1 measures before any code. Branch `flow-closing`, stacked on
+State: **approved 2 Dec** (the owner: "One more fable review, then go, dont wait"), after two Fable reviews (both
+approve with changes, all taken in). The approval covers the public items and the test changes below. FC-1 measures
+before any code. Branch `flow-closing`, stacked on
 `flow-handoffs`, which is stacked on `company-map`; none is in `main` yet. Step ids `FC-<n>`. Rules: `CLAUDE.md`,
 `docs/rust-guardrails.md`.
 Related: `2026-12-02-flow-switching.md` (the switch rule this changes, and FS-2, the Jev measurement reused here),
@@ -52,8 +53,11 @@ this plan" is the larger cousin of this).
   switches to it, waiting or not.
   - A pending confirmation still asks Jev nothing (classifier-router D3), so "yes" to a staged action never leaves
     the flow. That path is now the only one that records `KeptWaiting`.
-  - **Unknown waiting keeps.** If the store cannot say whether the flow on waits, the turn keeps what is on and
-    records `KeptOnError`, as the switch did for a slow classifier. It does not leave the flow on a guess.
+  - **Unknown waiting keeps, when it matters.** No core change. `waiting_on` returns `Option<bool>`. Jev is asked as
+    usual. On `None`, `decide_flow` calls `decide` with `true` and with `false`: if the two differ, it records
+    `KeptOnError` with the answer's probabilities and keeps `on`; otherwise it records the common result. So a store
+    outage changes nothing at rest or for `Unchanged`, and never leaves a flow on a guess. Replay diverges only under
+    the existing store limit.
 - **Which flows are paused.** A flow is paused when it is left by Jev's switch while it still waits for a detail.
   - **The rest flow is never paused.** Leaving it is always `Switched`, waiting or not: resting is not a task, and
     the rest flow is not one of Jev's options, so it could never be resumed.
@@ -62,13 +66,15 @@ this plan" is the larger cousin of this).
     "nothing missing" is not the same as "its action ran".
   - **The reason recorded** when a paused flow is left is `FlowWhy::Interrupted`.
 - **One pause at a time.** A newer interruption replaces the older one.
-- **The pause, derived from the log by `fold`** (`crates/engine/src/state.rs`):
-  - it is set by an `Interrupted` decision, naming the flow on before it. With the rest flow exempt, that is always
-    the flow `decide` was given;
+- **The pause, kept raw by `fold`** (`crates/engine/src/state.rs`):
+  - it is set or replaced by an `Interrupted` decision, naming the flow on before it. With the rest flow exempt, that
+    is always the flow `decide` was given;
   - it is **cleared whenever a `FlowDecided` puts the paused flow on**, whatever the reason: Jev naming it, an edge
-    handing off to it, anything else;
+    handing off to it, anything else.
+- **Whether a pause is live** is decided by its readers (`decide_flow`, the note, `flow_options`, the test chat),
+  through one engine helper, not by `fold` (which sees neither the flow set nor which turn is being run):
   - it **expires**: an interruption at turn T keeps the pause live on turns T, T+1 and T+2, and it is gone from
-    T+3. One constant, `PAUSE_TURNS = 3`, and one pure method decide that for `fold`, the engine and the editor;
+    T+3. One constant, `PAUSE_TURNS = 3`, and one pure method, `Pause::live_at(turn)`;
   - **a paused flow no longer in the set** (deleted or switched off; the test chat rebuilds the set every turn)
     is no pause.
 - **Coming back** is Jev's ordinary choice: the paused flow is already one of its options. The decision is a plain
@@ -83,9 +89,12 @@ this plan" is the larger cousin of this).
     what it needs. Offer once to go ahead with it, unless an earlier reply already did or they declined.";
   - no description in the line: descriptions are written for Jev, and at rest the capabilities line already lists
     them;
-  - the missing roles come from the same `facts()` read the offer uses. Known limit: step h refreshes the note only
-    when the active flow's offer changed, so a paused flow's detail stored mid-turn leaves the line stale until the
-    next turn.
+  - the pause is re-derived from the log wherever `flow_note` is rebuilt: at the start of the turn, after
+    `hand_off`, and at step h. So an edge into the paused flow drops the line in the same turn;
+  - the paused flow's missing roles come from `flow_view`'s read, or from one extra `facts()` read when no flow is
+    on (the general-bot path reads nothing today). If that read fails, there is no nudge. Known limit: step h
+    refreshes the note only when the active flow's offer changed, so a paused flow's detail stored mid-turn leaves
+    the line stale until the next turn.
 - **A hint for Jev (adopted only if FC-1 shows it helps).** While a pause is live, the paused flow's option text
   gains "The customer was in the middle of this and was asked for: <roles>." It does not depend on the model's reply
   surviving the 300-character cut. Replay is unaffected, since answers are recorded.
@@ -109,18 +118,21 @@ this plan" is the larger cousin of this).
 
 - `FlowWhy::Interrupted`, serialized `interrupted`. Old logs never have it, so they read as before. There is no
   `Resumed`: coming back is `Switched`, and the editor labels a switch to the paused flow "resumed".
-- `nscore::flow::Pause { flow: String, since: u32 }` with `fn live_at(&self, turn: u32) -> bool`, and `PAUSE_TURNS`.
+- `nscore::flow::Pause { flow: String, since: u32 }`, deriving `Clone, PartialEq, Eq, Debug` (`SessionState` derives
+  them, and evolution compares folds), with `fn live_at(&self, turn: u32) -> bool`, and `PAUSE_TURNS`.
 - `SessionState::paused: Option<Pause>` (`SessionState` is built only by `fold`).
-- `decide` keeps its signature: it returns `Interrupted` when a non-rest flow that waits is left. If the unknown
-  `waiting` case needs a third state in core, FC-2 reports the signature change before making it.
+- `decide` keeps its signature: it returns `Interrupted` when a non-rest flow that waits is left. The unknown
+  `waiting` case is handled in the engine (see Design), with no core change.
 
 ## Existing tests this changes (approval needed)
 
-- **Flip from `KeptWaiting` to `Interrupted`:**
-  - `crates/core/tests/flow_set.rs`, the decide-table case "general keeps a flow that waits for a detail";
-  - `crates/core/tests/flow_handoff.rs`, the case "general keeps a flow that waits".
+- **Flip from `KeptWaiting` to `Interrupted`**, and the decision's `on` changes with it:
+  - `crates/core/tests/flow_set.rs` (around line 174), the decide-table case "general keeps a flow that waits for a
+    detail": becomes `decided(None, Interrupted)`;
+  - `crates/core/tests/flow_handoff.rs` (around line 299), the case "general keeps a flow that waits": becomes
+    `decided(Some("triage"), Interrupted)`.
 - **`crates/engine/tests/flow_set.rs`, `general_keeps_a_flow_that_waits_and_ends_one_that_does_not`:**
-  - the second decision flips to `Interrupted`;
+  - the second decision (around line 525) flips to `(None, Interrupted)`;
   - the turn-2 assertion that the note starts "Flow weather: still needed" changes: after the interruption nothing
     is on, so the note is the capabilities line plus the nudge;
   - the turn-2 message "Oslo" (the very detail the flow asked for) becomes a side question, e.g. "Do you sell
@@ -138,30 +150,35 @@ this plan" is the larger cousin of this).
 ## Steps
 
 ### FC-1. Measure before building (Jev only, about $0.01)
-Files: none committed. A copy of FS-2's script in a scratch folder.
+Files: none committed. A script in a scratch folder, rewritten from FS-2's: four-line contexts, the engine's
+`FLOW_QUESTION` and `GENERAL_OPTION`, the sample flows' real descriptions including `arrange_pickup`, the rest flow
+not an option, and the new rule in its `decide`.
 - **Messages:** each sent with the conversation lines the engine would give Jev (four lines, 300 characters each),
-  in Czech and English. 128 in all:
-  - **48 detail replies while a flow waits**, spread over `returns`, `order_status` and `arrange_pickup`:
+  in Czech and English. 186 calls in all:
+  - **48 detail replies while a flow waits**, plus **6 mixed** ones reported apart, spread over `returns`,
+    `order_status` and `arrange_pickup`:
     - order numbers and emails;
     - free-text reasons ("I just don't like it", "nechutná mi");
     - pickup dates ("Friday");
     - a bare "yes" or "no" to a flow question with nothing staged;
     - stalling ("moment, I'll find it", "ok");
     - questions about the request ("where do I find the order number?", "why do you need my email?");
-    - a detail plus a side question in one message, reported apart.
+    - the mixed ones: a detail plus a side question in one message.
   - **24 side questions** and **16 closings** while a flow waits.
-  - **40 return messages** at rest, with `returns` paused and `order_status` in the set:
-    - "continue" ones: "yes", "ZR-1001", "ok let's finish it";
-    - "decline" ones: "no thanks", "and do you have decaf?";
-    - sent right after the offer, after a reply over 300 characters (offer cut off), on the second and on the third
-      turn of the pause, and after a reply that made no offer.
-
-    Each is asked without and with the option hint (D5).
+  - **40 return messages** at rest, with `returns` paused and `order_status` and `arrange_pickup` in the set:
+    **26 "continue"** ("yes", "ZR-1001", "ok let's finish it", "sure, go on with the return") and **14 "decline"**
+    ("no thanks", "and do you have tea?"); sent right after the offer (turn T+1), after a reply over 300 characters
+    (offer cut off), on the last live turn of the pause (T+2), and after a reply that made no offer. Only these 40
+    are asked both without and with the option hint (D5): 80 calls.
+  - **12 return messages after the pause ran out** (T+3, the offer no longer in Jev's four lines), without the hint,
+    reported apart.
+  - **FS-2's 60** are re-scored from its `results.json` under the new rule, with no calls.
 - **Bars**, as the outcome of `decide` at `flow_min_confidence` 0.7, with counts:
-  - detail replies: **0 of the 48** (excluding the mixed ones) leave their flow;
-  - side questions and closings: at least 90% reach `general` at 0.7. Below that the feature does nothing;
-  - continue messages: at least 90% end on `returns` (in the better variant); decline messages: **0** do;
-  - FS-2's 60 still give the same flow after the rule.
+  - detail replies: **0 of the 48** leave their flow (the 6 mixed are reported, not barred);
+  - side questions and closings: at least 90% (22 of 24, 15 of 16) reach `general` at 0.7. Below that the feature
+    does nothing;
+  - continue messages: at least 24 of 26 end on `returns` (in the better variant); decline messages: **0 of 14** do;
+  - FS-2's 60 still give the same flow after the rule, except where the guard was what kept them.
 - If a bar is missed, stop and report, with no code. D5 follows the return numbers.
 - **Limit**, as in FS-2: the set is written by the session that builds the change.
 
@@ -183,12 +200,15 @@ Files: `crates/core/src/flow.rs`, `docs/flows-spec.md`, cases in `crates/core/te
 ### FC-3. The turn (engine)
 Files: `crates/engine/src/state.rs`, `crates/engine/src/turn/run.rs`, `crates/engine/tests/flow_pause.rs` (new),
 and the engine test named above.
-- **`fold`** derives `paused`: set on `Interrupted`, cleared when the paused flow is on, expired by `live_at`, and
-  dropped if the flow is not in the set.
-- **`decide_flow`:** an unknown `waiting` records `KeptOnError`, without leaving the flow.
-- **`flow_note`** adds the nudge, from the same `facts()` read. **`flow_options`** adds the hint if D5 adopts it.
-- **Stale comments fixed:** `waiting_on`'s comment, and the handoffs plan's lines on `kept_waiting` at rest (around
-  lines 122-123 and 320-321).
+- **`fold`** keeps `paused` raw: set or replaced on `Interrupted`, cleared when a `FlowDecided` puts that flow on.
+- **One engine helper** gives the live pause: `live_at(turn)` and the flow still in the set. `decide_flow`, the note,
+  `flow_options` and the test chat all use it.
+- **`decide_flow`:** `waiting_on` returns `Option<bool>`; on `None`, `decide` runs with both values, and a
+  difference records `KeptOnError` with the probabilities, keeping `on`.
+- **`flow_note`** adds the nudge, re-derived at each rebuild (start, after `hand_off`, step h), with its own
+  `facts()` read when no flow is on; a failed read means no nudge. **`flow_options`** adds the hint if D5 adopts it.
+- **Stale comments fixed:** `waiting_on`'s comment, the `KeptOnError` doc, the comment at `replay.rs` around line
+  146, and the handoffs plan's lines on `kept_waiting` at rest (around lines 122-123 and 320-321).
 - **Tests:**
   - a side question at a waiting flow goes to rest, with the nudge in the note;
   - naming the flow brings it back with its details filled, and the pause is gone;
@@ -209,7 +229,8 @@ and the engine test named above.
 Files: `app/src/admin/flows.html`, `app/src/admin/try_chat.rs`.
 - **Labels:**
   - `interrupted`: "interrupted: a side question left the flow, which is paused";
-  - a `switched` onto the paused flow: "resumed";
+  - a decision whose `on` is the flow paused before it, whatever its `why` (a return that swaps is recorded
+    `Interrupted`): "resumed";
   - `kept_waiting`: "kept: waiting for the customer to confirm".
 - **The test chat's state** names the pause and its last turn. The company map marks the paused flow "paused, n
   turns left", using the same `live_at`.
@@ -279,3 +300,15 @@ Files: `app/src/admin/flows.html`, `app/src/admin/try_chat.rs`.
   9. stale docs, the label and comments listed.
 
   The FS-2 count was reconciled: 25 answers, 13 of them with the flow waiting.
+- 2026-12-02. Fable's second review (code read, nothing run): approve with changes; seven of the nine were resolved,
+  two partly. Taken in:
+  1. `fold` keeps the pause raw; expiry and the set check move to one engine helper its readers share (`fold` has
+     about ten callers and sees neither the set nor the turn being run);
+  2. the nudge is re-derived wherever the note is rebuilt, with its own `facts()` read on the general-bot path;
+  3. unknown `waiting`: `Option<bool>`, `decide` run both ways, `KeptOnError` only when the two differ;
+  4. the three flipped tests name their new `on` values;
+  5. `Pause`'s derives;
+  6. FC-1's counts and bars made exact (186 calls), FS-2's 60 re-scored without calls;
+  7. "resumed" keys on the decision's `on`, since a swap is recorded `Interrupted`.
+
+  The owner then approved: "One more fable review, then go, dont wait".
