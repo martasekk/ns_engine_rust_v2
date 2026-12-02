@@ -1,0 +1,23 @@
+[package]
+name = "ns-datastore"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "nsdatastore"
+
+[dependencies]
+ns-core = { path = "../core" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+async-trait = { workspace = true }
+reqwest = { workspace = true }
+tokio = { workspace = true }
+toml = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

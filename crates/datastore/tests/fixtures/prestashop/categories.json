@@ -1,0 +1,116 @@
+{
+ "categories": [
+  {
+   "id": 1,
+   "id_parent": 0,
+   "level_depth": 0,
+   "name": "Kořen",
+   "link_rewrite": "koren"
+  },
+  {
+   "id": 2,
+   "id_parent": 1,
+   "level_depth": 1,
+   "name": "VŠECHNY PRODUKTY »",
+   "link_rewrite": "kategorie"
+  },
+  {
+   "id": 3,
+   "id_parent": 2,
+   "level_depth": 2,
+   "name": "Mobily, Tablety, GPS",
+   "link_rewrite": "mobily-tablety-gps"
+  },
+  {
+   "id": 6,
+   "id_parent": 2,
+   "level_depth": 2,
+   "name": "Ostatní",
+   "link_rewrite": "ostatni"
+  },
+  {
+   "id": 8,
+   "id_parent": 2,
+   "level_depth": 2,
+   "name": "Bílá elektronika",
+   "link_rewrite": "bila-elektronika"
+  },
+  {
+   "id": 9,
+   "id_parent": 2,
+   "level_depth": 2,
+   "name": "Krása a zdraví",
+   "link_rewrite": "krasa-a-zdravi"
+  },
+  {
+   "id": 14,
+   "id_parent": 3,
+   "level_depth": 3,
+   "name": "Mobilní telefony",
+   "link_rewrite": "mobilni-telefony"
+  },
+  {
+   "id": 19,
+   "id_parent": 3,
+   "level_depth": 3,
+   "name": "Příslušenství",
+   "link_rewrite": "prislusenstvi"
+  },
+  {
+   "id": 33,
+   "id_parent": 53,
+   "level_depth": 4,
+   "name": "Elektrické hrnce",
+   "link_rewrite": "elektricke-hrnce"
+  },
+  {
+   "id": 48,
+   "id_parent": 2,
+   "level_depth": 2,
+   "name": "Auto & Moto",
+   "link_rewrite": "auto-moto"
+  },
+  {
+   "id": 53,
+   "id_parent": 8,
+   "level_depth": 3,
+   "name": "Malé spotřebiče",
+   "link_rewrite": "male-spotrebice"
+  },
+  {
+   "id": 116,
+   "id_parent": 48,
+   "level_depth": 3,
+   "name": "Ostatní",
+   "link_rewrite": "ostatni"
+  },
+  {
+   "id": 200,
+   "id_parent": 6,
+   "level_depth": 3,
+   "name": "Kufry a batohy",
+   "link_rewrite": "kufry-a-batohy"
+  },
+  {
+   "id": 201,
+   "id_parent": 2,
+   "level_depth": 2,
+   "name": "Hračky a hry",
+   "link_rewrite": "hracky-a-hry"
+  },
+  {
+   "id": 208,
+   "id_parent": 9,
+   "level_depth": 3,
+   "name": "Péče o nehty",
+   "link_rewrite": "pece-o-nehty"
+  },
+  {
+   "id": 235,
+   "id_parent": 14,
+   "level_depth": 4,
+   "name": "iPhone",
+   "link_rewrite": "iphone"
+  }
+ ]
+}

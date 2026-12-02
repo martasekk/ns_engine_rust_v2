@@ -22,6 +22,7 @@ const INFRASTRUCTURE = [
   "ns-channel-http",
   "ns-pointer",
   "ns-components-std",
+  "ns-datastore",
 ];
 const BINARIES = ["ns-app"];
 

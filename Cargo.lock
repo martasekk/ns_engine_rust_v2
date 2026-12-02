@@ -613,6 +613,7 @@ dependencies = [
  "ns-channel-tcp",
  "ns-components-std",
  "ns-core",
+ "ns-datastore",
  "ns-engine",
  "ns-evolution",
  "ns-identity",
@@ -702,6 +703,21 @@ dependencies = [
  "serde_json",
  "sha2",
  "thiserror",
+ "toml",
+]
+
+[[package]]
+name = "ns-datastore"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "ns-core",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
  "toml",
 ]
 

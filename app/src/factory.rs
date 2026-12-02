@@ -455,6 +455,9 @@ pub(crate) async fn build_engine(
     let transport = Arc::new(nsllm::transport::ReqwestTransport::new());
     let rules = load_rules(cfg)?;
     let tools = build_tools(cfg, schema_profile).await?;
+    if let Some(note) = cfg.datastore_router_note() {
+        eprintln!("{note}");
+    }
 
     // M7 T0.1: the engine hands each of its own calls a sink of its own
     // through the call's context, so this one is only the fallback for calls
@@ -710,7 +713,76 @@ pub(crate) async fn build_tools(
             Err(e) => eprintln!("pointer: {e}\npointer: the desktop actions are not registered."),
         }
     }
+    if let Some(ds) = &cfg.datastore {
+        // `main` has already read this `.env` into the environment; reading it
+        // again here keeps the datastore's own order (environment, then file).
+        let secrets = datastore_secrets()?;
+        let transport =
+            Arc::new(nsdatastore::ReqwestTransport::new(&ds.url).map_err(datastore_error)?);
+        tools.extend(datastore_tools(ds, &secrets, transport).await?);
+    }
     Ok(tools)
+}
+
+fn datastore_error(e: nsdatastore::DatastoreError) -> StartupError {
+    StartupError::Config(format!("[datastore] {e}"))
+}
+
+/// The datastore's keys: the environment, then the `.env` in the folder
+/// `ns-app` runs from (beside `config.toml`).
+pub(crate) fn datastore_secrets() -> Result<nsdatastore::Secrets, StartupError> {
+    nsdatastore::Secrets::from_process(&std::path::Path::new(".").join(nsdatastore::ENV_FILE))
+        .map_err(datastore_error)
+}
+
+/// DS-7 review, finding 2: every company's datastore keys (the search key and
+/// the key the live check reads the shop with), read while the ports are
+/// still free. `serve` builds a company's engine at its first message, so
+/// without this a missing key would quarantine that company then, and its
+/// customer would get no reply; refused here instead, naming the company and
+/// the variable, as `shard_platforms` does for WhatsApp. Sends nothing.
+pub(crate) fn shard_datastore_keys(
+    set: &[TenantConfig],
+    secrets: &nsdatastore::Secrets,
+) -> Result<(), StartupError> {
+    for tenant in set {
+        let Some(ds) = &tenant.app.datastore else {
+            continue;
+        };
+        let named = |e: nsdatastore::DatastoreError| {
+            StartupError::Config(format!("tenant {:?} [datastore] {e}", tenant.id))
+        };
+        secrets.key(&ds.key_env).map_err(named)?;
+        ds.live_check(secrets).map_err(named)?;
+    }
+    Ok(())
+}
+
+/// DS-7: the three catalogue tools of one company's `[datastore]`, over
+/// `transport`. A key set nowhere is a startup error naming its variable, as
+/// for a model role. The probe is one search for no hits on the company's
+/// products index with the search key (3 s at most), so it also catches a key
+/// the service refuses and a prefix with no index behind it. One that fails is
+/// a warning and the tools stay registered, as for the desktop: it may be
+/// fixed by the first question, and until then each tool answers that it is
+/// unavailable.
+pub(crate) async fn datastore_tools(
+    ds: &nsdatastore::DatastoreConfig,
+    secrets: &nsdatastore::Secrets,
+    transport: Arc<dyn nsdatastore::SearchTransport>,
+) -> Result<Vec<Arc<dyn Tool>>, StartupError> {
+    let catalogue =
+        nsdatastore::Catalogue::from_config(ds, secrets, transport).map_err(datastore_error)?;
+    if let Err(e) = catalogue.probe().await {
+        eprintln!(
+            "datastore: {} does not answer a search of the products index of prefix {:?} \
+             ({e});\ndatastore: search_products, get_product and search_info stay registered \
+             and answer that the catalogue is unavailable until it does.",
+            ds.url,
+            ds.index_prefix.as_str()
+        );
+    }
+    Ok(catalogue.into_tools())
 }
 
 /// Dial the agent's messages service, so the person at that machine can talk
@@ -1599,5 +1671,188 @@ mod tests {
             Ok(_) => panic!("a wrong token must be refused"),
         };
         assert!(err.contains("refused"), "{err}");
+    }
+
+    // ---- DS-7: the catalogue tools ----
+
+    /// The shop key the fixture's `[datastore.source]` names. Since the
+    /// owner's fallback (2026-12-01) the live check reads the shop with it
+    /// when `[datastore.live_stock]` is absent, so startup needs it too.
+    const SHOP_KEY: &str = "NS_TEST_SHOP_KEY_2026_12_01";
+
+    /// A config whose `[datastore]` names `key_env` and points at `url`, read
+    /// the way startup reads it: through the tenant loader.
+    fn with_datastore(root: &std::path::Path, id: &str, key_env: &str, url: &str) -> AppConfig {
+        let tenants = root.join(crate::tenant::TENANT_DIR);
+        std::fs::create_dir_all(&tenants).expect("tenants dir");
+        std::fs::write(
+            tenants.join(format!("{id}.toml")),
+            format!(
+                "[datastore]\nurl = {url:?}\nkey_env = {key_env:?}\n\
+                 [datastore.source]\nkind = \"prestashop\"\nurl = \"https://www.shop.example\"\n\
+                 key_env = {SHOP_KEY:?}\ncurrency = \"CZK\"\n\
+                 page_url = \"https://www.shop.example\"\n"
+            ),
+        )
+        .expect("overlay");
+        let mut set = crate::tenant::load_set("", root, "local").expect("loads");
+        set.remove(0).app
+    }
+
+    fn tool_names(tools: &[Arc<dyn Tool>]) -> Vec<String> {
+        tools.iter().map(|t| t.spec().name.clone()).collect()
+    }
+
+    /// DS-7 review, finding 2: `serve` checks every company's catalogue keys
+    /// before the bind, naming the company and the variable, and a company
+    /// without `[datastore]` needs none.
+    #[test]
+    fn serve_refuses_a_company_whose_catalogue_keys_are_missing_before_the_bind() {
+        let root = tempfile::tempdir().expect("tempdir");
+        with_datastore(root.path(), "acme", "ACME_SEARCH", "http://127.0.0.1:1");
+        std::fs::write(
+            root.path()
+                .join(crate::tenant::TENANT_DIR)
+                .join("beta.toml"),
+            // Its own files, so it does not clash with acme's defaults.
+            "[store]\npath = \"beta.sqlite\"\n\
+             [evolution]\nlearned_path = \"beta-learned.toml\"\nledger_path = \"beta-ledger.jsonl\"\n",
+        )
+        .expect("a company without a catalogue");
+        let set = crate::tenant::load_set("", root.path(), "local").expect("loads");
+        assert_eq!(set.len(), 2);
+        let env = root.path().join(".env");
+        let with = |names: &'static [&'static str]| {
+            nsdatastore::Secrets::load(&env, |name| {
+                names.contains(&name).then(|| "a-secret".to_string())
+            })
+            .expect("secrets")
+        };
+        let refused = |secrets: &nsdatastore::Secrets| match shard_datastore_keys(&set, secrets) {
+            Ok(()) => panic!("a missing key passed the check"),
+            Err(e) => e.to_string(),
+        };
+
+        let err = refused(&with(&[]));
+        assert!(err.contains("\"acme\""), "{err}");
+        assert!(err.contains("ACME_SEARCH"), "{err}");
+        // The search key alone is not enough: the live check needs the shop's.
+        let err = refused(&with(&["ACME_SEARCH"]));
+        assert!(err.contains("\"acme\""), "{err}");
+        assert!(err.contains(SHOP_KEY), "{err}");
+        assert!(shard_datastore_keys(&set, &with(&["ACME_SEARCH", SHOP_KEY])).is_ok());
+
+        let plain = tempfile::tempdir().expect("tempdir");
+        let alone = crate::tenant::load_set("", plain.path(), "local").expect("loads");
+        assert!(shard_datastore_keys(&alone, &with(&[])).is_ok());
+    }
+
+    /// The acceptance test for a missing key: startup stops, naming the
+    /// variable, before anything is dialled.
+    #[tokio::test]
+    async fn a_datastore_whose_key_is_set_nowhere_stops_startup_naming_the_variable() {
+        let root = tempfile::tempdir().expect("tempdir");
+        // Never exported by anything: the name is this test's own.
+        let cfg = with_datastore(
+            root.path(),
+            "acme",
+            "NS_TEST_DATASTORE_KEY_UNSET_2026_12_01",
+            "http://127.0.0.1:1",
+        );
+        let err = match build_tools(&cfg, nscore::SchemaProfile::Full).await {
+            Ok(tools) => panic!("started without its key: {:?}", tool_names(&tools)),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            err.contains("NS_TEST_DATASTORE_KEY_UNSET_2026_12_01"),
+            "{err}"
+        );
+        assert!(err.contains("[datastore]"), "{err}");
+    }
+
+    /// The service on a port nothing listens on: a warning, and the three
+    /// tools are registered anyway.
+    #[tokio::test]
+    async fn build_tools_registers_the_three_catalogue_tools_even_when_the_service_is_down() {
+        let root = tempfile::tempdir().expect("tempdir");
+        std::env::set_var("NS_TEST_DATASTORE_KEY_SET_2026_12_01", "search-secret");
+        std::env::set_var(SHOP_KEY, "shop-secret");
+        let cfg = with_datastore(
+            root.path(),
+            "acme",
+            "NS_TEST_DATASTORE_KEY_SET_2026_12_01",
+            "http://127.0.0.1:1",
+        );
+        let tools = build_tools(&cfg, nscore::SchemaProfile::Full)
+            .await
+            .expect("an unreachable service is a warning");
+        assert_eq!(
+            tool_names(&tools),
+            ["get_time", "search_products", "get_product", "search_info"]
+        );
+    }
+
+    /// The tools read the tenant's own indexes: its id is the prefix.
+    #[tokio::test]
+    async fn the_catalogue_tools_search_the_tenants_own_indexes() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let cfg = with_datastore(root.path(), "acme", "ACME_SEARCH", "http://127.0.0.1:1");
+        let ds = cfg.datastore.as_ref().expect("read");
+        let secrets = nsdatastore::Secrets::load(&root.path().join(".env"), |name| {
+            (name == "ACME_SEARCH" || name == SHOP_KEY).then(|| "search-secret".to_string())
+        })
+        .expect("secrets");
+        let empty = serde_json::json!({ "hits": [], "estimatedTotalHits": 0 });
+        let transport = Arc::new(nsdatastore::ScriptedTransport::new(vec![
+            nsdatastore::ScriptedTransport::reply(200, empty.clone()),
+            nsdatastore::ScriptedTransport::reply(200, empty.clone()),
+            nsdatastore::ScriptedTransport::reply(200, empty.clone()),
+            nsdatastore::ScriptedTransport::reply(200, empty),
+        ]));
+        let tools = datastore_tools(ds, &secrets, transport.clone())
+            .await
+            .expect("the tools");
+        assert_eq!(
+            tool_names(&tools),
+            ["search_products", "get_product", "search_info"]
+        );
+        let ctx = nscore::ToolCtx {
+            session: SessionId("s".into()),
+            artifacts: None,
+        };
+        tools[0]
+            .call(&serde_json::json!({ "query": "sluchátka" }), &ctx)
+            .await
+            .expect("an empty answer");
+        tools[2]
+            .call(&serde_json::json!({ "query": "reklamace" }), &ctx)
+            .await
+            .expect("an empty answer");
+        let sent = transport.sent();
+        // The startup probe: a search for no hits, on the tenant's own index.
+        assert_eq!(
+            sent[0].body,
+            Some(serde_json::json!({ "q": "", "limit": 0 }))
+        );
+        let paths: Vec<String> = sent.into_iter().map(|s| s.path).collect();
+        assert_eq!(paths[0], "/indexes/acme_products/search");
+        assert_eq!(paths[1], "/indexes/acme_products/search");
+        assert_eq!(
+            paths.last().map(String::as_str),
+            Some("/indexes/acme_info/search")
+        );
+    }
+
+    #[test]
+    fn the_router_note_is_printed_only_for_a_catalogue_behind_the_router() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let mut cfg = with_datastore(root.path(), "acme", "ACME_SEARCH", "http://127.0.0.1:1");
+        let note = cfg.datastore_router_note().expect("router on by default");
+        assert!(note.contains("chat-tier"), "{note}");
+        assert!(note.contains("[router] enabled = false"), "{note}");
+        cfg.router.enabled = false;
+        assert_eq!(cfg.datastore_router_note(), None);
+        let plain = AppConfig::default();
+        assert_eq!(plain.datastore_router_note(), None);
     }
 }

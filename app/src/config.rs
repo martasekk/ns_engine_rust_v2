@@ -74,7 +74,21 @@ pub struct AppConfig {
     /// from the file itself.
     #[serde(skip)]
     pub resolved_flow: Option<nscore::flow::FlowDef>,
+    /// `[datastore]` — this company's searchable catalogue (public datastore
+    /// plan, DS-7). Read by `nsdatastore::DatastoreConfig` and never by serde
+    /// here, so the importer and the chatbot cannot read one section two ways
+    /// (Q12); filled in by `tenant::load_base` and `tenant::load_overlay`, like
+    /// `resolved_flow`. `None` means no catalogue tools.
+    #[serde(skip)]
+    pub datastore: Option<nsdatastore::DatastoreConfig>,
 }
+
+/// The startup line for a catalogue behind the router: the chat tier carries
+/// only `[router] chat_tools`, so a question asked as chat never sees search.
+pub(crate) const DATASTORE_ROUTER_NOTE: &str =
+    "datastore: [router] enabled = true, so search_products, \
+     get_product and search_info are not offered on chat-tier turns; set [router] enabled = false \
+     to offer them on every turn.";
 
 /// [http] — `ns-app serve`'s HTTP endpoint (`nschannel_http`): the way in
 /// for anything that is not a raw socket.
@@ -1844,6 +1858,14 @@ impl AppConfig {
             (None, None) => None,
         }
     }
+
+    /// DS-7: the one line startup prints when this company has a catalogue
+    /// and the router is on. A warning, not a refusal: the router has its
+    /// own plan (`2026-11-26-classifier-router.md`), and until it lands the
+    /// operator chooses between the router and search on every turn.
+    pub fn datastore_router_note(&self) -> Option<&'static str> {
+        (self.datastore.is_some() && self.router.enabled).then_some(DATASTORE_ROUTER_NOTE)
+    }
 }
 
 #[cfg(test)]
@@ -2256,6 +2278,31 @@ mod tests {
         for t in cfg.llm.roles().expect("example resolves") {
             assert!(!t.model.is_empty());
         }
+    }
+
+    /// DS-7: the example's `[datastore]` is commented out, so the test above
+    /// never reads it. Uncommented, it must pass the datastore's own checks.
+    #[test]
+    fn config_example_datastore_section_checks_once_uncommented() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../config.example.toml");
+        let text = std::fs::read_to_string(path).expect("config.example.toml");
+        let section: String = text
+            .lines()
+            .skip_while(|l| l.trim_end() != "# [datastore]")
+            .take_while(|l| !l.trim().is_empty())
+            .map(|l| {
+                let l = l.strip_prefix('#').unwrap_or(l);
+                format!("{}\n", l.strip_prefix(' ').unwrap_or(l))
+            })
+            .collect();
+        let tenant = nsdatastore::TenantId::parse("repasovnik").expect("an id");
+        let ds = nsdatastore::DatastoreConfig::from_texts(&section, None, &tenant)
+            .expect("the example section checks");
+        assert_eq!(ds.index_prefix.as_str(), "repasovnik");
+        let nsdatastore::SourceConfig::PrestaShop(source) = &ds.source;
+        assert_eq!(source.order_lines(), nsdatastore::OrderLines::On);
+        assert!(source.condition("open_box").is_some());
+        assert!(ds.live_stock.is_some());
     }
 
     /// M11 T0.1, the exit criterion: a bare `[llm.emitter]` produces today's
