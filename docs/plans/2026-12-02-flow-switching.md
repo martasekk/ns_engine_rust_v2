@@ -1,6 +1,6 @@
 # One bot per company: a general chatbot that switches flows on with Jev (2 Dec 2026)
 
-State: **approved 2 Dec 2026 (D1-D5 and the new public items, owner: "Approve, start FS-1"); FS-1 built 2 Dec, not merged; FS-2 done 2 Dec: Jev passed at `min_confidence` 0.7. FS-1 to FS-6 built 2 Dec and live-checked on `openrouter/free`; not merged.** Branch `flow-switching`, cut from main at the merge of the flow editor
+State: **approved 2 Dec 2026 (D1-D5 and the new public items, owner: "Approve, start FS-1"); FS-1 built 2 Dec, not merged; FS-2 done 2 Dec: Jev passed at `min_confidence` 0.7. FS-1 to FS-6 built 2 Dec, live-checked on `openrouter/free`, merged into main 2 Dec (fast-forward).** Branch `flow-switching`, cut from main at the merge of the flow editor
 and its test chat. Step ids `FS-<n>`. Rules: `CLAUDE.md`, `docs/rust-guardrails.md`.
 Related: `2026-11-26-classifier-router.md` (turn routing by the Jev classifier, on branch `architecture-cleanup`; JR-1 merged, JR-2
 onwards wait on approvals). This plan reuses its client, its recorded event and its replay rule and does not repeat
@@ -195,4 +195,5 @@ Live: the owner's case ("I want to return my coffee" from the general bot) on th
   - "Chci vrátit kávu, přišla rozbitá": returns 1.000, `switched`; 4.8 s; the returns details were then asked for. The free model wrote its `remember_fact` call as JSON text inside its reply instead of calling it, so the customer saw the JSON and the reason was not stored: the model's fault, not the switch's (the same kind of leak as the raw `<ask_clarification>` seen on 2 Dec).
   - "Kde je moje objednávka ZR-1002?": no reply within 180 s (the free router stalling, as on 2 Dec); the turn finished minutes later, and the chat's state then had `order_status` on, so Jev switched from returns (still waiting for details) to order status. Its probabilities were not captured.
   - Result: the switching behaved as designed on all three: general, then returns, then order status, each at 1.000, so 0.7 was not tested near the line. Not usable as a quality check of the bot: `openrouter/free` leaked a tool call as text and stalled one turn for minutes. A turn in the test chat still has no time limit (noted 2 Dec).
-  - Left: a run on a paid model the owner names, and a set of messages written by someone else (FS-2's limit); then merging `flow-switching` into main, and the D4 decision (hosted Jev for real customer text) before production can switch flows.
+  - Left: a run on a paid model the owner names, and a set of messages written by someone else (FS-2's limit); then the D4 decision (hosted Jev for real customer text) before production can switch flows.
+- 2026-12-02. **Merged into main** on the owner's "Merge into main", as a fast-forward (main had not moved since `33439d3`). Left: a live run on a paid model, and D4 before production switches flows.
