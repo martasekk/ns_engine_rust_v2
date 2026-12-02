@@ -2,7 +2,7 @@
 
 State: **draft, not approved.** Nothing built. Branch `flow-switching`, cut from main at the merge of the flow editor
 and its test chat. Step ids `FS-<n>`. Rules: `CLAUDE.md`, `docs/rust-guardrails.md`.
-Related: `2026-11-26-classifier-router.md` (the Jev router, on branch `architecture-cleanup`; JR-1 merged, JR-2
+Related: `2026-11-26-classifier-router.md` (turn routing by the Jev classifier, on branch `architecture-cleanup`; JR-1 merged, JR-2
 onwards wait on approvals). This plan reuses its client, its recorded event and its replay rule and does not repeat
 them. `2026-11-26-flow-editor-fixes.md` (the editor and the test chat this builds on).
 
@@ -15,6 +15,17 @@ them. `2026-11-26-flow-editor-fixes.md` (the editor and the test chat this build
 - The model: "company model. I would want to merge the two pages, or rather include the editor in the company, and
   the whole flows settings should be for the one bot. If they want multiple bots, it would show an empty, yet to be
   filled editor."
+
+## Jev (web read 2 Dec 2026, not checked by a call)
+
+- **Jev** (`typesafe/jev-1.13`; some OpenRouter pages list 1.14 as newest, and `~typesafe/jev-latest` tracks the
+  newest) answers typed questions about a text with a probability per option and generates nothing. Listed at
+  $0.042 per million input tokens and no output charge, 32k context, and reachable with the existing OpenRouter key
+  (no TypeSafe account). Sources: OpenRouter's Jev guide and its Jev classification cookbook.
+- **Jev Router** (`typesafe/jev-router`) is a different product: it uses Jev to pick which model answers a request.
+  It is what RQ-4 ran as the reply model on 1 Dec (`retrieval-split-eval` log). It is not the flow classifier.
+- Not known: Czech accuracy, latency, data retention (classifier-router Q1), and the exact request shape through
+  OpenRouter. FS-2 measures the first two before any Rust.
 
 ## Today
 
@@ -36,10 +47,12 @@ them. `2026-11-26-flow-editor-fixes.md` (the editor and the test chat this build
 - **Switching on.** At the start of each turn, before the emitter is called, Jev is asked one `choice` question:
   which of `general` and the company's flows this message is about. The options' texts are the flow descriptions.
   The answer is recorded as an event, so a replay reads it back and never asks again (classifier-router D1).
-- **Which flow is on** is a pure function of the recorded answers:
+- **Which flow is on** is decided once, live, at the start of the turn, and the decision itself is recorded (the
+  flow on after it, the reason, and Jev's probabilities). A later turn and a replay read the last recorded decision;
+  nothing is recomputed from history, because the facts each past turn saw are not kept per turn. The live rule:
   - a different flow at or above `min_confidence` switches to it;
   - `general` at or above it switches the flow off, but only when the active flow is not waiting for a detail
-    (its "still needed" line is empty). "jana@example.com" in answer to "what is your email?" keeps the flow on;
+    (its "still needed" line is empty now). "jana@example.com" in answer to "what is your email?" keeps the flow on;
   - anything below the threshold, an error or a timeout keeps whatever was on (fail safe: never drop a flow halfway
     because the classifier was slow).
 - **While a flow is on** it works as today: its tools, its "still needed" line, and the mid-turn recompute after a
@@ -55,7 +68,7 @@ them. `2026-11-26-flow-editor-fixes.md` (the editor and the test chat this build
 |---|---|---|
 | D1 | Where a company's flows live | `tenants/<company>/flows/<flow>/<version>.json`, beside `tenants/<company>.toml`. The shared `flows/` and `[library] flow` keep working for a company that still names one, so nothing running breaks |
 | D2 | Which flows a company runs | Every flow in its folder. No list to keep in step; a flow is switched off by deleting it or by a `disabled` flag (FS-1) |
-| D3 | What Jev sees | The current message and the two turns before it, as in classifier-router section 2, plus the option texts. One call per turn, also when the router's tier question is asked: two questions in the same call |
+| D3 | What Jev sees | The current message and the two turns before it, as in classifier-router section 2, plus the option texts. One call per turn, also when the router's tier question is asked: two questions in the same call. That pulls in an item classifier-router lists under "Not scheduled" ("more questions in the same call"); that plan gets a line saying so when this one is approved |
 | D4 | Hosted Jev for customer messages | Classifier-router Q1, still open. Without a yes, FS-5 onwards stays off in production and runs only in the test chat |
 | D5 | When no classifier is configured | The old rule: a company with exactly one flow keeps it on for every turn (today's behaviour); with several flows and no classifier, startup fails with the company named |
 
@@ -63,11 +76,16 @@ them. `2026-11-26-flow-editor-fixes.md` (the editor and the test chat this build
 
 - `nscore::flow::FlowDef`: `description: String` (`#[serde(default)]`, so every v1 file still loads; the v1 editor
   would drop it on save) and `disabled: bool` (same).
-- `nscore::flow::FlowSet` (the company's flows by id, with `active(&[FlowSwitch]) -> Option<&FlowDef>`, the pure
-  rule above) and `nscore::flow::FlowSwitch` (one recorded answer).
-- The recorded answer: either a field on classifier-router's `EventKind::Routed` (`flow: Option<FlowChoice>`) when
-  both plans are built together, or its own `EventKind::FlowClassified { probabilities, chosen }` when FS lands
-  first. Old logs stay readable; a binary built before this cannot read a log that has the new event.
+- `nscore::flow::FlowSet` (the company's flows by id) with the pure rule
+  `decide(&self, on: Option<&str>, answer: Option<&Classification>, waiting: bool, min: Permille) -> FlowDecision`,
+  where `waiting` is "the flow on now still needs a detail", computed live from the store before the call.
+- `nscore::flow::FlowDecision { on: Option<String>, why: FlowWhy }` and
+  `enum FlowWhy { Switched, KeptWaiting, KeptLowConfidence, KeptOnError, Ended, NoClassifier }`.
+- The recorded decision: `EventKind::FlowDecided { on: Option<String>, why: FlowWhy, probabilities: BTreeMap<String,
+  Permille> }`. The flow on at a turn is the `on` of the last `FlowDecided`, read by `fold`. If classifier-router is
+  built in the same go, this can instead be a field on its `Routed`. Old logs stay readable; a binary built before
+  this cannot read a log that has the new event. `Classification` and `Permille` are classifier-router's (its
+  approval 1).
 - Engine config: `flows: Option<Arc<FlowSet>>` replaces `flow: Option<Arc<FlowDef>>`.
 - No new dependency. The Jev client is classifier-router JR-6 (`crates/llm/src/decide.rs` on the existing
   `HttpTransport`).
@@ -95,8 +113,8 @@ answer switches a flow off while it waits for a detail (checked against the rule
 
 ### FS-3. Flows as a set, and the general bot (core and engine; no classifier yet)
 Files: `crates/core/src/flow.rs`, `crates/engine/src/turn/{config,run,prompt,legal}.rs`, `crates/engine/tests/flow.rs`.
-`FlowDef.description`, `disabled`, `FlowSet`, the pure `active` rule with table tests (switch, keep while waiting,
-low confidence keeps, error keeps). With no flow on: the "What you can help with" block and flow-only tools hidden.
+`FlowDef.description`, `disabled`, `FlowSet`, `FlowDecision`, and the pure `FlowSet::decide` with table tests
+(switch, keep while waiting, low confidence keeps, error keeps, confident `general` ends). With no flow on: the "What you can help with" block and flow-only tools hidden.
 Acceptance: the six existing flow tests unchanged and green; new turn-loop tests for the general bot's offer and
 guidance; a one-flow company replays byte for byte as before.
 
