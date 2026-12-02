@@ -185,6 +185,9 @@ pub(crate) enum TenantError {
         name: String,
         detail: String,
     },
+    /// The company's own flow folder holds what it cannot run yet: more than one flow, or a flow
+    /// beside a shared `[library] flow`, or a folder that cannot be read.
+    CompanyFlows { tenant: String, detail: String },
     /// A library name that is not usable as a file name. Refused before it
     /// is joined onto a directory, because the join is what would turn
     /// `../../secrets` into a file read.
@@ -259,6 +262,7 @@ impl std::fmt::Display for TenantError {
                 name,
                 detail,
             } => write!(f, "tenant {tenant:?}: flow {name:?}: {detail}"),
+            Self::CompanyFlows { tenant, detail } => write!(f, "tenant {tenant:?}: {detail}"),
             Self::BadLibraryName { tenant, kind, name } => write!(
                 f,
                 "tenant {tenant:?}: {name:?} is not usable as a {kind} name — letters, \
@@ -513,22 +517,114 @@ fn resolve_library(
             }
             Ok(Some(flow)) => flow,
         };
-        let errors = flow.validate();
-        if !errors.is_empty() {
-            let detail = errors
-                .iter()
-                .map(|e| e.to_string())
-                .collect::<Vec<_>>()
-                .join("; ");
+        app.resolved_flow = Some(validated(flow, id, name)?);
+    }
+    resolve_own_flows(app, root, id)
+}
+
+/// The flow, or the company refused with every error `validate` finds in it.
+fn validated(
+    flow: nscore::flow::FlowDef,
+    tenant: &str,
+    name: String,
+) -> Result<nscore::flow::FlowDef, TenantError> {
+    let errors = flow.validate();
+    if errors.is_empty() {
+        return Ok(flow);
+    }
+    let detail = errors
+        .iter()
+        .map(|e| e.to_string())
+        .collect::<Vec<_>>()
+        .join("; ");
+    Err(TenantError::MalformedFlow {
+        tenant: tenant.to_string(),
+        name,
+        detail,
+    })
+}
+
+/// The company's own flows, in `tenants/<id>/flows/` (flow-switching plan, D1). One runs on every
+/// turn, as a `[library] flow` does. More than one needs the flow classifier, which is not built
+/// yet, so the company is refused by name rather than started on a flow picked for it (D5).
+// shortcut: at most one own flow per company, until FS-5 of docs/plans/2026-12-02-flow-switching.md
+// switches between them.
+fn resolve_own_flows(app: &mut AppConfig, root: &Path, id: &str) -> Result<(), TenantError> {
+    let own_root = company_flow_root(root, id);
+    let refuse = |detail: String| TenantError::CompanyFlows {
+        tenant: id.to_string(),
+        detail,
+    };
+    let own = crate::flowlib::list(&own_root).map_err(refuse)?;
+    let Some(first) = own.first() else {
+        return Ok(());
+    };
+    let folder = own_root
+        .join(crate::flowlib::FLOW_DIR)
+        .display()
+        .to_string();
+    let names = own
+        .iter()
+        .map(|f| f.id.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    if let Some(shared) = &app.library.flow {
+        return Err(refuse(format!(
+            "[library] flow names the shared flow {shared:?}, and {folder} holds flows of its own \
+             ({names}). Only one can run: take the [library] flow line out, or remove the folder."
+        )));
+    }
+    if own.len() > 1 {
+        return Err(refuse(format!(
+            "{folder} holds {} flows ({names}). Until flow switching is built \
+             (docs/plans/2026-12-02-flow-switching.md), a company runs at most one: delete the others \
+             or move them out.",
+            own.len()
+        )));
+    }
+    let flow = match crate::flowlib::load(&own_root, &first.id, None) {
+        Ok(Some(flow)) => flow,
+        Ok(None) => return Ok(()),
+        Err(detail) => {
             return Err(TenantError::MalformedFlow {
                 tenant: id.to_string(),
-                name,
+                name: first.id.clone(),
                 detail,
-            });
+            })
         }
-        app.resolved_flow = Some(flow);
-    }
+    };
+    app.resolved_flow = Some(validated(flow, id, first.id.clone())?);
     Ok(())
+}
+
+/// Where a company's own files beyond its overlay live: `tenants/<id>/`. Its flows are in
+/// `tenants/<id>/flows/`, laid out as the shared `flows/` is.
+pub(crate) fn company_flow_root(root: &Path, id: &str) -> std::path::PathBuf {
+    root.join(TENANT_DIR).join(id)
+}
+
+/// A company's config, the base with its overlay laid over it, without resolving its library. The
+/// flow editor's test chat reads its model from this, so a company whose flows stop it from
+/// starting can still be tried.
+pub(crate) fn company_config(
+    base_text: &str,
+    root: &Path,
+    id: &str,
+) -> Result<AppConfig, TenantError> {
+    if !valid_library_name(id) {
+        return Err(TenantError::BadLibraryName {
+            tenant: id.to_string(),
+            kind: "company",
+            name: id.to_string(),
+        });
+    }
+    let path = root.join(TENANT_DIR).join(format!("{id}.toml"));
+    let shown = path.display().to_string();
+    let overlay_text = std::fs::read_to_string(&path).map_err(|_| TenantError::Missing {
+        tenant: id.to_string(),
+        path: shown.clone(),
+    })?;
+    overlay(base_text, &overlay_text, id, &shown)
 }
 
 /// Whether this text is a module file, and how many components it holds.
@@ -814,6 +910,100 @@ mod tests {
         let root = tempfile::tempdir().expect("tempdir");
         let set = load_base(BASE, root.path(), "local").expect("the base loads");
         assert!(set.app.resolved_flow.is_none());
+    }
+
+    /// A flow named `id`, with no roles, for the company-folder tests.
+    fn named_flow(id: &str, version: u32) -> nscore::flow::FlowDef {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "version": version, "roles": {}, "required_roles": [],
+            "actions": [], "fast_path": [], "reply_template": null
+        }))
+        .expect("test flow")
+    }
+
+    /// FS-1 (D1, D5). A company's one flow in `tenants/<id>/flows/` runs, newest version, like `[library] flow`.
+    #[test]
+    fn a_company_runs_the_one_flow_in_its_own_folder() {
+        let root = tenants(&[
+            (
+                "acme",
+                "[store]\npath = \"acme.sqlite\"\n[evolution]\nlearned_path = \"acme-learned.toml\"\n\
+                 ledger_path = \"acme-ledger.json\"\n",
+            ),
+            (
+                "beta",
+                "[store]\npath = \"beta.sqlite\"\n[evolution]\nlearned_path = \"beta-learned.toml\"\n\
+                 ledger_path = \"beta-ledger.json\"\n",
+            ),
+        ]);
+        let acme = company_flow_root(root.path(), "acme");
+        crate::flowlib::put(&acme, &named_flow("orders", 1)).expect("v1");
+        crate::flowlib::put(&acme, &named_flow("orders", 2)).expect("v2");
+        let set = load_set(BASE, root.path(), "local").expect("the set loads");
+        let flow_of = |id: &str| {
+            set.iter()
+                .find(|t| t.id == id)
+                .and_then(|t| t.app.resolved_flow.clone())
+        };
+        let flow = flow_of("acme").expect("acme runs its flow");
+        assert_eq!((flow.id.as_str(), flow.version), ("orders", 2));
+        assert!(
+            flow_of("beta").is_none(),
+            "another company's folder is not beta's"
+        );
+    }
+
+    /// FS-1 (D5). Two flows and no classifier yet: the company does not start, and the message names it.
+    #[test]
+    fn a_company_with_two_flows_does_not_start_yet() {
+        let root = tenants(&[("acme", "")]);
+        let acme = company_flow_root(root.path(), "acme");
+        crate::flowlib::put(&acme, &named_flow("orders", 1)).expect("orders");
+        crate::flowlib::put(&acme, &named_flow("returns", 1)).expect("returns");
+        let err = load_set(BASE, root.path(), "local")
+            .err()
+            .expect("two flows are refused");
+        let text = err.to_string();
+        assert!(
+            text.contains("acme") && text.contains("orders") && text.contains("returns"),
+            "got {text}"
+        );
+    }
+
+    /// FS-1. A shared `[library] flow` and flows of its own: refused, since only one can run.
+    #[test]
+    fn a_shared_flow_and_an_own_flow_are_refused_together() {
+        let root = tenants(&[("acme", "[library]\nflow = \"trip\"\n")]);
+        crate::flowlib::put(root.path(), &a_flow(1, &[])).expect("shared trip");
+        let acme = company_flow_root(root.path(), "acme");
+        crate::flowlib::put(&acme, &named_flow("orders", 1)).expect("own orders");
+        let err = load_set(BASE, root.path(), "local")
+            .err()
+            .expect("both are refused");
+        let text = err.to_string();
+        assert!(
+            text.contains("trip") && text.contains("orders"),
+            "got {text}"
+        );
+    }
+
+    /// FS-1. The model a company runs on is the base with its overlay, even when its flows would stop it.
+    #[test]
+    fn a_company_config_without_its_library() {
+        let root = tenants(&[("acme", "[llm.emitter]\nmodel = \"acme-model\"\n")]);
+        let acme = company_flow_root(root.path(), "acme");
+        crate::flowlib::put(&acme, &named_flow("orders", 1)).expect("orders");
+        crate::flowlib::put(&acme, &named_flow("returns", 1)).expect("returns");
+        let app = company_config(BASE, root.path(), "acme").expect("the config merges");
+        let target = app
+            .llm
+            .role(crate::config::Role::Emitter)
+            .expect("an emitter");
+        assert_eq!(target.model, "acme-model");
+        assert!(
+            company_config(BASE, root.path(), "nobody").is_err(),
+            "no overlay, no company"
+        );
     }
 
     /// D5. Modules add; they do not replace. A company keeps the components

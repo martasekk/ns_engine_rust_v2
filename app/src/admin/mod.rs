@@ -211,6 +211,32 @@ async fn route(admin: &Arc<Admin>, request: &Request) -> Response {
     }
 }
 
+/// Where the flows a request is about live. `?company=<id>` names a company, whose flows are in
+/// `tenants/<id>/flows/` (flow-switching plan, D1); without it, the shared library `flows/` that
+/// `[library] flow` names from. A company is refused unless `tenants/<id>.toml` is there, so a
+/// typo cannot start a folder nobody runs.
+fn flow_root(admin: &Admin, request: &Request) -> Result<PathBuf, Response> {
+    let Some(id) = request.query("company") else {
+        return Ok(admin.root.clone());
+    };
+    if !crate::tenant::valid_library_name(&id) {
+        return Err(bad_request(format!(
+            "{id:?} is not a usable company id: letters, digits, - and _ only"
+        )));
+    }
+    let overlay = admin
+        .root
+        .join(crate::tenant::TENANT_DIR)
+        .join(format!("{id}.toml"));
+    if !overlay.is_file() {
+        return Err(Response::json(
+            404,
+            &serde_json::json!({ "error": format!("no company {id}: {} is not there", overlay.display()) }),
+        ));
+    }
+    Ok(crate::tenant::company_flow_root(&admin.root, &id))
+}
+
 /// Constant-time, because a comparison that stops at the first wrong byte
 /// tells a local script how much of the token it has guessed.
 fn authorised(admin: &Arc<Admin>, request: &Request) -> bool {
@@ -989,6 +1015,159 @@ mod tests {
         assert!(html.contains("Flows"), "the editor");
         assert!(html.contains("/api/flows"), "the flows endpoints it calls");
         assert!(!html.contains("/admin/api"), "no call to the old paths");
+    }
+
+    /// A flow document with no roles, as the editor posts it.
+    fn flow_body(id: &str, version: u32) -> String {
+        serde_json::json!({
+            "id": id, "version": version, "roles": {}, "required_roles": [],
+            "actions": [], "fast_path": [], "reply_template": null
+        })
+        .to_string()
+    }
+
+    /// Two companies, each with `tenants/<id>.toml`.
+    fn two_companies() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join("tenants")).expect("tenants/");
+        for id in ["acme", "beta"] {
+            std::fs::write(dir.path().join("tenants").join(format!("{id}.toml")), "")
+                .expect("overlay");
+        }
+        dir
+    }
+
+    /// FS-1 (D1). A company's flows are its own: the same id saved for two companies is two files,
+    /// and each company's list shows only its own.
+    #[tokio::test]
+    async fn each_company_saves_and_lists_its_own_flows() {
+        let dir = two_companies();
+        let admin = admin(dir.path());
+        let call = |method: &'static str, path: String, body: String| {
+            let admin = admin.clone();
+            async move { route(&admin, &request(method, &path, Some("the-token"), &body)).await }
+        };
+        let saved = call(
+            "POST",
+            "/api/flows/orders?company=acme".into(),
+            flow_body("orders", 1),
+        )
+        .await;
+        assert_eq!(
+            saved.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&saved.body)
+        );
+        let saved = call(
+            "POST",
+            "/api/flows/orders?company=beta".into(),
+            flow_body("orders", 1),
+        )
+        .await;
+        assert_eq!(saved.status, 200, "beta's v1 is not acme's v1");
+        let saved = call(
+            "POST",
+            "/api/flows/returns?company=acme".into(),
+            flow_body("returns", 1),
+        )
+        .await;
+        assert_eq!(saved.status, 200);
+        for id in ["acme", "beta"] {
+            assert!(dir
+                .path()
+                .join("tenants")
+                .join(id)
+                .join("flows")
+                .join("orders")
+                .join("1.json")
+                .is_file());
+        }
+        assert!(
+            !dir.path().join("flows").exists(),
+            "nothing lands in the shared library"
+        );
+        let listed = |response: Response| -> Vec<String> {
+            let body: serde_json::Value = serde_json::from_slice(&response.body).expect("JSON");
+            body["flows"]
+                .as_array()
+                .expect("a list")
+                .iter()
+                .map(|f| f["id"].as_str().unwrap_or_default().to_string())
+                .collect()
+        };
+        let acme = call("GET", "/api/flows?company=acme".into(), String::new()).await;
+        assert_eq!(listed(acme), ["orders", "returns"]);
+        let beta = call("GET", "/api/flows?company=beta".into(), String::new()).await;
+        assert_eq!(listed(beta), ["orders"]);
+        let shared = call("GET", "/api/flows".into(), String::new()).await;
+        assert!(
+            listed(shared).is_empty(),
+            "no company named: the shared library"
+        );
+    }
+
+    /// FS-1. A company that has no overlay, or a name that is not one, is refused before any file is touched.
+    #[tokio::test]
+    async fn flows_of_an_unknown_company_are_refused() {
+        let dir = two_companies();
+        let admin = admin(dir.path());
+        for (method, path, body) in [
+            ("GET", "/api/flows?company=nobody", String::new()),
+            (
+                "POST",
+                "/api/flows/orders?company=nobody",
+                flow_body("orders", 1),
+            ),
+            ("POST", "/api/try/seed?company=nobody", "{}".to_string()),
+        ] {
+            let refused = route(&admin, &request(method, path, Some("the-token"), &body)).await;
+            assert_eq!(refused.status, 404, "{method} {path}");
+        }
+        let bad = route(
+            &admin,
+            &request("GET", "/api/flows?company=..%2Facme", Some("the-token"), ""),
+        )
+        .await;
+        assert_eq!(bad.status, 400);
+        assert!(!dir.path().join("tenants").join("nobody").exists());
+    }
+
+    /// FS-1. "load sample flows" in a company's editor writes into that company's folder.
+    #[tokio::test]
+    async fn sample_flows_load_into_the_company() {
+        let dir = two_companies();
+        let admin = admin(dir.path());
+        let seeded = route(
+            &admin,
+            &request(
+                "POST",
+                "/api/try/seed?company=acme",
+                Some("the-token"),
+                "{}",
+            ),
+        )
+        .await;
+        assert_eq!(
+            seeded.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&seeded.body)
+        );
+        let acme = dir.path().join("tenants").join("acme").join("flows");
+        assert!(acme.join("order_status").join("1.json").is_file());
+        assert!(acme.join("returns").join("1.json").is_file());
+        assert!(!dir.path().join("tenants").join("beta").exists());
+    }
+
+    /// FS-1. The company page carries its flow editor, scoped to the company.
+    #[tokio::test]
+    async fn the_settings_page_embeds_each_company_s_flow_editor() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let admin = admin(dir.path());
+        let page = route(&admin, &request("GET", "/", None, "")).await;
+        let html = String::from_utf8(page.body).expect("the page is UTF-8");
+        assert!(html.contains("/flows?company="), "the editor, per company");
     }
 
     #[tokio::test]

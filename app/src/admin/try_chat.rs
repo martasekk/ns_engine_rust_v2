@@ -2,7 +2,8 @@
 //! turns against a made-up shop. Each chat has its own in-memory store and its own copy of the sample
 //! shop, and the sample shop's three tools are the only tools it has. It never builds the company's
 //! configured tools, so it cannot reach a real shop or anything else the config names. The model is
-//! the one `config.toml` names for the emitter.
+//! the company's emitter (`config.toml` with `tenants/<id>.toml` over it) when the page names a
+//! company with `?company=`, and the base config's otherwise.
 //!
 //! The flow is the one the page sends with each request, saved or not, so an edit can be tried before
 //! it is saved.
@@ -47,7 +48,8 @@ pub(crate) struct Model {
     pub describe: String,
 }
 
-type ModelFactory = Arc<dyn Fn(&Path) -> Result<Model, TryError> + Send + Sync>;
+/// Builds the model from the config it is handed (the company's, or the base one).
+type ModelFactory = Arc<dyn Fn(AppConfig) -> Result<Model, TryError> + Send + Sync>;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum TryError {
@@ -140,12 +142,21 @@ impl Chats {
     }
 }
 
-/// The emitter `config.toml` in the admin's folder names, with the same overrides `main` applies.
-fn configured_model(root: &Path) -> Result<Model, TryError> {
+/// The config a test chat's model comes from: `config.toml` in the admin's folder, with the company's
+/// overlay laid over it when one is named. The company's library is not resolved, so a company whose
+/// flows keep it from starting can still be tried here.
+fn model_config(root: &Path, company: Option<&str>) -> Result<AppConfig, TryError> {
     // A folder with no config.toml runs on the defaults, as `ns-app` itself does.
     let text = std::fs::read_to_string(root.join("config.toml")).unwrap_or_default();
-    let mut cfg =
-        AppConfig::parse(&text).map_err(|e| TryError::Model(format!("config.toml: {e}")))?;
+    match company {
+        None => AppConfig::parse(&text).map_err(|e| TryError::Model(format!("config.toml: {e}"))),
+        Some(id) => crate::tenant::company_config(&text, root, id)
+            .map_err(|e| TryError::Model(e.to_string())),
+    }
+}
+
+/// The emitter `cfg` names, with the same overrides `main` applies.
+fn configured_model(mut cfg: AppConfig) -> Result<Model, TryError> {
     cfg.llm.apply_overrides(
         crate::env_override("NS_PROVIDER"),
         crate::env_override("NS_MODEL"),
@@ -176,15 +187,21 @@ fn configured_model(root: &Path) -> Result<Model, TryError> {
 
 /// The test chat's endpoints, or None when the request is not one of them. Called after the token check.
 pub(super) async fn route(admin: &super::Admin, request: &Request) -> Option<Response> {
-    if request.method != "POST" {
+    if request.method != "POST" || !request.path().starts_with("/api/try/") {
         return None;
     }
+    // The company the editor is open for, refused here when it is not one (flow-switching plan, FS-1).
+    let flow_root = match super::flow_root(admin, request) {
+        Ok(root) => root,
+        Err(refused) => return Some(refused),
+    };
+    let company = request.query("company");
     let result = match request.path() {
-        "/api/try/turn" => turn(admin, &request.body).await,
+        "/api/try/turn" => turn(admin, company.as_deref(), &request.body).await,
         "/api/try/state" => state(admin, &request.body).await,
         "/api/try/reset" => reset(admin, &request.body).await,
         "/api/try/shop" => shop(admin, &request.body).await,
-        "/api/try/seed" => seed(&admin.root),
+        "/api/try/seed" => seed(&flow_root),
         _ => return None,
     };
     Some(match result {
@@ -420,7 +437,11 @@ fn steps(events: &[nscore::Event], turn: u32) -> Vec<serde_json::Value> {
     out
 }
 
-async fn turn(admin: &super::Admin, bytes: &[u8]) -> Result<serde_json::Value, TryError> {
+async fn turn(
+    admin: &super::Admin,
+    company: Option<&str>,
+    bytes: &[u8],
+) -> Result<serde_json::Value, TryError> {
     let body = body(bytes)?;
     let id = chat_id(&body)?;
     let flow = flow_of(&body)?;
@@ -431,7 +452,7 @@ async fn turn(admin: &super::Admin, bytes: &[u8]) -> Result<serde_json::Value, T
         .filter(|t| !t.is_empty())
         .ok_or_else(|| TryError::BadRequest("`text` is empty".into()))?
         .to_string();
-    let model = (admin.chats.model)(&admin.root)?;
+    let model = (admin.chats.model)(model_config(&admin.root, company)?)?;
     let describe = model.describe.clone();
     let chat = admin.chats.chat(&id).await;
     // tokio Mutex held across the turn's awaits on purpose: it serializes this one chat's turns.
@@ -543,7 +564,7 @@ mod tests {
 
     fn scripted(proposals: Vec<Proposal>) -> ModelFactory {
         let proposals = Arc::new(std::sync::Mutex::new(Some(proposals)));
-        Arc::new(move |_root: &Path| {
+        Arc::new(move |_cfg: AppConfig| {
             let next = proposals.lock().unwrap().take().unwrap_or_default();
             Ok(Model {
                 emitter: Box::new(ScriptedEmitter::new(next)),
@@ -551,6 +572,29 @@ mod tests {
                 describe: "scripted".into(),
             })
         })
+    }
+
+    /// FS-1. The test chat runs on the company's model: the base config with the company's overlay.
+    #[test]
+    fn the_test_chat_model_is_the_company_s() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[llm]\nprovider = \"ollama\"\n[llm.emitter]\nmodel = \"base-model\"\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.path().join("tenants")).unwrap();
+        std::fs::write(
+            dir.path().join("tenants").join("acme.toml"),
+            "[llm.emitter]\nmodel = \"acme-model\"\n",
+        )
+        .unwrap();
+        let model_of = |company: Option<&str>| {
+            let cfg = model_config(dir.path(), company).expect("a config");
+            cfg.llm.role(Role::Emitter).expect("an emitter").model
+        };
+        assert_eq!(model_of(Some("acme")), "acme-model");
+        assert_eq!(model_of(None), "base-model");
     }
 
     fn admin(root: &Path, model: ModelFactory) -> Arc<super::super::Admin> {
@@ -680,7 +724,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let admin = admin(
             dir.path(),
-            Arc::new(|_root: &Path| -> Result<Model, TryError> {
+            Arc::new(|_cfg: AppConfig| -> Result<Model, TryError> {
                 Err(TryError::Model("none".into()))
             }),
         );
@@ -767,7 +811,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let admin = admin(
             dir.path(),
-            Arc::new(|_root: &Path| -> Result<Model, TryError> {
+            Arc::new(|_cfg: AppConfig| -> Result<Model, TryError> {
                 Err(TryError::Model("OPENROUTER_API_KEY is not set".into()))
             }),
         );

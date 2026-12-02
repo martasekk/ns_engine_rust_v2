@@ -18,6 +18,10 @@ one chunk at a time (log: `docs/haiku-trial-log.md`).
   resolved like `[library] persona`: the highest version of `flows/<id>/` is loaded and validated at
   startup. A missing or invalid flow stops startup with the company named. Restart to pick up an edit, as
   for personas.
+- **A company's own flows** (since 2 Dec 2026, `docs/plans/2026-12-02-flow-switching.md`, FS-1). A company
+  may instead keep its flows in `tenants/<company>/flows/<id>/<version>.json`, edited from the Flows tab of
+  its page in the settings. One flow there runs on every turn, like `[library] flow`. Until flow switching
+  (FS-5) is built, more than one, or one beside a `[library] flow`, stops startup with the company named.
 - **What a flow does in a turn** (engine). Before the loop, once per turn, the engine reads the fact keys
   in the turn's scope (`memory.facts(&scope, "")`). A role is *filled* when the fact key its slot names
   exists. Then:
@@ -71,6 +75,11 @@ newtypes, so the JSON is identical).
 
 `<id>` must pass `valid_library_name` (tenant.rs); otherwise 400. (Validate is not under `/api/flows/` so
 that no flow id is reserved.)
+
+Every `/api/flows…` and `/api/try/…` endpoint takes an optional `?company=<id>`: the flows are then that
+company's own (`tenants/<id>/flows/`), and the test chat answers with that company's model. A company id that
+is not a usable name is 400; one with no `tenants/<id>.toml` is 404. The page reads the same parameter from its
+own address (`/flows?company=<id>`), which is how the settings page embeds it.
 
 ## Chunks
 

@@ -387,12 +387,18 @@ const $ = id => document.getElementById(id);
 const TOKEN = (() => {
   const fromHash = new URLSearchParams(location.hash.slice(1)).get('token');
   if (fromHash) sessionStorage.setItem('ns_admin_token', fromHash);
-  try { history.replaceState(null, '', location.pathname); } catch (e) {}
+  // The query stays: it names the company this editor is open for.
+  try { history.replaceState(null, '', location.pathname + location.search); } catch (e) {}
   return fromHash || sessionStorage.getItem('ns_admin_token') || '';
 })();
 const token = () => TOKEN;
+// The company whose flows these are (tenants/<id>/flows/), or null for the shared library. The
+// settings page opens this editor inside a company with /flows?company=<id>.
+const COMPANY = new URLSearchParams(location.search).get('company');
+const EMBEDDED = window.self !== window.top;
 
 async function api(path, opts = {}) {
+  if (COMPANY) path += (path.includes('?') ? '&' : '?') + 'company=' + encodeURIComponent(COMPANY);
   opts.headers = Object.assign(
     { 'authorization': 'Bearer ' + token(), 'content-type': 'application/json' },
     opts.headers || {});
@@ -464,7 +470,25 @@ async function boot() {
     row(f.id, 'v' + f.latest_version).onclick = () => { if (okToDiscard()) open(f.id); };
   // A new flow is not on disk until its first save, so the server's list cannot show it as the open one.
   if (flow && latest === null && !body.flows.some(f => f.id === selectedId)) row(selectedId, 'not saved');
-  if (!list.children.length) list.innerHTML = '<span class="muted">none yet</span>';
+  if (!list.children.length) {
+    list.innerHTML = '<span class="muted">none yet</span>';
+    if (COMPANY) {
+      const hint = document.createElement('div');
+      hint.className = 'muted';
+      hint.style.marginTop = '6px';
+      hint.textContent = 'Start with "+ flow", or open the test chat and use "load sample flows".';
+      list.appendChild(hint);
+    }
+  }
+  // Flow-switching plan, D5: until the classifier switches between them, one flow per company.
+  if (COMPANY && body.flows.length > 1) {
+    const warn = document.createElement('div');
+    warn.className = 'muted';
+    warn.style.cssText = 'margin-top:6px; color: var(--bad, #c55)';
+    warn.textContent = `${COMPANY} has ${body.flows.length} flows. Until flow switching is built, ` +
+      'ns-app does not start a company with more than one; the test chat still runs each.';
+    list.appendChild(warn);
+  }
 }
 
 // Loads without asking: callers that act on a click check okToDiscard() first.
@@ -2272,6 +2296,19 @@ async function loadShop() {
 }
 
 $('settingslink').href = '/#token=' + encodeURIComponent(TOKEN);
+if (COMPANY) {
+  // Whose flows these are, under the page's heading. Inside the settings page the way back is the
+  // page around it, so the link is not shown there.
+  const who = document.createElement('div');
+  who.className = 'muted';
+  who.style.cssText = 'margin: -4px 0 8px; font-size: 13px';
+  who.textContent = COMPANY + ' · its own flows';
+  $('settingslink').before(who);
+  document.title = 'Flows · ' + COMPANY;
+  if (EMBEDDED) $('settingslink').hidden = true;
+} else {
+  $('settingslink').textContent = '← Settings (shared flows)';
+}
 boot();
 </script>
 </body>

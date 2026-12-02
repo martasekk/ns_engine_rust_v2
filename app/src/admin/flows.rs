@@ -8,9 +8,23 @@ use crate::flowlib;
 
 /// The flow endpoints, or None when the request is not one of them. Called after the token check.
 pub(super) fn route(admin: &super::Admin, request: &Request) -> Option<Response> {
-    let root = admin.root.as_path();
     let path = request.path();
     let method = request.method.as_str();
+    let ours = path == "/api/flows" || path.starts_with("/api/flows/");
+    if !ours && path != "/api/validate-flow" {
+        return None;
+    }
+    // A company's own flows, or the shared library (`?company=`, flow-switching plan D1).
+    let company = request.query("company");
+    let root_buf = if ours {
+        match super::flow_root(admin, request) {
+            Ok(root) => root,
+            Err(refused) => return Some(refused),
+        }
+    } else {
+        admin.root.clone()
+    };
+    let root = root_buf.as_path();
     match (method, path) {
         ("GET", "/api/flows") => {
             return Some(match flowlib::list(root) {
@@ -54,7 +68,7 @@ pub(super) fn route(admin: &super::Admin, request: &Request) -> Option<Response>
     }
     Some(match (method, segments.as_slice()) {
         ("GET", [_]) => get_flow(root, id, request),
-        ("POST", [_]) => save_flow(root, id, &request.body),
+        ("POST", [_]) => save_flow(root, id, company.as_deref(), &request.body),
         ("GET", [_, _]) => match flowlib::versions(root, id) {
             Ok(versions) => Response::json(200, &serde_json::json!({ "versions": versions })),
             Err(e) => server_error(e),
@@ -94,7 +108,7 @@ fn get_flow(root: &std::path::Path, id: &str, request: &Request) -> Response {
 }
 
 /// Mirrors the old engine's save: check, match the path id, then demand a version bump.
-fn save_flow(root: &std::path::Path, id: &str, body: &[u8]) -> Response {
+fn save_flow(root: &std::path::Path, id: &str, company: Option<&str>, body: &[u8]) -> Response {
     let value: serde_json::Value = match serde_json::from_slice(body) {
         Ok(v) => v,
         Err(e) => return super::bad_request(format!("the body is not JSON: {e}")),
@@ -143,17 +157,33 @@ fn save_flow(root: &std::path::Path, id: &str, body: &[u8]) -> Response {
             );
         }
     }
-    match flowlib::put(root, &flow) {
-        Ok(_) => Response::json(
-            200,
-            &serde_json::json!({
-                "saved": { "id": flow.id, "version": flow.version },
-                "warnings": report.warnings,
-                "note": "saved; restart ns-app for companies running this flow to pick it up",
-            }),
-        ),
-        Err(e) => server_error(e),
+    if let Err(e) = flowlib::put(root, &flow) {
+        return server_error(e);
     }
+    let mut warnings = report.warnings;
+    let note = match company {
+        None => "saved; restart ns-app for companies running this flow to pick it up".to_string(),
+        Some(company) => {
+            // D5 of the flow-switching plan: until the classifier switches between them, a company
+            // with more than one flow does not start. Said at the save that makes it so.
+            let count = flowlib::list(root).map(|flows| flows.len()).unwrap_or(0);
+            if count > 1 {
+                warnings.push(format!(
+                    "{company} now has {count} flows. Until flow switching is built, a company with more \
+                     than one flow does not start: the test chat still works, but ns-app will refuse {company}"
+                ));
+            }
+            format!("saved; restart ns-app for {company} to pick it up")
+        }
+    };
+    Response::json(
+        200,
+        &serde_json::json!({
+            "saved": { "id": flow.id, "version": flow.version },
+            "warnings": warnings,
+            "note": note,
+        }),
+    )
 }
 
 /// Rolls back one version. The last remaining version is refused, and so is a version that does not exist.

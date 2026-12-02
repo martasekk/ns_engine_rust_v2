@@ -1,6 +1,6 @@
 # One bot per company: a general chatbot that switches flows on with Jev (2 Dec 2026)
 
-State: **draft, not approved.** Nothing built. Branch `flow-switching`, cut from main at the merge of the flow editor
+State: **approved 2 Dec 2026 (D1-D5 and the new public items, owner: "Approve, start FS-1"); FS-1 built 2 Dec, not merged; FS-2 next (needs the hosted Jev call cleared, D4).** Branch `flow-switching`, cut from main at the merge of the flow editor
 and its test chat. Step ids `FS-<n>`. Rules: `CLAUDE.md`, `docs/rust-guardrails.md`.
 Related: `2026-11-26-classifier-router.md` (turn routing by the Jev classifier, on branch `architecture-cleanup`; JR-1 merged, JR-2
 onwards wait on approvals). This plan reuses its client, its recorded event and its replay rule and does not repeat
@@ -140,3 +140,7 @@ Live: the owner's case ("I want to return my coffee" from the general bot) on th
 ## Log
 
 - 2026-12-02. Drafted from the owner's answers. Not approved.
+- 2026-12-02. **Approved** by the owner: D1-D5 as proposed, the new public items, and D4 as proposed (switching runs only in the test chat until hosted Jev is cleared for production). FS-1 started.
+- 2026-12-02. **FS-1 built** on `flow-switching`. A company page has Settings and Flows sub-tabs; Flows embeds the editor as `/flows?company=<id>` (full window width). Every `/api/flows…` and `/api/try/…` endpoint takes `?company=`, mapped to `tenants/<id>/flows/` by `admin::flow_root` (400 for a bad id, 404 with no overlay). The test chat builds its model from `tenant::company_config` (base plus overlay, library not resolved, so a company that would not start can still be tried). Startup (`tenant::resolve_own_flows`): one own flow runs; two or more, or one beside `[library] flow`, refuse the company with the folder and names (D5, marked `shortcut:` until FS-5). A save that leaves a company with two flows warns, and the editor says so under the list. The top link is now "Shared flows ↗" (the shared `flows/`).
+  - Not done here: the `disabled` flag D2 mentions is a `FlowDef` field and lands with FS-3. `/flows` without `?company=` is still the shared-library editor, not a redirect, because `[library] flow` still names flows there.
+  - Tests: 9 new (4 in `tenant`, 4 in `admin`, 1 in `try_chat`); `cargo test -p ns-app` 256 passed. Browser (headless Edge over CDP, `fs1-check.mjs`, not committed): 10 of 10, from an empty company through "load sample flows" to the company list naming why it would not start.

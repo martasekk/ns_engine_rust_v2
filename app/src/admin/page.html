@@ -24,6 +24,7 @@
   nav button { background: none; border: none; border-bottom: 2px solid transparent;
                color: var(--dim); font: inherit; padding: 8px 12px; cursor: pointer; }
   nav button[aria-selected="true"] { color: var(--fg); border-bottom-color: var(--accent); }
+  nav.subtabs { margin: 0 0 14px; }
   main { max-width: 860px; margin: 0 auto; padding: 20px 24px 64px; }
   section { background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
             padding: 16px 18px; margin: 0 0 16px; }
@@ -77,7 +78,7 @@
     <button data-tab="companies" aria-selected="false">Companies</button>
     <button data-tab="library" aria-selected="false">Library</button>
     <button data-tab="secrets" aria-selected="false">Vault</button>
-    <a id="flows-link" href="/flows" style="padding: 8px 12px; font: inherit; border-bottom: 2px solid transparent; color: var(--dim); text-decoration: none;">Flows ↗</a>
+    <a id="flows-link" href="/flows" title="The shared flows a company names with [library] flow. A company's own flows are under Companies, Flows." style="padding: 8px 12px; font: inherit; border-bottom: 2px solid transparent; color: var(--dim); text-decoration: none;">Shared flows ↗</a>
   </nav>
 </header>
 <main id="main"></main>
@@ -93,6 +94,7 @@ const main = document.getElementById("main");
 let state = null;
 let tab = "process";
 let company = null;
+let companyView = "settings";
 
 async function api(path, body) {
   const res = await fetch(path, {
@@ -357,10 +359,41 @@ function companiesTab() {
       "follow. Choose it as you would a directory name."));
 
   if (!company) return el("div", {}, picker);
+  const pick = (view, label) => el("button", {
+    "aria-selected": companyView === view ? "true" : "false",
+    onclick: () => { companyView = view; render(); },
+  }, label);
+  const views = el("nav", { class: "subtabs" }, pick("settings", "Settings"), pick("flows", "Flows"));
   return el("div", {}, picker,
     el("h2", { class: "chosen-name mono" }, company),
-    settingsForm(state.company.sections, state.company.values[company] || {}, company),
-    groupsSection(company));
+    views,
+    companyView === "flows"
+      ? flowsSection(company)
+      : el("div", {},
+          settingsForm(state.company.sections, state.company.values[company] || {}, company),
+          groupsSection(company)));
+}
+
+// The company's own flow editor, the same page as /flows, scoped to this company: its flows live in
+// tenants/<id>/flows/ and its test chat runs on this company's model (flow-switching plan, FS-1).
+function flowsSection(id) {
+  const src = "/flows?company=" + encodeURIComponent(id) + "#token=" + encodeURIComponent(TOKEN);
+  const summary = (state.summaries || []).find((s) => s.id === id);
+  return el("section", {},
+    el("p", { class: "note" },
+      "This company's flows, kept in tenants/" + id + "/flows/. With one flow, it is on for every " +
+      "turn. Until flow switching is built, a company with more than one flow does not start; " +
+      "the test chat below still runs them. The test chat answers with this company's model" +
+      (summary && summary.model ? " (" + summary.model + ")" : "") +
+      ", which is set in its Settings."),
+    el("p", {}, el("a", { href: src, target: "_blank", rel: "noopener" }, "Open the editor in its own tab ↗")),
+    el("iframe", {
+      src, title: "Flow editor for " + id,
+      // Wider than the settings column: the editor is a canvas with three panels, and at the
+      // column's width the flow's name and the messages crowd its top bar.
+      style: "width:calc(100vw - 64px); margin-left:calc(50% - 50vw + 32px); display:block; " +
+        "height:85vh; border:1px solid var(--line); border-radius:8px; background:var(--panel);",
+    }));
 }
 
 // Where a variable is named, in a sentence. The company first, because on
@@ -607,7 +640,7 @@ function libraryTab() {
 }
 
 function render() {
-  for (const button of document.querySelectorAll("nav button")) {
+  for (const button of document.querySelectorAll("header nav button")) {
     button.setAttribute("aria-selected", String(button.dataset.tab === tab));
   }
   main.replaceChildren(
@@ -627,7 +660,7 @@ async function load() {
   render();
 }
 
-for (const button of document.querySelectorAll("nav button")) {
+for (const button of document.querySelectorAll("header nav button")) {
   button.addEventListener("click", () => { tab = button.dataset.tab; render(); });
 }
 
