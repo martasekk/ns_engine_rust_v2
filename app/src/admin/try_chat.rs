@@ -233,6 +233,7 @@ pub(super) async fn route(admin: &super::Admin, request: &Request) -> Option<Res
         "/api/try/reset" => reset(admin, &request.body).await,
         "/api/try/shop" => shop(admin, &request.body).await,
         "/api/try/seed" => seed(&flow_root),
+        "/api/try/setup" => Ok(setup(admin)),
         _ => return None,
     };
     Some(match result {
@@ -704,6 +705,16 @@ async fn shop(admin: &super::Admin, bytes: &[u8]) -> Result<serde_json::Value, T
     Ok(admin.chats.chat(&id).await.shop.snapshot())
 }
 
+/// What the company map draws around the flows (flow-editor plan, section 8): the tools a test chat
+/// registers, the confidence a flow switch needs, in thousandths, and whether a classifier is set.
+fn setup(admin: &super::Admin) -> serde_json::Value {
+    serde_json::json!({
+        "tools": SAMPLE_TOOL_NAMES,
+        "min_confidence": EngineConfig::default().flow_min_confidence.get(),
+        "classifier": (admin.chats.classifier)().is_some(),
+    })
+}
+
 /// Writes the sample flows that are not there yet. Never touches an existing flow.
 fn seed(root: &Path) -> Result<serde_json::Value, TryError> {
     let mut written = Vec::new();
@@ -1104,6 +1115,41 @@ mod tests {
             token: "the-token".into(),
             chats: Chats::with_model(scripted(vec![])).with_classifier(classifier),
         })
+    }
+
+    /// The company map's frame: the chat's tools, the engine's switch threshold, and whether a
+    /// classifier is set; refused, as every test-chat endpoint is, for a company that is not one.
+    #[tokio::test]
+    async fn setup_names_the_chat_tools_the_threshold_and_the_classifier() {
+        let dir = tempfile::tempdir().unwrap();
+        company_with_samples(dir.path());
+        let with = admin_with(dir.path(), always(0, 0, 1000));
+        let out = json_of(&post(&with, "/api/try/setup?company=acme", serde_json::json!({})).await);
+        assert_eq!(
+            out,
+            serde_json::json!({
+                "tools": ["find_customer", "order_status", "request_return"],
+                "min_confidence": 700,
+                "classifier": true,
+            })
+        );
+        let without = admin_with(dir.path(), Arc::new(|| None));
+        let out = json_of(
+            &post(
+                &without,
+                "/api/try/setup?company=acme",
+                serde_json::json!({}),
+            )
+            .await,
+        );
+        assert_eq!(out["classifier"], false);
+        let missing = post(
+            &without,
+            "/api/try/setup?company=nope",
+            serde_json::json!({}),
+        )
+        .await;
+        assert_eq!(missing.status, 404);
     }
 
     #[test]

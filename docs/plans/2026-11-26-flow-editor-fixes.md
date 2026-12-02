@@ -367,3 +367,25 @@ threshold, and whether a classifier is set. It gets one admin test. Nothing else
 sample flows. It checks that the map draws both flows, `customer.email` and `order.number` are marked shared, the
 switch says "test chat only" and 0.70, clicking a flow opens its lanes, and a recorded turn response lights the
 map. No model or classifier call is made.
+
+**Built 2 Dec** on `company-map`:
+- `/api/try/setup` with its admin test (`setup_names_the_chat_tools_the_threshold_and_the_classifier`).
+- The map in `flows.html`: inputs, switch, modes, tools, memory and storage. Hovering marks shared keys, clicking a
+  flow opens it in the lane map, and a stepper goes through the chat's turns.
+
+Reviewed by a second agent (no XSS, field names match `try_chat.rs`). Five findings, all fixed:
+1. With one running flow the engine asks Jev nothing and that flow is always on (`decide_flow` and `active_flow` in
+   `crates/engine/src/turn/run.rs`). The map now says so, and shows the general bot as not reached, with dashed
+   edges.
+2. "offered by" names only running modes; a switched-off flow that names a tool is said apart.
+3. The setup is read again on every load, and a failed read says "could not read" instead of claiming "no
+   classifier".
+4. A failed auto-open still draws the map, and a click goes to the lanes only once the flow opened.
+5. Probabilities are read with `Object.hasOwn`, so a flow named `constructor` shows a number.
+
+Checks:
+- The headless Edge check (`cmap-check.mjs`, not committed): 22 of 22, including the one-flow and switched-off
+  cases, the lit turn and 900px.
+- `node scripts/verify.mjs`: all steps passed in 58s (1541 passed, 0 failed, 8 ignored).
+
+Not checked: a live turn on a real model in the map. The lit turn in the check is a recorded `/api/try/turn` answer.
