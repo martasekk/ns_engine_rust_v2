@@ -1,0 +1,33 @@
+{
+  "id": "order_status",
+  "version": 1,
+  "roles": {
+    "email": "customer.email",
+    "order_number": "order.number"
+  },
+  "required_roles": ["email", "order_number"],
+  "actions": [
+    {
+      "name": "look_up_customer",
+      "component": "find_customer",
+      "reads": [],
+      "writes": [],
+      "write_scope": "conversation",
+      "args": {},
+      "when": { "when": "roles_filled", "value": ["email"] }
+    },
+    {
+      "name": "check_order",
+      "component": "order_status",
+      "reads": [],
+      "writes": [],
+      "write_scope": "conversation",
+      "args": {},
+      "when": { "when": "roles_filled", "value": ["email", "order_number"] }
+    }
+  ],
+  "fast_path": [],
+  "reply_template": null,
+  "templates": {},
+  "follow_up_ms": null
+}

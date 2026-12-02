@@ -46,6 +46,7 @@ mod flows;
 mod library;
 mod schema;
 pub(crate) mod secrets;
+mod try_chat;
 
 use std::io::Write as _;
 use std::net::SocketAddr;
@@ -74,6 +75,8 @@ pub(crate) struct Admin {
     /// page reads or writes is under it.
     root: PathBuf,
     token: String,
+    /// The Flows page's test chats, kept in memory only and gone when the process ends.
+    chats: try_chat::Chats,
 }
 
 /// Serves until the process is stopped. Prints the one URL that works.
@@ -101,7 +104,11 @@ pub(crate) async fn run(root: PathBuf, listen: &str) -> Result<(), String> {
     println!("Settings: http://{bound}/#token={token}");
     println!("(loopback only, and this link ends when this process does)");
 
-    let admin = Arc::new(Admin { root, token });
+    let admin = Arc::new(Admin {
+        root,
+        token,
+        chats: try_chat::Chats::default(),
+    });
     loop {
         let Ok((stream, peer)) = listener.accept().await else {
             return Err("the settings listener stopped accepting".into());
@@ -184,6 +191,9 @@ async fn route(admin: &Arc<Admin>, request: &Request) -> Response {
         return Response::refused(401);
     }
     if let Some(response) = flows::route(admin, request) {
+        return response;
+    }
+    if let Some(response) = try_chat::route(admin, request).await {
         return response;
     }
     match (request.method.as_str(), request.path()) {
@@ -927,6 +937,7 @@ mod tests {
         Arc::new(Admin {
             root: root.to_path_buf(),
             token: "the-token".into(),
+            chats: Default::default(),
         })
     }
 

@@ -95,6 +95,7 @@ History: these were the rules while the `flows` branch was built; it was merged 
 - **Never run `cargo fmt`** (write mode): 13 files are unformatted at the branch point and must stay as they are.
   Format a file you created with `rustfmt --edition 2021 <file>`; in an existing file, format your own lines by hand.
 - Build with `--target-dir C:/Users/Acemagic/cargo-targets/flows -j 8`.
-- Gate: `bash C:/Users/Acemagic/ns_engine_rust_v2-flows/docs/flows-gate.sh "<-p crate …>" <cargo test args>`,
-  e.g. `bash docs/flows-gate.sh "-p ns-core" --test flow`. Last line PASS or FAIL. Do not commit; the lead commits.
+- Gate (then): `bash docs/flows-gate.sh "<-p crate …>" <cargo test args>`, judging only the files the branch
+  changed. Do not commit; the lead commits. (Generalised as `docs/gate.sh` on branch `flow-editor-fixes`; both
+  were replaced on 30 Nov 2026 by `node scripts/verify.mjs`.)
 - Never run `rustfmt` on a `lib.rs`, `main.rs` or `mod.rs`: it follows `mod` lines into the unformatted files.
