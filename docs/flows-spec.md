@@ -56,8 +56,9 @@ one chunk at a time (log: `docs/haiku-trial-log.md`).
     it on wherever no flow would be on, the classifier's `general` (or an answer naming the rest flow) means it,
     and it is left out of the capabilities line. `general` and `rest` are reserved flow ids;
   - an edge to a flow the set does not hold, a `forget` role the target lacks, a rest flow the set does not hold,
-    and the rest flow handing off to `rest` are warnings (`FlowSet::warnings`), not errors: such an edge does
-    nothing.
+    and the rest flow handing off to `rest` are warnings (`FlowSet::warnings`), not errors. Such an edge still
+    wins when it is the first to match: nothing switches, and the edges after it are not tried. A forget of a
+    role the target lacks is skipped.
   The engine fires edges and rests on a rest flow only for a set of two or more flows (FH-2); production runs
   one flow, so it is unchanged.
 - **Editor.** v1's `admin_ui.html` (working-tree copy, which has the `[hidden]` fix) becomes

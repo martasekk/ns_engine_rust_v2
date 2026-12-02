@@ -176,8 +176,12 @@ pub enum FlowError {
     /// A `role_is` with no values, which could never hold.
     #[error("action {action} has an edge whose role_is lists no values")]
     EmptyAnyOf { action: String },
-    /// Warning: an edge leads to a flow the set does not hold (missing or switched off): it is inert.
-    #[error("flow {from}, action {action}: hands off to {to}, which is missing or switched off")]
+    /// Warning: an edge leads to a flow the set does not hold (missing or switched off). When it is
+    /// the first edge to match it still wins: nothing switches and later edges are not tried.
+    #[error(
+        "flow {from}, action {action}: hands off to {to}, which is missing or switched off; when this \
+         edge matches, nothing switches and the edges after it are not tried"
+    )]
     HandoffToUnknownFlow {
         from: String,
         action: String,
@@ -194,8 +198,12 @@ pub enum FlowError {
     /// Warning: the company names a rest flow the set does not hold, so the general bot rests.
     #[error("the rest flow {id} is missing or switched off; the general bot rests instead")]
     UnknownRestFlow { id: String },
-    /// Warning: the rest flow hands off to rest, which is itself, so the edge does nothing.
-    #[error("action {action} of the rest flow hands off to rest, which is itself")]
+    /// Warning: the rest flow hands off to rest, which is itself: when the edge matches nothing
+    /// switches, and the edges after it are not tried.
+    #[error(
+        "action {action} of the rest flow hands off to rest, which is itself; when this edge matches, \
+         nothing switches and the edges after it are not tried"
+    )]
     RestToRest { action: String },
     /// Two flows of one set with the same id.
     #[error("two flows are named {0}")]

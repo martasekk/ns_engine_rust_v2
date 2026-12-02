@@ -834,14 +834,14 @@ impl Engine {
         let (decision, probabilities) = match &self.cfg.flow_classifier {
             None => (
                 FlowDecision {
-                    on: on.filter(|id| set.get(id).is_some()),
+                    on: on.clone(),
                     why: FlowWhy::NoClassifier,
                 },
                 std::collections::BTreeMap::new(),
             ),
             Some(_) if pending => (
                 FlowDecision {
-                    on: on.filter(|id| set.get(id).is_some()),
+                    on: on.clone(),
                     why: FlowWhy::KeptWaiting,
                 },
                 std::collections::BTreeMap::new(),
@@ -1021,13 +1021,7 @@ impl Engine {
     ) -> Option<nscore::flow::FlowOffer> {
         let Some(flow) = self.active_flow(decided) else {
             let set = self.cfg.flows.as_ref()?;
-            let registered: Vec<String> = self
-                .parts
-                .tools
-                .iter()
-                .map(|t| t.spec().name.clone())
-                .collect();
-            return Some(set.general_offer(&registered));
+            return Some(set.general_offer(&self.registered_names()));
         };
         let facts = self.parts.memory.facts(scope, "").await.ok()?;
         let filled: std::collections::BTreeSet<String> = facts.into_iter().map(|f| f.key).collect();

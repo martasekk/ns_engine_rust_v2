@@ -329,7 +329,7 @@ Files: `crates/components-std/src/sample_shop.rs`, `app/src/admin/sample_flows/`
 
 - [x] FH-1 the format (2 Dec; verify passed, 1,551 tests)
 - [x] FH-2 the turn loop and replay (2 Dec; verify passed, 1,561 tests)
-- [ ] FH-3 the editor, the test chat and the map
+- [x] FH-3 the editor, the test chat and the map (2 Dec; verify passed, 1,567 tests)
 - [ ] FH-4 a sample graph and a live check
 
 ## Log
@@ -373,3 +373,29 @@ Files: `crates/components-std/src/sample_shop.rs`, `app/src/admin/sample_flows/`
   through the loop (the tool is not offered) and are covered in core, and the store has no failure double. The
   miner and trace readers pair calls by event id, not by proposal, so engine-made forgets need nothing there.
   `node scripts/verify.mjs`: all steps passed in 98 s, 1,561 tests, 0 failed.
+- 2026-12-02. Review of FH-1 and FH-2 (code read, nothing run): ship with one fix. Taken in: an engine test for the
+  rest flow on a turn with no classifier (the only path that depends on `decide_flow` putting the rest flow on
+  itself; checked by deleting that line, which fails the new test); the warnings and `flows-spec.md` now say that a
+  matching edge whose target is missing still wins, so nothing switches and later edges are not tried; two filters
+  that repeated a check and a copy of `registered_names` removed from `run.rs`. From its plan gaps: a flow named
+  `general` or `rest` is now refused at the editor's check and save (it would have made the company's whole set
+  refuse to load). Not taken: the trace does not say which edge's `role_is` failed and why (plan, `role_is`); no
+  step owned it, and the lane and map show each edge's condition. Reported to the owner, not fixed (outside this
+  plan): a confirmed call whose tool name a learned alias fixed when it was staged can reach the `expect` in
+  `tools.rs`.
+- 2026-12-02. FH-3 done. `[library] rest_flow` in `config.rs`, on the company page as a text field
+  (`schema.rs`), read only by the test chat. The inspector's "then" list; a "Then" lane; save warnings
+  (`FlowSet::warnings`, plus a loop on which no edge forgets anything). The test chat: `rest`, `decisions`, a
+  `refused` step, the rest flow on before the first decision. The company map: the rest node marked (the general
+  bot, or the rest flow, which then carries the general bot's tools), each flow's edges listed in its box,
+  handoff arrows between modes, lit when they fired this turn and dashed when inert; the trace's summary names each
+  handoff. Tests: an edge survives a save and a load, a reserved id is refused, the loop warning, and in
+  `try_chat` the rest flow on at the first turn, an edge handing off with `decisions` listing it, and a back-edge
+  clearing a detail. A headless Edge check (not committed; stubbed API, a scripted turn) passed 18 of 18.
+  `node scripts/verify.mjs`: all steps passed in 168 s, 1,567 tests, 0 failed. It caught
+  the general bot's tools still drawn from the general bot when a rest flow holds them; fixed. Differences from the
+  plan text: the company page field is free text, not a list of flows (the schema has no field whose choices come
+  from the company's flows; a wrong name draws the `UnknownRestFlow` warning at save and on the map); edge labels
+  are lines in the flow's box, not text on the arrow; flows stack in one column, so a handoff down the column
+  curves on the left and one back up on the right, instead of a curve under the columns; `/api/try/setup` names
+  `rest` only when one is set, which leaves its existing test's whole-object assertion as it was.

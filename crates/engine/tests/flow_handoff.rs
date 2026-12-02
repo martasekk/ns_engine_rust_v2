@@ -216,6 +216,8 @@ struct Chat {
     flows: Option<Arc<FlowSet>>,
     flow: Option<Arc<FlowDef>>,
     jev: Arc<Jev>,
+    /// Whether the engine has a classifier at all (the test chat has none without an API key).
+    classifier: bool,
     request_return: (Answer, SideEffect),
     seen: Seen,
 }
@@ -230,6 +232,7 @@ impl Chat {
             flows: Some(flows),
             flow: None,
             jev,
+            classifier: true,
             request_return: (Answer::Done, SideEffect::Pure),
             seen: Default::default(),
         }
@@ -261,7 +264,9 @@ impl Chat {
         let cfg = EngineConfig {
             flows: self.flows.clone(),
             flow: self.flow.clone(),
-            flow_classifier: Some(self.jev.clone() as Arc<dyn TurnClassifier>),
+            flow_classifier: self
+                .classifier
+                .then(|| self.jev.clone() as Arc<dyn TurnClassifier>),
             ..EngineConfig::default()
         };
         Engine::with_clock(b.build().unwrap(), cfg, Box::new(|| Timestamp(42)))
@@ -543,6 +548,26 @@ async fn the_rest_flow_is_on_at_the_start_and_keeps_the_general_bot_s_tools() {
     let options = chat.jev.options.lock().unwrap()[0].clone();
     assert_eq!(options, ["exchange", "general", "pickup", "returns"]);
     chat.replays().await;
+}
+
+/// With no classifier nothing switches, but the rest flow is still on from the first turn, with the
+/// general bot's tools beside its own (review of FH-2: only this path depends on `decide_flow`
+/// putting the rest flow on itself).
+#[tokio::test]
+async fn without_a_classifier_the_rest_flow_is_on() {
+    let mut chat = Chat::new(shop(Some("triage")), vec![]);
+    chat.classifier = false;
+    let calls = chat.turn("hello", &[]).await;
+    assert_eq!(
+        chat.decisions().await,
+        [(Some("triage".into()), FlowWhy::NoClassifier)]
+    );
+    let (names, _) = &calls[0];
+    assert!(
+        has(names, "find_customer") && has(names, "other"),
+        "{names:?}"
+    );
+    assert!(!has(names, "request_return"), "{names:?}");
 }
 
 #[tokio::test]

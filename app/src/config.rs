@@ -1618,6 +1618,11 @@ pub struct LibrarySection {
     /// details still to collect (docs/flows-spec.md). One per company.
     #[serde(default)]
     pub flow: Option<String>,
+    /// One of the company's own flows, where the conversation sits when no other flow is on (flow
+    /// handoffs plan, H-D8). Empty: the general bot. Read by the Flows tab's test chat only: `ns-app`
+    /// runs at most one flow, so there is nothing to rest between (H-D7).
+    #[serde(default)]
+    pub rest_flow: Option<String>,
 }
 
 #[derive(Debug, serde::Deserialize)]

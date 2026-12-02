@@ -2,7 +2,7 @@
 //! so the worst a bad save does is narrow one company's tools.
 
 use nschannel_http::http::{Request, Response};
-use nscore::flow::{FlowDef, Guard};
+use nscore::flow::{FlowDef, FlowError, FlowSet, Guard, GENERAL, REST};
 
 use crate::flowlib;
 
@@ -77,7 +77,13 @@ pub(super) fn route(admin: &super::Admin, request: &Request) -> Option<Response>
     }
     Some(match (method, segments.as_slice()) {
         ("GET", [_]) => get_flow(root, id, request),
-        ("POST", [_]) => save_flow(root, id, company.as_deref(), &request.body),
+        ("POST", [_]) => save_flow(
+            root,
+            id,
+            company.as_deref(),
+            super::try_chat::rest_flow(&admin.root, company.as_deref()),
+            &request.body,
+        ),
         ("GET", [_, _]) => match flowlib::versions(root, id) {
             Ok(versions) => Response::json(200, &serde_json::json!({ "versions": versions })),
             Err(e) => server_error(e),
@@ -117,7 +123,13 @@ fn get_flow(root: &std::path::Path, id: &str, request: &Request) -> Response {
 }
 
 /// Mirrors the old engine's save: check, match the path id, then demand a version bump.
-fn save_flow(root: &std::path::Path, id: &str, company: Option<&str>, body: &[u8]) -> Response {
+fn save_flow(
+    root: &std::path::Path,
+    id: &str,
+    company: Option<&str>,
+    rest: Option<String>,
+    body: &[u8],
+) -> Response {
     let value: serde_json::Value = match serde_json::from_slice(body) {
         Ok(v) => v,
         Err(e) => return super::bad_request(format!("the body is not JSON: {e}")),
@@ -188,6 +200,7 @@ fn save_flow(root: &std::path::Path, id: &str, company: Option<&str>, body: &[u8
                      (\"about\" in the editor) or delete their folders in tenants/{company}/flows/"
                 ));
             }
+            warnings.extend(graph_warnings(root, rest));
             format!("saved; restart ns-app for {company} to pick it up")
         }
     };
@@ -199,6 +212,81 @@ fn save_flow(root: &std::path::Path, id: &str, company: Option<&str>, body: &[u8
             "note": note,
         }),
     )
+}
+
+/// What is worth saying about the company's flows as a graph after a save (flow handoffs plan):
+/// `FlowSet::warnings` (an edge to a flow that is missing or switched off, a forget of a role the
+/// target lacks, a rest flow that is not there), and each edge of a cycle on which no edge forgets
+/// anything, since every flow on it will find the details it asked for still filled when the
+/// conversation comes round again. A company whose flows do not load says nothing here; the save
+/// itself already succeeded.
+fn graph_warnings(root: &std::path::Path, rest: Option<String>) -> Vec<String> {
+    let Ok(listed) = flowlib::list(root) else {
+        return Vec::new();
+    };
+    let flows: Vec<FlowDef> = listed
+        .iter()
+        .filter_map(|s| flowlib::load(root, &s.id, None).ok().flatten())
+        .collect();
+    let Ok(set) = FlowSet::new(flows) else {
+        return Vec::new();
+    };
+    let set = set.with_rest(rest);
+    let mut out: Vec<String> = set.warnings().iter().map(|w| w.to_string()).collect();
+    for from in set.ids() {
+        let Some(flow) = set.get(from) else { continue };
+        for action in &flow.actions {
+            for edge in &action.then {
+                let to = if edge.to == REST {
+                    match set.rest() {
+                        Some(r) => r.id.as_str(),
+                        None => continue,
+                    }
+                } else {
+                    edge.to.as_str()
+                };
+                if edge.forget.is_empty()
+                    && to != from
+                    && reaches_forgetting_nothing(&set, to, from)
+                {
+                    out.push(format!(
+                        "flow {from}, action {}: leads to {to}, and {to} leads back to {from} with no \
+                         edge on the way forgetting a detail, so each flow on that loop will find \
+                         every detail it asked for still filled and may act again at once; list the \
+                         details to ask again in \"forget\" on the edge that goes back",
+                        action.name
+                    ));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Whether some chain of edges that forget nothing leads from flow `from` to flow `to` (an edge to
+/// `rest` leads to the rest flow).
+fn reaches_forgetting_nothing(set: &FlowSet, from: &str, to: &str) -> bool {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut todo = vec![from.to_string()];
+    while let Some(at) = todo.pop() {
+        if at == to {
+            return true;
+        }
+        if !seen.insert(at.clone()) {
+            continue;
+        }
+        let Some(flow) = set.get(&at) else { continue };
+        let edges = flow.actions.iter().flat_map(|a| a.then.iter());
+        for edge in edges.filter(|e| e.forget.is_empty()) {
+            let next = if edge.to == REST {
+                set.rest().map(|r| r.id.clone())
+            } else {
+                Some(edge.to.clone())
+            };
+            todo.extend(next);
+        }
+    }
+    false
 }
 
 /// Rolls back one version. The last remaining version is refused, and so is a version that does not exist.
@@ -288,6 +376,10 @@ pub(super) fn check_flow(body: &serde_json::Value) -> Report {
 
     for e in flow.validate() {
         errors.push(e.to_string());
+    }
+    // A flow under a reserved id would make every set it joins refuse to load (FlowSet::new).
+    if flow.id == GENERAL || flow.id == REST {
+        errors.push(FlowError::ReservedFlowId(flow.id.clone()).to_string());
     }
 
     // Template ids are never checked by the engine until reply time, where a
@@ -674,6 +766,104 @@ mod tests {
         assert_eq!(r.status, 200);
         assert_eq!(json_of(&r)["ok"], false);
         assert!(!dir.path().join("flows").exists());
+    }
+
+    // ---- flow handoffs (FH-3) ----
+
+    #[test]
+    fn a_flow_under_a_reserved_id_is_refused() {
+        for id in [GENERAL, REST] {
+            let report = check_flow(&serde_json::from_str(&flow(id, 1)).expect("json"));
+            assert!(
+                report.errors.iter().any(|e| e.contains("reserved")),
+                "{id}: {:?}",
+                report.errors
+            );
+        }
+    }
+
+    /// A flow with one action on `tool` and its edges, named `id`.
+    fn with_edges(id: &str, version: u32, then: serde_json::Value) -> String {
+        json!({"id": id, "version": version, "roles": {"email": "customer.email"}, "required_roles": [],
+            "actions": [{"name": "step", "component": "find_customer", "reads": [], "writes": [],
+                "write_scope": "conversation", "args": {}, "when": {"when": "always"}, "then": then}],
+            "fast_path": [], "reply_template": null})
+        .to_string()
+    }
+
+    /// A company `acme` the admin can save flows for.
+    fn company(root: &Path) {
+        std::fs::create_dir_all(root.join("tenants")).expect("tenants");
+        std::fs::write(root.join("tenants").join("acme.toml"), "").expect("acme.toml");
+    }
+
+    #[tokio::test]
+    async fn an_edge_survives_a_save_and_a_load() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        company(dir.path());
+        let a = admin(dir.path());
+        let then = json!([{"on": "refused", "when": {"when": "role_is", "value": {"role": "email", "any_of": ["x@example.com"]}},
+            "to": "rest"}, {"to": "other", "forget": ["email"]}]);
+        let r = call(
+            &a,
+            "POST",
+            "/api/flows/one?company=acme",
+            &with_edges("one", 1, then.clone()),
+        )
+        .await;
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+        let r = call(&a, "GET", "/api/flows/one?company=acme", "").await;
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+        assert_eq!(json_of(&r)["actions"][0]["then"], then);
+    }
+
+    /// Edges that go round with nothing forgotten draw a warning at the save; one that forgets on the
+    /// way back does not; an edge to a flow the company lacks is named.
+    #[tokio::test]
+    async fn a_loop_that_forgets_nothing_warns_at_the_save() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        company(dir.path());
+        let a = admin(dir.path());
+        let warnings = |r: &Response| -> Vec<String> {
+            json_of(r)["warnings"]
+                .as_array()
+                .expect("warnings")
+                .iter()
+                .map(|w| w.as_str().expect("text").to_string())
+                .collect()
+        };
+        let r = call(
+            &a,
+            "POST",
+            "/api/flows/one?company=acme",
+            &with_edges("one", 1, json!([{"to": "two"}])),
+        )
+        .await;
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+        assert!(
+            warnings(&r).iter().any(|w| w.contains("two")),
+            "an edge to a flow not there yet: {:?}",
+            warnings(&r)
+        );
+        let r = call(
+            &a,
+            "POST",
+            "/api/flows/two?company=acme",
+            &with_edges("two", 1, json!([{"to": "one"}])),
+        )
+        .await;
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+        let loops = |w: &Vec<String>| w.iter().filter(|w| w.contains("leads back")).count();
+        assert_eq!(loops(&warnings(&r)), 2, "{:?}", warnings(&r));
+        let r = call(
+            &a,
+            "POST",
+            "/api/flows/two?company=acme",
+            &with_edges("two", 2, json!([{"to": "one", "forget": ["email"]}])),
+        )
+        .await;
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+        assert_eq!(loops(&warnings(&r)), 0, "{:?}", warnings(&r));
     }
 
     #[tokio::test]
