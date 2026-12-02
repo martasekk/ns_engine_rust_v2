@@ -156,14 +156,14 @@ In `nscore`:
 - `flow::FlowDef::edge_after(&self, component: &str, outcome: EdgeOn, details: &BTreeMap<String,
   serde_json::Value>) -> Option<&Handoff>`.
 - `flow::FlowSet::with_rest(self, rest: Option<String>) -> Self` and `FlowSet::rest(&self) -> Option<&FlowDef>`;
-  `decide` returns the rest flow where it returns no flow today; `capabilities` and `general_offer` leave the rest
-  flow out.
+  `decide` returns the rest flow where it returns no flow today; `capabilities` leaves the rest flow out.
+  `general_offer` is unchanged: the rest flow's tools stay flow tools, so its gates still hold while resting.
 - `flow::REST` (`"rest"`), a reserved id like `GENERAL`; `FlowError::ReservedFlowId` also for `rest` (refused by
   `FlowSet::new`, as `general` is today).
 - `flow::FlowWhy::HandedOff` (serialised `handed_off`).
 - `FlowError::HandoffToItself { action }`, `FlowError::ForgetOnRest { action }`, `FlowError::RoleIsOnAction
   { action }`, `FlowError::EmptyAnyOf { action }`, and `UnknownRole` now also for edge guards (all from `validate`);
-  warnings from `FlowSet::warnings(&self, all: &[FlowDef]) -> Vec<FlowError>`: `HandoffToUnknownFlow { from, action,
+  warnings from `FlowSet::warnings(&self) -> Vec<FlowError>`: `HandoffToUnknownFlow { from, action,
   to }` (missing or switched off), `HandoffForgetsUnknownRole { from, action, to, role }`, `UnknownRestFlow { id }`,
   `RestToRest { action }`.
 - `REFUSED` (`"refused"`), the `ToolError::Failed` kind for a tool that did not act (`crates/core/src/traits.rs`).
@@ -327,7 +327,7 @@ Files: `crates/components-std/src/sample_shop.rs`, `app/src/admin/sample_flows/`
 
 ## Progress
 
-- [ ] FH-1 the format
+- [x] FH-1 the format (2 Dec; verify passed, 1,551 tests)
 - [ ] FH-2 the turn loop and replay
 - [ ] FH-3 the editor, the test chat and the map
 - [ ] FH-4 a sample graph and a live check
@@ -352,3 +352,10 @@ Files: `crates/components-std/src/sample_shop.rs`, `app/src/admin/sample_flows/`
   actions and a store error on a forget stated.
 - 2026-12-02. Approved by the owner as proposed ("Approve, start FH-1"): H-D1 to H-D9, the new public items, both
   test changes, Q1 as proposed. Branch `flow-handoffs` cut from `company-map`.
+- 2026-12-02. FH-1 done: the format, validation, `edge_after`, the rest node in `FlowSet` and `decide`, `REFUSED`,
+  warnings; tests in a new `crates/core/tests/flow_handoff.rs` (10 tests), the one `ActionDecl` literal in
+  `tests/flow.rs` given `then: vec![]`, `guard_text` in `try_chat.rs` given a `role_is` arm; `docs/flows-spec.md`
+  updated. Two changes from the plan text, both smaller: `FlowSet::warnings` takes no argument (the set already
+  knows which flows it holds), and `general_offer` does not leave the rest flow out (leaving it out would have
+  offered the rest flow's tools past its own gates). `conflicting_writers` needed no change: it reads action gates
+  only, and `role_is` is refused there. `node scripts/verify.mjs`: all steps passed in 132 s, 1,551 tests, 0 failed.

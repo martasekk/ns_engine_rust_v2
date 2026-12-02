@@ -14,6 +14,13 @@ pub enum Guard {
     RolesFilled(Vec<String>),
     RoleMissing(String),
     IntentIs(String),
+    /// A detail's stored value is one of `any_of` (see [`FlowDef::edge_after`]). Allowed only on an
+    /// edge ([`Handoff::when`]): `validate` refuses it in `actions[].when`, and
+    /// [`FlowDef::guard_holds`], which sees no values, never holds it.
+    RoleIs {
+        role: String,
+        any_of: Vec<String>,
+    },
 }
 
 /// Where an action's writes are kept. Stored as written; v2 does not act on it yet.
@@ -37,6 +44,41 @@ pub struct ActionDecl {
     pub write_scope: WriteScope,
     pub args: BTreeMap<String, String>,
     pub when: Guard,
+    /// Where the conversation goes after this action's tool returns: the first edge whose
+    /// conditions hold (handoffs plan). Left out of the JSON when empty, so v1 files round-trip.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub then: Vec<Handoff>,
+}
+
+/// What a tool did, as an edge tests it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EdgeOn {
+    /// The tool returned without an error.
+    #[default]
+    Done,
+    /// The tool returned the error kind [`crate::REFUSED`]: it did not act.
+    Refused,
+}
+
+impl EdgeOn {
+    fn is_done(&self) -> bool {
+        *self == EdgeOn::Done
+    }
+}
+
+/// One edge of the company's flow graph: after an action's tool returns with `on`, and while
+/// `when` holds over the stored details, the flow named `to` (or the rest node, [`REST`]) is on,
+/// once the target's roles in `forget` are forgotten.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct Handoff {
+    #[serde(default, skip_serializing_if = "EdgeOn::is_done")]
+    pub on: EdgeOn,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub when: Option<Guard>,
+    pub to: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forget: Vec<String>,
 }
 
 /// A rule that answers a structured event without the LLM. `match_on` is
@@ -82,6 +124,10 @@ pub struct FlowDef {
 /// The option that is no flow: the company's general bot. No flow may take this id.
 pub const GENERAL: &str = "general";
 
+/// An edge's target meaning "the rest node": the company's rest flow, or the general bot when it
+/// has none. No flow may take this id.
+pub const REST: &str = "rest";
+
 /// What a flow allows on one turn: the registered tools it offers, and the required roles still unfilled.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct FlowOffer {
@@ -114,9 +160,43 @@ pub enum FlowError {
         first: String,
         second: String,
     },
-    /// A flow named `general`, which is the classifier's option for "no flow".
-    #[error("a flow may not be named {0}: that name is the general bot's")]
+    /// A flow named `general` or `rest`: the classifier's option for "no flow", and an edge's name
+    /// for the rest node.
+    #[error("a flow may not be named {0}: that name is reserved")]
     ReservedFlowId(String),
+    /// An edge of an action leads to the flow it belongs to.
+    #[error("action {action} hands off to its own flow")]
+    HandoffToItself { action: String },
+    /// An edge to the rest node forgets roles; which flow rests can change, so there are none to name.
+    #[error("action {action} hands off to rest and forgets roles: rest has no roles to forget")]
+    ForgetOnRest { action: String },
+    /// `role_is` in an action's own gate, which sees no values.
+    #[error("action {action} uses role_is in its gate: role_is is only for edges")]
+    RoleIsOnAction { action: String },
+    /// A `role_is` with no values, which could never hold.
+    #[error("action {action} has an edge whose role_is lists no values")]
+    EmptyAnyOf { action: String },
+    /// Warning: an edge leads to a flow the set does not hold (missing or switched off): it is inert.
+    #[error("flow {from}, action {action}: hands off to {to}, which is missing or switched off")]
+    HandoffToUnknownFlow {
+        from: String,
+        action: String,
+        to: String,
+    },
+    /// Warning: an edge forgets a role its target does not have, so that forget does nothing.
+    #[error("flow {from}, action {action}: forgets {role}, which is not a role of {to}")]
+    HandoffForgetsUnknownRole {
+        from: String,
+        action: String,
+        to: String,
+        role: String,
+    },
+    /// Warning: the company names a rest flow the set does not hold, so the general bot rests.
+    #[error("the rest flow {id} is missing or switched off; the general bot rests instead")]
+    UnknownRestFlow { id: String },
+    /// Warning: the rest flow hands off to rest, which is itself, so the edge does nothing.
+    #[error("action {action} of the rest flow hands off to rest, which is itself")]
+    RestToRest { action: String },
     /// Two flows of one set with the same id.
     #[error("two flows are named {0}")]
     DuplicateFlowId(String),
@@ -127,6 +207,9 @@ pub enum FlowError {
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct FlowSet {
     flows: BTreeMap<String, FlowDef>,
+    /// The flow the company names as its rest node, as given; [`FlowSet::rest`] says whether the
+    /// set holds it.
+    rest: Option<String>,
 }
 
 /// Which flow is on after a turn's decision, and why.
@@ -154,15 +237,18 @@ pub enum FlowWhy {
     Ended,
     /// No classifier is configured, so nothing was asked.
     NoClassifier,
+    /// An edge of the flow on fired after its action's tool returned (handoffs plan). Nothing was
+    /// asked.
+    HandedOff,
 }
 
 impl FlowSet {
-    /// The flows a company runs. Disabled flows are left out; a flow named [`GENERAL`] and two flows
-    /// with one id are refused.
+    /// The flows a company runs. Disabled flows are left out; a flow named [`GENERAL`] or [`REST`]
+    /// and two flows with one id are refused.
     pub fn new(flows: Vec<FlowDef>) -> Result<Self, FlowError> {
         let mut by_id = BTreeMap::new();
         for flow in flows {
-            if flow.id == GENERAL {
+            if flow.id == GENERAL || flow.id == REST {
                 return Err(FlowError::ReservedFlowId(flow.id));
             }
             if by_id.contains_key(&flow.id) {
@@ -172,7 +258,72 @@ impl FlowSet {
                 by_id.insert(flow.id.clone(), flow);
             }
         }
-        Ok(Self { flows: by_id })
+        Ok(Self {
+            flows: by_id,
+            rest: None,
+        })
+    }
+
+    /// The same set, with the flow the company names as its rest node (`None`: the general bot).
+    /// A name the set does not hold is kept and reported by [`FlowSet::warnings`], and the general
+    /// bot rests.
+    pub fn with_rest(mut self, rest: Option<String>) -> Self {
+        self.rest = rest;
+        self
+    }
+
+    /// The rest flow: the one the company names, when the set holds it.
+    pub fn rest(&self) -> Option<&FlowDef> {
+        self.rest.as_deref().and_then(|id| self.flows.get(id))
+    }
+
+    fn rest_id(&self) -> Option<&str> {
+        self.rest().map(|f| f.id.as_str())
+    }
+
+    /// What is worth telling the owner about the set, none of which stops it running: an edge to a
+    /// flow the set does not hold, a forget of a role the target lacks, a rest flow the set does not
+    /// hold, and the rest flow handing off to rest.
+    pub fn warnings(&self) -> Vec<FlowError> {
+        let mut found = Vec::new();
+        if let Some(id) = &self.rest {
+            if !self.flows.contains_key(id) {
+                found.push(FlowError::UnknownRestFlow { id: id.clone() });
+            }
+        }
+        for flow in self.flows.values() {
+            for action in &flow.actions {
+                for edge in &action.then {
+                    if edge.to == REST {
+                        if self.rest_id() == Some(flow.id.as_str()) {
+                            found.push(FlowError::RestToRest {
+                                action: action.name.clone(),
+                            });
+                        }
+                        continue;
+                    }
+                    let Some(target) = self.flows.get(&edge.to) else {
+                        found.push(FlowError::HandoffToUnknownFlow {
+                            from: flow.id.clone(),
+                            action: action.name.clone(),
+                            to: edge.to.clone(),
+                        });
+                        continue;
+                    };
+                    for role in &edge.forget {
+                        if !target.roles.contains_key(role) {
+                            found.push(FlowError::HandoffForgetsUnknownRole {
+                                from: flow.id.clone(),
+                                action: action.name.clone(),
+                                to: edge.to.clone(),
+                                role: role.clone(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        found
     }
 
     pub fn get(&self, id: &str) -> Option<&FlowDef> {
@@ -222,14 +373,19 @@ impl FlowSet {
     }
 
     /// The general bot's guidance line: one entry per flow, with its description when it has one.
-    /// `None` for an empty set.
+    /// The rest flow is left out, since the conversation is already there when the line is shown.
+    /// `None` when no flow is left to list.
     pub fn capabilities(&self) -> Option<String> {
-        if self.flows.is_empty() {
-            return None;
-        }
-        let list = self
+        let listed: Vec<&FlowDef> = self
             .flows
             .values()
+            .filter(|f| Some(f.id.as_str()) != self.rest_id())
+            .collect();
+        if listed.is_empty() {
+            return None;
+        }
+        let list = listed
+            .iter()
             .map(|f| {
                 if f.description.trim().is_empty() {
                     format!("- {}", f.id)
@@ -255,9 +411,12 @@ impl FlowSet {
         waiting: bool,
         min: crate::Permille,
     ) -> FlowDecision {
-        // A flow taken out of the set since it was switched on is off.
+        // A flow taken out of the set since it was switched on is off, and with none on the rest
+        // flow is on (handoffs plan: the rest node).
+        let rest = self.rest_id();
         let on = on
             .filter(|id| self.flows.contains_key(*id))
+            .or(rest)
             .map(str::to_string);
         let keep = |why| FlowDecision {
             on: on.clone(),
@@ -269,12 +428,15 @@ impl FlowSet {
         if p < min {
             return keep(FlowWhy::KeptLowConfidence);
         }
-        if top == GENERAL {
-            return match (&on, waiting) {
+        // The rest flow is reached through `general`, not as an option of its own; an answer that
+        // names it (an older log) means the same.
+        if top == GENERAL || Some(top) == rest {
+            return match (on.as_deref(), waiting) {
                 (None, _) => keep(FlowWhy::Unchanged),
+                (Some(id), _) if Some(id) == rest => keep(FlowWhy::Unchanged),
                 (Some(_), true) => keep(FlowWhy::KeptWaiting),
                 (Some(_), false) => FlowDecision {
-                    on: None,
+                    on: rest.map(str::to_string),
                     why: FlowWhy::Ended,
                 },
             };
@@ -290,6 +452,20 @@ impl FlowSet {
             why: FlowWhy::Switched,
         }
     }
+}
+
+/// The `role_is` rule: text is trimmed and lowercased (Unicode) on both sides; a number or a boolean
+/// compares by its JSON text (`42`, `true`); null, an array or an object never matches.
+fn value_is_one_of(value: &serde_json::Value, any_of: &[String]) -> bool {
+    let norm = |s: &str| s.trim().to_lowercase();
+    let stored = match value {
+        serde_json::Value::String(s) => norm(s),
+        serde_json::Value::Number(_) | serde_json::Value::Bool(_) => value.to_string(),
+        serde_json::Value::Null | serde_json::Value::Array(_) | serde_json::Value::Object(_) => {
+            return false
+        }
+    };
+    any_of.iter().any(|want| norm(want) == stored)
 }
 
 /// True when remember_fact can store a fact under `s`. The rule mirrors the key check in
@@ -324,7 +500,38 @@ impl FlowDef {
             Guard::RolesFilled(roles) => roles.iter().all(|r| self.role_filled(r, filled)),
             Guard::RoleMissing(role) => !self.role_filled(role, filled),
             Guard::IntentIs(want) => intent == Some(want.as_str()),
+            // Needs the details' values, which only an edge sees (`edge_after`).
+            Guard::RoleIs { .. } => false,
         }
+    }
+
+    /// The edge that fires after a tool named `component` returned with `outcome`, given the stored
+    /// details (fact key to value): among this flow's actions on that component whose own gate
+    /// holds, in file order, the first edge, in its action's order, whose `on` is `outcome` and whose
+    /// `when` holds.
+    pub fn edge_after(
+        &self,
+        component: &str,
+        outcome: EdgeOn,
+        details: &BTreeMap<String, serde_json::Value>,
+    ) -> Option<&Handoff> {
+        let filled: BTreeSet<String> = details.keys().cloned().collect();
+        self.actions
+            .iter()
+            .filter(|a| a.component == component && self.guard_holds(&a.when, &filled, None))
+            .flat_map(|a| a.then.iter())
+            .find(|edge| {
+                edge.on == outcome
+                    && match &edge.when {
+                        None => true,
+                        Some(Guard::RoleIs { role, any_of }) => self
+                            .roles
+                            .get(role)
+                            .and_then(|slot| details.get(slot))
+                            .is_some_and(|value| value_is_one_of(value, any_of)),
+                        Some(guard) => self.guard_holds(guard, &filled, None),
+                    }
+            })
     }
 
     /// Every problem in the definition, in a fixed order, with exact duplicates removed.
@@ -344,13 +551,33 @@ impl FlowDef {
             }
         }
         for action in &self.actions {
-            if let Guard::RolesFilled(roles) = &action.when {
-                for role in roles {
-                    self.check_role(role, &mut found);
-                }
+            self.check_guard_roles(&action.when, &mut found);
+            if let Guard::RoleIs { .. } = &action.when {
+                found.push(FlowError::RoleIsOnAction {
+                    action: action.name.clone(),
+                });
             }
-            if let Guard::RoleMissing(role) = &action.when {
-                self.check_role(role, &mut found);
+            for edge in &action.then {
+                if edge.to == self.id {
+                    found.push(FlowError::HandoffToItself {
+                        action: action.name.clone(),
+                    });
+                }
+                if edge.to == REST && !edge.forget.is_empty() {
+                    found.push(FlowError::ForgetOnRest {
+                        action: action.name.clone(),
+                    });
+                }
+                if let Some(guard) = &edge.when {
+                    self.check_guard_roles(guard, &mut found);
+                    if let Guard::RoleIs { any_of, .. } = guard {
+                        if any_of.is_empty() {
+                            found.push(FlowError::EmptyAnyOf {
+                                action: action.name.clone(),
+                            });
+                        }
+                    }
+                }
             }
         }
         for role in &self.required_roles {
@@ -396,6 +623,19 @@ impl FlowDef {
     fn check_role(&self, role: &str, found: &mut Vec<FlowError>) {
         if !self.roles.contains_key(role) {
             found.push(FlowError::UnknownRole(role.to_string()));
+        }
+    }
+
+    /// Pushes `UnknownRole` for each role a guard names that is not a role of the flow.
+    fn check_guard_roles(&self, guard: &Guard, found: &mut Vec<FlowError>) {
+        match guard {
+            Guard::RolesFilled(roles) => {
+                for role in roles {
+                    self.check_role(role, found);
+                }
+            }
+            Guard::RoleMissing(role) | Guard::RoleIs { role, .. } => self.check_role(role, found),
+            Guard::Always | Guard::Never | Guard::IntentIs(_) => {}
         }
     }
 

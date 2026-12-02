@@ -305,6 +305,7 @@ fn guard_text(guard: &Guard) -> String {
         Guard::RolesFilled(roles) => format!("when {} filled", roles.join(" and ")),
         Guard::RoleMissing(role) => format!("while {role} is missing"),
         Guard::IntentIs(intent) => format!("intent {intent} (never holds in v2)"),
+        Guard::RoleIs { role, any_of } => format!("when {role} is {}", any_of.join(" or ")),
     }
 }
 
