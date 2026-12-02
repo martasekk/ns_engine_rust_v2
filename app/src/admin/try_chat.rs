@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use nschannel_http::http::{Request, Response};
 use nscomponents_std::sample_shop::{SampleShop, SAMPLE_TOOL_NAMES};
-use nscore::flow::{FlowDef, FlowSet, Guard};
+use nscore::flow::{FlowDef, FlowSet, Guard, PAUSE_TURNS};
 use nscore::TurnClassifier;
 use nscore::{
     Channel, ChannelError, Emitter, EventKind, Fact, HarnessBuilder, Incoming, MemoryStore,
@@ -567,22 +567,45 @@ async fn turn(
     let after = run_state(chat.store.as_ref(), &scope, &set, on_after.as_deref()).await?;
     // This turn's flow decisions: the one at its start (FS-5), when the set had something to decide,
     // then any handoff an edge made after a tool returned (flow handoffs plan). `flow` stays the first.
+    // `resumed`: the decision put on the flow that was paused just before it (flow-closing plan),
+    // whatever its reason, since a return that leaves another waiting flow is `interrupted`.
     let decisions: Vec<serde_json::Value> = events
         .iter()
-        .filter(|e| e.turn == turn)
-        .filter_map(|e| match &e.kind {
+        .enumerate()
+        .filter(|(_, e)| e.turn == turn)
+        .filter_map(|(at, e)| match &e.kind {
             EventKind::FlowDecided {
                 on,
                 why,
                 probabilities,
-            } => Some(serde_json::json!({
-                "on": on,
-                "why": why,
-                "probabilities": probabilities,
-            })),
+            } => {
+                let before = nsengine::state::fold(&events[..at]);
+                let resumed = before
+                    .live_pause(&set, turn)
+                    .is_some_and(|p| on.as_deref() == Some(p.flow.as_str()));
+                Some(serde_json::json!({
+                    "on": on,
+                    "why": why,
+                    "probabilities": probabilities,
+                    "resumed": resumed,
+                }))
+            }
             _ => None,
         })
         .collect();
+    // The pause the next turn starts with, and how many turns it has left, counting that one.
+    let next = turn + 1;
+    let paused = nsengine::state::fold(&events)
+        .live_pause(&set, next)
+        .filter(|_| set.len() > 1)
+        .map(|p| {
+            serde_json::json!({
+                "flow": p.flow,
+                "since": p.since,
+                "last_turn": p.since + PAUSE_TURNS - 1,
+                "turns_left": p.since + PAUSE_TURNS - next,
+            })
+        });
     Ok(serde_json::json!({
         "reply": reply,
         "turn": turn,
@@ -593,6 +616,7 @@ async fn turn(
         "decisions": decisions,
         "before": before,
         "after": after,
+        "paused": paused,
         "steps": steps(&events, turn),
     }))
 }
@@ -1216,6 +1240,74 @@ mod tests {
         )
         .await;
         assert_eq!(missing.status, 404);
+    }
+
+    /// A classifier that gives its queued answers in turn, one per call.
+    struct Queued(std::sync::Mutex<std::collections::VecDeque<nscore::Classification>>);
+
+    #[async_trait::async_trait]
+    impl nscore::TurnClassifier for Queued {
+        async fn classify(
+            &self,
+            _req: &nscore::ClassifyRequest<'_>,
+        ) -> Result<nscore::Classification, nscore::ClassifyError> {
+            self.0
+                .lock()
+                .unwrap()
+                .pop_front()
+                .ok_or_else(|| nscore::ClassifyError::Unavailable("nothing queued".into()))
+        }
+    }
+
+    /// Flow-closing plan, FC-4: a side question pauses the waiting flow, the turn says so and for how
+    /// long, and naming the flow again is marked as resumed.
+    #[tokio::test]
+    async fn a_paused_flow_is_shown_and_its_return_is_marked_resumed() {
+        let dir = tempfile::tempdir().unwrap();
+        company_with_samples(dir.path());
+        let p = |v: u16| nscore::Permille::new(v).unwrap();
+        let answer = |id: &str| {
+            nscore::Classification::new(std::collections::BTreeMap::from([(
+                id.to_string(),
+                p(1000),
+            )]))
+            .unwrap()
+        };
+        let queued: Arc<dyn nscore::TurnClassifier> = Arc::new(Queued(std::sync::Mutex::new(
+            [answer("returns"), answer("general"), answer("returns")].into(),
+        )));
+        let admin = admin_with(dir.path(), Arc::new(move || Some(queued.clone())));
+        let mut outs = Vec::new();
+        for text in [
+            "Chci vrátit kávu.",
+            "Máte bezkofeinovou?",
+            "ano, pokračujme",
+        ] {
+            let response = post(
+                &admin,
+                "/api/try/turn?company=acme",
+                serde_json::json!({ "chat": "pause", "flow": order_flow(), "text": text }),
+            )
+            .await;
+            assert_eq!(
+                response.status,
+                200,
+                "{}",
+                String::from_utf8_lossy(&response.body)
+            );
+            outs.push(json_of(&response));
+        }
+        assert_eq!(outs[0]["paused"], serde_json::Value::Null);
+        assert_eq!(outs[1]["flow"]["why"], "interrupted");
+        assert_eq!(outs[1]["flow"]["resumed"], false);
+        assert_eq!(
+            outs[1]["paused"],
+            serde_json::json!({"flow": "returns", "since": 2, "last_turn": 4, "turns_left": 2})
+        );
+        assert_eq!(outs[2]["flow"]["on"], "returns");
+        assert_eq!(outs[2]["flow"]["why"], "switched");
+        assert_eq!(outs[2]["flow"]["resumed"], true);
+        assert_eq!(outs[2]["paused"], serde_json::Value::Null);
     }
 
     #[test]

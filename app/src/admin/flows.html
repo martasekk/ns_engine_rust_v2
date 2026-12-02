@@ -2405,13 +2405,27 @@ function companyFlows() {
 const WHY = {
   switched: 'switched to the flow Jev named',
   unchanged: 'stayed: Jev named what was already on',
-  kept_waiting: 'kept: the flow still waits for a detail',
+  kept_waiting: 'kept: waiting for the customer to confirm',
   kept_low_confidence: 'kept: no option reached the threshold',
   kept_on_error: 'kept: Jev did not answer',
-  ended: 'ended: back to the rest node',
+  ended: 'ended: back to the rest node, nothing paused',
+  interrupted: 'interrupted: a side question left the flow, which is paused',
   no_classifier: 'no classifier: nothing switches',
   handed_off: 'handed off: an edge of the flow fired after its tool returned',
 };
+
+// A decision's reason in words. One that put the paused flow on again reads "resumed", whatever its
+// reason: a return that leaves another waiting flow is recorded as interrupted.
+function whyText(d) {
+  if (d.resumed) return 'resumed: back to the paused flow'
+    + (d.why === 'interrupted' ? ', and the flow left is paused in its place' : '');
+  return WHY[d.why] || d.why;
+}
+
+// The pause the next turn starts with, in words.
+function pauseText(p) {
+  return `paused, ${p.turns_left} turn${p.turns_left === 1 ? '' : 's'} left (until turn ${p.last_turn})`;
+}
 
 function mapBox(key, title, lines, cls) {
   const d = laneBox(key, title, lines, () => {});
@@ -2527,7 +2541,7 @@ function drawCompanyMap() {
     ['', 'switches at ≥ ' + (setup.known ? (setup.min_confidence / 1000).toFixed(2) : '?')],
     ['warn', 'in the test chat only: ns-app runs at most one flow (D4, D5)'],
   ];
-  if (out) swLines.unshift(['now', out.flow ? WHY[out.flow.why] || out.flow.why : 'nothing to decide']);
+  if (out) swLines.unshift(['now', out.flow ? whyText(out.flow) : 'nothing to decide']);
   sw.appendChild(mapBox('sw', 'Jev switch', swLines, out ? 'on' : ''));
   grid.appendChild(sw);
 
@@ -2547,6 +2561,7 @@ function drawCompanyMap() {
     const desc = (f.description || '').trim();
     const lines = [['', desc ? (desc.length > 110 ? desc.slice(0, 107) + '…' : desc) : 'no description: Jev and the general bot see only its name']];
     if (isOff(f)) lines.unshift(['warn', 'switched off']);
+    if (out && out.paused && out.paused.flow === f.id) lines.unshift(['now', pauseText(out.paused)]);
     if (f.id === restFlow) lines.push(['', 'rest node: on whenever no other flow is, with the general bot\'s tools']);
     else if (restId === f.id) lines.push(['warn', 'named as the rest node, but it does not run']);
     for (const h of handoffs.filter(h => h.f === f)) {
@@ -2827,7 +2842,9 @@ function turnDetails(out) {
   sum.textContent = `turn ${out.turn}` + (learned.length ? ` · learned ${learned.join(', ')}` : '')
     + (calls.length ? ` · ran ${calls.join(', ')}` : ' · ran nothing')
     + (out.flow ? ` · flow: ${out.flow.on || 'general'}` : '')
-    + (out.decisions || []).filter(x => x.why === 'handed_off').map(x => ` · handed off to ${x.on || 'the rest node'}`).join('');
+    + (out.decisions || []).filter(x => x.why === 'handed_off').map(x => ` · handed off to ${x.on || 'the rest node'}`).join('')
+    + (out.flow && out.flow.resumed ? ' · resumed' : out.flow && out.flow.why === 'interrupted' ? ' · interrupted' : '')
+    + (out.paused ? ` · ${out.paused.flow} ${pauseText(out.paused)}` : '');
   d.appendChild(sum);
   const p = (text) => { const e = document.createElement('div'); e.textContent = text; d.appendChild(e); };
   p('offered at the start: ' + (out.before.offered.join(', ') || 'none from the flow'));

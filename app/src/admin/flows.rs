@@ -2,7 +2,7 @@
 //! so the worst a bad save does is narrow one company's tools.
 
 use nschannel_http::http::{Request, Response};
-use nscore::flow::{FlowDef, FlowError, FlowSet, Guard, GENERAL, REST};
+use nscore::flow::{FlowDef, FlowError, FlowSet, Guard, CLOSING, GENERAL, REST};
 
 use crate::flowlib;
 
@@ -378,7 +378,7 @@ pub(super) fn check_flow(body: &serde_json::Value) -> Report {
         errors.push(e.to_string());
     }
     // A flow under a reserved id would make every set it joins refuse to load (FlowSet::new).
-    if flow.id == GENERAL || flow.id == REST {
+    if [GENERAL, CLOSING, REST].contains(&flow.id.as_str()) {
         errors.push(FlowError::ReservedFlowId(flow.id.clone()).to_string());
     }
 
@@ -780,6 +780,17 @@ mod tests {
                 report.errors
             );
         }
+    }
+
+    /// `closing` is the classifier's option for a customer who is done (flow-closing plan).
+    #[test]
+    fn a_flow_named_closing_is_refused() {
+        let report = check_flow(&serde_json::from_str(&flow(CLOSING, 1)).expect("json"));
+        assert!(
+            report.errors.iter().any(|e| e.contains("reserved")),
+            "{:?}",
+            report.errors
+        );
     }
 
     /// A flow with one action on `tool` and its edges, named `id`.

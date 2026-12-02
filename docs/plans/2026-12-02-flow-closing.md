@@ -276,7 +276,8 @@ Files: `app/src/admin/flows.html`, `app/src/admin/try_chat.rs`.
 - [x] FC-2 the rule: done 3 Dec (`ns-core` tests and clippy pass; the full verify runs with FC-3, since the engine
   test it flips lands there)
 - [x] FC-3 the turn: done 3 Dec (verify passed)
-- [ ] FC-4 the editor and a live check
+- [x] FC-4 the editor and a live check: built 3 Dec (verify passed); **the live check found two problems with the
+  nudge** (see Log), waiting for the owner's call
 
 ## Log
 
@@ -414,3 +415,30 @@ Files: `app/src/admin/flows.html`, `app/src/admin/try_chat.rs`.
   list in `crates/engine/tests/flow_set.rs` (`a_confident_answer_switches_a_flow_on_and_its_tool_is_offered`) and
   `crates/engine/tests/flow_handoff.rs` (`the_rest_flow_is_on_at_the_start_and_keeps_the_general_bot_s_tools`) now
   include `closing`. That is the approved `closing` option itself; nothing else in them changed.
+- 2026-12-03. FC-4 built: the labels (`interrupted`, "resumed" keyed on the paused flow coming back, `kept_waiting` as
+  "waiting for the customer to confirm", `ended` as "nothing paused"); each test-chat decision carries `resumed`,
+  and the turn carries `paused` (flow, since, last turn, turns left), shown on the company map ("paused, n turns
+  left") and in the turn's summary line; the editor's save check refuses a flow named `closing`. Tests:
+  `a_paused_flow_is_shown_and_its_return_is_marked_resumed`, `a_flow_named_closing_is_refused`.
+- 2026-12-03. FC-4 live check, `openai/gpt-5.6-luna`, `triage` at rest, Jev live, four conversations (driver and
+  output in the session's temp folder, `fc4live/`). **What worked:**
+  - every side question ("do you sell decaf?", "Do you ship to Slovakia?", "Do you sell gift cards?") went to rest
+    at `general` 1.0, recorded `interrupted`, answered there, with `returns` paused;
+  - a message carrying the details brought `returns` back at 1.0, marked resumed, and the return went on to its
+    confirmation, the handoff to `arrange_pickup` and the booking;
+  - FH-4's cycle ended with "No, that's all for now, thank you." at `closing` 1.0: `ended`, at rest, a plain goodbye
+    and no offer. The case that started this plan is fixed;
+  - no detail reply left its flow, and `triage` did not ask for an email over the top of a paused return.
+
+  **Two problems, both in the nudge:**
+  1. **The offer is a statement, so a bare "yes" does not resume.** The model offered "I can also continue helping
+     with your return whenever you're ready." Jana's "yes" then scored `general` 0.83 (`returns` 0.16) and stayed at
+     rest, and the reply was another "Sure, we can continue whenever you're ready", with no question: the nudge says
+     "Do not ask for these here". FC-1's continue messages followed explicit questions that named the detail ("Shall
+     we continue with your return? Just send me the order number."), so its 24 of 26 does not cover the offer the
+     nudge actually produces.
+  2. **"Offer once" is not kept.** Petr: offered on the side-question turn and again on the next side question, with
+     no decline between. Eva: offered, answered "no thanks" (Jev: `closing` 0.92, at rest `unchanged`, the pause
+     untouched), then offered again on the next side question ("If you'd like to continue with your return, I can
+     help with that too."). The model ignores the bound whether or not the customer declined.
+  - Stopped here for the owner's call; no fix made.
