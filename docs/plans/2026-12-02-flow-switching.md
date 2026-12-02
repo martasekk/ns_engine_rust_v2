@@ -1,6 +1,6 @@
 # One bot per company: a general chatbot that switches flows on with Jev (2 Dec 2026)
 
-State: **approved 2 Dec 2026 (D1-D5 and the new public items, owner: "Approve, start FS-1"); FS-1 built 2 Dec, not merged; FS-2 next (needs the hosted Jev call cleared, D4).** Branch `flow-switching`, cut from main at the merge of the flow editor
+State: **approved 2 Dec 2026 (D1-D5 and the new public items, owner: "Approve, start FS-1"); FS-1 built 2 Dec, not merged; FS-2 next: it needs the owner's OK for the first paid call to hosted Jev, with made-up messages only (D4 is about real customer text and does not block it).** Branch `flow-switching`, cut from main at the merge of the flow editor
 and its test chat. Step ids `FS-<n>`. Rules: `CLAUDE.md`, `docs/rust-guardrails.md`.
 Related: `2026-11-26-classifier-router.md` (turn routing by the Jev classifier, on branch `architecture-cleanup`; JR-1 merged, JR-2
 onwards wait on approvals). This plan reuses its client, its recorded event and its replay rule and does not repeat
@@ -103,7 +103,7 @@ flows". Startup loads a company's flow folder; with one flow it behaves as today
 Acceptance: endpoint tests per company (two companies, same flow id, separate files); a test that the test chat uses
 the company's model, not the base one; the existing flow editor and test chat tests unchanged and green.
 
-### FS-2. Does Jev pick the right flow in Czech? (no Rust, needs D4's key)
+### FS-2. Does Jev pick the right flow in Czech? (no Rust; needs the owner's OK for the first paid hosted call)
 Extends classifier-router JR-2. A throwaway Node script sends 60 made-up messages (45 Czech, 15 English) for
 `general`, `order_status` and `returns`, a third of them answers to a question the bot asked ("ZR-1002",
 "jana@example.com"), with the sample flows' descriptions as the options. Records probabilities and time.
@@ -144,3 +144,4 @@ Live: the owner's case ("I want to return my coffee" from the general bot) on th
 - 2026-12-02. **FS-1 built** on `flow-switching`. A company page has Settings and Flows sub-tabs; Flows embeds the editor as `/flows?company=<id>` (full window width). Every `/api/flows…` and `/api/try/…` endpoint takes `?company=`, mapped to `tenants/<id>/flows/` by `admin::flow_root` (400 for a bad id, 404 with no overlay). The test chat builds its model from `tenant::company_config` (base plus overlay, library not resolved, so a company that would not start can still be tried). Startup (`tenant::resolve_own_flows`): one own flow runs; two or more, or one beside `[library] flow`, refuse the company with the folder and names (D5, marked `shortcut:` until FS-5). A save that leaves a company with two flows warns, and the editor says so under the list. The top link is now "Shared flows ↗" (the shared `flows/`).
   - Not done here: the `disabled` flag D2 mentions is a `FlowDef` field and lands with FS-3. `/flows` without `?company=` is still the shared-library editor, not a redirect, because `[library] flow` still names flows there.
   - Tests: 9 new (4 in `tenant`, 4 in `admin`, 1 in `try_chat`); `cargo test -p ns-app` 256 passed. Browser (headless Edge over CDP, `fs1-check.mjs`, not committed): 10 of 10, from an empty company through "load sample flows" to the company list naming why it would not start.
+- 2026-12-02. **Found after the FS-1 commit (`97e78c3`): two flows lock a company out of its own page.** With two flows, `POST /api/settings` for the company answers 400 (the settings page loads the company before it writes, and D5 refuses it), and deleting a flow's only version answers 409. So after "load sample flows" the company neither starts nor saves its settings, and only deleting a folder by hand gets it back. The wording now says so in the Flows note, the editor's empty-state hint, its warning under the list and the save warning; the rule is unchanged. Whether Settings should save regardless (check a company's settings without its flows, keep the refusal at startup) is the owner's call.

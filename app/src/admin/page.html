@@ -382,9 +382,11 @@ function flowsSection(id) {
   return el("section", {},
     el("p", { class: "note" },
       "This company's flows, kept in tenants/" + id + "/flows/. With one flow, it is on for every " +
-      "turn. Until flow switching is built, a company with more than one flow does not start; " +
-      "the test chat below still runs them. The test chat answers with this company's model" +
-      (summary && summary.model ? " (" + summary.model + ")" : "") +
+      "turn. Until flow switching is built, a company with two or more flows does not start, and " +
+      "its Settings cannot be saved either (every save must load). The test chat below still runs " +
+      "each flow. Nothing on this page removes a flow: delete its folder, tenants/" + id +
+      "/flows/<flow>/, by hand. The test chat answers with this company's model" +
+      (summary && summary.model && summary.model !== "—" ? " (" + summary.model + ")" : "") +
       ", which is set in its Settings."),
     el("p", {}, el("a", { href: src, target: "_blank", rel: "noopener" }, "Open the editor in its own tab ↗")),
     el("iframe", {

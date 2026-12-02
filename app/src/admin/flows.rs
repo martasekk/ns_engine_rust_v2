@@ -169,8 +169,9 @@ fn save_flow(root: &std::path::Path, id: &str, company: Option<&str>, body: &[u8
             let count = flowlib::list(root).map(|flows| flows.len()).unwrap_or(0);
             if count > 1 {
                 warnings.push(format!(
-                    "{company} now has {count} flows. Until flow switching is built, a company with more \
-                     than one flow does not start: the test chat still works, but ns-app will refuse {company}"
+                    "{company} now has {count} flows. Until flow switching is built, ns-app does not \
+                     start {company} and its Settings cannot be saved; the test chat still runs each flow. \
+                     To get back to one, delete the others' folders in tenants/{company}/flows/ by hand"
                 ));
             }
             format!("saved; restart ns-app for {company} to pick it up")
