@@ -1170,9 +1170,12 @@ fn value_hints(flow: &nscore::flow::FlowDef) -> Option<String> {
         })
         .collect::<Vec<_>>()
         .join("; ");
+    // Live check of FH-4: "when they give one, store it as one of the values" made a model store the
+    // only value listed for a wish that was none of them ("money back" became "exchange").
     Some(format!(
-        "Flow {}: when the user gives one of these, store it with remember_fact as exactly one of the \
-         values listed, in these words, whatever language they use: {list}.",
+        "Flow {}: these details steer what happens next: {list}. Store one with remember_fact only \
+         when what the user wants is one of the values listed, and then as exactly that value, in \
+         these words, whatever language they use; if it is none of them, do not store it.",
         flow.id
     ))
 }

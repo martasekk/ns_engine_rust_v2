@@ -5,7 +5,8 @@
   "roles": {
     "email": "customer.email",
     "order_number": "order.number",
-    "reason": "return.reason"
+    "reason": "return.reason",
+    "resolution": "return.resolution"
   },
   "required_roles": ["email", "order_number", "reason"],
   "actions": [
@@ -25,7 +26,12 @@
       "writes": [],
       "write_scope": "conversation",
       "args": {},
-      "when": { "when": "roles_filled", "value": ["email", "order_number", "reason"] }
+      "when": { "when": "roles_filled", "value": ["email", "order_number", "reason"] },
+      "then": [
+        { "on": "refused", "to": "rest" },
+        { "when": { "when": "role_is", "value": { "role": "resolution", "any_of": ["exchange"] } }, "to": "rest" },
+        { "to": "arrange_pickup" }
+      ]
     }
   ],
   "fast_path": [],

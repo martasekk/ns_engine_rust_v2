@@ -1,0 +1,37 @@
+{
+  "id": "arrange_pickup",
+  "version": 1,
+  "description": "The customer wants a courier to collect an order they are returning: booking the pickup, choosing its day, or cancelling or changing a pickup already booked.",
+  "roles": {
+    "email": "customer.email",
+    "order_number": "order.number",
+    "date": "pickup.date"
+  },
+  "required_roles": ["email", "order_number", "date"],
+  "actions": [
+    {
+      "name": "book",
+      "component": "book_pickup",
+      "reads": [],
+      "writes": [],
+      "write_scope": "conversation",
+      "args": {},
+      "when": { "when": "roles_filled", "value": ["email", "order_number", "date"] },
+      "then": [{ "to": "rest" }]
+    },
+    {
+      "name": "cancel",
+      "component": "cancel_pickup",
+      "reads": [],
+      "writes": [],
+      "write_scope": "conversation",
+      "args": {},
+      "when": { "when": "roles_filled", "value": ["email", "order_number"] },
+      "then": [{ "to": "returns", "forget": ["order_number"] }]
+    }
+  ],
+  "fast_path": [],
+  "reply_template": null,
+  "templates": {},
+  "follow_up_ms": null
+}

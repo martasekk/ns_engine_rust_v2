@@ -31,12 +31,17 @@ Brno (a made-up company used for testing). You help customers with their orders 
 shop's tools to look things up; never invent an order, a status or a tracking number. Answer in the \
 language the customer writes in, briefly and kindly.";
 
-const SAMPLE_FLOWS: [(&str, &str); 2] = [
+const SAMPLE_FLOWS: [(&str, &str); 4] = [
     (
         "order_status",
         include_str!("sample_flows/order_status.json"),
     ),
     ("returns", include_str!("sample_flows/returns.json")),
+    (
+        "arrange_pickup",
+        include_str!("sample_flows/arrange_pickup.json"),
+    ),
+    ("triage", include_str!("sample_flows/triage.json")),
 ];
 
 /// More open chats than this and the oldest are dropped: each holds a store and a shop in memory.
@@ -1111,13 +1116,13 @@ mod tests {
         let first = json_of(&post(&admin, "/api/try/seed", serde_json::json!({})).await);
         assert_eq!(
             first["written"],
-            serde_json::json!(["order_status", "returns"])
+            serde_json::json!(["order_status", "returns", "arrange_pickup", "triage"])
         );
         let second = json_of(&post(&admin, "/api/try/seed", serde_json::json!({})).await);
         assert_eq!(second["written"], serde_json::json!([]));
         assert_eq!(
             second["kept"],
-            serde_json::json!(["order_status", "returns"])
+            serde_json::json!(["order_status", "returns", "arrange_pickup", "triage"])
         );
         assert_eq!(
             crate::flowlib::versions(dir.path(), "returns").unwrap(),
@@ -1160,7 +1165,7 @@ mod tests {
         Arc::new(move || Some(says.clone()))
     }
 
-    /// A company `acme` whose folder holds both sample flows.
+    /// A company `acme` whose folder holds every sample flow.
     fn company_with_samples(root: &Path) {
         std::fs::create_dir_all(root.join("tenants")).unwrap();
         std::fs::write(root.join("tenants").join("acme.toml"), "").unwrap();
@@ -1189,7 +1194,7 @@ mod tests {
         assert_eq!(
             out,
             serde_json::json!({
-                "tools": ["find_customer", "order_status", "request_return"],
+                "tools": ["find_customer", "order_status", "request_return", "book_pickup", "cancel_pickup"],
                 "min_confidence": 700,
                 "classifier": true,
             })
@@ -1240,7 +1245,10 @@ mod tests {
             String::from_utf8_lossy(&response.body)
         );
         let out = json_of(&response);
-        assert_eq!(out["flows"], serde_json::json!(["order_status", "returns"]));
+        assert_eq!(
+            out["flows"],
+            serde_json::json!(["arrange_pickup", "order_status", "returns", "triage"])
+        );
         assert_eq!(out["flow"]["on"], "returns");
         assert_eq!(out["flow"]["why"], "switched");
         assert_eq!(out["flow"]["probabilities"]["returns"], 1000);
@@ -1535,5 +1543,75 @@ mod tests {
             "the back edge forgot the email: {}",
             out["after"]
         );
+    }
+
+    fn sample(id: &str) -> serde_json::Value {
+        let (_, text) = SAMPLE_FLOWS.iter().find(|(i, _)| *i == id).unwrap();
+        serde_json::from_str(text).unwrap()
+    }
+
+    /// FH-4: the samples form a graph with no dangling edge, both with `triage` at rest and with none.
+    #[test]
+    fn the_sample_graph_draws_no_warnings() {
+        let flows: Vec<FlowDef> = SAMPLE_FLOWS
+            .iter()
+            .map(|(_, text)| serde_json::from_str(text).unwrap())
+            .collect();
+        for rest in [Some("triage".to_string()), None] {
+            let set = FlowSet::new(flows.clone()).unwrap().with_rest(rest.clone());
+            assert!(set.warnings().is_empty(), "{rest:?}: {:?}", set.warnings());
+        }
+    }
+
+    /// FH-4: the sample graph, resting on `triage`. After the customer confirms a return, the shop's
+    /// answer picks the edge: a refusal (a shipped order) goes back to rest, an opened return goes on
+    /// to the pickup, and an opened return for a customer who wants an exchange goes back to rest.
+    #[tokio::test]
+    async fn the_sample_returns_flow_routes_by_the_shop_s_answer() {
+        let email = "jana.novakova@example.com";
+        for (order, resolution, then) in [
+            ("ZR-1002", None, "triage"),
+            ("ZR-1001", None, "arrange_pickup"),
+            ("ZR-1001", Some("exchange"), "triage"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            company_with_samples(dir.path());
+            std::fs::write(
+                dir.path().join("tenants").join("acme.toml"),
+                "[library]\nrest_flow = \"triage\"\n",
+            )
+            .unwrap();
+            let args = serde_json::json!({ "order_number": order, "email": email, "reason": "too bitter" });
+            let admin = Arc::new(super::super::Admin {
+                root: dir.path().to_path_buf(),
+                token: "the-token".into(),
+                chats: Chats::with_model(scripted_turns(vec![
+                    vec![call("request_return", args)],
+                    vec![call("confirm_pending", serde_json::json!({}))],
+                ]))
+                .with_classifier(always(0, 0, 1000)),
+            });
+            let returns = sample("returns");
+            let mut details = vec![
+                ("customer.email", email),
+                ("order.number", order),
+                ("return.reason", "too bitter"),
+            ];
+            details.extend(resolution.map(|r| ("return.resolution", r)));
+            for (key, value) in details {
+                set_by_hand(&admin, "graph", &returns, key, value).await;
+            }
+            let staged = turn_ok(&admin, "graph", &returns).await;
+            assert_eq!(staged["after"]["on"], "returns", "{}", staged["steps"]);
+            let out = turn_ok(&admin, "graph", &returns).await;
+            let last = out["decisions"].as_array().unwrap().last().unwrap().clone();
+            assert_eq!(
+                (last["on"].as_str(), last["why"].as_str()),
+                (Some(then), Some("handed_off")),
+                "{order} {resolution:?}: {}",
+                out["steps"]
+            );
+            assert_eq!(out["after"]["on"], then);
+        }
     }
 }

@@ -330,7 +330,7 @@ Files: `crates/components-std/src/sample_shop.rs`, `app/src/admin/sample_flows/`
 - [x] FH-1 the format (2 Dec; verify passed, 1,551 tests)
 - [x] FH-2 the turn loop and replay (2 Dec; verify passed, 1,561 tests)
 - [x] FH-3 the editor, the test chat and the map (2 Dec; verify passed, 1,567 tests)
-- [ ] FH-4 a sample graph and a live check
+- [x] FH-4 a sample graph and a live check (2 Dec; verify passed, 1,571 tests; live run on openai/gpt-5.6-luna)
 
 ## Log
 
@@ -399,3 +399,29 @@ Files: `crates/components-std/src/sample_shop.rs`, `app/src/admin/sample_flows/`
   are lines in the flow's box, not text on the arrow; flows stack in one column, so a handoff down the column
   curves on the left and one back up on the right, instead of a curve under the columns; `/api/try/setup` names
   `rest` only when one is set, which leaves its existing test's whole-object assertion as it was.
+- 2026-12-02. FH-4 started on the owner's "Start FH-4". Beyond the approved `request_return` test, four existing
+  assertions pin the sample inventory (the tools' side effects, `/api/try/setup`'s tool list, the seeded flow list,
+  a company chat's flow list); the owner approved updating them ("Update all four"), still as exact checks. The
+  owner asked whether Jev could make the tool calls: no, Jev answers a choice with probabilities and generates no
+  arguments or reply; a Jev-picked tool with arguments from memory would be its own plan. Model for the live run
+  picked on the owner's "pick a cheap one": `openai/gpt-5.6-luna` on OpenRouter.
+- 2026-12-02. FH-4 done. The sample shop has `book_pickup` and `cancel_pickup` (reversible), and its three changing
+  tools answer `refused` when they do not act (no order, another customer's order, wrong state, a pickup already
+  booked or none to cancel). Sample flows `arrange_pickup` and `triage`; `returns` gains the optional role
+  `resolution` and the edges of the plan. The editor's "load sample flows" says which flows it kept as they were and
+  that `triage` becomes the rest node on the company page. Tests: the pickup tools, refusals, the sample graph with
+  no warnings, and a test-chat run of the real samples where a refused, an opened and an exchange return each take
+  their edge.
+  Live run (test chat over HTTP from a scratch folder with its own config, `NS_PROVIDER=openrouter`, Jev on, `triage`
+  at rest; two customers, 11 turns): the first turn rests on `triage`; a shipped order's return is refused and goes
+  back to rest; an opened return goes on to `arrange_pickup`; booking goes to rest; Jev switches to `arrange_pickup`
+  for "cancel that pickup", and the cancel edge goes back to `returns` forgetting the order number; an exchange takes
+  the `role_is` edge to rest. The first run found a bug in FH-2's value hint: "store it as exactly one of the values
+  listed" made the model store `exchange` (the only value listed) for "money back", so the return went to rest
+  instead of the pickup. The hint now says to store a value only when the wish is one of those listed; the second
+  run stored nothing for "money back" and took the pickup edge. Seen and not changed: "that's all, thank you" after
+  the cycle stays on `returns` (`kept_waiting`, Jev said general at 0.93), because the cycle forgot the order number
+  and a flow that waits for a detail is kept (flow-switching design; no automatic return, H-D9); a first message
+  carrying four details spent the engine's 5 actions on four `remember_fact` calls and a status check and ended on
+  "ran out of steps"; in the first run one reply came back in Czech to an English message.
+  `node scripts/verify.mjs`: all steps passed in 61 s, 1,571 tests, 0 failed.

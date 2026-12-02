@@ -407,7 +407,7 @@
   </form>
   <div class="foot">
     <button onclick="resetChat()" title="forget this chat's messages and details, and restock the sample shop">reset chat</button>
-    <button onclick="seedSamples()" title="adds the order_status and returns flows if they are not there yet">load sample flows</button>
+    <button onclick="seedSamples()" title="adds the sample flows (order_status, returns, arrange_pickup, triage) that are not there yet; never overwrites one">load sample flows</button>
     <button onclick="toggleShop()">sample shop data</button>
   </div>
   <div id="shopdata" hidden></div>
@@ -540,9 +540,9 @@ async function boot() {
       const hint = document.createElement('div');
       hint.className = 'muted';
       hint.style.marginTop = '6px';
-      hint.textContent = 'Start with "+ flow". "load sample flows" in the test chat adds two flows; ' +
-        'until flow switching is built, a company with two does not start, so delete one folder ' +
-        'in tenants/' + COMPANY + '/flows/ when you are done trying them.';
+      hint.textContent = 'Start with "+ flow". "load sample flows" in the test chat adds four flows; ' +
+        'until flow switching is built, a company with more than one does not start, so delete the ' +
+        'others\' folders in tenants/' + COMPANY + '/flows/ when you are done trying them.';
       list.appendChild(hint);
     }
   }
@@ -2878,9 +2878,16 @@ async function resetChat() {
 async function seedSamples() {
   const { status, body } = await api('/api/try/seed', { method: 'POST', body: '{}' });
   if (status !== 200) { report(failure(status, body, 'loading the sample flows')); return; }
-  report({ errors: [], warnings: [] }, body.written.length
+  // A flow already there is kept as it is, so an older sample returns keeps having no edges.
+  const kept = body.kept.length
+    ? ` · kept as they were: ${body.kept.join(', ')} (to get a newer sample, delete its folder and load again)`
+    : '';
+  const rest = COMPANY && body.written.includes('triage')
+    ? ' · to rest on triage, pick it as the rest flow on the company page'
+    : '';
+  report({ errors: [], warnings: [] }, (body.written.length
     ? `added ${body.written.join(', ')} — open one from the list`
-    : `already there: ${body.kept.join(', ')}`);
+    : 'nothing added') + kept + rest);
   boot();
 }
 

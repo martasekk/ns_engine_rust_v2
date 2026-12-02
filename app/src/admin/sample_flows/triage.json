@@ -1,0 +1,24 @@
+{
+  "id": "triage",
+  "version": 1,
+  "description": "A greeting, a general question about the shop, or a message that names no order yet: greets the customer and asks for the email their orders were placed with, so the shop can find them.",
+  "roles": {
+    "email": "customer.email"
+  },
+  "required_roles": ["email"],
+  "actions": [
+    {
+      "name": "look_up_customer",
+      "component": "find_customer",
+      "reads": [],
+      "writes": [],
+      "write_scope": "conversation",
+      "args": {},
+      "when": { "when": "roles_filled", "value": ["email"] }
+    }
+  ],
+  "fast_path": [],
+  "reply_template": null,
+  "templates": {},
+  "follow_up_ms": null
+}

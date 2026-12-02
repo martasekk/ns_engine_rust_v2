@@ -53,6 +53,8 @@ fn the_sample_flows_read_and_write_back_unchanged() {
     for src in [
         include_str!("../../../app/src/admin/sample_flows/order_status.json"),
         include_str!("../../../app/src/admin/sample_flows/returns.json"),
+        include_str!("../../../app/src/admin/sample_flows/arrange_pickup.json"),
+        include_str!("../../../app/src/admin/sample_flows/triage.json"),
     ] {
         let original: Value = serde_json::from_str(src).unwrap();
         let flow: FlowDef = serde_json::from_value(original.clone()).unwrap();
