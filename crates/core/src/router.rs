@@ -156,6 +156,11 @@ impl Permille {
         (value <= 1000).then_some(Self(value))
     }
 
+    /// `value`, or 1000 when it is above: for a constant known to be in range, such as a default.
+    pub const fn clamped(value: u16) -> Self {
+        Self(if value > 1000 { 1000 } else { value })
+    }
+
     /// From a probability in 0.0..=1.0, rounded to the nearest thousandth. `None` outside that
     /// range and for NaN.
     pub fn from_probability(p: f64) -> Option<Self> {

@@ -116,6 +116,10 @@ pub struct ReplayOptions {
     /// A call with no recorded outcome returns a synthetic Ok instead of
     /// failing — used to check whether a candidate rule "flips" a failure.
     pub synthetic_ok_for_new_calls: bool,
+    /// The company's flows the recording ran with (flow-switching plan, FS-5). With them, the
+    /// recorded `FlowDecided` answers are read back in order instead of asking a classifier; without
+    /// them, a recording that switched flows cannot be rebuilt and diverges.
+    pub flows: Option<Arc<nscore::flow::FlowSet>>,
 }
 
 impl Default for ReplayOptions {
@@ -125,6 +129,59 @@ impl Default for ReplayOptions {
             extra_guards: vec![],
             known_specs: vec![],
             synthetic_ok_for_new_calls: false,
+            flows: None,
+        }
+    }
+}
+
+/// The classifier of a replay: the answers the recording's `FlowDecided` events carry, in order,
+/// never a live call (classifier-router JR-5). A recorded decision with no answer reads back as an
+/// outage, so the replay reaches the same decision; asking for more than was recorded is refused,
+/// and the replay diverges where it happens.
+struct RecordedClassifier(Mutex<VecDeque<Option<nscore::Classification>>>);
+
+impl RecordedClassifier {
+    /// `None` when no recorded decision asked a classifier, so the replay asks none either.
+    fn from(recorded: &[Event]) -> Option<Self> {
+        let answers: VecDeque<Option<nscore::Classification>> = recorded
+            .iter()
+            .filter_map(|e| match &e.kind {
+                EventKind::FlowDecided { why, .. }
+                    if *why == nscore::flow::FlowWhy::NoClassifier =>
+                {
+                    None
+                }
+                EventKind::FlowDecided { probabilities, .. } => {
+                    Some(nscore::Classification::new(probabilities.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        (!answers.is_empty()).then(|| Self(Mutex::new(answers)))
+    }
+}
+
+#[async_trait]
+impl nscore::TurnClassifier for RecordedClassifier {
+    async fn classify(
+        &self,
+        _req: &nscore::ClassifyRequest<'_>,
+    ) -> Result<nscore::Classification, nscore::ClassifyError> {
+        let next = self
+            .0
+            .lock()
+            .map_err(|_| {
+                nscore::ClassifyError::Unavailable("the recorded answers are poisoned".into())
+            })?
+            .pop_front();
+        match next {
+            Some(Some(answer)) => Ok(answer),
+            Some(None) => Err(nscore::ClassifyError::Unavailable(
+                "the recording has no answer here".into(),
+            )),
+            None => Err(nscore::ClassifyError::Malformed(
+                "asked for an answer the recording does not have".into(),
+            )),
         }
     }
 }
@@ -337,6 +394,13 @@ pub async fn replay_with(
         // M10 T1.4: a replay runs against a fresh store, so applicability
         // pruning would narrow a set the recording had wider. Never narrow.
         prune_inapplicable: false,
+        // FS-5: the flows decide which tools each turn is offered, and the recorded answers decide
+        // which flow is on; neither is asked live.
+        flow_classifier: opts.flows.as_ref().and_then(|_| {
+            RecordedClassifier::from(recorded)
+                .map(|c| Arc::new(c) as Arc<dyn nscore::TurnClassifier>)
+        }),
+        flows: opts.flows,
         ..EngineConfig::default()
     };
     let engine = Engine::with_clock(parts, cfg, Box::new(|| Timestamp(0)));

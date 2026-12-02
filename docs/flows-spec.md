@@ -27,7 +27,7 @@ one chunk at a time (log: `docs/haiku-trial-log.md`).
   round-trip unchanged. A disabled flow does not count towards the one-flow limit. In the engine,
   `EngineConfig::flows` holds a set (`FlowSet`): a set of one behaves as `EngineConfig::flow`; with more than
   one and none on, the bot is general: its first guidance line lists what each flow handles, and it is
-  offered no registered tool that only a flow names. `FlowSet::decide` is the switching rule FS-5 will run. A decision is recorded as `EventKind::FlowDecided { on, why, probabilities }`; the flow on is the `on` of the last one (`SessionState::active_flow`). The classifier is the `TurnClassifier` port; `nsllm::decide::JevClient` calls Jev on OpenRouter's Decisions API.
+  offered no registered tool that only a flow names. `FlowSet::decide` is the switching rule FS-5 will run. A decision is recorded as `EventKind::FlowDecided { on, why, probabilities }`; the flow on is the `on` of the last one (`SessionState::active_flow`). The classifier is the `TurnClassifier` port; `nsllm::decide::JevClient` calls Jev on OpenRouter's Decisions API. With `EngineConfig::flow_classifier` set and two or more flows, each turn asks it first, records the decision, and runs the flow on (FS-5); `min_confidence` defaults to 0.7. Production sets neither yet (D4).
 - **What a flow does in a turn** (engine). Before the loop, once per turn, the engine reads the fact keys
   in the turn's scope (`memory.facts(&scope, "")`). A role is *filled* when the fact key its slot names
   exists. Then:

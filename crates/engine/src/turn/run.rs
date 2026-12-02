@@ -173,8 +173,15 @@ impl Engine {
         // it still needs. Asked here, before the loop, and again after every fact write inside it (step h),
         // so the detail that fills the last role unlocks its action on the very next iteration. A store error
         // here fails open like the two store questions above: the turn is not narrowed.
-        let mut flow_offer = self.flow_view(&scope).await;
-        let mut flow_note = self.flow_note(flow_offer.as_ref());
+        //
+        // With several flows, which one is on is decided first (FS-5): asked once per turn, before any
+        // emitter call, and recorded, so the tool array stays fixed for the turn apart from step h.
+        let decided = self
+            .decide_flow(&mut log, &scope, &incoming.text, turn, &usage)
+            .await;
+        let decided = decided.as_deref();
+        let mut flow_offer = self.flow_view(&scope, decided).await;
+        let mut flow_note = self.flow_note(flow_offer.as_ref(), decided);
 
         // What this turn accumulates as it goes: the refusals the emitter is
         // shown, the actions it may no longer propose, the calls that really
@@ -643,9 +650,9 @@ impl Engine {
                             REMEMBER_FACT | FORGET_FACT | FORGET_ALL
                         )
                     {
-                        if let Some(fresh) = self.flow_view(&scope).await {
+                        if let Some(fresh) = self.flow_view(&scope, decided).await {
                             if flow_offer.as_ref() != Some(&fresh) {
-                                flow_note = self.flow_note(Some(&fresh));
+                                flow_note = self.flow_note(Some(&fresh), decided);
                                 flow_offer = Some(fresh);
                             }
                         }
@@ -752,11 +759,89 @@ impl Engine {
         Ok(text)
     }
 
-    /// The flow that is on: the set's only flow, or `cfg.flow` when there is no set. With a set of
-    /// several, none until the classifier switches one on (flow-switching plan, FS-5).
-    fn active_flow(&self) -> Option<&nscore::flow::FlowDef> {
+    /// FS-5: which of several flows is on for this turn. Asks the classifier about the message (or,
+    /// with none configured, keeps the bot general), applies `FlowSet::decide`, and records the
+    /// decision as `FlowDecided`. `None` without a set of two or more, which leaves the turn exactly
+    /// as before: a set of one is simply on.
+    async fn decide_flow(
+        &self,
+        log: &mut EventLog,
+        scope: &str,
+        text: &str,
+        turn: u32,
+        usage: &std::sync::Arc<nscore::UsageSink>,
+    ) -> Option<String> {
+        use nscore::flow::{FlowDecision, FlowWhy};
+        let set = self.cfg.flows.as_ref().filter(|s| s.len() > 1)?;
+        let state = fold(log.events());
+        let on = state.active_flow.clone();
+        let (decision, probabilities) = match &self.cfg.flow_classifier {
+            None => (
+                FlowDecision {
+                    on: on.filter(|id| set.get(id).is_some()),
+                    why: FlowWhy::NoClassifier,
+                },
+                std::collections::BTreeMap::new(),
+            ),
+            Some(classifier) => {
+                let waiting = self.waiting_on(on.as_deref(), scope).await;
+                let options = flow_options(set);
+                let conversation = turns_before(&state.history);
+                let latest: String = text.chars().take(1000).collect();
+                let req = nscore::ClassifyRequest {
+                    conversation: &conversation,
+                    latest: &latest,
+                    instructions: FLOW_QUESTION,
+                    options: &options,
+                    usage: Some(usage.as_ref()),
+                };
+                let min = self.cfg.flow_min_confidence;
+                match classifier.classify(&req).await {
+                    Ok(answer) => (
+                        set.decide(on.as_deref(), Some(&answer), waiting, min),
+                        answer.probabilities().clone(),
+                    ),
+                    // Fail safe (plan, "How it would behave"): whatever was on stays on.
+                    Err(_) => (
+                        set.decide(on.as_deref(), None, waiting, min),
+                        std::collections::BTreeMap::new(),
+                    ),
+                }
+            }
+        };
+        log.append(
+            turn,
+            (self.clock)(),
+            EventKind::FlowDecided {
+                on: decision.on.clone(),
+                why: decision.why,
+                probabilities,
+            },
+        );
+        decision.on
+    }
+
+    /// Whether the flow `on` still needs a detail: its "still needed" line would not be empty. A store
+    /// that cannot say counts as waiting, so a classifier's `general` never drops a flow on a guess.
+    async fn waiting_on(&self, on: Option<&str>, scope: &str) -> bool {
+        let Some(flow) = on.and_then(|id| self.cfg.flows.as_ref()?.get(id)) else {
+            return false;
+        };
+        match self.parts.memory.facts(scope, "").await {
+            Ok(facts) => {
+                let filled: std::collections::BTreeSet<String> =
+                    facts.into_iter().map(|f| f.key).collect();
+                !flow.offer(&filled).missing.is_empty()
+            }
+            Err(_) => true,
+        }
+    }
+
+    /// The flow that is on: the one this turn's decision names, else the set's only flow, else
+    /// `cfg.flow` when there is no set. With a set of several and no decision naming one, none.
+    fn active_flow(&self, decided: Option<&str>) -> Option<&nscore::flow::FlowDef> {
         match &self.cfg.flows {
-            Some(set) => set.sole(),
+            Some(set) => decided.and_then(|id| set.get(id)).or_else(|| set.sole()),
             None => self.cfg.flow.as_deref(),
         }
     }
@@ -764,8 +849,12 @@ impl Engine {
     /// The flow's offer for the facts `scope` holds now. With a set and no flow on, the general bot's
     /// offer: every registered tool no flow names. `None` when there is no flow at all, or when the
     /// store could not say which facts it holds.
-    async fn flow_view(&self, scope: &str) -> Option<nscore::flow::FlowOffer> {
-        let Some(flow) = self.active_flow() else {
+    async fn flow_view(
+        &self,
+        scope: &str,
+        decided: Option<&str>,
+    ) -> Option<nscore::flow::FlowOffer> {
+        let Some(flow) = self.active_flow(decided) else {
             let set = self.cfg.flows.as_ref()?;
             let registered: Vec<String> = self
                 .parts
@@ -782,9 +871,13 @@ impl Engine {
 
     /// The guidance line the flow adds: the flow's "still needed" line for `offer` when something is
     /// still needed, or, with a set and no flow on, what the general bot can help with.
-    fn flow_note(&self, offer: Option<&nscore::flow::FlowOffer>) -> Option<String> {
+    fn flow_note(
+        &self,
+        offer: Option<&nscore::flow::FlowOffer>,
+        decided: Option<&str>,
+    ) -> Option<String> {
         let offer = offer?;
-        match self.active_flow() {
+        match self.active_flow(decided) {
             Some(flow) => flow.note(offer),
             None => self.cfg.flows.as_ref()?.capabilities(),
         }
@@ -821,4 +914,50 @@ impl Engine {
         .run()
         .await
     }
+}
+
+/// The question a turn's classifier is asked about the customer's message (FS-2 measured this text).
+const FLOW_QUESTION: &str =
+    "Which of these is the customer's latest message about? Read it together with the conversation before it.";
+
+/// The option that is no flow. FS-2 measured a shop's version of this text; this one names no shop.
+const GENERAL_OPTION: &str =
+    "Small talk, greetings, thanks, or a general question about the company, \
+what it offers or how it works, that is not about one of the other options.";
+
+/// The classifier's options: `general`, then every flow with its description (or its id when it has
+/// none, which still tells the classifier something).
+fn flow_options(set: &nscore::flow::FlowSet) -> std::collections::BTreeMap<String, String> {
+    let mut options = std::collections::BTreeMap::new();
+    options.insert(
+        nscore::flow::GENERAL.to_string(),
+        GENERAL_OPTION.to_string(),
+    );
+    for id in set.ids() {
+        let text = match set.get(id).map(|f| f.description.trim()) {
+            Some(d) if !d.is_empty() => d.to_string(),
+            _ => format!("Anything about {id}."),
+        };
+        options.insert(id.to_string(), text);
+    }
+    options
+}
+
+/// The two turns before this one (plan D3), oldest first, as (speaker, text) with the customer
+/// called so. `history` ends with this turn's own message, which is left out; each line is clipped
+/// to 300 characters (classifier-router, section 2).
+fn turns_before(history: &[(String, String)]) -> Vec<(String, String)> {
+    let before = &history[..history.len().saturating_sub(1)];
+    let start = before.len().saturating_sub(4);
+    before[start..]
+        .iter()
+        .map(|(role, text)| {
+            let speaker = if role == "user" {
+                "customer"
+            } else {
+                "assistant"
+            };
+            (speaker.to_string(), text.chars().take(300).collect())
+        })
+        .collect()
 }

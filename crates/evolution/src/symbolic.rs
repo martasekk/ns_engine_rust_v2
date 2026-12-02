@@ -202,6 +202,9 @@ fn opts(rules: &LearnedRules, specs: &[ActionSpec], synthetic_ok: bool) -> Repla
         extra_guards: vec![],
         known_specs: specs.to_vec(),
         synthetic_ok_for_new_calls: synthetic_ok,
+        // The evolution pass replays production sessions, which run at most one flow and no
+        // classifier (flow-switching plan, D4 and D5), so there is no decision to read back.
+        flows: None,
     }
 }
 

@@ -647,8 +647,12 @@ pub(crate) async fn build_engine(
         // M12 T6.1: no ceiling unless this run asked for one.
         max_requests,
         flow: cfg.resolved_flow.clone().map(Arc::new),
-        // A company runs at most one flow until switching is built (flow-switching plan, D5, FS-5).
+        // A company runs at most one flow, and no classifier, in production: switching runs only in
+        // the flow editor's test chat until hosted Jev is cleared for customer text (flow-switching
+        // plan, D4 and D5).
         flows: None,
+        flow_classifier: None,
+        flow_min_confidence: nsengine::turn::EngineConfig::default().flow_min_confidence,
     };
     let engine = Arc::new(Engine::new(parts, engine_cfg));
     println!("ns-harness — {}", emitter_target.describe());

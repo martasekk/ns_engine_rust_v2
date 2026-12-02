@@ -243,6 +243,13 @@ pub struct EngineConfig {
     /// on the bot is the company's general assistant: it is told what the flows handle and offered no
     /// tool that only a flow names. Set this or `flow`; when both are set, this one is used.
     pub flows: Option<std::sync::Arc<nscore::flow::FlowSet>>,
+    /// Asked at the start of each turn which of `flows` the message is about (FS-5), when the set
+    /// has more than one. Its answer is recorded as `FlowDecided`, so a replay reads it back. `None`
+    /// with several flows keeps the bot general and records why.
+    pub flow_classifier: Option<std::sync::Arc<dyn nscore::TurnClassifier>>,
+    /// How sure the classifier must be before a flow is switched on, over or off. FS-2 measured
+    /// Jev on Czech and English: at 0.7 every answer above the line was right.
+    pub flow_min_confidence: nscore::Permille,
 }
 
 impl Default for EngineConfig {
@@ -298,6 +305,8 @@ impl Default for EngineConfig {
             max_requests: None,
             flow: None,
             flows: None,
+            flow_classifier: None,
+            flow_min_confidence: nscore::Permille::clamped(700),
         }
     }
 }
