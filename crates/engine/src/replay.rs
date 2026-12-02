@@ -142,16 +142,18 @@ struct RecordedClassifier(Mutex<VecDeque<Option<nscore::Classification>>>);
 
 impl RecordedClassifier {
     /// `None` when no recorded decision asked a classifier, so the replay asks none either.
+    ///
+    /// A decision asked the classifier exactly when it carries an answer, or when it says no answer
+    /// came (`KeptOnError` is the only outcome of a failed call). The others asked nothing: no
+    /// classifier, or a confirmation turn kept by rule. They are skipped here, so the queue stays in
+    /// step with the turns that do ask.
     fn from(recorded: &[Event]) -> Option<Self> {
         let answers: VecDeque<Option<nscore::Classification>> = recorded
             .iter()
             .filter_map(|e| match &e.kind {
-                EventKind::FlowDecided { why, .. }
-                    if *why == nscore::flow::FlowWhy::NoClassifier =>
-                {
-                    None
-                }
-                EventKind::FlowDecided { probabilities, .. } => {
+                EventKind::FlowDecided {
+                    why, probabilities, ..
+                } if !probabilities.is_empty() || *why == nscore::flow::FlowWhy::KeptOnError => {
                     Some(nscore::Classification::new(probabilities.clone()))
                 }
                 _ => None,

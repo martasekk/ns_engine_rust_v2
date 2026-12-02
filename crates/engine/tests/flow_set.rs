@@ -298,6 +298,20 @@ impl TurnClassifier for ScriptedClassifier {
             req.latest.to_string(),
             req.options.keys().cloned().collect(),
         ));
+        // Books its call as the real client does, so a test can count it.
+        if let Some(sink) = req.usage {
+            sink.record(Usage {
+                role: "classifier".into(),
+                model: "scripted".into(),
+                prompt_tokens: 1,
+                completion_tokens: 0,
+                estimated: false,
+                attempts: 1,
+                latency_ms: 0,
+                tools_tokens: 0,
+                cached_tokens: 0,
+            });
+        }
         self.answers
             .lock()
             .unwrap()
@@ -617,4 +631,131 @@ async fn a_recorded_session_replays_with_its_answers_read_back() {
         .await
         .unwrap();
     assert!(diff(&recorded, &bare.events).is_err());
+}
+
+/// An irreversible tool, so a proposal of it is staged and waits for the customer's yes.
+struct RefundTool {
+    spec: ActionSpec,
+}
+
+fn refund_tool() -> RefundTool {
+    RefundTool {
+        spec: ActionSpec {
+            name: "refund".into(),
+            description: "refund an order".into(),
+            args_schema: serde_json::json!({"type": "object", "properties": {}}),
+            side_effect: SideEffect::Irreversible,
+            residual_policy: Default::default(),
+            dedupe_tag: None,
+        },
+    }
+}
+
+#[async_trait::async_trait]
+impl Tool for RefundTool {
+    fn spec(&self) -> &ActionSpec {
+        &self.spec
+    }
+    async fn call(
+        &self,
+        _args: &serde_json::Value,
+        _ctx: &ToolCtx,
+    ) -> Result<ToolOutput, ToolError> {
+        Ok(ToolOutput {
+            summary: "refunded".into(),
+            artifact: None,
+            trust: Trust::System,
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_yes_to_a_staged_action_asks_no_classifier_and_the_action_runs() {
+    use nscore::flow::FlowWhy;
+    use nsengine::replay::{diff, replay_with, ReplayOptions};
+    // travel offers the irreversible refund, weather offers echo; neither needs a detail here.
+    let mut travel = flow_offering("travel", "refund");
+    travel.required_roles.clear();
+    travel.actions[0].when = serde_json::from_value(serde_json::json!({"when": "always"})).unwrap();
+    let flows = Arc::new(FlowSet::new(vec![travel, flow_offering("weather", "echo")]).unwrap());
+    let classifier = Arc::new(ScriptedClassifier::default());
+    // The second answer would end the flow if it were asked for; it must not be.
+    classifier
+        .answers
+        .lock()
+        .unwrap()
+        .extend([says(0, 1000, 0), says(1000, 0, 0)]);
+    let store = Arc::new(InMemoryStore::new());
+    let sid = SessionId("confirm".into());
+    let engine = |action: &str| {
+        let mut b = HarnessBuilder::new();
+        b.set_emitter(Box::new(ScriptedEmitter::new(vec![Proposal {
+            rationale: "".into(),
+            action: action.into(),
+            args: serde_json::json!({}),
+        }])));
+        b.set_memory(store.clone());
+        b.set_channel(Box::new(NullChannel));
+        b.set_consolidator(Box::new(NoopConsolidator));
+        b.add_tool(Arc::new(EchoTool::new()));
+        b.add_tool(Arc::new(refund_tool()));
+        let cfg = EngineConfig {
+            flows: Some(flows.clone()),
+            flow_classifier: Some(classifier.clone() as Arc<dyn TurnClassifier>),
+            ..EngineConfig::default()
+        };
+        Engine::with_clock(b.build().unwrap(), cfg, Box::new(|| Timestamp(42)))
+    };
+    for (text, action) in [("refund my trip", "refund"), ("yes", "confirm_pending")] {
+        engine(action)
+            .run_turn(Incoming {
+                session: sid.clone(),
+                text: text.into(),
+            })
+            .await
+            .unwrap();
+    }
+
+    let events = store.load(&sid).await.unwrap();
+    let decisions: Vec<(Option<String>, FlowWhy)> = events
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EventKind::FlowDecided { on, why, .. } => Some((on.clone(), *why)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        decisions,
+        [
+            (Some("travel".into()), FlowWhy::Switched),
+            (Some("travel".into()), FlowWhy::KeptWaiting)
+        ]
+    );
+    assert_eq!(
+        classifier.asked.lock().unwrap().len(),
+        1,
+        "a bare yes is not asked about"
+    );
+    assert!(
+        events.iter().any(|e| e.turn == 2
+            && matches!(&e.kind, EventKind::ToolCalled { action, .. } if action == "refund")),
+        "the confirmed refund ran on turn 2"
+    );
+    // The one classifier call is booked as its own model call, the moment it returns.
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(&e.kind, EventKind::ModelCall { usage, .. } if usage.role == "classifier"))
+            .count(),
+        1,
+        "one classifier call, one ModelCall"
+    );
+
+    let opts = ReplayOptions {
+        flows: Some(flows.clone()),
+        known_specs: vec![refund_tool().spec().clone()],
+        ..ReplayOptions::default()
+    };
+    let replayed = replay_with(sid, &events, opts).await.unwrap();
+    diff(&events, &replayed.events).unwrap();
 }

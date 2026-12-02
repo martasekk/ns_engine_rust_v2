@@ -775,11 +775,25 @@ impl Engine {
         let set = self.cfg.flows.as_ref().filter(|s| s.len() > 1)?;
         let state = fold(log.events());
         let on = state.active_flow.clone();
+        // A confirmation asked for last turn is live now (the expiry rule `route_turn` applies). The
+        // customer's "yes" carries no topic, so the flow that staged the action stays on and nothing
+        // is asked (classifier-router D3).
+        let pending = state
+            .pending_confirmation
+            .filter(|_| state.pending_turn.map(|pt| pt + 1 == turn).unwrap_or(false))
+            .is_some();
         let (decision, probabilities) = match &self.cfg.flow_classifier {
             None => (
                 FlowDecision {
                     on: on.filter(|id| set.get(id).is_some()),
                     why: FlowWhy::NoClassifier,
+                },
+                std::collections::BTreeMap::new(),
+            ),
+            Some(_) if pending => (
+                FlowDecision {
+                    on: on.filter(|id| set.get(id).is_some()),
+                    why: FlowWhy::KeptWaiting,
                 },
                 std::collections::BTreeMap::new(),
             ),
@@ -796,7 +810,11 @@ impl Engine {
                     usage: Some(usage.as_ref()),
                 };
                 let min = self.cfg.flow_min_confidence;
-                match classifier.classify(&req).await {
+                let answer = classifier.classify(&req).await;
+                // Booked now, as its own ModelCall with no manifest: the call is not the emitter's,
+                // and no later step of the turn is needed for it to count (classifier-router D6).
+                self.record_model_calls(usage, log, turn, &nscore::ContextManifest::default());
+                match answer {
                     Ok(answer) => (
                         set.decide(on.as_deref(), Some(&answer), waiting, min),
                         answer.probabilities().clone(),
