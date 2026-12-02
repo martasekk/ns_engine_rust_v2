@@ -155,6 +155,82 @@ pub fn encoder(
     ))
 }
 
+/// The hosted encoder of `[recall] encoder = "remote"`, or why it cannot be
+/// built.
+///
+/// It dials the emitter's endpoint with the emitter's key, as the paid judge
+/// does and for the same reason: it is the same provider account, so naming
+/// an embedder needs no second provider block. Each request gets
+/// `[models] timeout_ms`, the limit the local client gives the same two
+/// calls.
+///
+/// The concrete type comes back rather than the trait object because one
+/// caller has to print what a run cost (`RemoteEncoder::spend`); the store
+/// takes it as a `TextEncoder` like any other.
+pub fn remote_encoder(
+    cfg: &crate::config::AppConfig,
+) -> Result<std::sync::Arc<nsllm::encoder::RemoteEncoder>, String> {
+    let crate::config::RecallEncoder::Remote {
+        embed_model,
+        rerank_model,
+    } = cfg.recall.encoder()?
+    else {
+        return Err("[recall] encoder is \"local\"".to_string());
+    };
+    let target = cfg.llm.role(crate::config::Role::Emitter)?;
+    let api_key = target
+        .key()
+        .ok_or_else(|| format!("{} is not set", target.api_key_env))?;
+    Ok(std::sync::Arc::new(nsllm::encoder::RemoteEncoder::new(
+        nsllm::encoder::RemoteEncoderConfig {
+            base_url: target.base_url_or_default().to_string(),
+            api_key,
+            embed_model,
+            rerank_model,
+            timeout_ms: cfg.models.timeout_ms,
+        },
+        std::sync::Arc::new(nsllm::transport::ReqwestTransport::new()),
+    )))
+}
+
+/// The encoder the store's hybrid recall runs through, as `[recall] encoder`
+/// chooses it, or `None` when there is none to run it through.
+///
+/// A hosted encoder that cannot be built, or a value of `encoder` that does
+/// not resolve, is said on stderr and is not an exit, for the reason
+/// [`announce`] gives for a local service that is down: recall without an
+/// encoder is the lexical list, and a missing key must not take the
+/// conversation down with it. The admin editor refuses a value that does not
+/// resolve when a config is saved (`AppConfig::resolves`); a file edited by
+/// hand gets the line on stderr each time the store is opened.
+///
+/// **The hosted encoder is built only with `[recall] hybrid = true`.** A
+/// store that has an encoder uses it whether or not a search ever does: it
+/// embeds every fact as it is written, and the idle pass embeds every user
+/// message, every reply and every session digest. With nsmodels that work
+/// stays on this machine. With a provider it would send every conversation
+/// out of it and be billed for vectors nothing reads, so with `hybrid` off
+/// there is no encoder and nothing is sent.
+pub fn recall_encoder(
+    cfg: &crate::config::AppConfig,
+) -> Option<std::sync::Arc<dyn nscore::TextEncoder>> {
+    match cfg.recall.encoder() {
+        Ok(crate::config::RecallEncoder::Local) => encoder(&cfg.models, &cfg.recall),
+        Ok(crate::config::RecallEncoder::Remote { .. }) if !cfg.recall.hybrid => None,
+        Ok(crate::config::RecallEncoder::Remote { .. }) => match remote_encoder(cfg) {
+            Ok(enc) => Some(enc),
+            Err(e) => {
+                eprintln!("recall: no hosted encoder ({e}); recall stays lexical.");
+                None
+            }
+        },
+        Err(e) => {
+            eprintln!("recall: {e}; recall stays lexical.");
+            None
+        }
+    }
+}
+
 /// `[recall]` as the store reads it.
 pub fn recall_tuning(recall: &crate::config::RecallSection) -> nsmemory_sqlite::Recall {
     nsmemory_sqlite::Recall {
@@ -180,7 +256,7 @@ pub fn store(cfg: &crate::config::AppConfig) -> nsmemory_sqlite::SqliteStore {
             cfg.memory.activation_half_life_days,
         )
         .with_recall(recall_tuning(&cfg.recall));
-    if let Some(enc) = encoder(&cfg.models, &cfg.recall) {
+    if let Some(enc) = recall_encoder(cfg) {
         store = store.with_encoder(enc);
     }
     store
@@ -203,6 +279,161 @@ mod tests {
         };
         let enc = encoder(&on, &recall).expect("an encoder when [models] is on");
         assert_eq!(enc.model(), "bge-m3", "`--model quality` is bge-m3");
+    }
+
+    /// `[recall] encoder` is "local" unless the file says otherwise, and
+    /// local is exactly what `encoder` builds: nothing with `[models]` off,
+    /// the nsmodels client with it on.
+    #[test]
+    fn the_stores_encoder_is_the_local_one_by_default() {
+        let bare = crate::config::AppConfig::parse("").unwrap();
+        assert!(recall_encoder(&bare).is_none());
+        assert!(remote_encoder(&bare).is_err());
+
+        let on = crate::config::AppConfig::parse("[models]\nenabled = true\n").unwrap();
+        let enc = recall_encoder(&on).expect("an encoder when [models] is on");
+        assert_eq!(enc.model(), "bge-m3");
+    }
+
+    /// `encoder = "remote"` builds the hosted client from the `[llm]`
+    /// provider's key and the two ids under `[recall]`, with `[models]` off:
+    /// no service on this machine is part of it.
+    #[test]
+    fn a_remote_encoder_is_built_from_the_llm_key_and_the_recall_models() {
+        std::env::set_var("NS_TEST_REMOTE_ENCODER_KEY_2026_11_26", "sk-test");
+        let cfg = crate::config::AppConfig::parse(
+            "[llm]\n\
+             api_key_env = \"NS_TEST_REMOTE_ENCODER_KEY_2026_11_26\"\n\
+             [recall]\n\
+             hybrid = true\n\
+             encoder = \"remote\"\n\
+             embed_model = \"baai/bge-m3\"\n\
+             rerank_model = \"mongodb/rerank-2.5-lite\"\n",
+        )
+        .unwrap();
+        assert!(!cfg.models.enabled);
+
+        let remote = remote_encoder(&cfg).expect("a hosted encoder");
+        assert_eq!(nscore::TextEncoder::model(remote.as_ref()), "baai/bge-m3");
+        assert_eq!(remote.rerank_model(), "mongodb/rerank-2.5-lite");
+
+        let enc = recall_encoder(&cfg).expect("the store gets the hosted encoder");
+        assert_eq!(enc.model(), "baai/bge-m3");
+        std::env::remove_var("NS_TEST_REMOTE_ENCODER_KEY_2026_11_26");
+    }
+
+    /// A store with an encoder embeds every fact, user message, reply and
+    /// digest whether or not a search uses the vectors. So with `hybrid` off
+    /// the store gets no hosted encoder, though one could be built: nothing
+    /// leaves the machine for a search path that is switched off. With
+    /// `hybrid` on and no key it gets none either, for the other reason.
+    #[test]
+    fn the_store_gets_the_hosted_encoder_only_with_hybrid_on() {
+        std::env::set_var("NS_TEST_REMOTE_ENCODER_GATE_2026_11_27", "sk-test");
+        let remote = |hybrid: bool, key_env: &str| {
+            crate::config::AppConfig::parse(&format!(
+                "[llm]\n\
+                 api_key_env = \"{key_env}\"\n\
+                 [recall]\n\
+                 hybrid = {hybrid}\n\
+                 encoder = \"remote\"\n\
+                 embed_model = \"baai/bge-m3\"\n\
+                 rerank_model = \"mongodb/rerank-2.5-lite\"\n"
+            ))
+            .unwrap()
+        };
+
+        let off = remote(false, "NS_TEST_REMOTE_ENCODER_GATE_2026_11_27");
+        assert!(remote_encoder(&off).is_ok(), "the key is there");
+        assert!(recall_encoder(&off).is_none());
+
+        let on = remote(true, "NS_TEST_REMOTE_ENCODER_GATE_2026_11_27");
+        assert!(recall_encoder(&on).is_some());
+
+        std::env::remove_var("NS_TEST_REMOTE_ENCODER_GATE_UNSET_2026_11_27");
+        let no_key = remote(true, "NS_TEST_REMOTE_ENCODER_GATE_UNSET_2026_11_27");
+        assert!(recall_encoder(&no_key).is_none());
+        std::env::remove_var("NS_TEST_REMOTE_ENCODER_GATE_2026_11_27");
+    }
+
+    /// Without the key there is no hosted encoder, the reason names the
+    /// variable, and the store is left with its lexical search.
+    #[test]
+    fn a_remote_encoder_without_its_key_is_refused_and_recall_stays_lexical() {
+        std::env::remove_var("NS_TEST_REMOTE_ENCODER_UNSET_2026_11_26");
+        let cfg = crate::config::AppConfig::parse(
+            "[llm]\n\
+             api_key_env = \"NS_TEST_REMOTE_ENCODER_UNSET_2026_11_26\"\n\
+             [recall]\n\
+             encoder = \"remote\"\n\
+             embed_model = \"baai/bge-m3\"\n\
+             rerank_model = \"mongodb/rerank-2.5-lite\"\n",
+        )
+        .unwrap();
+        let err = remote_encoder(&cfg).err().expect("no key, no encoder");
+        assert!(
+            err.contains("NS_TEST_REMOTE_ENCODER_UNSET_2026_11_26"),
+            "{err}"
+        );
+        assert!(recall_encoder(&cfg).is_none());
+    }
+
+    /// Against the real provider, with made-up sentences. Ignored by default:
+    /// it needs `OPENROUTER_API_KEY` and spends a fraction of a cent. Run it
+    /// with `cargo test -p ns-app -- --ignored the_real_provider`.
+    #[tokio::test]
+    #[ignore = "needs OPENROUTER_API_KEY and spends a fraction of a cent"]
+    async fn the_real_provider_embeds_and_reranks() {
+        let cfg = crate::config::AppConfig::parse(
+            "[recall]\n\
+             encoder = \"remote\"\n\
+             embed_model = \"baai/bge-m3\"\n\
+             rerank_model = \"mongodb/rerank-2.5-lite\"\n",
+        )
+        .unwrap();
+        let enc = remote_encoder(&cfg).expect("OPENROUTER_API_KEY");
+        let question = "Kdy mi má dorazit ten kávovar?".to_string();
+        let facts = vec![
+            "dodání: objednávka 4471 s kávovarem dorazí ve čtvrtek".to_string(),
+            "oblíbená barva: zelená".to_string(),
+            "velikost bot: 43".to_string(),
+        ];
+
+        let stored = nscore::TextEncoder::embed(enc.as_ref(), &facts, "passage")
+            .await
+            .expect("the passages embed");
+        let asked =
+            nscore::TextEncoder::embed(enc.as_ref(), std::slice::from_ref(&question), "query")
+                .await
+                .expect("the question embeds");
+        assert_eq!(stored.len(), 3);
+        let nearest = (0..stored.len())
+            .max_by(|a, b| {
+                let score = |i: &usize| nscore::cosine(&asked[0], &stored[*i]).unwrap_or(-1.0);
+                score(a).total_cmp(&score(b))
+            })
+            .unwrap();
+        assert_eq!(nearest, 0, "the delivery fact is the nearest vector");
+
+        let ranked = nscore::TextEncoder::rerank(enc.as_ref(), &question, &facts, 2)
+            .await
+            .expect("the rerank answers");
+        assert_eq!(ranked.len(), 2);
+        assert_eq!(ranked[0].0, 0, "the delivery fact ranks first: {ranked:?}");
+
+        let spend = enc.spend();
+        assert_eq!(
+            (spend.embed_calls, spend.rerank_calls, spend.failed_calls),
+            (2, 1, 0)
+        );
+        assert!(spend.cost_usd > 0.0, "the provider reported no cost");
+        println!(
+            "remote encoder: {} + {}, {} tokens, ${:.8}",
+            nscore::TextEncoder::model(enc.as_ref()),
+            enc.rerank_model(),
+            spend.tokens,
+            spend.cost_usd
+        );
     }
 
     /// The shapes a person actually writes, and the one they should be told

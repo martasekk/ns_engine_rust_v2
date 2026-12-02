@@ -7,6 +7,8 @@
 /wire.jsonl
 /scratchpad
 /eval-ledger.json
+/recall-ledger.json
+/eval-runs/
 /evolution-ledger.json
 /serve.log
 /graphify-out/

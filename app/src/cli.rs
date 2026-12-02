@@ -7,7 +7,7 @@
 //! terminal.
 
 use crate::config::{AppConfig, Role};
-use crate::{budget, env_override, eval, factory, grade, models};
+use crate::{budget, env_override, eval, factory, grade, models, recall_eval};
 use nscore::{SessionId, Tool};
 
 /// Every spec `ns-app budget` can price a recorded tool array with (M10
@@ -204,6 +204,27 @@ pub(crate) async fn run_oneshot(
             )
             .await,
         );
+    }
+
+    // `ns-app eval-recall [--local | --remote[=voyage]] [<ledger-path>]`: was the gold
+    // fact in front of the model, per kind of question, on the SQLite search path
+    // (retrieval split eval, RQ-2). Without a flag, no key and no network: the
+    // emitter is a scripted double, the store has no encoder and every database is
+    // a throwaway file. `--remote` adds the hybrid arm through the `[llm]` provider.
+    // `--live --config <file>` (RQ-4) is the one form that spends: the
+    // configured model answers each question in a throwaway store, and
+    // `--score <dir>` reads what it recorded, offline.
+    if args.get(1).map(String::as_str) == Some("eval-recall") {
+        let code = match recall_eval::parse_command(&args[2..]) {
+            Ok(recall_eval::Command::Coverage(parsed)) => recall_eval::run_cmd(&parsed).await,
+            Ok(recall_eval::Command::Live(parsed)) => recall_eval::run_live(&parsed).await,
+            Ok(recall_eval::Command::Score(parsed)) => recall_eval::run_score(&parsed),
+            Err(e) => {
+                eprintln!("{e}");
+                2
+            }
+        };
+        std::process::exit(code);
     }
 
     // `ns-app grade [--local] [--split dev|held|all]`: what an evaluator is

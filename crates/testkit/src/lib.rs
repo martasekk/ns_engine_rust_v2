@@ -1,7 +1,8 @@
 //! Evaluation harnesses that drive the engine but are never driven by it.
 //!
 //! `eval` is the ability set (`ns-app eval`); `paraphrase` is the recall
-//! measurement arm (`ns-app eval --paraphrase`). Both were library modules of
+//! measurement arm (`ns-app eval --paraphrase`); `split` is the pure outcome
+//! table of the retrieval split eval (`ns-app eval-recall`). The first two were library modules of
 //! `ns-engine` because they began as integration tests and had to become
 //! callable from the binary. That made them library code, but it also compiled
 //! them into every build of the engine, with nothing on the turn path calling
@@ -19,4 +20,5 @@ pub mod fixtures;
 pub mod grading;
 pub mod knobs;
 pub mod paraphrase;
+pub mod split;
 pub mod ties;

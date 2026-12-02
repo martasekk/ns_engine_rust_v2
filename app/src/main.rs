@@ -9,6 +9,7 @@ mod factory;
 mod flowlib;
 mod grade;
 mod models;
+mod recall_eval;
 mod registry;
 mod serve;
 mod tenant;
