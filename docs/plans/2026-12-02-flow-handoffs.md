@@ -391,9 +391,9 @@ Files: `crates/components-std/src/sample_shop.rs`, `app/src/admin/sample_flows/`
   handoff arrows between modes, lit when they fired this turn and dashed when inert; the trace's summary names each
   handoff. Tests: an edge survives a save and a load, a reserved id is refused, the loop warning, and in
   `try_chat` the rest flow on at the first turn, an edge handing off with `decisions` listing it, and a back-edge
-  clearing a detail. A headless Edge check (not committed; stubbed API, a scripted turn) passed 18 of 18.
-  `node scripts/verify.mjs`: all steps passed in 168 s, 1,567 tests, 0 failed. It caught
-  the general bot's tools still drawn from the general bot when a rest flow holds them; fixed. Differences from the
+  clearing a detail. A headless Edge check (not committed; stubbed API, a scripted turn) passed 18 of 18; its
+  screenshot caught the general bot's tools still drawn from the general bot when a rest flow holds them; fixed.
+  `node scripts/verify.mjs`: all steps passed in 168 s, 1,567 tests, 0 failed. Differences from the
   plan text: the company page field is free text, not a list of flows (the schema has no field whose choices come
   from the company's flows; a wrong name draws the `UnknownRestFlow` warning at save and on the map); edge labels
   are lines in the flow's box, not text on the arrow; flows stack in one column, so a handoff down the column
