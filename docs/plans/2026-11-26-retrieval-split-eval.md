@@ -708,3 +708,19 @@ when routing leans, the datastore plan when search leans.
   then scores 5 right, 0 errors). Full pass: the draft verdicts accepted as they are
   (`eval-runs/full-jev/verdicts.toml`); scored again with them, the table is the draft's: 30 errors, all search,
   **lean: search**. RQ-4's acceptance is met. Next: RQ-6.
+- 2026-12-02. **Merged into main** with `remote-encoder` (the hosted encoder, `[recall] encoder = "remote"`), on the
+  owner's "merge them". The only conflict was this Log, where both branches had added entries; they are kept in
+  date order.
+- 2026-12-02. **RQ-6, first reading (memory questions only).** D6 applied to RQ-4's table with the owner's verdicts:
+  30 errors (at least 10, so the split counts). Search 30 of 30 (95% interval 89% to 100%), routing 0, reply 0, so
+  the **lean is search**. Every miss is a question that is not `direct` and whose gold fact the lexical search did
+  not show. When the fact was shown, the reply was right 22 of 22. The search that missed is fact recall
+  (`memory-sqlite`'s lexical ranking, which does not fold diacritics), not the product catalogue. So the plan this
+  reading changes is recall, not the datastore plan that RQ-6 names (that one goes with RQ-5's product questions).
+  RQ-3's hosted hybrid arm (`--remote=voyage`) showed the gold fact for 50 of 52 questions, against 22 of 52 for
+  lexical. Next work, for the owner to pick (nothing started):
+  (a) the live pass again with hosted hybrid recall on. `--live` refuses hybrid today, because the seeded facts have
+  no vectors, so the seeding has to embed them first.
+  (b) diacritics and word-form folding in the lexical ranking.
+  (c) both.
+  RQ-6 is read again after RQ-5.
