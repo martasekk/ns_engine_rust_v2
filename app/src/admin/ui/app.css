@@ -1,13 +1,78 @@
-  /* The flow editor, the shell's Flows tab. Its variables and its element rules stay under #flows-app,
-     through :where() so they weigh what they weighed as a page of their own; the IDs and class names
-     below are the editor's alone. The panels sit --top (the shell's bar) lower than they did; the
-     canvas (#viewport) stays at inset 0, because toWorld() takes window coordinates. */
-  #flows-app {
-    --bg: #14161a; --panel: rgba(28, 31, 38, .92); --line: #2a2e38; --text: #d7dae0;
-    --dim: #8a90a0; --accent: #5b9dd9; --ok: #4caf7d; --warn: #d9a441; --err: #d95b5b;
-    --node: #232733; --nodeline: #3a4152;
-    color: var(--text); font: 14px/1.5 system-ui, sans-serif;
-  }
+/* The one sheet of the admin shell (index.html): the editor's dark palette on :root, then the
+   settings tabs' rules (all under #settings-app), then the flow editor's (its element rules under
+   :where(#flows-app), so they weigh what they weighed as a page of their own and never reach the
+   settings forms; its IDs and class names are its alone). The editor's panels sit --top (the shell's
+   bar) lower; the canvas (#viewport) stays at inset 0, because toWorld() takes window coordinates.
+   docs/plans/2026-12-03-one-app-ui.md, step UI-2. */
+:root {
+  color-scheme: dark;
+  --bg: #14161a; --panel: rgba(28, 31, 38, .92); --card: #1c1f26; --line: #2a2e38; --text: #d7dae0;
+  --dim: #8a90a0; --accent: #5b9dd9; --ok: #4caf7d; --warn: #d9a441; --err: #d95b5b;
+  --node: #232733; --nodeline: #3a4152;
+}
+body { background: var(--bg); color: var(--text); }
+#flows-app { color: var(--text); font: 14px/1.5 system-ui, sans-serif; }
+
+/* ---- the settings tabs: Bot, Connectors, Keys, Advanced ---- */
+#settings-app { min-height: 100vh; padding-top: var(--top); background: var(--bg); color: var(--text);
+       font: 15px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif; }
+#settings-app h1 { font-size: 20px; margin: 0 0 2px; }
+#settings-app .where { color: var(--dim); font-size: 13px; font-family: ui-monospace, Menlo, Consolas, monospace;
+       max-width: 860px; margin: 0 auto; padding: 16px 24px 0; }
+#settings-app main { max-width: 860px; margin: 0 auto; padding: 20px 24px 64px; }
+#settings-app section { background: var(--card); border: 1px solid var(--line); border-radius: 10px;
+          padding: 16px 18px; margin: 0 0 16px; }
+#settings-app section h2 { font-size: 15px; margin: 0 0 4px; }
+#settings-app section .note { color: var(--dim); font-size: 13px; margin: 0 0 14px; }
+#settings-app .field { margin: 0 0 14px; }
+#settings-app .field label { display: block; font-weight: 600; font-size: 13px; margin: 0 0 4px; }
+#settings-app .field .help { color: var(--dim); font-size: 12px; margin: 4px 0 0; }
+#settings-app input[type=text], #settings-app input[type=number], #settings-app input[type=password],
+#settings-app textarea, #settings-app select {
+  width: 100%; font: inherit; padding: 7px 10px; border-radius: 7px;
+  border: 1px solid var(--line); background: var(--bg); color: inherit; }
+#settings-app textarea { min-height: 84px; resize: vertical; }
+#settings-app textarea.tall { min-height: 180px; font-family: ui-monospace, Menlo, Consolas, monospace;
+                font-size: 13px; }
+#settings-app label.check { font-weight: 400; margin: 0 0 4px; }
+#settings-app label.check input { width: auto; }
+#settings-app .row { display: flex; gap: 10px; align-items: center; }
+#settings-app .row input[type=checkbox] { width: auto; }
+#settings-app button.do { background: var(--accent); color: #0d1117; font-weight: 600; border: none; border-radius: 7px;
+            padding: 8px 16px; font: inherit; cursor: pointer; }
+#settings-app button.quiet { background: none; border: 1px solid var(--line); color: inherit;
+               border-radius: 7px; padding: 7px 12px; font: inherit; cursor: pointer; }
+#settings-app .bar { position: sticky; bottom: 0; background: var(--bg); border-top: 1px solid var(--line);
+       padding: 12px 0; display: flex; gap: 12px; align-items: center; }
+#settings-app .msg { font-size: 13px; }
+#settings-app .msg.bad { color: var(--err); }
+#settings-app .msg.ok { color: var(--ok); }
+#settings-app table { width: 100%; border-collapse: collapse; font-size: 14px; }
+#settings-app th, #settings-app td { text-align: left; padding: 8px 6px; border-bottom: 1px solid var(--line);
+         vertical-align: top; }
+#settings-app th { font-size: 12px; color: var(--dim); font-weight: 600; }
+#settings-app code, #settings-app .mono { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 13px; }
+#settings-app .pill { font-size: 11px; padding: 2px 7px; border-radius: 99px; border: 1px solid var(--line); }
+#settings-app .pill.set { color: var(--ok); border-color: var(--ok); }
+#settings-app .pill.missing { color: var(--err); border-color: var(--err); }
+#settings-app .help.sharing { color: var(--text); border-left: 2px solid var(--err); padding-left: 8px;
+                margin: 6px 0 0; }
+#settings-app table.pick tbody tr { cursor: pointer; }
+#settings-app table.pick tbody tr.chosen { background: color-mix(in srgb, var(--accent) 12%, transparent); }
+#settings-app .chosen-name { font-size: 15px; margin: 22px 0 10px; color: var(--dim); }
+#settings-app .banner { background: var(--card); border: 1px solid var(--line); border-left: 3px solid var(--accent);
+          border-radius: 8px; padding: 12px 14px; margin: 0 0 16px; font-size: 13px; color: var(--dim); }
+
+#settings-app input[type=text]:focus, #settings-app input[type=number]:focus,
+#settings-app input[type=password]:focus, #settings-app textarea:focus, #settings-app select:focus {
+  outline: 1px solid var(--accent); }
+#settings-app .pill.warn { color: var(--warn); border-color: var(--warn); }
+#settings-app .switch { display: flex; gap: 16px; margin: 0 0 10px; }
+#settings-app .switch label { font-weight: 400; display: flex; gap: 6px; align-items: center; margin: 0; }
+#settings-app .switch input { width: auto; }
+#settings-app h3 { font-size: 14px; margin: 18px 0 6px; }
+
+/* ---- the flow editor ---- */
   /* The script hides panels with the `hidden` attribute, and any rule here that
      sets `display` (#right's flex) would otherwise win over it: the inspector
      stayed on screen with nothing selected, and its Apply did nothing. The rule

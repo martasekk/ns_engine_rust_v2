@@ -5,11 +5,10 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>ns-engine admin</title>
 <!-- The shell of `ns-app admin`: one bar (title, company picker, tabs) and one container per part.
-     The flow editor is the Flows tab (#flows-app); Process, Companies, Library and Vault are the
-     settings (#settings-app). Both scripts and sheets are compiled in and served at /ui/<name>.
-     docs/plans/2026-12-03-one-app-ui.md, step UI-1. -->
-<link rel="stylesheet" href="/ui/settings.css">
-<link rel="stylesheet" href="/ui/flows.css">
+     The flow editor is the Flows tab (#flows-app); Bot, Connectors, Keys and Advanced are the
+     settings (#settings-app). The scripts and the one sheet are compiled in and served at
+     /ui/<name>. docs/plans/2026-12-03-one-app-ui.md, steps UI-1 and UI-2. -->
+<link rel="stylesheet" href="/ui/app.css">
 <style>
   /* --top is the bar's height: the settings start below it, the editor's panels move down by it. */
   :root { --top: 44px; }
@@ -40,10 +39,10 @@
   <select id="shell-company" title="the company these tabs are for" hidden></select>
   <nav id="shell-tabs">
     <button data-tab="flows" aria-selected="false">Flows</button>
-    <button data-tab="process" aria-selected="false">Process</button>
-    <button data-tab="companies" aria-selected="false">Companies</button>
-    <button data-tab="library" aria-selected="false">Library</button>
-    <button data-tab="vault" aria-selected="false">Vault</button>
+    <button data-tab="bot" aria-selected="false">Bot</button>
+    <button data-tab="connectors" aria-selected="false">Connectors</button>
+    <button data-tab="keys" aria-selected="false">Keys</button>
+    <button data-tab="advanced" aria-selected="false">Advanced</button>
   </nav>
 </header>
 <p id="shell-notice" hidden>No token for this run: open the link <code>ns-app admin</code> printed.</p>
@@ -138,7 +137,7 @@
 // (its buttons call its functions by name); settings.js keeps to a scope of its own. The one name
 // the shell adds to the page is window.nsShell.
 (() => {
-  const TABS = ["flows", "process", "companies", "library", "vault"];
+  const TABS = ["flows", "bot", "connectors", "keys", "advanced"];
   const KEY = "ns_admin_token";
   const flowsApp = document.getElementById("flows-app");
   const settingsApp = document.getElementById("settings-app");
@@ -153,7 +152,8 @@
   const token = sessionStorage.getItem(KEY) || "";
 
   const named = location.hash.slice(1);
-  let tab = TABS.includes(named) ? named : location.pathname === "/flows" ? "flows" : "process";
+  // The page opens on Flows, at / and at /flows alike.
+  let tab = TABS.includes(named) ? named : "flows";
   // The company is a load-time value for both scripts: switching it reloads the page.
   let company = new URLSearchParams(location.search).get("company");
 
@@ -228,7 +228,7 @@
   showTab(tab);
 
   // The companies decide the picker. With none, the editor edits the shared flows/ (no ?company=);
-  // with one or more and none named, the first is used, as the Companies tab always did. The picker
+  // with one or more and none named, the first is used. The picker
   // shows only when there is a choice to make.
   fetch("/api/state", { headers: { "authorization": "Bearer " + token } })
     .then(async (res) => {

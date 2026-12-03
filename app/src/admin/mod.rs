@@ -69,18 +69,13 @@ const SHELL: &str = include_str!("ui/index.html");
 const SETTINGS_JS: &str = include_str!("ui/settings.js");
 /// What the shell loads from `/ui/<name>`: these names exactly, nothing
 /// else under `/ui/`. (name, content type, body).
-const ASSETS: [(&str, &str, &str); 4] = [
+const ASSETS: [(&str, &str, &str); 3] = [
     (
-        "settings.css",
+        "app.css",
         "text/css; charset=utf-8",
-        include_str!("ui/settings.css"),
+        include_str!("ui/app.css"),
     ),
     ("settings.js", "text/javascript; charset=utf-8", SETTINGS_JS),
-    (
-        "flows.css",
-        "text/css; charset=utf-8",
-        include_str!("ui/flows.css"),
-    ),
     (
         "flows.js",
         "text/javascript; charset=utf-8",
@@ -374,9 +369,14 @@ fn emitter_model(llm: &crate::config::LlmConfig) -> Result<String, String> {
 /// what it holds, never of a route it was given: there is one socket and one
 /// endpoint for the whole process, and a company is told apart by the
 /// credential or by the account id inside a signed payload.
+///
+/// A token it signs counts only under `serve.auth = "jwt"`: under `shared`
+/// the socket reads one token for everyone and never a company's signing key.
 fn reachable_by(overlay: &AppConfig) -> Vec<String> {
     let mut ways = Vec::new();
-    if !overlay.auth.signing_key_envs.is_empty() {
+    if overlay.serve.auth == crate::config::AuthMode::Jwt
+        && !overlay.auth.signing_key_envs.is_empty()
+    {
         ways.push("a token it signs".to_string());
     }
     if overlay
@@ -389,14 +389,20 @@ fn reachable_by(overlay: &AppConfig) -> Vec<String> {
     ways
 }
 
-/// This company's variables that have no value yet.
+/// This company's variables that have no value yet. Under `shared` its
+/// signing keys are read by nothing, so a missing one is not counted: "Add
+/// company" still writes one, so a later switch to `jwt` works.
 fn missing_values(
     id: &str,
     named: &[secrets::Reference],
     entries: &[secrets::SecretStatus],
+    auth: crate::config::AuthMode,
 ) -> usize {
     let mut theirs: Vec<&str> = Vec::new();
-    for reference in named.iter().filter(|r| r.company.as_deref() == Some(id)) {
+    for reference in named.iter().filter(|r| {
+        r.company.as_deref() == Some(id)
+            && (auth == crate::config::AuthMode::Jwt || r.path != "auth.signing_key_envs")
+    }) {
         if !theirs.contains(&reference.name.as_str()) {
             theirs.push(&reference.name);
         }
@@ -437,8 +443,17 @@ impl Admin {
             200,
             &serde_json::json!({
                 "root": self.root.display().to_string(),
-                "process": { "sections": schema::PROCESS, "values": survey.process_values },
-                "company": { "sections": schema::COMPANY, "values": survey.company_values },
+                // Every field by tab, each with its owner; the values of
+                // config.toml and of each company's file, every path of both.
+                "sections": schema::SECTIONS,
+                "process": { "values": survey.process_values },
+                "company": { "values": survey.company_values },
+                // How a client proves who it is: the page shows the shared
+                // token or the signing keys by it.
+                "auth": match survey.base.serve.auth {
+                    crate::config::AuthMode::Shared => "shared",
+                    crate::config::AuthMode::Jwt => "jwt",
+                },
                 "companies": survey.companies,
                 "summaries": survey.summaries,
                 // Per company, name → the modules that group may reach.
@@ -571,7 +586,7 @@ impl Admin {
         let mut company_values = serde_json::Map::new();
         for id in &companies {
             let doc = document::read(&self.company_path(id)).map_err(|e| e.to_string())?;
-            company_values.insert(id.clone(), values_of(&doc, schema::COMPANY));
+            company_values.insert(id.clone(), values_of(&doc));
             if let Ok(cfg) = AppConfig::parse(&doc.to_string()) {
                 configs.push((id.clone(), cfg));
             }
@@ -630,13 +645,13 @@ impl Admin {
                         Ok(tenant) => reachable_by(&tenant.app),
                         Err(_) => Vec::new(),
                     },
-                    missing: missing_values(id, &named, &entries),
+                    missing: missing_values(id, &named, &entries, base.serve.auth),
                     problem,
                 }
             })
             .collect();
         Ok(Survey {
-            process_values: values_of(&doc, schema::PROCESS),
+            process_values: values_of(&doc),
             company_values: serde_json::Value::Object(company_values),
             companies,
             base,
@@ -689,13 +704,23 @@ impl Admin {
         let Ok(save) = serde_json::from_slice::<SaveRequest>(body) else {
             return Response::refused(400);
         };
-        let (sections, path) = match &save.company {
-            None => (schema::PROCESS, self.config_path()),
+        // Which file, and which owners' fields it takes. A company's file
+        // takes its fields only. config.toml takes the process's, and the
+        // company's too while there is no company: the process then is the
+        // one company. Decided here from tenants/, not from the request, so
+        // a page that forgot the company cannot write a WhatsApp account or
+        // a signing key into the base every company inherits.
+        let (owners, path): (&[schema::Owner], PathBuf) = match &save.company {
+            None if self.company_ids().is_empty() => (
+                &[schema::Owner::Process, schema::Owner::Company],
+                self.config_path(),
+            ),
+            None => (&[schema::Owner::Process], self.config_path()),
             Some(id) => {
                 if !self.company_ids().contains(id) {
                     return bad_request(format!("no company {id:?} is configured"));
                 }
-                (schema::COMPANY, self.company_path(id))
+                (&[schema::Owner::Company], self.company_path(id))
             }
         };
         let mut doc = match document::read(&path) {
@@ -705,8 +730,18 @@ impl Admin {
         for (field_path, value) in &save.values {
             // The schema is the allowlist, not a hint: a path nobody drew a
             // control for is a caller writing keys of its own choosing.
-            let Some(field) = schema::field_of(sections, field_path) else {
-                return bad_request(format!("{field_path} is not a setting this page owns"));
+            let Some(field) = owners
+                .iter()
+                .find_map(|owner| schema::field_of(*owner, field_path))
+            else {
+                let whose = if save.company.is_some() {
+                    "a company's file: it is the process's, saved without a company"
+                } else {
+                    "config.toml while companies exist: it is each company's own"
+                };
+                return bad_request(format!(
+                    "{field_path} is not a setting this page owns in {whose}"
+                ));
             };
             let setting = match to_setting(field, value) {
                 Ok(setting) => setting,
@@ -775,8 +810,32 @@ impl Admin {
         }
         Response::json(
             200,
-            &serde_json::json!({ "created": id, "path": path.display().to_string() }),
+            &serde_json::json!({
+                "created": id,
+                "path": path.display().to_string(),
+                "warning": self.shared_with_many(),
+            }),
         )
+    }
+
+    /// `ns-app serve` refuses more than one company under `serve.auth =
+    /// "shared"` (one token for everyone cannot say whose a caller is), and
+    /// the save gate judges one company at a time, so the set is checked
+    /// here. Said, not refused: the operator may be about to switch to `jwt`,
+    /// which is what the page offers next to it.
+    fn shared_with_many(&self) -> Option<String> {
+        let base = std::fs::read_to_string(self.config_path()).unwrap_or_default();
+        let auth = AppConfig::parse(&base).ok()?.serve.auth;
+        let companies = self.company_ids();
+        (auth == crate::config::AuthMode::Shared && companies.len() > 1).then(|| {
+            format!(
+                "ns-app serve will refuse to start: {} companies ({}) under serve.auth = \"shared\", \
+                 which serves one. Switch serve.auth to \"jwt\": each company's callers then \
+                 present a token signed with its own key.",
+                companies.len(),
+                companies.join(", ")
+            )
+        })
     }
 
     fn save_secret(&self, body: &[u8]) -> Response {
@@ -884,20 +943,18 @@ fn env_suffix(id: &str) -> String {
         .collect()
 }
 
-/// One section's worth of current values, for the page to fill its form in.
-fn values_of(doc: &toml_edit::DocumentMut, sections: &[schema::Section]) -> serde_json::Value {
+/// Every field's current value in this file, for the page to fill its forms in.
+fn values_of(doc: &toml_edit::DocumentMut) -> serde_json::Value {
     let mut values = serde_json::Map::new();
-    for section in sections {
-        for field in section.fields {
-            let value = match document::get(doc, field.path) {
-                Some(Setting::Text(s)) => serde_json::Value::String(s),
-                Some(Setting::Number(n)) => serde_json::Value::from(n),
-                Some(Setting::Flag(b)) => serde_json::Value::Bool(b),
-                Some(Setting::List(items)) => serde_json::Value::from(items),
-                Some(Setting::Unset) | None => serde_json::Value::Null,
-            };
-            values.insert(field.path.to_string(), value);
-        }
+    for field in schema::fields() {
+        let value = match document::get(doc, field.path) {
+            Some(Setting::Text(s)) => serde_json::Value::String(s),
+            Some(Setting::Number(n)) => serde_json::Value::from(n),
+            Some(Setting::Flag(b)) => serde_json::Value::Bool(b),
+            Some(Setting::List(items)) => serde_json::Value::from(items),
+            Some(Setting::Unset) | None => serde_json::Value::Null,
+        };
+        values.insert(field.path.to_string(), value);
     }
     serde_json::Value::Object(values)
 }
@@ -1060,9 +1117,8 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let admin = admin(dir.path());
         for (name, content_type) in [
-            ("settings.css", "text/css; charset=utf-8"),
+            ("app.css", "text/css; charset=utf-8"),
             ("settings.js", "text/javascript; charset=utf-8"),
-            ("flows.css", "text/css; charset=utf-8"),
             ("flows.js", "text/javascript; charset=utf-8"),
         ] {
             let path = format!("/ui/{name}");
@@ -1755,9 +1811,161 @@ mod tests {
         assert_eq!(acme["id"], "acme");
         assert_eq!(acme["model"], "theirs/model");
         assert_eq!(acme["own_model"], true);
-        // Its signing key and its provider key, neither of them set yet.
+        // Its provider key, not set yet. Under `shared` (the default) its
+        // signing key is read by nothing, so it is neither missing nor a way in.
+        assert_eq!(acme["missing"], 1, "{acme}");
+        assert_eq!(acme["reach"], serde_json::json!([]));
+    }
+
+    /// UI-2, the other half: under `jwt` the signing key is how the company
+    /// is reached, so a missing one counts.
+    #[tokio::test]
+    async fn under_jwt_a_company_s_signing_key_counts_and_reaches_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[llm]\nprovider = \"openrouter\"\nemitter = { model = \"house/model\" }\n\
+             [serve]\nauth = \"jwt\"\n",
+        )
+        .expect("the config");
+        let admin = admin(dir.path());
+        let created = route(
+            &admin,
+            &request(
+                "POST",
+                "/api/company",
+                Some("the-token"),
+                r#"{"id":"acme"}"#,
+            ),
+        )
+        .await;
+        assert_eq!(created.status, 200);
+        let saved = save(
+            &admin,
+            r#"{"company":"acme","values":{"llm.provider":"groq",
+                "llm.api_key_env":"NS_LLM_API_KEY_ACME","llm.emitter.model":"theirs/model"}}"#,
+        )
+        .await;
+        assert_eq!(saved.status, 200, "{}", body_text(&saved));
+
+        let state = route(&admin, &request("GET", "/api/state", Some("the-token"), "")).await;
+        let answered: serde_json::Value = serde_json::from_slice(&state.body).expect("json");
+        assert_eq!(answered["auth"], "jwt");
+        let acme = &answered["summaries"][0];
         assert_eq!(acme["missing"], 2, "{acme}");
         assert_eq!(acme["reach"], serde_json::json!(["a token it signs"]));
+    }
+
+    /// UI-2. A Bot field is the company's: with a company chosen it writes
+    /// that company's file, and with no company at all it writes config.toml,
+    /// the process then being the one company.
+    #[tokio::test]
+    async fn a_bot_field_saves_to_the_company_file_or_without_one_to_config() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join("personas")).expect("personas");
+        std::fs::write(
+            dir.path().join("personas").join("house.md"),
+            "The house bot.",
+        )
+        .expect("a persona");
+        let admin = admin(dir.path());
+        // library.persona is only ever the company's (no process twin), so
+        // this is the company-owned field landing in config.toml.
+        let alone = save(&admin, r#"{"values":{"library.persona":"house"}}"#).await;
+        assert_eq!(alone.status, 200, "{}", body_text(&alone));
+        let config = std::fs::read_to_string(dir.path().join("config.toml")).expect("config");
+        assert!(config.contains("house"), "{config}");
+
+        route(
+            &admin,
+            &request(
+                "POST",
+                "/api/company",
+                Some("the-token"),
+                r#"{"id":"acme"}"#,
+            ),
+        )
+        .await;
+        let theirs = save(
+            &admin,
+            r#"{"company":"acme","values":{"library.persona":"house",
+                "persona.text":"acme's bot"}}"#,
+        )
+        .await;
+        assert_eq!(theirs.status, 200, "{}", body_text(&theirs));
+        let overlay = std::fs::read_to_string(dir.path().join("tenants").join("acme.toml"))
+            .expect("the overlay");
+        assert!(overlay.contains("house"), "{overlay}");
+        assert!(overlay.contains("acme's bot"), "{overlay}");
+        let config = std::fs::read_to_string(dir.path().join("config.toml")).expect("config");
+        assert!(!config.contains("acme's bot"), "{config}");
+    }
+
+    /// UI-2. With companies, config.toml is every company's base: a field
+    /// that is each company's own is refused there, so a page that forgot the
+    /// company cannot hand one account to all of them. A process field is
+    /// refused in a company's file the same way.
+    #[tokio::test]
+    async fn each_file_takes_only_its_owner_s_fields() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let admin = admin(dir.path());
+        route(
+            &admin,
+            &request(
+                "POST",
+                "/api/company",
+                Some("the-token"),
+                r#"{"id":"acme"}"#,
+            ),
+        )
+        .await;
+        for body in [
+            r#"{"values":{"whatsapp.phone_number_id":"123"}}"#,
+            r#"{"values":{"auth.signing_key_envs":["NS_EVERYONE"]}}"#,
+            r#"{"company":"acme","values":{"serve.auth":"jwt"}}"#,
+            r#"{"company":"acme","values":{"engine.worker_slots":"2"}}"#,
+        ] {
+            let refused = save(&admin, body).await;
+            assert_eq!(refused.status, 400, "{body}");
+        }
+        let config = std::fs::read_to_string(dir.path().join("config.toml")).unwrap_or_default();
+        assert!(!config.contains("123"), "{config}");
+        // The process's defaults still save without a company.
+        let defaults = save(&admin, r#"{"values":{"persona.text":"house bot"}}"#).await;
+        assert_eq!(defaults.status, 200, "{}", body_text(&defaults));
+    }
+
+    /// UI-2. `ns-app serve` refuses more than one company under `shared`:
+    /// the second "Add company" says so, the first does not, and `jwt` is
+    /// quiet. The switch the page offers is a save that goes through.
+    #[tokio::test]
+    async fn a_second_company_under_shared_is_warned_about() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let admin = admin(dir.path());
+        let add = |id: &'static str| {
+            let admin = Arc::clone(&admin);
+            async move {
+                let body = format!(r#"{{"id":"{id}"}}"#);
+                let answered = route(
+                    &admin,
+                    &request("POST", "/api/company", Some("the-token"), &body),
+                )
+                .await;
+                assert_eq!(answered.status, 200, "{}", body_text(&answered));
+                serde_json::from_slice::<serde_json::Value>(&answered.body).expect("json")
+            }
+        };
+        let first = add("acme").await;
+        assert!(first["warning"].is_null(), "{first}");
+        let second = add("beta").await;
+        let warning = second["warning"].as_str().expect("a warning");
+        assert!(warning.contains("refuse"), "{warning}");
+        assert!(warning.contains("jwt"), "{warning}");
+
+        let switched = save(&admin, r#"{"values":{"serve.auth":"jwt"}}"#).await;
+        assert_eq!(switched.status, 200, "{}", body_text(&switched));
+        let third = add("gamma").await;
+        assert!(third["warning"].is_null(), "{third}");
     }
 
     /// FS-1, owner 2 Dec: a company whose flows keep it from starting (two of them, D5) can still
@@ -2004,24 +2212,6 @@ mod tests {
         assert_eq!(refused.status, 400);
     }
 
-    /// H6, the half a test can hold: the page says in as many words that
-    /// nothing is enforced, and names the plan that owns the enforcement.
-    #[test]
-    fn the_page_says_groups_are_not_enforced_and_which_plan_owns_it() {
-        assert!(
-            SETTINGS_JS.contains("Nothing enforces this yet"),
-            "the notice"
-        );
-        assert!(
-            SETTINGS_JS.contains("Phase 8"),
-            "the plan that owns enforcement"
-        );
-        assert!(
-            SETTINGS_JS.contains("grants"),
-            "the seam it will arrive through"
-        );
-    }
-
     /// T3.4 / H4, through the routes: a persona two companies name comes
     /// back carrying both, so the page can say so before the save.
     #[tokio::test]
@@ -2216,7 +2406,7 @@ mod tests {
         assert!(said.contains("session id"), "{said}");
         assert!(said.contains("store file"), "{said}");
         // Not a setting either, so it cannot arrive through a save.
-        assert!(schema::field_of(schema::COMPANY, "id").is_none());
+        assert!(schema::field_of(schema::Owner::Company, "id").is_none());
     }
 
     /// A key minted before the company that will use it is still in the

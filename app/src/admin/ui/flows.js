@@ -132,20 +132,58 @@ async function boot() {
   if (COMPANY && running > 1) {
     const warn = document.createElement('div');
     warn.className = 'muted';
-    warn.style.cssText = 'margin-top:6px; color: var(--bad, #c55)';
+    warn.style.cssText = 'margin-top:6px; color: var(--err)';
     warn.textContent = `${COMPANY} runs ${running} flows. The test chat switches between them; ` +
       `ns-app does not start a company with more than one until switching is cleared for production ` +
-      `(its Settings still save). To get back to one, switch the others off under "about", ` +
+      `(its Bot settings still save). To get back to one, switch the others off under "about", ` +
       `or delete their folders in tenants/${COMPANY}/flows/.`;
     list.appendChild(warn);
   }
   if (COMPANY) {
+    restFlowPicker(body.flows.map(f => f.id));
     await loadCompany(body);
     // The test chat sends the open flow with every turn, so the map opens one when none is.
     const first = body.flows.find(f => !(body.off || []).includes(f.id)) || body.flows[0];
     if (!flow && first) { drawGraph(); open(first.id); return; }
     drawGraph();
   }
+}
+
+// The company's rest flow ([library] rest_flow): where the test chat sits when no other flow is on.
+// Production ignores it until flow switching (flow-switching plan, D4), so it says "test chat only".
+// Saved through /api/settings like any other setting of the company's file.
+async function restFlowPicker(ids) {
+  const list = $('flowlist');
+  const wrap = document.createElement('label');
+  wrap.className = 'muted';
+  wrap.style.cssText = 'display:block; margin-top:10px; font-size:12px';
+  wrap.title = 'where the conversation sits when no other flow is on, and where an edge to "rest" leads';
+  wrap.append('rest flow (test chat only) ');
+  const pick = document.createElement('select');
+  pick.style.cssText = 'margin-top:4px; width:100%';
+  const said = document.createElement('div');
+  // Appended now, filled after the read: a boot() that runs again meanwhile resets the list and
+  // takes this one with it, rather than finding a second picker appended late.
+  wrap.append(pick, said);
+  list.appendChild(wrap);
+  const headers = { 'authorization': 'Bearer ' + token(), 'content-type': 'application/json' };
+  let current = null;
+  try {
+    const res = await fetch('/api/state', { headers });
+    const state = await res.json();
+    current = ((state.company || {}).values || {})[COMPANY]?.['library.rest_flow'] ?? null;
+  } catch (e) { /* drawn without the current value; a save still says what happened */ }
+  const options = [['', 'the general bot']].concat(ids.map(id => [id, id]));
+  if (current && !ids.includes(current)) options.push([current, current + ' (not one of these)']);
+  for (const [value, text] of options) pick.append(new Option(text, value));
+  pick.value = current || '';
+  pick.onchange = async () => {
+    said.textContent = 'saving…';
+    const res = await fetch('/api/settings', { method: 'POST', headers,
+      body: JSON.stringify({ company: COMPANY, values: { 'library.rest_flow': pick.value } }) });
+    const out = await res.json().catch(() => ({}));
+    said.textContent = res.ok ? 'saved: restart ns-app for it to take effect' : (out.error || 'not saved (' + res.status + ')');
+  };
 }
 
 // Loads without asking: callers that act on a click check okToDiscard() first.

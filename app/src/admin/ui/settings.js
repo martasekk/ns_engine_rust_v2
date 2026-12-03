@@ -1,5 +1,5 @@
-// The settings tabs of the shell (index.html): Process, Companies, Library and Vault. In a scope of
-// its own, because flows.js shares the page and has a TOKEN, an api and an el of its own.
+// The settings tabs of the shell (index.html): Bot, Connectors, Keys and Advanced, drawn from the
+// schema's sections (admin/schema.rs), each with its tab and its owner. In a scope of its own, because flows.js shares the page and has a TOKEN, an api and an el of its own.
 (() => {
 // The token came in the link's fragment, which is never sent with a request; the shell has moved
 // it into sessionStorage and out of the address bar.
@@ -7,8 +7,8 @@ const TOKEN = sessionStorage.getItem("ns_admin_token") || "";
 
 const main = document.getElementById("settings-main");
 let state = null;
-// The shell's tab: flows, process, companies, library or vault. It says when it changes.
-let tab = document.body.dataset.tab || "process";
+// The shell's tab: flows, bot, connectors, keys or advanced. It says when it changes.
+let tab = document.body.dataset.tab || "flows";
 // The company the page is for: the shell's ?company=, switched with a reload of the whole page.
 let company = new URLSearchParams(location.search).get("company");
 
@@ -191,44 +191,164 @@ function collect(scope) {
   return values;
 }
 
-function settingsForm(sections, values, companyId) {
-  const form = el("div", {});
-  for (const section of sections) {
-    form.append(el("section", {},
-      el("h2", {}, section.title),
-      section.note ? el("p", { class: "note" }, section.note) : null,
-      ...section.fields.map((f) => control(f, values[f.path], companyId)),
-    ));
-  }
-  const key = "settings:" + (companyId || "");
+// The sections the schema draws on this tab, for the companies there are: some only matter with
+// companies (the defaults they inherit), some only without (the process's database).
+function sectionsOn(name) {
+  const many = state.companies.length > 0;
+  return (state.sections || []).filter((s) => s.tab === name &&
+    (s.shown === "always" || (s.shown === "companies") === many));
+}
+
+// A section writes one file: the chosen company's for its fields, config.toml for the process's
+// (and for the company's too while there is no company, the process then being the one company).
+function ownerOf(section) { return section.fields.length ? section.fields[0].owner : "process"; }
+function target(section) { return ownerOf(section) === "company" ? company : null; }
+function valuesFor(section) {
+  const id = target(section);
+  return (id ? (state.company.values || {})[id] : state.process.values) || {};
+}
+function shared() { return state.auth !== "jwt"; }
+
+// A field the page leaves out where it is read by nothing: the shared token only under `shared`.
+function fieldShown(field) {
+  if (field.path === "serve.token_env") return shared();
+  return true;
+}
+
+async function saveValues(section, values, key) {
+  const out = await api("/api/settings", { company: target(section), values });
+  await reloadSaying(key, "Saved to " + out.saved + " — restart ns-app for it to take effect.");
+}
+
+// One section with its own Save: a tab mixes the process's sections and the company's, and each
+// Save writes the one file its fields belong to.
+function sectionForm(section, extra) {
+  const values = valuesFor(section);
+  const id = target(section);
+  const key = "settings:" + section.tab + ":" + section.title + ":" + (id || "");
   const msg = savedLine(key);
-  form.append(el("div", { class: "bar" },
+  const box = el("section", {},
+    el("h2", {}, section.title, " ",
+      el("span", { class: "pill" }, id ? id + "'s file" : "config.toml")),
+    section.note ? el("p", { class: "note" }, section.note) : null,
+    extra || null,
+    ...section.fields.filter(fieldShown).map((f) => control(f, values[f.path], id)));
+  box.append(el("div", { class: "row" },
     el("button", { class: "do", onclick: async () => {
       msg.className = "msg"; msg.textContent = "Saving…";
-      try {
-        const out = await api("/api/settings", { company: companyId, values: collect(form) });
-        await reloadSaying(key,
-          "Saved to " + out.saved + " — restart ns-app for it to take effect.");
-      } catch (e) { msg.className = "msg bad"; msg.textContent = e.message; }
+      try { await saveValues(section, collect(box), key); }
+      catch (e) { msg.className = "msg bad"; msg.textContent = e.message; }
     } }, "Save"),
-    msg,
-  ));
-  return form;
+    msg));
+  return box;
 }
 
-function processTab() {
+// The one Persona control: a shared persona from the library, or text of its own (and, for a
+// company, the persona every company inherits). Each choice clears the other key, so a file never
+// holds both; if one does by hand, the loader lets its own text win over the shared one.
+function personaSection(section) {
+  const values = valuesFor(section);
+  const id = target(section);
+  const key = "persona:" + (id || "");
+  const msg = savedLine(key);
+  const names = libraryOf("persona").map((e) => e.name);
+  const ref = values["library.persona"];
+  if (ref && !names.includes(ref)) names.unshift(ref);
+  const own = values["persona.text"];
+  let mode = own ? "own" : ref ? "shared" : id ? "inherit" : "own";
+
+  const pick = el("select", {}, ...names.map((n) => el("option", { value: n }, n)));
+  pick.value = ref || names[0] || "";
+  const text = el("textarea", { class: "tall", placeholder: "What the agent is, in its own words." });
+  text.value = own ?? "";
+  const modes = [
+    id ? ["inherit", "the persona every company inherits (Advanced)"] : null,
+    ["shared", "a shared persona"],
+    ["own", "its own text"],
+  ].filter(Boolean);
+  const radios = el("div", { class: "switch" }, ...modes.map(([value, label]) => {
+    const radio = el("input", { type: "radio", name: "persona-mode", value });
+    radio.checked = value === mode;
+    radio.addEventListener("change", () => { mode = value; show(); });
+    return el("label", {}, radio, label);
+  }));
+  const sharedPart = el("div", { class: "field" },
+    names.length ? pick : el("p", { class: "help" }, "The library has no personas yet: add one below."),
+    el("p", { class: "help" }, "An edit to it below reaches every company naming it."));
+  const ownPart = el("div", { class: "field" }, text);
+  function show() {
+    sharedPart.hidden = mode !== "shared";
+    ownPart.hidden = mode !== "own";
+  }
+  show();
+  return el("section", {},
+    el("h2", {}, section.title, " ",
+      el("span", { class: "pill" }, id ? id + "'s file" : "config.toml")),
+    el("p", { class: "note" }, section.note),
+    radios, sharedPart, ownPart,
+    el("p", { class: "help" },
+      "If a file names a shared persona and also writes its own text, its own text wins."),
+    el("div", { class: "row" },
+      el("button", { class: "do", onclick: async () => {
+        const values = mode === "shared"
+          ? { "library.persona": pick.value, "persona.text": null }
+          : mode === "own"
+            ? { "library.persona": null, "persona.text": text.value }
+            : { "library.persona": null, "persona.text": null };
+        msg.className = "msg"; msg.textContent = "Saving…";
+        try { await saveValues(section, values, key); }
+        catch (e) { msg.className = "msg bad"; msg.textContent = e.message; }
+      } }, "Save"),
+      msg));
+}
+
+function whoseNote() {
+  if (!state.companies.length) {
+    return "No company: these are the process's settings in config.toml, and the process runs " +
+      "them as its one company.";
+  }
+  return "For " + company + ": its own file, tenants/" + company + ".toml. Anything left " +
+    "empty falls back to the defaults under Advanced.";
+}
+
+function botTab() {
+  return el("div", {},
+    el("div", { class: "banner" }, whoseNote()),
+    ...sectionsOn("bot").map((s) =>
+      s.fields.some((f) => f.path === "library.persona") ? personaSection(s) : sectionForm(s)),
+    el("h2", { class: "chosen-name" }, "Shared personas and modules"),
+    libraryEditor());
+}
+
+function connectorsTab() {
   return el("div", {},
     el("div", { class: "banner" },
-      "These are the process's own settings, shared by every company it hosts. " +
-      "A key is never typed here: a field asks for the name of a variable, and " +
-      "the Vault is where that variable gets its value."),
-    settingsForm(state.process.sections, state.process.values, null));
+      "How messages reach the bot. The socket, the web chat endpoint and the WhatsApp endpoint " +
+      "are the process's, shared by every company; a WhatsApp account is one company's. A key " +
+      "is never typed here: a field names a variable, and the Keys tab gives it its value."),
+    ...sectionsOn("connectors").map((s) => sectionForm(s)));
 }
 
-function companiesTab() {
-  const ids = state.companies;
-  if (!company || !ids.includes(company)) company = ids[0] || null;
+// `ns-app serve` refuses more than one company under `shared`; said here for as long as it is
+// true, with the one-click way out.
+function sharedWithMany() {
+  if (!shared() || state.companies.length < 2) return null;
+  const msg = el("span", { class: "msg" });
+  return el("p", { class: "help sharing" },
+    "ns-app serve will refuse to start: " + state.companies.length + " companies under " +
+    "serve.auth = \"shared\", which serves one. Under \"jwt\" each company's callers present a " +
+    "token signed with its own key (Credentials below). ",
+    el("button", { class: "quiet", onclick: async () => {
+      msg.textContent = "Saving…";
+      try {
+        await api("/api/settings", { company: null, values: { "serve.auth": "jwt" } });
+        await load();
+      } catch (e) { msg.className = "msg bad"; msg.textContent = e.message; }
+    } }, "Switch serve.auth to jwt"),
+    " ", msg);
+}
 
+function companiesSection() {
   const rows = (state.summaries || []).map((s) => el("tr", {
       class: s.id === company ? "chosen" : null,
       onclick: () => { if (s.id !== company) window.nsShell.switchCompany(s.id); },
@@ -239,50 +359,72 @@ function companiesTab() {
       s.own_model ? null : el("div", { class: "help" }, "the process's")),
     el("td", {}, s.reach.length
       ? s.reach.join(", ")
-      : el("span", { class: "pill missing" }, "nothing reaches it yet")),
+      // Under shared the one socket token reaches the one company it serves.
+      : shared() && state.companies.length === 1
+        ? el("span", { class: "pill" }, "the shared socket token")
+        : el("span", { class: "pill missing" }, "nothing reaches it yet")),
     el("td", {}, s.missing
       ? el("span", { class: "pill missing" },
           s.missing + (s.missing === 1 ? " key has no value" : " keys have no value"))
       : el("span", { class: "pill set" }, "ready")),
   ));
-
-  const picker = el("section", {},
+  const said = el("p", { class: "help" });
+  return el("section", {},
     el("h2", {}, "Companies"),
     el("p", { class: "note" },
-      "One file each, in tenants/. A company is built on its first message — its own " +
-      "database, persona, keys and budget — and nothing it can set here belongs to the " +
-      "process. They all arrive on the one socket and the one endpoint: a company is " +
-      "told apart by the credential it signs with, or by the account id inside a signed " +
-      "delivery, never by an address of its own."),
+      "One file each, in tenants/. They all arrive on the one socket and the one endpoint: a " +
+      "company is told apart by the token it signs (under jwt), or by the account id inside a " +
+      "signed delivery, never by an address of its own. Click a row to switch to it."),
+    sharedWithMany(),
     rows.length
       ? el("table", { class: "pick" }, el("thead", {}, el("tr", {},
           el("th", {}, "Company"), el("th", {}, "Model"),
           el("th", {}, "Reachable by"), el("th", {}, "Keys"))),
           el("tbody", {}, ...rows))
-      : el("p", { class: "help" }, "None yet."),
+      : el("p", { class: "help" }, "None: the process is the one company, from config.toml."),
     el("div", { class: "row", style: "margin-top:14px" },
       el("input", { type: "text", id: "newid", placeholder: "new company id, e.g. acme" }),
       el("button", { class: "quiet", onclick: async () => {
         const id = document.getElementById("newid").value.trim();
         if (!id) return;
         try {
-          await api("/api/company", { id });
+          const out = await api("/api/company", { id });
+          // A warning keeps the page on this company and tab, where the switch to jwt is offered. It
+          // still reloads, so the company picker, built at load, shows the new company.
+          if (out.warning) {
+            if (!window.nsShell.switchCompany(company)) await load();
+            return;
+          }
           // Kept on the company it was on (the editor has unsaved edits): the list still shows the new one.
           if (!window.nsShell.switchCompany(id)) await load();
         }
-        catch (e) { alert(e.message); }
-      } }, "Add"),
+        catch (e) { said.className = "msg bad"; said.textContent = e.message; }
+      } }, "Add company"),
     ),
+    said,
     el("p", { class: "help" },
       "An id cannot be changed afterwards: it is the first segment of every session id " +
       "the company has and the name of its store file, and neither of those would " +
       "follow. Choose it as you would a directory name."));
+}
 
-  if (!company) return el("div", {}, picker);
-  return el("div", {}, picker,
-    el("h2", { class: "chosen-name mono" }, company),
-    settingsForm(state.company.sections, state.company.values[company] || {}, company),
-    groupsSection(company));
+function advancedTab() {
+  const drawn = sectionsOn("advanced").filter((s) => {
+    // The signing keys are read only under jwt.
+    if (s.fields.some((f) => f.path.startsWith("auth."))) return !shared();
+    // The older single shared flow: only while it is set, or with no company (its only way).
+    if (s.fields.some((f) => f.path === "library.flow")) {
+      return !state.companies.length || !!valuesFor(s)["library.flow"];
+    }
+    return true;
+  });
+  return el("div", {},
+    companiesSection(),
+    ...drawn.map((s) => sectionForm(s,
+      s.fields.some((f) => f.path === "library.flow") && valuesFor(s)["library.flow"]
+        ? el("p", { class: "help sharing" }, "Set: \"" + valuesFor(s)["library.flow"] +
+            "\". Clear the field and save to remove it.")
+        : null)));
 }
 
 // Where a variable is named, in a sentence. The company first, because on
@@ -302,7 +444,14 @@ function sharingNote(entry) {
     "that is not what you want.");
 }
 
-function vaultTab() {
+// Under `shared` a company's signing key is read by nothing: still listed (Add company writes one,
+// so a switch to jwt works), and said to be unused.
+function unusedUnderShared(entry) {
+  const uses = entry.referenced_by || [];
+  return shared() && uses.length > 0 && uses.every((u) => u.path === "auth.signing_key_envs");
+}
+
+function keysTab() {
   const entries = state.vault || [];
   const rows = entries.map((s) => {
     const input = el("input", { type: "password", placeholder: s.set ? "replace it" : "paste the value" });
@@ -320,7 +469,10 @@ function vaultTab() {
     return el("tr", {},
       el("td", {}, el("div", { class: "mono" }, s.name),
         el("div", { class: "help" }, s.used_for.join(" · ")),
-        s.shared ? sharingNote(s) : null),
+        s.shared ? sharingNote(s) : null,
+        unusedUnderShared(s)
+          ? el("p", { class: "help" }, "unused under serve.auth = \"shared\" (Advanced): read only under jwt")
+          : null),
       el("td", {},
         (s.referenced_by || []).length
           ? el("div", {}, ...s.referenced_by.map((u) =>
@@ -354,10 +506,10 @@ function vaultTab() {
       "never sent back to this page — it is told only whether each one is set. " +
       "Anything already exported into the process wins over the file."),
     el("section", {},
-      el("h2", {}, "The vault"),
+      el("h2", {}, "Keys"),
       el("p", { class: "note" },
         "Every variable your configuration names, and every one the file holds that " +
-        "nothing names yet. A key minted here can be picked on a company's key field."),
+        "nothing names yet. A key minted here can be picked on any key field."),
       rows.length
         ? el("table", {}, el("thead", {}, el("tr", {},
             el("th", {}, "Variable"), el("th", {}, "Used by"),
@@ -378,69 +530,6 @@ function vaultTab() {
         "Adding one before the company that will use it is fine — it is listed as not " +
         "used yet until something names it."),
       mintMsg));
-}
-
-// H6. Groups can be expressed and cannot yet do anything, and the page does
-// not pretend otherwise — every one of these controls carries the notice,
-// because a reader who saw only the form would reasonably assume the thing
-// it describes is in force.
-const GROUPS_ARE_INERT =
-  "Nothing enforces this yet. Groups are stored and shown so the shape can be " +
-  "agreed on; the enforcement belongs to the multi-tenant plan's Phase 8, where a " +
-  "group reaches a session through the token's grants claim. Until then, every " +
-  "person at this company reaches every tool it has.";
-
-function groupsSection(companyId) {
-  const groups = (state.groups || {})[companyId] || {};
-  const modules = libraryOf("module").map((e) => e.name);
-  const name = el("input", { type: "text", placeholder: "new group, e.g. agents" });
-
-  const save = async (groupName, chosen, remove) => {
-    try {
-      await api("/api/group",
-        { company: companyId, name: groupName, modules: chosen, remove: !!remove });
-      await load();
-    } catch (e) { alert(e.message); }
-  };
-
-  const rows = Object.entries(groups).map(([groupName, chosen]) => {
-    // Whatever the group already names is offered even when the library no
-    // longer lists it — a module renamed or a library that failed to load
-    // would otherwise turn "Save group" into a silent wipe of names the
-    // operator never saw.
-    const offered = modules.slice();
-    for (const m of chosen) if (!offered.includes(m)) offered.push(m);
-    const boxes = offered.map((m) => {
-      const box = el("input", { type: "checkbox", value: m });
-      box.checked = chosen.includes(m);
-      return el("label", { class: "row check" }, box, el("span", {}, m),
-        modules.includes(m) ? null
-          : el("span", { class: "pill missing" }, "not in the library"));
-    });
-    return el("div", { class: "field" },
-      el("label", {}, groupName),
-      boxes.length ? boxes : el("span", { class: "help" }, "no modules in the library yet"),
-      el("div", { class: "row", style: "margin-top:6px" },
-        el("button", { class: "quiet", onclick: (e) => {
-          const picked = [...e.target.closest(".field").querySelectorAll("input:checked")]
-            .map((b) => b.value);
-          save(groupName, picked, false);
-        } }, "Save group"),
-        el("button", { class: "quiet", onclick: () => save(groupName, [], true) }, "Remove")));
-  });
-
-  return el("section", {},
-    el("h2", {}, "Groups ", el("span", { class: "pill missing" }, "not enforced yet")),
-    el("p", { class: "note" },
-      "A group is a name and a set of this company's modules — who among its people " +
-      "may reach what."),
-    el("p", { class: "help sharing" }, GROUPS_ARE_INERT),
-    rows.length ? rows : el("p", { class: "help" }, "None yet."),
-    el("div", { class: "row", style: "margin-top:14px" }, name,
-      el("button", { class: "quiet", onclick: () => {
-        if (!name.value.trim()) return;
-        save(name.value.trim(), [], false);
-      } }, "Add group")));
 }
 
 function libraryOf(kind) {
@@ -494,17 +583,17 @@ function libraryEntry(entry) {
       el("button", { class: "do", onclick: save }, "Save"), msg));
 }
 
-function libraryTab() {
+function libraryEditor() {
   const name = el("input", { type: "text", placeholder: "new name, e.g. support-brief" });
   const kind = el("select", {},
     el("option", { value: "persona" }, "persona"),
     el("option", { value: "module" }, "module"));
 
   return el("div", {},
-    el("div", { class: "banner" },
+    el("p", { class: "note" },
       "Shared things, referenced by name and never copied: personas/ is prose, " +
-      "modules/ is files of tools. A company names what it uses on its own tab, and a " +
-      "name that is not here is refused at startup rather than skipped — so a company " +
+      "modules/ is files of tools. A company names what it uses above, and a " +
+      "name that is not here is refused at startup rather than skipped, so a company " +
       "never quietly runs without the persona it asked for."),
     ...(state.library || []).map(libraryEntry),
     el("section", {},
@@ -530,11 +619,15 @@ function libraryTab() {
 
 function render() {
   if (tab === "flows") return;
+  if (state.companies.length && (!company || !state.companies.includes(company))) {
+    company = state.companies[0];
+  }
+  if (!state.companies.length) company = null;
   main.replaceChildren(
-    tab === "process" ? processTab()
-      : tab === "companies" ? companiesTab()
-      : tab === "library" ? libraryTab()
-      : vaultTab());
+    tab === "bot" ? botTab()
+      : tab === "connectors" ? connectorsTab()
+      : tab === "advanced" ? advancedTab()
+      : keysTab());
 }
 
 async function load() {
