@@ -150,6 +150,17 @@
   #objform .check { display: flex; align-items: center; gap: 6px; font-size: 13px;
     padding: 1px 0; }
   #objform .check input { width: auto; }
+  #objform .edges { display: flex; flex-direction: column; gap: 4px; }
+  #objform .edge-row { display: flex; align-items: center; gap: 4px; flex-wrap: wrap;
+    border-top: 1px solid var(--line); padding-top: 6px; }
+  #objform .edge-row select, #objform .edge-row input[type=text] { width: auto; flex: 1 1 90px;
+    font-size: 12px; padding: 4px 6px; }
+  #objform .edge-row button { font-size: 12px; padding: 3px 7px; background: none; color: var(--dim); }
+  #objform .edge-row button:hover { color: var(--text); }
+  #objform .edge-forget { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 10px;
+    font-size: 12px; padding-left: 4px; }
+  #objform .edge-forget label.check { display: inline-flex; text-transform: none; letter-spacing: 0;
+    font-size: 12px; color: var(--text); margin: 0; }
   #objform table { border-collapse: collapse; width: 100%; }
   #objform td { padding: 2px 4px 2px 0; }
   #objform td input { width: 100%; }
@@ -204,6 +215,8 @@
   #lanesvg path.miss { stroke-dasharray: 5 4; }
   #lanesvg path.on { stroke: var(--accent); stroke-width: 2.5; }
   #lanesvg path.off { opacity: .15; }
+  .lanegrid.four { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  #lanesvg path.then { stroke-dasharray: 2 3; }
   .lanegrid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0 56px;
     position: relative; }
   .lane h3 { font-size: 11px; color: var(--dim); text-transform: uppercase; letter-spacing: .05em;
@@ -227,6 +240,53 @@
   #usedby { position: sticky; bottom: 0; background: var(--panel); border: 1px solid var(--line);
     border-radius: 8px; padding: 6px 12px; font-size: 13px; margin: 0 4px; }
   #usedby.hint { color: var(--dim); }
+
+  /* ---- company map: every flow of the company, what switches them, what they share ---- */
+  #cmap { position: fixed; top: 64px; left: 274px; right: 12px; bottom: 12px; overflow: auto; }
+  @media (min-width: 1100px) {
+    body:has(#right:not([hidden])) #cmap, body:has(#chat:not([hidden])) #cmap { right: 384px; }
+  }
+  #cmapin { position: relative; min-width: 760px; padding: 4px 4px 12px; }
+  #cmapsvg { position: absolute; left: 0; top: 0; width: 100%; height: 100%; overflow: visible;
+    pointer-events: none; }
+  #cmapsvg path { fill: none; stroke: var(--nodeline); stroke-width: 1.5; }
+  #cmapsvg path.hand { stroke: var(--warn); }
+  #cmapsvg marker path { fill: context-stroke; stroke: none; }
+  #cmapsvg path.dash { stroke-dasharray: 5 4; }
+  #cmapsvg path.hot { stroke: var(--accent); stroke-width: 2.5; }
+  #cmapsvg path.ran { stroke: var(--ok); stroke-width: 2.5; }
+  #cmapsvg path.faint { opacity: .18; }
+  .cmapbar { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--dim);
+    margin: 0 0 12px; min-height: 28px; flex-wrap: wrap; }
+  .cmapbar button { font-size: 12px; padding: 2px 8px; }
+  .cmapbar b { font-weight: normal; color: var(--text); }
+  .cgrid { display: grid; gap: 0 48px; position: relative; align-items: start;
+    grid-template-columns: minmax(120px, .8fr) minmax(150px, .9fr) minmax(210px, 1.4fr) minmax(150px, 1fr); }
+  .lbox small.now { color: var(--ok); }
+  .lbox.on { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+  .lbox.ran { border-color: var(--ok); box-shadow: 0 0 0 1px var(--ok); }
+  .lbox.planned { border-style: dashed; opacity: .6; cursor: default; }
+  .lbox.off { opacity: .45; }
+  .lbox.hl { border-color: var(--warn); }
+  .lbox .prob { float: right; font-size: 11px; color: var(--dim); margin-left: 6px; }
+  .lbox.on .prob { color: var(--accent); }
+  .chips { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 5px; }
+  .chip { font-size: 11px; padding: 0 7px; border-radius: 10px; border: 1px dashed var(--line);
+    color: var(--dim); white-space: nowrap; }
+  .chip.req { border-style: solid; }
+  .chip.have { border: 1px solid var(--ok); color: var(--ok); }
+  .cband { display: grid; grid-template-columns: minmax(0, 3fr) minmax(150px, 1fr); gap: 0 48px;
+    margin-top: 16px; }
+  .cband .lbox { cursor: default; }
+  .mkeys { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
+  .mkey { border: 1px solid var(--nodeline); border-radius: 8px; padding: 4px 9px; font-size: 12px;
+    background: var(--bg); max-width: 100%; }
+  .mkey code { font-family: ui-monospace, monospace; font-size: 12px; }
+  .mkey small { display: block; color: var(--dim); font-size: 11px; }
+  .mkey small.val { color: var(--ok); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .mkey .shared { color: var(--warn); }
+  .mkey.hl { border-color: var(--warn); }
+  .mkey.dim { opacity: .3; }
 
   /* ---- test chat: same place as the inspector; one of the two is open at a time ---- */
   #chat { top: 64px; right: 12px; bottom: 12px; width: 360px;
@@ -262,7 +322,7 @@
   #log details li b { font-weight: normal; color: var(--text); }
   #log details li.k-called b, #log details li.k-returned b { color: var(--accent); }
   #log details li.k-rejected b, #log details li.k-failed b { color: var(--err); }
-  #log details li.k-confirm b { color: var(--warn); }
+  #log details li.k-confirm b, #log details li.k-refused b { color: var(--warn); }
   #log details ul { margin: 4px 0; padding-left: 16px; }
   #chatform { display: flex; gap: 6px; }
   #chatform input { flex: 1; min-width: 0; }
@@ -294,6 +354,8 @@
   <div id="tree"></div>
   <div class="foot">
     <button onclick="newFlow()">+ flow</button>
+    <button id="cmapbtn" onclick="setMapMode('company')" hidden
+      title="every flow of the company: what switches them on, the tools they unlock, the details they share">company map</button>
     <button id="mapbtn" onclick="setMapMode(mapMode === 'lanes' ? 'canvas' : 'lanes')">canvas view</button>
     <button class="canvasonly" onclick="fitView()">fit view</button>
     <button class="canvasonly" onclick="autoLayout(true); fitView()">auto-layout</button>
@@ -316,6 +378,8 @@
 <div id="viewport"><div id="world"><svg id="edges"></svg></div></div>
 
 <div id="lanes" hidden><div id="lanesin"></div><div id="usedby" class="hint"></div></div>
+
+<div id="cmap" hidden><div id="cmapin"></div></div>
 
 <div id="right" class="panel" hidden>
   <div id="modetoggle"><b id="mode-ui" onclick="setMode('ui')">UI</b><b id="mode-json"
@@ -343,7 +407,7 @@
   </form>
   <div class="foot">
     <button onclick="resetChat()" title="forget this chat's messages and details, and restock the sample shop">reset chat</button>
-    <button onclick="seedSamples()" title="adds the order_status and returns flows if they are not there yet">load sample flows</button>
+    <button onclick="seedSamples()" title="adds the sample flows (order_status, returns, arrange_pickup, triage) that are not there yet; never overwrites one">load sample flows</button>
     <button onclick="toggleShop()">sample shop data</button>
   </div>
   <div id="shopdata" hidden></div>
@@ -476,9 +540,9 @@ async function boot() {
       const hint = document.createElement('div');
       hint.className = 'muted';
       hint.style.marginTop = '6px';
-      hint.textContent = 'Start with "+ flow". "load sample flows" in the test chat adds two flows; ' +
-        'until flow switching is built, a company with two does not start, so delete one folder ' +
-        'in tenants/' + COMPANY + '/flows/ when you are done trying them.';
+      hint.textContent = 'Start with "+ flow". "load sample flows" in the test chat adds four flows; ' +
+        'until flow switching is built, a company with more than one does not start, so delete the ' +
+        'others\' folders in tenants/' + COMPANY + '/flows/ when you are done trying them.';
       list.appendChild(hint);
     }
   }
@@ -494,6 +558,13 @@ async function boot() {
       `(its Settings still save). To get back to one, switch the others off under "about", ` +
       `or delete their folders in tenants/${COMPANY}/flows/.`;
     list.appendChild(warn);
+  }
+  if (COMPANY) {
+    await loadCompany(body);
+    // The test chat sends the open flow with every turn, so the map opens one when none is.
+    const first = body.flows.find(f => !(body.off || []).includes(f.id)) || body.flows[0];
+    if (!flow && first) { drawGraph(); open(first.id); return; }
+    drawGraph();
   }
 }
 
@@ -909,6 +980,8 @@ function buildActionForm(form) {
   }
   form.appendChild(frow('when (guard)', gsel, gval));
 
+  form.appendChild(frow('then (edges, first that holds wins)', edgesEditor(act)));
+
   form.appendChild(el('div', { class: 'f-note notrun' }, notRunNote(NOT_RUN.action)));
 
   // ---- reads ----
@@ -983,6 +1056,114 @@ function buildActionForm(form) {
       (act.args = act.args || {})[k.trim()] = '';
       dirty();
     } }, '+ arg'))));
+}
+
+// ---- edges (flow handoffs plan) ----
+// Where the conversation goes after this action's tool returns: the first edge whose `on` matches
+// what the tool did and whose condition holds. `on`, `when` and `forget` are left out of the file at
+// their defaults (done, none, nothing), so an action without edges writes no `then` at all.
+function edgeTargets() {
+  const ids = COMPANY ? companyFlows().map(f => f.id).filter(id => id !== flow.id) : [];
+  return ['rest', ...ids];
+}
+
+function rolesOfFlow(id) {
+  if (id === flow.id) return Object.keys(flow.roles);
+  const f = companyFlows().find(x => x.id === id);
+  return f ? Object.keys(f.roles) : [];
+}
+
+function edgeWhenText(w) {
+  if (!w) return 'always';
+  if (w.when === 'role_is') return `${w.value.role} is ${(w.value.any_of || []).join(' or ')}`;
+  return gateText(w);
+}
+
+function edgesEditor(act) {
+  const box = el('div', { class: 'edges' });
+  const edges = act.then || [];
+  const tidy = () => { if (!edges.length) delete act.then; else act.then = edges; dirty(); };
+  const roles = Object.keys(flow.roles);
+  edges.forEach((edge, i) => {
+    const row = el('div', { class: 'edge-row' });
+    // what the tool did
+    row.appendChild(el('select', { title: 'what the tool did', onchange: e => {
+      if (e.target.value === 'done') delete edge.on; else edge.on = 'refused';
+      tidy();
+    } }, el('option', { value: 'done', selected: !edge.on || edge.on === 'done' }, 'done'),
+       el('option', { value: 'refused', selected: edge.on === 'refused' }, 'refused')));
+    // the condition on a detail
+    const kind = edge.when ? edge.when.when : '';
+    row.appendChild(el('select', { title: 'a condition on a detail of this flow', onchange: e => {
+      const k = e.target.value;
+      if (!k) delete edge.when;
+      else if (k === 'roles_filled') edge.when = { when: k, value: roles.slice(0, 1) };
+      else if (k === 'role_missing') edge.when = { when: k, value: roles[0] || '' };
+      else edge.when = { when: 'role_is', value: { role: roles[0] || '', any_of: [] } };
+      tidy();
+    } }, el('option', { value: '', selected: !kind }, 'always'),
+       el('option', { value: 'roles_filled', selected: kind === 'roles_filled' }, 'if filled'),
+       el('option', { value: 'role_missing', selected: kind === 'role_missing' }, 'if missing'),
+       el('option', { value: 'role_is', selected: kind === 'role_is' }, 'if … is one of')));
+    if (kind === 'roles_filled' || kind === 'role_missing' || kind === 'role_is') {
+      const current = kind === 'roles_filled' ? (edge.when.value || [])[0]
+        : kind === 'role_missing' ? edge.when.value : edge.when.value.role;
+      row.appendChild(el('select', { title: 'which detail', onchange: e => {
+        const r = e.target.value;
+        if (kind === 'roles_filled') edge.when.value = [r];
+        else if (kind === 'role_missing') edge.when.value = r;
+        else edge.when.value.role = r;
+        tidy();
+      } }, ...roles.map(r => el('option', { value: r, selected: r === current }, r))));
+    }
+    if (kind === 'role_is') {
+      row.appendChild(el('input', { type: 'text', placeholder: 'values, comma-separated',
+        title: 'the values this edge looks for; the model is told to store one of them',
+        value: (edge.when.value.any_of || []).join(', '),
+        onchange: e => {
+          edge.when.value.any_of = e.target.value.split(',').map(s => s.trim()).filter(Boolean);
+          tidy();
+        } }));
+    }
+    // the target
+    const targets = edgeTargets();
+    if (!targets.includes(edge.to)) targets.push(edge.to);
+    row.appendChild(el('span', { class: 'muted' }, '→'));
+    row.appendChild(el('select', { title: 'the flow that comes next; rest: the company\'s rest node',
+      onchange: e => { edge.to = e.target.value; if (edge.to === 'rest') delete edge.forget; tidy(); } },
+      ...targets.map(t => el('option', { value: t, selected: t === edge.to }, t))));
+    // up, down, remove
+    row.appendChild(el('button', { title: 'try earlier', onclick: () => {
+      if (i > 0) { [edges[i - 1], edges[i]] = [edges[i], edges[i - 1]]; tidy(); }
+    } }, '↑'));
+    row.appendChild(el('button', { title: 'try later', onclick: () => {
+      if (i + 1 < edges.length) { [edges[i + 1], edges[i]] = [edges[i], edges[i + 1]]; tidy(); }
+    } }, '↓'));
+    row.appendChild(el('button', { title: 'remove this edge',
+      onclick: () => { edges.splice(i, 1); tidy(); } }, '✕'));
+    box.appendChild(row);
+    // details of the target to forget on the way
+    if (edge.to !== 'rest') {
+      const theirs = rolesOfFlow(edge.to);
+      const fg = el('div', { class: 'edge-forget' }, el('span', { class: 'muted' }, 'forget on the way: '));
+      for (const r of theirs) {
+        fg.appendChild(el('label', { class: 'check inline' },
+          el('input', { type: 'checkbox', checked: (edge.forget || []).includes(r),
+            onchange: e => {
+              const now = new Set(edge.forget || []);
+              if (e.target.checked) now.add(r); else now.delete(r);
+              if (now.size) edge.forget = [...now]; else delete edge.forget;
+              tidy();
+            } }), r));
+      }
+      if (!theirs.length) fg.appendChild(el('span', { class: 'muted' }, COMPANY ? 'that flow has no details' : 'open a company to pick its details'));
+      box.appendChild(fg);
+    }
+  });
+  box.appendChild(el('div', { class: 'adders' }, el('button', { onclick: () => {
+    edges.push({ to: edgeTargets()[1] || 'rest' }); tidy();
+  } }, '+ edge')));
+  return box;
 }
 
 function buildFastPathForm(form) {
@@ -1577,6 +1758,7 @@ function autoLayout(force) {
 }
 
 function drawGraph() {
+  if (mapMode === 'company' && COMPANY) { applyMapMode(); drawCompanyMap(); return; }
   if (!flow) return;
   applyMapMode();
   if (mapMode === 'lanes') { drawLanes(); return; }
@@ -1907,24 +2089,29 @@ async function save() {
 // gate holds while the detail is missing) and a gate to its tool. The page lays it out, so nothing
 // overlaps and nothing is stored. Click a box to trace what it connects to; double-click to edit it.
 // The free canvas is still there ("canvas view") for the v1 parts and drag-to-connect.
-let mapMode = localStorage.getItem('flows:map') === 'canvas' ? 'canvas' : 'lanes';
+// A company's editor opens on the company map (flow-editor plan, section 8); the lane map or the canvas,
+// whichever was used last, is one click away.
+let mapMode = COMPANY ? 'company' : localStorage.getItem('flows:map') === 'canvas' ? 'canvas' : 'lanes';
 let laneFocus = null;        // 'r:<role>', 'g:<action>' or 't:<action>'
 let laneEdges = [];          // [from, to, kind] as last drawn
 
 function setMapMode(m) {
   mapMode = m;
-  try { localStorage.setItem('flows:map', m); } catch {}
+  if (m !== 'company') try { localStorage.setItem('flows:map', m); } catch {}
   drawGraph();
   if (m === 'canvas') fitView();
 }
 
 function applyMapMode() {
-  const lanes = mapMode === 'lanes' && !!flow;
+  const company = mapMode === 'company' && !!COMPANY;
+  const lanes = !company && mapMode === 'lanes' && !!flow;
+  $('cmap').hidden = !company;
   $('lanes').hidden = !lanes;
-  $('viewport').hidden = lanes;
-  $('zoomhud').hidden = lanes || !flow;
+  $('viewport').hidden = lanes || company;
+  $('zoomhud').hidden = lanes || company || !flow;
   $('mapbtn').textContent = mapMode === 'lanes' ? 'canvas view' : 'lane map';
-  document.querySelectorAll('.canvasonly').forEach(b => { b.hidden = lanes; });
+  $('cmapbtn').hidden = !COMPANY || company;
+  document.querySelectorAll('.canvasonly').forEach(b => { b.hidden = lanes || company; });
 }
 
 function gateText(w) {
@@ -1945,9 +2132,13 @@ function laneModel() {
     if (w.when === 'roles_filled') for (const r of (w.value || [])) edges.push(['r:' + r, 'g:' + a.name, 'need']);
     if (w.when === 'role_missing') edges.push(['r:' + w.value, 'g:' + a.name, 'miss']);
     edges.push(['g:' + a.name, 't:' + a.name, 'opens']);
+    (a.then || []).forEach((_, i) => edges.push(['t:' + a.name, `e:${a.name}:${i}`, 'then']));
   }
   return edges;
 }
+
+// The action a lane key belongs to: `g:act`, `t:act`, or an edge `e:act:<index>`.
+const laneAction = key => key.startsWith('e:') ? key.slice(2, key.lastIndexOf(':')) : key.slice(2);
 
 // From a detail: everything it leads to. From a tool: everything it needs. From a gate: both sides.
 function traced(edges) {
@@ -1970,6 +2161,16 @@ function traced(edges) {
 
 function usedByText() {
   if (!laneFocus) return null;
+  if (laneFocus.startsWith('e:')) {
+    const a = flow.actions.find(x => x.name === laneAction(laneFocus));
+    const e = a && (a.then || [])[Number(laneFocus.slice(laneFocus.lastIndexOf(':') + 1))];
+    if (!e) return null;
+    return `after ${a.component || a.name} ${e.on === 'refused' ? 'refuses' : 'returns'}`
+      + (e.when ? ` and ${edgeWhenText(e.when)}` : '')
+      + `, the conversation goes to ${e.to === 'rest' ? 'the rest node' : e.to}`
+      + (e.forget && e.forget.length ? `, forgetting ${e.forget.join(', ')}` : '')
+      + ' (unless an earlier edge of this action holds)';
+  }
   const name = laneFocus.slice(2);
   if (laneFocus.startsWith('r:')) {
     const needs = flow.actions.filter(a => a.when && a.when.when === 'roles_filled' && (a.when.value || []).includes(name));
@@ -2036,7 +2237,7 @@ function drawLanes() {
   const edges = laneEdges = laneModel();
   // A focus on a detail or action that is gone (renamed, deleted, another flow opened) is dropped.
   if (laneFocus && !(laneFocus.startsWith('r:') ? laneFocus.slice(2) in flow.roles
-      : flow.actions.some(a => a.name === laneFocus.slice(2)))) laneFocus = null;
+      : flow.actions.some(a => a.name === laneAction(laneFocus)))) laneFocus = null;
   const live = chatOpen && tryState ? tryState : null;
   const tr = traced(edges);
   const inner = $('lanesin'); inner.innerHTML = '';
@@ -2107,6 +2308,25 @@ function drawLanes() {
   gates.appendChild(addA);
   grid.append(details, gates, tools);
 
+  // Where the conversation goes after each tool: shown only when some action has an edge.
+  if (flow.actions.some(a => (a.then || []).length)) {
+    const then = lane('Then');
+    const known = new Set(companyFlows().map(f => f.id));
+    for (const a of flow.actions) {
+      (a.then || []).forEach((e, i) => {
+        const key = `e:${a.name}:${i}`;
+        const box = laneBox(key, '→ ' + e.to, [
+          ['', (e.on === 'refused' ? 'if refused' : 'when done') + (e.when ? ', if ' + edgeWhenText(e.when) : '')],
+          ['', e.forget && e.forget.length ? 'forgets ' + e.forget.join(', ') : ''],
+          ['warn', COMPANY && e.to !== 'rest' && !known.has(e.to) ? 'no such flow here: when this edge matches, nothing switches and later edges are not tried' : ''],
+        ], () => select({ kind: 'action', name: a.name }));
+        then.appendChild(mark(box, key));
+      });
+    }
+    grid.classList.add('four');
+    grid.append(then);
+  }
+
   // The v1 parts v2 keeps but does not run: counted here, edited from the list on the left.
   const parts = [];
   const nt = Object.keys(flow.templates || {}).length;
@@ -2143,12 +2363,374 @@ function drawLaneEdges() {
     const p = document.createElementNS('http://www.w3.org/2000/svg', 'path');
     p.setAttribute('d', `M${x1},${y1} C${x1 + 28},${y1} ${x2 - 28},${y2} ${x2},${y2}`);
     const on = tr && tr.has(from) && tr.has(to);
-    p.setAttribute('class', [kind === 'miss' ? 'miss' : '', on ? 'on' : tr ? 'off' : ''].join(' ').trim());
+    p.setAttribute('class', [kind === 'miss' || kind === 'then' ? kind : '', on ? 'on' : tr ? 'off' : ''].join(' ').trim());
     svg.appendChild(p);
   }
 }
 // The lanes change width when a side panel opens or the window is resized; the lines follow.
 new ResizeObserver(() => requestAnimationFrame(drawLaneEdges)).observe($('lanes'));
+
+// ================= company map =================
+// Every flow of the company as one bot (flow-editor plan, section 8): what a message goes through (the
+// switch), which mode answers (the general bot or one flow), the tools each mode unlocks, and the details
+// they keep in memory, where flows that name the same fact key share it. With the test chat open, each
+// turn lights up the path it took; the stepper shows earlier turns of this chat again.
+let companyDefs = new Map();   // id -> the latest saved version of each company flow
+let companyOff = [];           // ids of flows switched off
+let companySetup = null;       // {tools, min_confidence, classifier} from /api/try/setup
+let mapTurns = [];             // [{text, out}] — this chat's turns, as /api/try/turn answered them
+let mapTurnIx = -1;
+let mapEdges = [];             // [from, to, cls] as last drawn
+
+async function loadCompany(listBody) {
+  const want = new Map(listBody.flows.map(f => [f.id, f.latest_version]));
+  for (const id of [...companyDefs.keys()]) if (!want.has(id)) companyDefs.delete(id);
+  for (const [id, version] of want) {
+    if (companyDefs.get(id)?.version === version) continue;
+    const { status, body } = await api(`/api/flows/${id}`);
+    if (status === 200) companyDefs.set(id, body);
+  }
+  companyOff = listBody.off || [];
+  const { status, body } = await api('/api/try/setup', { method: 'POST', body: '{}' });
+  companySetup = status === 200 ? Object.assign({ known: true }, body) : null;
+}
+
+// The flows as the test chat would run them: the open flow as it is in the editor, the rest as saved.
+function companyFlows() {
+  const defs = new Map(companyDefs);
+  if (flow) defs.set(flow.id, flow);
+  return [...defs.values()].sort((a, b) => a.id.localeCompare(b.id));
+}
+
+const WHY = {
+  switched: 'switched to the flow Jev named',
+  unchanged: 'stayed: Jev named what was already on',
+  kept_waiting: 'kept: waiting for the customer to confirm',
+  kept_low_confidence: 'kept: no option reached the threshold',
+  kept_on_error: 'kept: Jev did not answer',
+  ended: 'ended: back to the rest node, nothing paused',
+  interrupted: 'interrupted: a side question left the flow, which is paused',
+  no_classifier: 'no classifier: nothing switches',
+  handed_off: 'handed off: an edge of the flow fired after its tool returned',
+};
+
+// A decision's reason in words. One that put the paused flow on again reads "resumed", whatever its
+// reason: a return that leaves another waiting flow is recorded as interrupted.
+function whyText(d) {
+  if (d.resumed) return 'resumed: back to the paused flow'
+    + (d.why === 'interrupted' ? ', and the flow left is paused in its place' : '');
+  return WHY[d.why] || d.why;
+}
+
+// The pause the next turn starts with, in words.
+function pauseText(p) {
+  return `paused, ${p.turns_left} turn${p.turns_left === 1 ? '' : 's'} left (until turn ${p.last_turn})`;
+}
+
+function mapBox(key, title, lines, cls) {
+  const d = laneBox(key, title, lines, () => {});
+  d.onclick = null; d.ondblclick = null; d.title = '';
+  if (cls) d.className += ' ' + cls;
+  return d;
+}
+
+function chipsOf(f, values) {
+  const row = document.createElement('div'); row.className = 'chips';
+  for (const [role, slot] of Object.entries(f.roles)) {
+    const c = document.createElement('span');
+    const v = values ? values.get(slot) : undefined;
+    c.className = 'chip' + (f.required_roles.includes(role) ? ' req' : '') + (v != null ? ' have' : '');
+    c.textContent = v != null ? role + ' ✓' : role;
+    c.title = `fact key ${slot}` + (f.required_roles.includes(role) ? ' · required' : ' · optional')
+      + (v != null ? ` · ${v}` : '');
+    row.appendChild(c);
+  }
+  return row;
+}
+
+function drawCompanyMap() {
+  const inner = $('cmapin');
+  if (!inner || $('cmap').hidden) return;
+  inner.innerHTML = '';
+  const flows = companyFlows();
+  // The open flow counts as the editor has it; the others as saved.
+  const runs = f => flow && f.id === flow.id ? !f.disabled : !f.disabled && !companyOff.includes(f.id);
+  const running = flows.filter(runs);
+  const single = running.length === 1;
+  const isOff = f => !running.includes(f);
+  const setup = companySetup || { known: false, tools: [], min_confidence: null, classifier: false };
+  const turn = mapTurnIx >= 0 ? mapTurns[mapTurnIx] : null;
+  const out = turn ? turn.out : null;
+
+  // What the shown turn left: the flow on, Jev's answer, the tools it called, the facts in memory.
+  const onAfter = out ? (out.after.on ?? null) : undefined;
+  const probs = out && out.flow ? out.flow.probabilities || {} : {};
+  const called = new Set(out ? out.steps.filter(s => s.kind === 'called').map(s => s.text.split(' ')[0]) : []);
+  const offered = new Set(out ? out.after.offered : []);
+  const values = out ? new Map([
+    ...out.after.slots.filter(s => s.value != null).map(s => [s.slot, s.value]),
+    ...out.after.other_facts.map(f => [f.key, typeof f.value === 'string' ? f.value : JSON.stringify(f.value)]),
+  ]) : null;
+  const pct = id => Object.hasOwn(probs, id) ? (probs[id] / 1000).toFixed(2) : null;
+
+  // The rest node: the company's rest flow when it runs, else the general bot. No flow on means resting.
+  const restId = (out ? out.rest : setup.rest) || null;
+  const restFlow = restId && running.some(f => f.id === restId) ? restId : null;
+  const restKey = restFlow ? 'm:' + restFlow : 'm:general';
+  const keyOf = id => id == null ? restKey : 'm:' + id;
+
+  // Handoffs: every action's edges. They act only when two or more flows run, from a running flow
+  // to a running one; the others are drawn dashed.
+  const handoffs = [];
+  for (const f of flows) for (const a of f.actions) (a.then || []).forEach(e => {
+    const target = e.to === 'rest' ? null : flows.find(g => g.id === e.to);
+    const known = e.to === 'rest' || !!target;
+    const toKey = e.to === 'rest' ? restKey : 'm:' + e.to;
+    const inert = single || isOff(f) || !known || (target && isOff(target)) || toKey === 'm:' + f.id;
+    handoffs.push({ f, a, e, toKey, known, inert });
+  });
+  // Which edges fired this turn: each handed_off decision, from the flow on before it.
+  const fired = new Set();
+  if (out && out.decisions) {
+    let prev = keyOf(out.before.on ?? null);
+    for (const d of out.decisions) {
+      const next = keyOf(d.on ?? null);
+      if (d.why === 'handed_off') for (const h of handoffs)
+        if ('m:' + h.f.id === prev && h.toKey === next && called.has(h.a.component)) fired.add(h);
+      prev = next;
+    }
+  }
+
+  // The bar: which turn is shown, or how to get one.
+  const bar = document.createElement('div'); bar.className = 'cmapbar';
+  if (mapTurns.length) {
+    const prev = el('button', { title: 'the turn before', onclick: () => { mapTurnIx = Math.max(0, mapTurnIx - 1); drawCompanyMap(); } }, '‹');
+    const next = el('button', { title: 'the turn after', onclick: () => { mapTurnIx = Math.min(mapTurns.length - 1, mapTurnIx + 1); drawCompanyMap(); } }, '›');
+    prev.disabled = mapTurnIx <= 0; next.disabled = mapTurnIx >= mapTurns.length - 1;
+    const label = document.createElement('span');
+    label.innerHTML = '';
+    label.append('turn ', el('b', {}, String(mapTurnIx + 1)), ' of ' + mapTurns.length + ' of this test chat');
+    bar.append(prev, label, next);
+  } else if (!flows.length) {
+    bar.textContent = 'No flows yet. Add one with "+ flow", or open the test chat and press "load sample flows".';
+  } else {
+    bar.textContent = 'Open the test chat and send a message: each turn lights up the path it took.';
+  }
+  inner.appendChild(bar);
+
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.id = 'cmapsvg';
+  inner.appendChild(svg);
+  const grid = document.createElement('div'); grid.className = 'cgrid';
+  inner.appendChild(grid);
+
+  // Inputs.
+  const inputs = lane('Inputs');
+  inputs.appendChild(mapBox('in:chat', 'Chat message',
+    [[turn ? 'now' : '', turn ? '"' + turn.text + '"' : 'web chat, WhatsApp, terminal']], out ? 'on' : ''));
+  inputs.appendChild(mapBox('in:rem', 'Reminder',
+    [['warn', 'not built'], ['', 'flows keep follow_up_ms, but nothing wakes a conversation yet']], 'planned'));
+  grid.appendChild(inputs);
+
+  // The switch.
+  const sw = lane('Switch');
+  const swLines = [
+    ['', single ? 'one running flow: it is always on, and Jev is not asked'
+      : !setup.known ? 'could not read the test chat setup'
+      : setup.classifier ? 'Jev picks the mode for each message' : 'no classifier: set OPENROUTER_API_KEY'],
+    ['', 'switches at ≥ ' + (setup.known ? (setup.min_confidence / 1000).toFixed(2) : '?')],
+    ['warn', 'in the test chat only: ns-app runs at most one flow (D4, D5)'],
+  ];
+  if (out) swLines.unshift(['now', out.flow ? whyText(out.flow) : 'nothing to decide']);
+  sw.appendChild(mapBox('sw', 'Jev switch', swLines, out ? 'on' : ''));
+  grid.appendChild(sw);
+
+  // Modes: the general bot, then every flow.
+  const modes = lane('Bot modes');
+  const flowTools = new Set(running.flatMap(f => f.actions.map(a => a.component)));
+  const generalTools = setup.tools.filter(tn => !flowTools.has(tn));
+  const gen = mapBox('m:general', 'General bot' + (restFlow ? '' : ' · rest node'), [
+    single ? ['warn', 'not reached: with one running flow, that flow is always on']
+      : restFlow ? ['warn', `not reached: ${restFlow} is the rest node, and it offers the general bot's tools`] : ['', ''],
+    ['', 'answers when no flow is on'],
+    ['', running.length ? 'tells the customer it can help with: ' + running.map(f => f.id).join(', ') : 'no flows: it answers everything'],
+  ], single || restFlow ? 'off' : out && keyOf(onAfter) === 'm:general' ? 'on' : '');
+  if (pct('general')) gen.querySelector('b').append(el('span', { class: 'prob' }, pct('general')));
+  modes.appendChild(gen);
+  for (const f of flows) {
+    const desc = (f.description || '').trim();
+    const lines = [['', desc ? (desc.length > 110 ? desc.slice(0, 107) + '…' : desc) : 'no description: Jev and the general bot see only its name']];
+    if (isOff(f)) lines.unshift(['warn', 'switched off']);
+    if (out && out.paused && out.paused.flow === f.id) lines.unshift(['now', pauseText(out.paused)]);
+    if (f.id === restFlow) lines.push(['', 'rest node: on whenever no other flow is, with the general bot\'s tools']);
+    else if (restId === f.id) lines.push(['warn', 'named as the rest node, but it does not run']);
+    for (const h of handoffs.filter(h => h.f === f)) {
+      const text = `→ ${h.e.to}: after ${h.a.name} ${h.e.on === 'refused' ? 'refuses' : 'is done'}`
+        + (h.e.when ? ', if ' + edgeWhenText(h.e.when) : '')
+        + (h.e.forget && h.e.forget.length ? ', forgets ' + h.e.forget.join(', ') : '')
+        + (!h.known ? ' (no such flow)' : '');
+      lines.push([fired.has(h) ? 'now' : !h.known ? 'warn' : '', text]);
+    }
+    const box = mapBox('m:' + f.id, f.id + (flow && f.id === flow.id ? ' · open' : '') + (f.id === restFlow ? ' · rest node' : ''), lines,
+      (isOff(f) ? 'off' : '') + (out && keyOf(onAfter) === 'm:' + f.id ? ' on' : ''));
+    if (pct(f.id)) box.querySelector('b').append(el('span', { class: 'prob' }, pct(f.id)));
+    if (Object.keys(f.roles).length) box.appendChild(chipsOf(f, values));
+    box.style.cursor = 'pointer';
+    box.title = 'open this flow in the lane map';
+    box.onclick = () => {
+      if (flow && flow.id === f.id) { setMapMode('lanes'); return; }
+      if (!okToDiscard()) return;
+      open(f.id).then(() => { if (flow && flow.id === f.id) setMapMode('lanes'); });
+    };
+    box.onmouseenter = () => highlight('m:' + f.id);
+    box.onmouseleave = () => highlight(null);
+    modes.appendChild(box);
+  }
+  grid.appendChild(modes);
+
+  // Tools: each one a flow names, and the test chat's tools no flow names (the general bot's).
+  const tools = lane('Tools');
+  const byTool = new Map();
+  for (const f of flows) for (const a of f.actions) {
+    if (!byTool.has(a.component)) byTool.set(a.component, []);
+    byTool.get(a.component).push({ f, a });
+  }
+  for (const tn of generalTools) if (!byTool.has(tn)) byTool.set(tn, []);
+  for (const [tn, uses] of [...byTool].sort((a, b) => a[0].localeCompare(b[0]))) {
+    const by = [...new Set(uses.filter(u => runs(u.f)).map(u => u.f.id))];
+    if (generalTools.includes(tn) && !single) by.push(restFlow ? restFlow + ', resting' : 'the general bot');
+    const offNames = [...new Set(uses.filter(u => !runs(u.f)).map(u => u.f.id))];
+    const lines = [['', by.length ? 'offered by ' + by.join(', ') : 'offered by no running mode']];
+    if (offNames.length) lines.push(['', 'named by switched-off ' + offNames.join(', ')]);
+    if (setup.known && !setup.tools.includes(tn)) lines.push(['warn', 'not in the sample shop']);
+    if (out) lines.push(called.has(tn) ? ['val', 'ran this turn'] : offered.has(tn) ? ['', 'unlocked after this turn'] : ['', '']);
+    const box = mapBox('t:' + tn, tn, lines, called.has(tn) ? 'ran' : '');
+    box.title = uses.map(u => `${u.f.id}: ${u.a.name}, ${gateText(u.a.when)}`).join('\n') || 'no flow names it';
+    tools.appendChild(box);
+  }
+  if (!byTool.size) tools.appendChild(mapBox('t:none', 'none', [['', 'no flow names a tool, and the test chat registers none of its own']], 'planned'));
+  grid.appendChild(tools);
+
+  // Memory and storage, under the columns.
+  const band = document.createElement('div'); band.className = 'cband';
+  const keys = new Map();
+  for (const f of flows) for (const [role, slot] of Object.entries(f.roles)) {
+    if (!keys.has(slot)) keys.set(slot, []);
+    if (!keys.get(slot).includes(f.id)) keys.get(slot).push(f.id);
+  }
+  const mem = mapBox('mem', 'Memory: details are facts about the customer', [
+    ['', 'A flow asks for the keys it names. A key two flows share is filled once, for both.'],
+  ], out && values && values.size ? 'on' : '');
+  const mkeys = document.createElement('div'); mkeys.className = 'mkeys';
+  for (const [slot, users] of [...keys].sort((a, b) => a[0].localeCompare(b[0]))) {
+    const k = document.createElement('div'); k.className = 'mkey'; k.dataset.key = slot; k.dataset.flows = users.join(' ');
+    const c = document.createElement('code'); c.textContent = slot; k.appendChild(c);
+    if (users.length > 1) k.append(' ', el('span', { class: 'shared' }, 'shared'));
+    k.appendChild(el('small', {}, 'used by ' + users.join(', ')));
+    if (values && values.has(slot)) k.appendChild(el('small', { class: 'val' }, values.get(slot)));
+    k.onmouseenter = () => highlight('k:' + slot);
+    k.onmouseleave = () => highlight(null);
+    mkeys.appendChild(k);
+  }
+  if (values) for (const [key, v] of values) if (!keys.has(key)) {
+    const k = document.createElement('div'); k.className = 'mkey'; k.dataset.key = key; k.dataset.flows = '';
+    const c = document.createElement('code'); c.textContent = key; k.appendChild(c);
+    k.appendChild(el('small', {}, 'no flow names it'));
+    k.appendChild(el('small', { class: 'val' }, v));
+    mkeys.appendChild(k);
+  }
+  if (!mkeys.children.length) mkeys.appendChild(el('span', { class: 'muted' }, 'no flow names a detail'));
+  mem.appendChild(mkeys);
+  band.appendChild(mem);
+  band.appendChild(mapBox('sto', 'Storage', [
+    ['', 'conversation log: every turn, replayable'],
+    ['', 'sample shop: made-up customers and orders the tools read'],
+  ]));
+  inner.appendChild(band);
+
+  // Edges, drawn once the boxes have their places.
+  const hotTo = out ? keyOf(onAfter) : null;
+  const edges = [['in:chat', 'sw', out ? 'hot' : ''], ['in:rem', 'sw', 'dash']];
+  edges.push(['sw', 'm:general', single ? 'dash' : hotTo === 'm:general' ? 'hot' : out ? 'faint' : '']);
+  for (const f of flows) edges.push(['sw', 'm:' + f.id,
+    [isOff(f) ? 'dash' : '', hotTo === 'm:' + f.id ? 'hot' : out ? 'faint' : ''].join(' ').trim()]);
+  for (const f of flows) for (const tn of new Set(f.actions.map(a => a.component))) {
+    const ran = out && hotTo === 'm:' + f.id && called.has(tn);
+    edges.push(['m:' + f.id, 't:' + tn, [isOff(f) ? 'dash' : '', ran ? 'ran' : out ? 'faint' : ''].join(' ').trim()]);
+  }
+  // The general bot's tools go with the rest node: the general bot, or the rest flow beside its own.
+  for (const tn of generalTools) {
+    const ran = out && hotTo === restKey && called.has(tn);
+    edges.push([restKey, 't:' + tn, single ? 'dash' : ran ? 'ran' : out ? 'faint' : '']);
+  }
+  // Handoff arrows between modes, one per pair: lit if one of them fired, dashed if none can act.
+  const pairs = new Map();
+  for (const h of handoffs) {
+    if (h.toKey === 'm:' + h.f.id) continue;
+    const k = 'm:' + h.f.id + '\n' + h.toKey;
+    const p = pairs.get(k) || { from: 'm:' + h.f.id, to: h.toKey, hot: false, inert: true };
+    p.hot ||= fired.has(h); p.inert &&= h.inert;
+    pairs.set(k, p);
+  }
+  for (const p of pairs.values())
+    edges.push([p.from, p.to, ['hand', p.inert ? 'dash' : '', p.hot ? 'hot' : out ? 'faint' : ''].join(' ').trim()]);
+  mapEdges = edges;
+  requestAnimationFrame(drawCompanyEdges);
+}
+
+function drawCompanyEdges() {
+  const svg = $('cmapsvg'); const inner = $('cmapin');
+  if (!svg || !inner || $('cmap').hidden) return;
+  svg.innerHTML = '<defs><marker id="cmaparrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7"'
+    + ' orient="auto-start-reverse"><path d="M0,0 L8,4 L0,8 z"/></marker></defs>';
+  const base = inner.getBoundingClientRect();
+  for (const [from, to, cls] of mapEdges) {
+    const A = inner.querySelector(`.lbox[data-key="${CSS.escape(from)}"]`);
+    const B = inner.querySelector(`.lbox[data-key="${CSS.escape(to)}"]`);
+    if (!A || !B) continue;
+    const a = A.getBoundingClientRect(), b = B.getBoundingClientRect();
+    if (cls.split(' ').includes('hand')) {
+      // Modes stack in one column: a handoff down the column curves on the left, one back up on the right.
+      const down = b.top >= a.top;
+      const ax = (down ? a.left : a.right) - base.left, bx = (down ? b.left : b.right) - base.left;
+      const ay = a.top + a.height * .7 - base.top, by = b.top + b.height * .7 - base.top;
+      const dx = (down ? -1 : 1) * Math.min(40, 14 + Math.abs(by - ay) / 6);
+      const p = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+      p.setAttribute('d', `M${ax},${ay} C${ax + dx},${ay} ${bx + dx},${by} ${bx},${by}`);
+      p.setAttribute('class', cls);
+      p.setAttribute('marker-end', 'url(#cmaparrow)');
+      p.dataset.from = from; p.dataset.to = to;
+      svg.appendChild(p);
+      continue;
+    }
+    const x1 = a.right - base.left, y1 = a.top + Math.min(a.height / 2, 24) - base.top;
+    const x2 = b.left - base.left, y2 = b.top + Math.min(b.height / 2, 24) - base.top;
+    const p = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    p.setAttribute('d', `M${x1},${y1} C${x1 + 26},${y1} ${x2 - 26},${y2} ${x2},${y2}`);
+    if (cls) p.setAttribute('class', cls);
+    p.dataset.from = from; p.dataset.to = to;
+    svg.appendChild(p);
+  }
+}
+new ResizeObserver(() => requestAnimationFrame(drawCompanyEdges)).observe($('cmap'));
+
+// Hovering a flow marks the memory keys it names; hovering a key marks the flows that name it.
+function highlight(what) {
+  const inner = $('cmapin');
+  inner.querySelectorAll('.hl, .mkey.dim').forEach(e => e.classList.remove('hl', 'dim'));
+  if (!what) return;
+  const keys = [...inner.querySelectorAll('.mkey')];
+  if (what.startsWith('m:')) {
+    const id = what.slice(2);
+    for (const k of keys) k.classList.add(k.dataset.flows.split(' ').includes(id) ? 'hl' : 'dim');
+  } else {
+    const k = keys.find(k => k.dataset.key === what.slice(2));
+    if (!k) return;
+    k.classList.add('hl');
+    for (const id of k.dataset.flows.split(' ').filter(Boolean))
+      inner.querySelector(`.lbox[data-key="m:${CSS.escape(id)}"]`)?.classList.add('hl');
+  }
+}
 
 // ================= test chat (right, in place of the inspector) =================
 // Each request carries the flow as it is in the editor, saved or not. The server runs one real engine
@@ -2259,7 +2841,10 @@ function turnDetails(out) {
   const calls = out.steps.filter(s => s.kind === 'called').map(s => s.text.split(' ')[0]);
   sum.textContent = `turn ${out.turn}` + (learned.length ? ` · learned ${learned.join(', ')}` : '')
     + (calls.length ? ` · ran ${calls.join(', ')}` : ' · ran nothing')
-    + (out.flow ? ` · flow: ${out.flow.on || 'general'}` : '');
+    + (out.flow ? ` · flow: ${out.flow.on || 'general'}` : '')
+    + (out.decisions || []).filter(x => x.why === 'handed_off').map(x => ` · handed off to ${x.on || 'the rest node'}`).join('')
+    + (out.flow && out.flow.resumed ? ' · resumed' : out.flow && out.flow.why === 'interrupted' ? ' · interrupted' : '')
+    + (out.paused ? ` · ${out.paused.flow} ${pauseText(out.paused)}` : '');
   d.appendChild(sum);
   const p = (text) => { const e = document.createElement('div'); e.textContent = text; d.appendChild(e); };
   p('offered at the start: ' + (out.before.offered.join(', ') || 'none from the flow'));
@@ -2292,6 +2877,7 @@ async function sendChat(ev) {
   chatLine('bot', body.reply);
   $('log').appendChild(turnDetails(body));
   $('log').scrollTop = $('log').scrollHeight;
+  mapTurns.push({ text, out: body }); mapTurnIx = mapTurns.length - 1;
   tryState = body.after; renderTryState(); drawGraph();
   if (!$('shopdata').hidden) loadShop();
   $('chatin').focus();
@@ -2300,6 +2886,7 @@ async function sendChat(ev) {
 async function resetChat() {
   await api('/api/try/reset', { method: 'POST', body: JSON.stringify({ chat: chatId }) });
   $('log').innerHTML = '';
+  mapTurns = []; mapTurnIx = -1;
   chatLine('sys', 'new chat: nothing remembered, the sample shop restocked');
   refreshTryState();
   if (!$('shopdata').hidden) loadShop();
@@ -2308,9 +2895,16 @@ async function resetChat() {
 async function seedSamples() {
   const { status, body } = await api('/api/try/seed', { method: 'POST', body: '{}' });
   if (status !== 200) { report(failure(status, body, 'loading the sample flows')); return; }
-  report({ errors: [], warnings: [] }, body.written.length
+  // A flow already there is kept as it is, so an older sample returns keeps having no edges.
+  const kept = body.kept.length
+    ? ` · kept as they were: ${body.kept.join(', ')} (to get a newer sample, delete its folder and load again)`
+    : '';
+  const rest = COMPANY && body.written.includes('triage')
+    ? ' · to rest on triage, pick it as the rest flow on the company page'
+    : '';
+  report({ errors: [], warnings: [] }, (body.written.length
     ? `added ${body.written.join(', ')} — open one from the list`
-    : `already there: ${body.kept.join(', ')}`);
+    : 'nothing added') + kept + rest);
   boot();
 }
 

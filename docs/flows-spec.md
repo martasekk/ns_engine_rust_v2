@@ -42,6 +42,37 @@ one chunk at a time (log: `docs/haiku-trial-log.md`).
     registered tool the flow hides is refused as illegal but not denied for the turn, so it can still be
     offered once unlocked. Store error before the loop: fail open (no narrowing, no note), same rule as
     the existing store questions; store error mid-turn: the offer already shown stays.
+- **Edges and the rest node** (since 2 Dec 2026, `docs/plans/2026-12-02-flow-handoffs.md`). The company's flows
+  form a graph. An action may list edges, `then: [{on, when, to, forget}]`, left out of the file when empty:
+  - after the action's tool returns, the first edge whose `on` matches (`done`, the default: no error;
+    `refused`: the error kind `nscore::REFUSED`) and whose optional `when` holds names the flow that comes next
+    (`FlowDef::edge_after`);
+  - `when` is a guard over the stored details: `roles_filled`, `role_missing`, or `role_is` (a detail's value is
+    one of a list: text trimmed and lowercased, numbers and booleans by their JSON text). `role_is` is for edges
+    only: `validate` refuses it in an action's own `when`, and `guard_holds` never holds it;
+  - `to` is another flow, including an earlier one (cycles are allowed), or `rest`; an edge to its own flow is
+    refused; `forget` lists the target's roles to clear on the way (not allowed with `rest`);
+  - the rest node is the general bot, or the flow a company names (`FlowSet::with_rest`). With one, `decide` puts
+    it on wherever no flow would be on, the classifier's `general` (or an answer naming the rest flow) means it,
+    and it is left out of the capabilities line. `general`, `closing` and `rest` are reserved flow ids;
+  - an edge to a flow the set does not hold, a `forget` role the target lacks, a rest flow the set does not hold,
+    and the rest flow handing off to `rest` are warnings (`FlowSet::warnings`), not errors. Such an edge still
+    wins when it is the first to match: nothing switches, and the edges after it are not tried. A forget of a
+    role the target lacks is skipped.
+  The engine fires edges and rests on a rest flow only for a set of two or more flows (FH-2); production runs
+  one flow, so it is unchanged.
+- **Pause** (since 3 Dec 2026, `docs/plans/2026-12-02-flow-closing.md`). `decide` no longer keeps a flow that
+  waits for a detail:
+  - a confident `general` or another flow leaves it, recorded `interrupted`; the engine pauses the flow left
+    (`nscore::flow::Pause`, one at a time) for `PAUSE_TURNS` = 3 turns. The note of whatever is on asks, as one
+    yes-or-no question, whether to continue it: on the turn that paused it, and once more on the turn the paused
+    flow gets the last detail it needs; never on other turns. Naming the paused flow, or a "yes" to that question,
+    brings it back, with its details;
+  - the rest flow is never interrupted, and an edge (`handed_off`) pauses nothing;
+  - the classifier has a third kind of option, `closing` (the customer ends the conversation or drops what they
+    were doing): it leads to the rest node like `general`, recorded `ended`, and pauses nothing. `closing` is a
+    reserved flow id too;
+  - `kept_waiting` now means only a confirmation the flow asked for, answered on the next turn.
 - **Editor.** v1's `admin_ui.html` (working-tree copy, which has the `[hidden]` fix) becomes
   `app/src/admin/flows.html`, served at `GET /flows` by `ns-app admin`, with v1's six endpoints under
   `/api/flows…` and v2's per-run token. The settings page gets a "Flows" link that carries the token.
@@ -50,11 +81,15 @@ one chunk at a time (log: `docs/haiku-trial-log.md`).
 
 ```rust
 #[serde(tag = "when", content = "value", rename_all = "snake_case")]
-pub enum Guard { Always, Never, RolesFilled(Vec<String>), RoleMissing(String), IntentIs(String) }
+pub enum Guard { Always, Never, RolesFilled(Vec<String>), RoleMissing(String), IntentIs(String),
+                 RoleIs { role: String, any_of: Vec<String> } }
 #[serde(rename_all = "snake_case")]
 pub enum WriteScope { Turn, Flow, Conversation, User }
 pub struct ActionDecl { name: String, component: String, reads: Vec<String>, writes: Vec<String>,
-                        write_scope: WriteScope, args: BTreeMap<String, String>, when: Guard }
+                        write_scope: WriteScope, args: BTreeMap<String, String>, when: Guard,
+                        #[serde(default, skip_serializing_if = "Vec::is_empty")] then: Vec<Handoff> }
+pub enum EdgeOn { Done /* default */, Refused }
+pub struct Handoff { on: EdgeOn, when: Option<Guard>, to: String, forget: Vec<String> } // defaults left out
 pub struct FastPathRule { match_on: Option<String>, pattern: Option<String>,
                           sets: BTreeMap<String, serde_json::Value>, reply_template: String }
 pub struct FlowDef { id: String, version: u32, roles: BTreeMap<String, String>, required_roles: Vec<String>,

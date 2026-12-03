@@ -352,6 +352,13 @@ pub(crate) const COMPANY: &[Section] = &[
                 "One of flows/ (edit them on the Flows page). Its newest version runs; the company is offered only the tools the flow names. Empty: no flow.",
                 "none",
             ),
+            field(
+                "library.rest_flow",
+                "Rest flow",
+                Kind::Text,
+                "One of this company's own flows (its Flows tab): where the conversation sits when no other flow is on, and where a flow's edge to \"rest\" leads. Empty: the general bot. Used by the Flows tab's test chat; ns-app runs one flow, so it has nothing to rest between yet.",
+                "the general bot",
+            ),
         ],
     },
     Section {

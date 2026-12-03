@@ -12,6 +12,11 @@ pub struct ToolCtx {
     pub artifacts: Option<std::sync::Arc<dyn MemoryStore>>,
 }
 
+/// The [`ToolError::Failed`] kind for a tool that changes something and did not change it (it
+/// refused: the order cannot be returned, no pickup slot is free). Its detail is the text the model
+/// tells the customer. A flow's edge with `on: refused` fires on it (handoffs plan, H-D1).
+pub const REFUSED: &str = "refused";
+
 #[derive(Debug, thiserror::Error)]
 pub enum ToolError {
     #[error("{kind}: {detail}")]

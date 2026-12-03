@@ -465,7 +465,7 @@ async fn a_confident_answer_switches_a_flow_on_and_its_tool_is_offered() {
         "no turn before the first: {:?}",
         asked[0].0
     );
-    assert_eq!(asked[0].2, ["general", "travel", "weather"]);
+    assert_eq!(asked[0].2, ["closing", "general", "travel", "weather"]);
 }
 
 #[tokio::test]
@@ -502,9 +502,10 @@ async fn a_second_flow_takes_over_with_the_detail_already_known() {
 }
 
 #[tokio::test]
-async fn general_keeps_a_flow_that_waits_and_ends_one_that_does_not() {
+async fn general_interrupts_a_flow_that_waits_and_ends_one_that_does_not() {
     use nscore::flow::FlowWhy;
-    // The city is unknown, so weather waits for it: a confident general keeps it.
+    // The city is unknown, so weather waits for it: a side question that is confidently general
+    // leaves it, and the general bot is told to offer it back (flow-closing plan).
     let classifier = Arc::new(ScriptedClassifier::default());
     classifier
         .answers
@@ -513,16 +514,18 @@ async fn general_keeps_a_flow_that_waits_and_ends_one_that_does_not() {
         .extend([says(0, 0, 1000), says(1000, 0, 0)]);
     let s = Session::new(switching(Some(classifier)), false).await;
     s.turn("weather?").await;
-    let (_, guidance) = s.turn("Oslo").await;
+    let (_, guidance) = s.turn("Do you sell umbrellas?").await;
     assert!(
-        guidance[0].starts_with("Flow weather: still needed"),
+        guidance[0].starts_with("Besides general questions")
+            && guidance[0]
+                .contains("The customer was in the middle of weather, which still needs: city."),
         "{guidance:?}"
     );
     assert_eq!(
         s.decisions().await,
         [
             (Some("weather".into()), FlowWhy::Switched),
-            (Some("weather".into()), FlowWhy::KeptWaiting)
+            (None, FlowWhy::Interrupted)
         ]
     );
 

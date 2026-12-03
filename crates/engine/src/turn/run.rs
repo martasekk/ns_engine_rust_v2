@@ -176,12 +176,27 @@ impl Engine {
         //
         // With several flows, which one is on is decided first (FS-5): asked once per turn, before any
         // emitter call, and recorded, so the tool array stays fixed for the turn apart from step h.
-        let decided = self
+        //
+        // Owned and mutable, because an edge of the flow on can hand the turn to another flow right after
+        // a tool returns (handoffs plan, FH-2).
+        let mut decided = self
             .decide_flow(&mut log, &scope, &incoming.text, turn, &usage)
             .await;
-        let decided = decided.as_deref();
-        let mut flow_offer = self.flow_view(&scope, decided).await;
-        let mut flow_note = self.flow_note(flow_offer.as_ref(), decided);
+        let mut flow_offer = self.flow_view(&scope, decided.as_deref()).await;
+        // What a paused flow needed as the turn began, so the nudge can tell the turn that completes it.
+        let paused_at_start = self
+            .paused_needs(log.events(), &scope, turn, decided.as_deref())
+            .await;
+        let nudge = self
+            .pause_nudge(
+                log.events(),
+                &scope,
+                turn,
+                decided.as_deref(),
+                paused_at_start.as_ref(),
+            )
+            .await;
+        let mut flow_note = self.flow_note(flow_offer.as_ref(), decided.as_deref(), nudge);
 
         // What this turn accumulates as it goes: the refusals the emitter is
         // shown, the actions it may no longer propose, the calls that really
@@ -633,26 +648,88 @@ impl Engine {
                 active_pending,
                 at: now(),
             };
-            let step = match self.run_builtin(&mut cx).await {
-                Some(step) => step,
-                None => self.run_tool(&mut cx).await,
+            let before_run = cx.log.events().len();
+            let (step, registered) = match self.run_builtin(&mut cx).await {
+                Some(step) => (step, false),
+                None => (self.run_tool(&mut cx).await, true),
             };
             match step {
                 Step::Again => {
+                    // h0. An edge of the flow on fires after its action's tool returned (handoffs plan).
+                    // The outcome is read from the log: `run_tool` ends in a `ToolReturned` only when the
+                    // tool really ran.
+                    let outcome = registered
+                        .then(|| {
+                            log.events()[before_run..]
+                                .iter()
+                                .rev()
+                                .find_map(|e| match &e.kind {
+                                    EventKind::ToolReturned { outcome, .. } => {
+                                        edge_outcome(outcome)
+                                    }
+                                    _ => None,
+                                })
+                        })
+                        .flatten();
+                    if let Some(outcome) = outcome {
+                        let handed = self
+                            .hand_off(
+                                &mut log,
+                                Here {
+                                    sid: &sid,
+                                    scope: &scope,
+                                    turn,
+                                    n_loaded,
+                                },
+                                decided.as_deref(),
+                                &proposal.action,
+                                outcome,
+                            )
+                            .await;
+                        if let Some(to) = handed {
+                            decided = to;
+                            if let Some(fresh) = self.flow_view(&scope, decided.as_deref()).await {
+                                let nudge = self
+                                    .pause_nudge(
+                                        log.events(),
+                                        &scope,
+                                        turn,
+                                        decided.as_deref(),
+                                        paused_at_start.as_ref(),
+                                    )
+                                    .await;
+                                flow_note = self.flow_note(Some(&fresh), decided.as_deref(), nudge);
+                                flow_offer = Some(fresh);
+                            }
+                            continue;
+                        }
+                    }
                     // h. A fact write may fill or empty a role, so the flow is asked again. The offer is
                     // replaced only when it changed: a write that unlocks nothing (or failed) leaves the
                     // `tools` array byte for byte the same. A turn that started un-narrowed (no flow, or
                     // a store error) stays so, and a store error here keeps the offer already shown
-                    // rather than widening the array halfway through the turn.
+                    // rather than widening the array halfway through the turn. The note is also rebuilt
+                    // when only the nudge changed: a write that completes a paused flow need not change
+                    // the offer of the flow on.
                     if flow_offer.is_some()
                         && matches!(
                             proposal.action.as_str(),
                             REMEMBER_FACT | FORGET_FACT | FORGET_ALL
                         )
                     {
-                        if let Some(fresh) = self.flow_view(&scope, decided).await {
-                            if flow_offer.as_ref() != Some(&fresh) {
-                                flow_note = self.flow_note(Some(&fresh), decided);
+                        if let Some(fresh) = self.flow_view(&scope, decided.as_deref()).await {
+                            let nudge = self
+                                .pause_nudge(
+                                    log.events(),
+                                    &scope,
+                                    turn,
+                                    decided.as_deref(),
+                                    paused_at_start.as_ref(),
+                                )
+                                .await;
+                            let note = self.flow_note(Some(&fresh), decided.as_deref(), nudge);
+                            if flow_offer.as_ref() != Some(&fresh) || note != flow_note {
+                                flow_note = note;
                                 flow_offer = Some(fresh);
                             }
                         }
@@ -774,7 +851,13 @@ impl Engine {
         use nscore::flow::{FlowDecision, FlowWhy};
         let set = self.cfg.flows.as_ref().filter(|s| s.len() > 1)?;
         let state = fold(log.events());
-        let on = state.active_flow.clone();
+        // With no flow on (or one taken out of the set), the rest flow is on (handoffs plan, the rest
+        // node), so whether it waits is asked of it and the first turn's reason is right.
+        let on = state
+            .active_flow
+            .clone()
+            .filter(|id| set.get(id).is_some())
+            .or_else(|| set.rest().map(|f| f.id.clone()));
         // A confirmation asked for last turn is live now (the expiry rule `route_turn` applies). The
         // customer's "yes" carries no topic, so the flow that staged the action stays on and nothing
         // is asked (classifier-router D3).
@@ -785,14 +868,14 @@ impl Engine {
         let (decision, probabilities) = match &self.cfg.flow_classifier {
             None => (
                 FlowDecision {
-                    on: on.filter(|id| set.get(id).is_some()),
+                    on: on.clone(),
                     why: FlowWhy::NoClassifier,
                 },
                 std::collections::BTreeMap::new(),
             ),
             Some(_) if pending => (
                 FlowDecision {
-                    on: on.filter(|id| set.get(id).is_some()),
+                    on: on.clone(),
                     why: FlowWhy::KeptWaiting,
                 },
                 std::collections::BTreeMap::new(),
@@ -810,21 +893,33 @@ impl Engine {
                     usage: Some(usage.as_ref()),
                 };
                 let min = self.cfg.flow_min_confidence;
-                let answer = classifier.classify(&req).await;
+                // An error keeps whatever was on (plan, "How it would behave"): `decide` with no answer.
+                let answer = classifier.classify(&req).await.ok();
                 // Booked now, as its own ModelCall with no manifest: the call is not the emitter's,
                 // and no later step of the turn is needed for it to count (classifier-router D6).
                 self.record_model_calls(usage, log, turn, &nscore::ContextManifest::default());
-                match answer {
-                    Ok(answer) => (
-                        set.decide(on.as_deref(), Some(&answer), waiting, min),
-                        answer.probabilities().clone(),
-                    ),
-                    // Fail safe (plan, "How it would behave"): whatever was on stays on.
-                    Err(_) => (
-                        set.decide(on.as_deref(), None, waiting, min),
-                        std::collections::BTreeMap::new(),
-                    ),
-                }
+                let decide = |waiting| set.decide(on.as_deref(), answer.as_ref(), waiting, min);
+                let decision = match waiting {
+                    Some(waiting) => decide(waiting),
+                    // The store could not say whether the flow on waits. Where that changes the
+                    // outcome, nothing moves on a guess (flow-closing plan); the answer is still
+                    // recorded, so a replay reads it back.
+                    None => {
+                        let (yes, no) = (decide(true), decide(false));
+                        if yes == no {
+                            yes
+                        } else {
+                            FlowDecision {
+                                on: on.clone(),
+                                why: FlowWhy::KeptOnError,
+                            }
+                        }
+                    }
+                };
+                let probabilities = answer
+                    .map(|a| a.probabilities().clone())
+                    .unwrap_or_default();
+                (decision, probabilities)
             }
         };
         log.append(
@@ -839,20 +934,177 @@ impl Engine {
         decision.on
     }
 
-    /// Whether the flow `on` still needs a detail: its "still needed" line would not be empty. A store
-    /// that cannot say counts as waiting, so a classifier's `general` never drops a flow on a guess.
-    async fn waiting_on(&self, on: Option<&str>, scope: &str) -> bool {
-        let Some(flow) = on.and_then(|id| self.cfg.flows.as_ref()?.get(id)) else {
-            return false;
+    /// After a registered tool named `component` returned with `outcome`: the edge of the flow `on` that
+    /// fires, if any, taken (handoffs plan, FH-2). Only a set of two or more flows hands off, the same
+    /// sets `decide_flow` decides for. The edge's `forget` roles are forgotten first, each recorded as
+    /// a `forget_fact` call and its return whether or not something was stored, so the events depend on
+    /// the edge and not on the store; then `FlowDecided { HandedOff }` is appended and flushed, so a
+    /// crash in the next emitter call cannot lose the switch after the tool's side effect.
+    ///
+    /// `Some(the flow on now)` when the turn switched (`Some(None)`: the general bot rests). `None`
+    /// when nothing fired: no edge holds, the target is not in the set or is the flow already on, or
+    /// the store failed (reading the details, or a forget: the forgets before it stay done and
+    /// recorded, and the flow stays on, as step h keeps what was shown).
+    async fn hand_off(
+        &self,
+        log: &mut EventLog,
+        here: Here<'_>,
+        on: Option<&str>,
+        component: &str,
+        outcome: nscore::flow::EdgeOn,
+    ) -> Option<Option<String>> {
+        let set = self.cfg.flows.as_deref().filter(|s| s.len() > 1)?;
+        let flow = set.get(on?)?;
+        let facts = self.parts.memory.facts(here.scope, "").await.ok()?;
+        let details: std::collections::BTreeMap<String, serde_json::Value> =
+            facts.into_iter().map(|f| (f.key, f.value)).collect();
+        let edge = flow.edge_after(component, outcome, &details)?;
+        let target = if edge.to == nscore::flow::REST {
+            set.rest()
+        } else {
+            Some(set.get(&edge.to)?)
         };
-        match self.parts.memory.facts(scope, "").await {
-            Ok(facts) => {
-                let filled: std::collections::BTreeSet<String> =
-                    facts.into_iter().map(|f| f.key).collect();
-                !flow.offer(&filled).missing.is_empty()
-            }
-            Err(_) => true,
+        if target.is_some_and(|t| t.id == flow.id) {
+            return None;
         }
+        for role in &edge.forget {
+            // An unknown role is a warning of the set (`FlowSet::warnings`): nothing to forget.
+            let Some(key) = target.and_then(|t| t.roles.get(role)) else {
+                continue;
+            };
+            let args = serde_json::json!({ "key": key });
+            let spec = forget_fact_spec(self.cfg.schema_profile);
+            let classified = classify(log.events(), &args, &spec, here.turn);
+            let call = log
+                .append(
+                    here.turn,
+                    (self.clock)(),
+                    EventKind::ToolCalled {
+                        action: FORGET_FACT.into(),
+                        args: classified,
+                    },
+                )
+                .id;
+            let outcome = match self
+                .parts
+                .memory
+                .forget_fact(here.scope, key, (self.clock)())
+                .await
+            {
+                Ok(forgot) => nscore::ToolOutcome::Ok {
+                    output: nscore::ToolOutput {
+                        summary: if forgot {
+                            format!("forgot {key}")
+                        } else {
+                            format!("nothing stored under {key}")
+                        },
+                        artifact: None,
+                        trust: nscore::Trust::System,
+                    },
+                },
+                Err(e) => nscore::ToolOutcome::Err {
+                    kind: "store".into(),
+                    detail: e.to_string(),
+                },
+            };
+            let failed = matches!(outcome, nscore::ToolOutcome::Err { .. });
+            log.append(
+                here.turn,
+                (self.clock)(),
+                EventKind::ToolReturned { call, outcome },
+            );
+            if failed {
+                self.flush(here.sid, log, here.n_loaded).await;
+                return None;
+            }
+        }
+        let now_on = target.map(|t| t.id.clone());
+        log.append(
+            here.turn,
+            (self.clock)(),
+            EventKind::FlowDecided {
+                on: now_on.clone(),
+                why: nscore::flow::FlowWhy::HandedOff,
+                probabilities: std::collections::BTreeMap::new(),
+            },
+        );
+        self.flush(here.sid, log, here.n_loaded).await;
+        Some(now_on)
+    }
+
+    /// Whether the flow `on` still needs a detail: its "still needed" line would not be empty. `None`
+    /// when the store cannot say, which `decide_flow` turns into keeping the flow wherever the answer
+    /// would matter (flow-closing plan).
+    async fn waiting_on(&self, on: Option<&str>, scope: &str) -> Option<bool> {
+        let Some(flow) = on.and_then(|id| self.cfg.flows.as_ref()?.get(id)) else {
+            return Some(false);
+        };
+        let facts = self.parts.memory.facts(scope, "").await.ok()?;
+        let filled: std::collections::BTreeSet<String> = facts.into_iter().map(|f| f.key).collect();
+        Some(!flow.offer(&filled).missing.is_empty())
+    }
+
+    /// The paused flow and what it still needs, from the log as it is now, so an edge or a decision
+    /// that put the flow on again drops it. `None` without a live pause, with the paused flow on, or
+    /// when the store cannot say what it still needs.
+    async fn paused_needs(
+        &self,
+        events: &[nscore::Event],
+        scope: &str,
+        turn: u32,
+        decided: Option<&str>,
+    ) -> Option<PausedNeeds> {
+        let set = self.cfg.flows.as_deref().filter(|s| s.len() > 1)?;
+        let state = fold(events);
+        let pause = state.live_pause(set, turn)?;
+        if decided == Some(pause.flow.as_str()) {
+            return None;
+        }
+        let flow = set.get(&pause.flow)?;
+        let facts = self.parts.memory.facts(scope, "").await.ok()?;
+        let filled: std::collections::BTreeSet<String> = facts.into_iter().map(|f| f.key).collect();
+        Some(PausedNeeds {
+            flow: flow.id.clone(),
+            since: pause.since,
+            missing: flow.offer(&filled).missing,
+        })
+    }
+
+    /// The line that offers a paused flow back (flow-closing plan, the nudge). Once is enforced here,
+    /// not left to the model, which the live check showed offering again on every side question: the
+    /// offer goes out on the turn that interrupted the flow, and once more on the turn the paused flow
+    /// gets the last thing it needs (`at_start` is what it needed when the turn began). It is a
+    /// yes-or-no question, so a bare "yes" reads as an answer to it (Jev scored "yes" after a
+    /// statement as general).
+    async fn pause_nudge(
+        &self,
+        events: &[nscore::Event],
+        scope: &str,
+        turn: u32,
+        decided: Option<&str>,
+        at_start: Option<&PausedNeeds>,
+    ) -> Option<String> {
+        let now = self.paused_needs(events, scope, turn, decided).await?;
+        let completed_now = now.missing.is_empty()
+            && at_start.is_some_and(|s| s.flow == now.flow && !s.missing.is_empty());
+        if now.since != turn && !completed_now {
+            return None;
+        }
+        Some(if now.missing.is_empty() {
+            format!(
+                "The customer was in the middle of {}, which now has what it needs. After answering, \
+                 ask whether they want to go ahead with it now, as one short yes-or-no question.",
+                now.flow
+            )
+        } else {
+            format!(
+                "The customer was in the middle of {}, which still needs: {}. Do not ask for these \
+                 here. After answering, unless they said they do not want to go on, ask whether they \
+                 want to continue with it, as one short yes-or-no question.",
+                now.flow,
+                now.missing.join(", ")
+            )
+        })
     }
 
     /// The flow that is on: the one this turn's decision names, else the set's only flow, else
@@ -874,31 +1126,76 @@ impl Engine {
     ) -> Option<nscore::flow::FlowOffer> {
         let Some(flow) = self.active_flow(decided) else {
             let set = self.cfg.flows.as_ref()?;
-            let registered: Vec<String> = self
-                .parts
-                .tools
-                .iter()
-                .map(|t| t.spec().name.clone())
-                .collect();
-            return Some(set.general_offer(&registered));
+            return Some(set.general_offer(&self.registered_names()));
         };
         let facts = self.parts.memory.facts(scope, "").await.ok()?;
         let filled: std::collections::BTreeSet<String> = facts.into_iter().map(|f| f.key).collect();
-        Some(flow.offer(&filled))
+        let mut offer = flow.offer(&filled);
+        // Resting on a flow, the turn keeps what the general bot could do: the registered tools no flow
+        // names, beside the rest flow's own (handoffs plan, the rest node).
+        if let Some(set) = self.resting_on(flow) {
+            offer
+                .tools
+                .extend(set.general_offer(&self.registered_names()).tools);
+        }
+        Some(offer)
+    }
+
+    /// The set, when `flow` is its rest flow and the set has two or more flows (the only sets that
+    /// switch, so the only ones where resting means anything).
+    fn resting_on(&self, flow: &nscore::flow::FlowDef) -> Option<&nscore::flow::FlowSet> {
+        self.cfg
+            .flows
+            .as_deref()
+            .filter(|s| s.len() > 1 && s.rest().is_some_and(|r| r.id == flow.id))
+    }
+
+    fn registered_names(&self) -> Vec<String> {
+        self.parts
+            .tools
+            .iter()
+            .map(|t| t.spec().name.clone())
+            .collect()
     }
 
     /// The guidance line the flow adds: the flow's "still needed" line for `offer` when something is
-    /// still needed, or, with a set and no flow on, what the general bot can help with.
+    /// still needed, or, with a set and no flow on, what the general bot can help with. Resting on a
+    /// flow, both. A flow with `role_is` edges also names the values those edges look for, so the model
+    /// stores one of them rather than the customer's own words. Last, `nudge`: the paused flow's line
+    /// (`pause_nudge`), whatever is on.
     fn flow_note(
         &self,
         offer: Option<&nscore::flow::FlowOffer>,
         decided: Option<&str>,
+        nudge: Option<String>,
     ) -> Option<String> {
         let offer = offer?;
-        match self.active_flow(decided) {
-            Some(flow) => flow.note(offer),
-            None => self.cfg.flows.as_ref()?.capabilities(),
-        }
+        let mut lines: Vec<String> = match self.active_flow(decided) {
+            None => self
+                .cfg
+                .flows
+                .as_ref()
+                .and_then(|s| s.capabilities())
+                .into_iter()
+                .collect(),
+            Some(flow) => {
+                let mut lines: Vec<String> = flow.note(offer).into_iter().collect();
+                if self
+                    .cfg
+                    .flows
+                    .as_deref()
+                    .is_some_and(|s| s.len() > 1 && s.get(&flow.id).is_some())
+                {
+                    lines.extend(value_hints(flow));
+                }
+                if let Some(set) = self.resting_on(flow) {
+                    lines.extend(set.capabilities());
+                }
+                lines
+            }
+        };
+        lines.extend(nudge);
+        (!lines.is_empty()).then(|| lines.join("\n"))
     }
 
     /// Runs the engine on its channel until the channel closes: every
@@ -934,6 +1231,80 @@ impl Engine {
     }
 }
 
+/// Where a turn is, for a step that appends and flushes on its own.
+struct Here<'a> {
+    sid: &'a nscore::SessionId,
+    scope: &'a str,
+    turn: u32,
+    n_loaded: usize,
+}
+
+/// A live pause, read for the nudge: the paused flow, the turn that paused it, and the details it
+/// still needs (flow-closing plan).
+struct PausedNeeds {
+    flow: String,
+    since: u32,
+    missing: Vec<String>,
+}
+
+/// What a tool's return means to an edge: done, refused (the error kind `nscore::REFUSED`), or, for
+/// any other error, nothing an edge fires on.
+fn edge_outcome(outcome: &nscore::ToolOutcome) -> Option<nscore::flow::EdgeOn> {
+    match outcome {
+        nscore::ToolOutcome::Ok { .. } => Some(nscore::flow::EdgeOn::Done),
+        nscore::ToolOutcome::Err { kind, .. } if kind == nscore::REFUSED => {
+            Some(nscore::flow::EdgeOn::Refused)
+        }
+        nscore::ToolOutcome::Err { .. } => None,
+    }
+}
+
+/// The line naming, for each role a `role_is` edge of `flow` reads, the values it looks for, in the
+/// order first met. `None` when the flow has no such edge.
+fn value_hints(flow: &nscore::flow::FlowDef) -> Option<String> {
+    let mut wanted: Vec<(&str, Vec<&str>)> = Vec::new();
+    let guards = flow
+        .actions
+        .iter()
+        .flat_map(|a| a.then.iter())
+        .filter_map(|e| e.when.as_ref());
+    for guard in guards {
+        if let nscore::flow::Guard::RoleIs { role, any_of } = guard {
+            let at = match wanted.iter().position(|(r, _)| *r == role.as_str()) {
+                Some(at) => at,
+                None => {
+                    wanted.push((role.as_str(), Vec::new()));
+                    wanted.len() - 1
+                }
+            };
+            for value in any_of {
+                if !wanted[at].1.contains(&value.as_str()) {
+                    wanted[at].1.push(value.as_str());
+                }
+            }
+        }
+    }
+    if wanted.is_empty() {
+        return None;
+    }
+    let list = wanted
+        .iter()
+        .map(|(role, values)| {
+            let slot = flow.roles.get(*role).map_or(*role, String::as_str);
+            format!("{role} (key {slot}): one of {}", values.join(", "))
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    // Live check of FH-4: "when they give one, store it as one of the values" made a model store the
+    // only value listed for a wish that was none of them ("money back" became "exchange").
+    Some(format!(
+        "Flow {}: these details steer what happens next: {list}. Store one with remember_fact only \
+         when what the user wants is one of the values listed, and then as exactly that value, in \
+         these words, whatever language they use; if it is none of them, do not store it.",
+        flow.id
+    ))
+}
+
 /// The question a turn's classifier is asked about the customer's message (FS-2 measured this text).
 const FLOW_QUESTION: &str =
     "Which of these is the customer's latest message about? Read it together with the conversation before it.";
@@ -943,15 +1314,26 @@ const GENERAL_OPTION: &str =
     "Small talk, greetings, thanks, or a general question about the company, \
 what it offers or how it works, that is not about one of the other options.";
 
-/// The classifier's options: `general`, then every flow with its description (or its id when it has
-/// none, which still tells the classifier something).
+/// The option for a customer who is done (flow-closing plan, FC-1: measured against the reworded
+/// `general` and won on closings not used to write it).
+const CLOSING_OPTION: &str = "The customer ends the conversation or drops what they were doing: a \
+goodbye, \"that's all\", \"never mind\", \"forget it\", \"I'll sort it out later\".";
+
+/// The classifier's options: `general`, `closing`, then every flow with its description (or its id
+/// when it has none, which still tells the classifier something). The rest flow is no option of its
+/// own: it is reached through `general`, so a message cannot split between the two and reach neither.
 fn flow_options(set: &nscore::flow::FlowSet) -> std::collections::BTreeMap<String, String> {
     let mut options = std::collections::BTreeMap::new();
     options.insert(
         nscore::flow::GENERAL.to_string(),
         GENERAL_OPTION.to_string(),
     );
-    for id in set.ids() {
+    options.insert(
+        nscore::flow::CLOSING.to_string(),
+        CLOSING_OPTION.to_string(),
+    );
+    let rest = set.rest().map(|f| f.id.as_str());
+    for id in set.ids().filter(|id| Some(*id) != rest) {
         let text = match set.get(id).map(|f| f.description.trim()) {
             Some(d) if !d.is_empty() => d.to_string(),
             _ => format!("Anything about {id}."),
@@ -963,7 +1345,8 @@ fn flow_options(set: &nscore::flow::FlowSet) -> std::collections::BTreeMap<Strin
 
 /// The two turns before this one (plan D3), oldest first, as (speaker, text) with the customer
 /// called so. `history` ends with this turn's own message, which is left out; each line is clipped
-/// to 300 characters (classifier-router, section 2).
+/// to its last 300 characters (classifier-router, section 2): a reply's question or offer comes at
+/// its end, and FC-1 of the flow-closing plan found a "yes" to an offer cut off from a long reply.
 fn turns_before(history: &[(String, String)]) -> Vec<(String, String)> {
     let before = &history[..history.len().saturating_sub(1)];
     let start = before.len().saturating_sub(4);
@@ -975,7 +1358,8 @@ fn turns_before(history: &[(String, String)]) -> Vec<(String, String)> {
             } else {
                 "assistant"
             };
-            (speaker.to_string(), text.chars().take(300).collect())
+            let skip = text.chars().count().saturating_sub(300);
+            (speaker.to_string(), text.chars().skip(skip).collect())
         })
         .collect()
 }

@@ -167,11 +167,11 @@ fn decide_switches_keeps_and_ends_by_the_plan_s_rule() {
             decided(None, FlowWhy::Ended),
         ),
         (
-            "general keeps a flow that waits for a detail",
+            "general interrupts a flow that waits for a detail (flow-closing plan)",
             Some("order_status"),
             Some(answer(990, 10, 0)),
             true,
-            decided(Some("order_status"), FlowWhy::KeptWaiting),
+            decided(None, FlowWhy::Interrupted),
         ),
         (
             "below the threshold keeps what was on",

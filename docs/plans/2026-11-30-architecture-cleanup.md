@@ -246,3 +246,16 @@ merges:
 | 0.9 unneeded code | done 30 Nov | `21561c5`, `3f30bcf`, `15c54f9`, review fixes | Added by the owner on 30 Nov. Deleted 9 unused public items (fit_reply and helper, add_plugin and HarnessPlugin, state_summary, lexical_ignores_question, memory_is_silent, Trust::PlatformVerified, run_all_ablating, Row::pass_rate), three now_ms copies, four unused dependencies, docs/flows-gate.sh (in `21561c5`, not `15c54f9` as its message says) and the retired keys in config.example.toml. Kept for the owner: llm ANSWER_INSTRUCTION (its removal removes a test assertion), test-only items, pointer public API (an external daemon uses it). A second-agent review of the branch found no must-fix; its four should-fix items are applied: the ratchet also fails on an unmarked allow, provenance gets the no-runtime rule, two stale doc references, this table |
 | Phase 0 merge | done 30 Nov | `d6a8bc1` | merged into main on the owner's yes; the merged tree is identical to the branch that passed verify |
 | Phases 1-8 | outlined | | Each gets its own plan and approval. Phases 1 (engine, llm, testkit, app), 2, 3 and 7 waited until `retrieval-eval` and `remote-encoder` landed or closed: both were merged into main on 2 Dec, so nothing blocks them now. |
+
+## Log
+
+- 2026-12-02. **Owner direction: one company per instance.** In the flow-editor session: "keep the whole engine for
+  only one company, I will probably rather run multiple instances". Not acted on yet; it needs its own plan and
+  approval, because it reverses merged and approved work:
+  - the `tenants/` overlays and the shard serving in `app/src/serve.rs` (multi-tenant runtime);
+  - the company list and the company page's Settings and Flows sub-tabs (flow-switching FS-1);
+  - the company flow folders, `tenants/<id>/flows/` (flow-switching D1);
+  - `check_index_prefixes` and the per-company `index_prefix` (public datastore DS-7).
+
+  The likely shape: a company's flows in `flows/` beside `config.toml`, and the editor and test chat on that set.
+  Until then the company map (`2026-11-26-flow-editor-fixes.md`, section 8) lives in the company's Flows tab.

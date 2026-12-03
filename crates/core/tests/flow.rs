@@ -67,6 +67,7 @@ fn an_action_round_trips() {
         write_scope: WriteScope::Conversation,
         args: BTreeMap::from([("k".to_string(), "$out:x.y".to_string())]),
         when: Guard::RoleMissing("x".into()),
+        then: vec![],
     };
     let v = serde_json::to_value(&action).unwrap();
     assert_eq!(v["write_scope"], "conversation");

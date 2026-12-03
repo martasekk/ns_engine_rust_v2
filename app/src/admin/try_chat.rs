@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use nschannel_http::http::{Request, Response};
 use nscomponents_std::sample_shop::{SampleShop, SAMPLE_TOOL_NAMES};
-use nscore::flow::{FlowDef, FlowSet, Guard};
+use nscore::flow::{FlowDef, FlowSet, Guard, PAUSE_TURNS};
 use nscore::TurnClassifier;
 use nscore::{
     Channel, ChannelError, Emitter, EventKind, Fact, HarnessBuilder, Incoming, MemoryStore,
@@ -31,12 +31,17 @@ Brno (a made-up company used for testing). You help customers with their orders 
 shop's tools to look things up; never invent an order, a status or a tracking number. Answer in the \
 language the customer writes in, briefly and kindly.";
 
-const SAMPLE_FLOWS: [(&str, &str); 2] = [
+const SAMPLE_FLOWS: [(&str, &str); 4] = [
     (
         "order_status",
         include_str!("sample_flows/order_status.json"),
     ),
     ("returns", include_str!("sample_flows/returns.json")),
+    (
+        "arrange_pickup",
+        include_str!("sample_flows/arrange_pickup.json"),
+    ),
+    ("triage", include_str!("sample_flows/triage.json")),
 ];
 
 /// More open chats than this and the oldest are dropped: each holds a store and a shop in memory.
@@ -166,6 +171,15 @@ impl Chats {
     }
 }
 
+/// The company's rest flow (`[library] rest_flow`, flow handoffs plan H-D8), or `None`: the general
+/// bot. A config that does not read has none; the model's own read reports that error.
+pub(super) fn rest_flow(root: &Path, company: Option<&str>) -> Option<String> {
+    company
+        .and_then(|c| model_config(root, Some(c)).ok())
+        .and_then(|cfg| cfg.library.rest_flow)
+        .filter(|id| !id.trim().is_empty())
+}
+
 /// The config a test chat's model comes from: `config.toml` in the admin's folder, with the company's
 /// overlay laid over it when one is named. The company's library is not resolved, so a company whose
 /// flows keep it from starting can still be tried here.
@@ -225,7 +239,7 @@ pub(super) async fn route(admin: &super::Admin, request: &Request) -> Option<Res
         "/api/try/state" => {
             state(
                 admin,
-                company.as_ref().map(|_| flow_root.as_path()),
+                company.as_deref().map(|c| (c, flow_root.as_path())),
                 &request.body,
             )
             .await
@@ -233,6 +247,7 @@ pub(super) async fn route(admin: &super::Admin, request: &Request) -> Option<Res
         "/api/try/reset" => reset(admin, &request.body).await,
         "/api/try/shop" => shop(admin, &request.body).await,
         "/api/try/seed" => seed(&flow_root),
+        "/api/try/setup" => Ok(setup(admin, company.as_deref())),
         _ => return None,
     };
     Some(match result {
@@ -304,6 +319,7 @@ fn guard_text(guard: &Guard) -> String {
         Guard::RolesFilled(roles) => format!("when {} filled", roles.join(" and ")),
         Guard::RoleMissing(role) => format!("while {role} is missing"),
         Guard::IntentIs(intent) => format!("intent {intent} (never holds in v2)"),
+        Guard::RoleIs { role, any_of } => format!("when {role} is {}", any_of.join(" or ")),
     }
 }
 
@@ -446,6 +462,10 @@ fn steps(events: &[nscore::Event], turn: u32) -> Vec<serde_json::Value> {
             }
             EventKind::ToolReturned { outcome, .. } => match outcome {
                 ToolOutcome::Ok { output } => ("returned", output.summary.clone()),
+                // A tool that did not act is not a broken one (flow handoffs plan, H-D1).
+                ToolOutcome::Err { kind, detail } if kind == nscore::REFUSED => {
+                    ("refused", detail.clone())
+                }
                 ToolOutcome::Err { kind, detail } => ("failed", format!("{kind}: {detail}")),
             },
             EventKind::PendingConfirmation { staged, .. } => (
@@ -516,8 +536,10 @@ async fn turn(
         .filter(|t| !t.is_empty())
         .ok_or_else(|| TryError::BadRequest("`text` is empty".into()))?
         .to_string();
-    let set = flows_for(company.map(|_| flow_root), &flow)?;
-    let model = (admin.chats.model)(model_config(&admin.root, company)?)?;
+    let config = model_config(&admin.root, company)?;
+    let rest = company.and_then(|_| config.library.rest_flow.clone());
+    let set = flows_for(company.map(|c| (c, flow_root)), &flow, rest)?;
+    let model = (admin.chats.model)(config)?;
     let describe = model.describe.clone();
     let classifier = (admin.chats.classifier)();
     let chat = admin.chats.chat(&id).await;
@@ -543,40 +565,72 @@ async fn turn(
     let turn = events.iter().map(|e| e.turn).max().unwrap_or(0);
     let on_after = nsengine::state::fold(&events).active_flow;
     let after = run_state(chat.store.as_ref(), &scope, &set, on_after.as_deref()).await?;
-    // This turn's flow decision (FS-5), when the set had something to decide.
-    let decision = events
+    // This turn's flow decisions: the one at its start (FS-5), when the set had something to decide,
+    // then any handoff an edge made after a tool returned (flow handoffs plan). `flow` stays the first.
+    // `resumed`: the decision put on the flow that was paused just before it (flow-closing plan),
+    // whatever its reason, since a return that leaves another waiting flow is `interrupted`.
+    let decisions: Vec<serde_json::Value> = events
         .iter()
-        .filter(|e| e.turn == turn)
-        .find_map(|e| match &e.kind {
+        .enumerate()
+        .filter(|(_, e)| e.turn == turn)
+        .filter_map(|(at, e)| match &e.kind {
             EventKind::FlowDecided {
                 on,
                 why,
                 probabilities,
-            } => Some(serde_json::json!({
-                "on": on,
-                "why": why,
-                "probabilities": probabilities,
-            })),
+            } => {
+                let before = nsengine::state::fold(&events[..at]);
+                let resumed = before
+                    .live_pause(&set, turn)
+                    .is_some_and(|p| on.as_deref() == Some(p.flow.as_str()));
+                Some(serde_json::json!({
+                    "on": on,
+                    "why": why,
+                    "probabilities": probabilities,
+                    "resumed": resumed,
+                }))
+            }
             _ => None,
+        })
+        .collect();
+    // The pause the next turn starts with, and how many turns it has left, counting that one.
+    let next = turn + 1;
+    let paused = nsengine::state::fold(&events)
+        .live_pause(&set, next)
+        .filter(|_| set.len() > 1)
+        .map(|p| {
+            serde_json::json!({
+                "flow": p.flow,
+                "since": p.since,
+                "last_turn": p.since + PAUSE_TURNS - 1,
+                "turns_left": p.since + PAUSE_TURNS - next,
+            })
         });
     Ok(serde_json::json!({
         "reply": reply,
         "turn": turn,
         "model": describe,
         "flows": set.ids().collect::<Vec<_>>(),
-        "flow": decision,
+        "rest": set.rest().map(|f| f.id.clone()),
+        "flow": decisions.first(),
+        "decisions": decisions,
         "before": before,
         "after": after,
+        "paused": paused,
         "steps": steps(&events, turn),
     }))
 }
 
 /// The flows a chat runs. In a company's editor, every flow the company has, with the one open in
 /// the editor (saved or not) in place of its saved version; flows switched off are left out, as at
-/// startup. In the shared library's editor, the open flow alone, on even when it is switched off,
-/// since trying it is the point.
-fn flows_for(company_root: Option<&Path>, open: &FlowDef) -> Result<FlowSet, TryError> {
-    let Some(root) = company_root else {
+/// startup; and the company's rest flow, `rest`. In the shared library's editor, the open flow alone,
+/// on even when it is switched off, since trying it is the point.
+fn flows_for(
+    company: Option<(&str, &Path)>,
+    open: &FlowDef,
+    rest: Option<String>,
+) -> Result<FlowSet, TryError> {
+    let Some((_, root)) = company else {
         let mut alone = open.clone();
         alone.disabled = false;
         return FlowSet::new(vec![alone]).map_err(|e| TryError::InvalidFlow(vec![e.to_string()]));
@@ -592,7 +646,18 @@ fn flows_for(company_root: Option<&Path>, open: &FlowDef) -> Result<FlowSet, Try
             flows.push(flow);
         }
     }
-    FlowSet::new(flows).map_err(|e| TryError::InvalidFlow(vec![e.to_string()]))
+    FlowSet::new(flows)
+        .map(|set| set.with_rest(rest))
+        .map_err(|e| TryError::InvalidFlow(vec![e.to_string()]))
+}
+
+/// The flow that is on as the engine sees it: the one named, while the set holds it, else, in a set
+/// that switches (two or more flows), its rest flow (flow handoffs plan, the rest node), else the
+/// set's only flow.
+fn on_flow<'a>(set: &'a FlowSet, on: Option<&str>) -> Option<&'a FlowDef> {
+    on.and_then(|id| set.get(id))
+        .or_else(|| set.rest().filter(|_| set.len() > 1))
+        .or_else(|| set.sole())
 }
 
 /// Which flow the chat's last decision left on.
@@ -606,15 +671,35 @@ async fn flow_on(store: &dyn MemoryStore, session: &SessionId) -> Result<Option<
 
 /// What the flow that is on makes of the chat's memory (`flow_state`, plus `on`), or, with none on,
 /// the general bot's view: every fact as "other", the tools no flow names, and its guidance line.
+/// Resting on a flow, both, as the engine offers them (`rest: true`).
 async fn run_state(
     store: &dyn MemoryStore,
     scope: &str,
     set: &FlowSet,
     on: Option<&str>,
 ) -> Result<serde_json::Value, TryError> {
-    if let Some(flow) = on.and_then(|id| set.get(id)).or_else(|| set.sole()) {
+    if let Some(flow) = on_flow(set, on) {
         let mut state = flow_state(store, scope, flow).await?;
         state["on"] = serde_json::json!(flow.id);
+        let resting = set.len() > 1 && set.rest().is_some_and(|r| r.id == flow.id);
+        state["rest"] = serde_json::json!(resting);
+        if resting {
+            let tools: Vec<String> = SAMPLE_TOOL_NAMES.iter().map(|t| t.to_string()).collect();
+            let mut offered = BTreeSet::new();
+            if let Some(list) = state["offered"].as_array() {
+                offered.extend(list.iter().filter_map(|t| t.as_str().map(str::to_string)));
+            }
+            offered.extend(set.general_offer(&tools).tools);
+            state["offered"] = serde_json::json!(offered);
+            let note = [
+                state["note"].as_str().map(str::to_string),
+                set.capabilities(),
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+            state["note"] = serde_json::json!((!note.is_empty()).then(|| note.join("\n")));
+        }
         return Ok(state);
     }
     let facts = store
@@ -640,13 +725,14 @@ async fn run_state(
 /// The flow's view of the chat, and optionally one detail set or cleared by hand first (no model call).
 async fn state(
     admin: &super::Admin,
-    company_root: Option<&Path>,
+    company: Option<(&str, &Path)>,
     bytes: &[u8],
 ) -> Result<serde_json::Value, TryError> {
     let body = body(bytes)?;
     let id = chat_id(&body)?;
     let flow = flow_of(&body)?;
-    let flows = flows_for(company_root, &flow)?;
+    let rest = rest_flow(&admin.root, company.map(|(c, _)| c));
+    let flows = flows_for(company, &flow, rest)?;
     let chat = admin.chats.chat(&id).await;
     // tokio Mutex held across the store's awaits on purpose: a hand edit never lands mid-turn.
     let _serial = chat.turn.lock().await;
@@ -702,6 +788,21 @@ async fn reset(admin: &super::Admin, bytes: &[u8]) -> Result<serde_json::Value, 
 async fn shop(admin: &super::Admin, bytes: &[u8]) -> Result<serde_json::Value, TryError> {
     let id = chat_id(&body(bytes)?)?;
     Ok(admin.chats.chat(&id).await.shop.snapshot())
+}
+
+/// What the company map draws around the flows (flow-editor plan, section 8): the tools a test chat
+/// registers, the confidence a flow switch needs, in thousandths, whether a classifier is set, and
+/// the company's rest flow (flow handoffs plan; left out when it is the general bot).
+fn setup(admin: &super::Admin, company: Option<&str>) -> serde_json::Value {
+    let mut out = serde_json::json!({
+        "tools": SAMPLE_TOOL_NAMES,
+        "min_confidence": EngineConfig::default().flow_min_confidence.get(),
+        "classifier": (admin.chats.classifier)().is_some(),
+    });
+    if let Some(rest) = rest_flow(&admin.root, company) {
+        out["rest"] = serde_json::json!(rest);
+    }
+    out
 }
 
 /// Writes the sample flows that are not there yet. Never touches an existing flow.
@@ -1039,13 +1140,13 @@ mod tests {
         let first = json_of(&post(&admin, "/api/try/seed", serde_json::json!({})).await);
         assert_eq!(
             first["written"],
-            serde_json::json!(["order_status", "returns"])
+            serde_json::json!(["order_status", "returns", "arrange_pickup", "triage"])
         );
         let second = json_of(&post(&admin, "/api/try/seed", serde_json::json!({})).await);
         assert_eq!(second["written"], serde_json::json!([]));
         assert_eq!(
             second["kept"],
-            serde_json::json!(["order_status", "returns"])
+            serde_json::json!(["order_status", "returns", "arrange_pickup", "triage"])
         );
         assert_eq!(
             crate::flowlib::versions(dir.path(), "returns").unwrap(),
@@ -1088,7 +1189,7 @@ mod tests {
         Arc::new(move || Some(says.clone()))
     }
 
-    /// A company `acme` whose folder holds both sample flows.
+    /// A company `acme` whose folder holds every sample flow.
     fn company_with_samples(root: &Path) {
         std::fs::create_dir_all(root.join("tenants")).unwrap();
         std::fs::write(root.join("tenants").join("acme.toml"), "").unwrap();
@@ -1104,6 +1205,109 @@ mod tests {
             token: "the-token".into(),
             chats: Chats::with_model(scripted(vec![])).with_classifier(classifier),
         })
+    }
+
+    /// The company map's frame: the chat's tools, the engine's switch threshold, and whether a
+    /// classifier is set; refused, as every test-chat endpoint is, for a company that is not one.
+    #[tokio::test]
+    async fn setup_names_the_chat_tools_the_threshold_and_the_classifier() {
+        let dir = tempfile::tempdir().unwrap();
+        company_with_samples(dir.path());
+        let with = admin_with(dir.path(), always(0, 0, 1000));
+        let out = json_of(&post(&with, "/api/try/setup?company=acme", serde_json::json!({})).await);
+        assert_eq!(
+            out,
+            serde_json::json!({
+                "tools": ["find_customer", "order_status", "request_return", "book_pickup", "cancel_pickup"],
+                "min_confidence": 700,
+                "classifier": true,
+            })
+        );
+        let without = admin_with(dir.path(), Arc::new(|| None));
+        let out = json_of(
+            &post(
+                &without,
+                "/api/try/setup?company=acme",
+                serde_json::json!({}),
+            )
+            .await,
+        );
+        assert_eq!(out["classifier"], false);
+        let missing = post(
+            &without,
+            "/api/try/setup?company=nope",
+            serde_json::json!({}),
+        )
+        .await;
+        assert_eq!(missing.status, 404);
+    }
+
+    /// A classifier that gives its queued answers in turn, one per call.
+    struct Queued(std::sync::Mutex<std::collections::VecDeque<nscore::Classification>>);
+
+    #[async_trait::async_trait]
+    impl nscore::TurnClassifier for Queued {
+        async fn classify(
+            &self,
+            _req: &nscore::ClassifyRequest<'_>,
+        ) -> Result<nscore::Classification, nscore::ClassifyError> {
+            self.0
+                .lock()
+                .unwrap()
+                .pop_front()
+                .ok_or_else(|| nscore::ClassifyError::Unavailable("nothing queued".into()))
+        }
+    }
+
+    /// Flow-closing plan, FC-4: a side question pauses the waiting flow, the turn says so and for how
+    /// long, and naming the flow again is marked as resumed.
+    #[tokio::test]
+    async fn a_paused_flow_is_shown_and_its_return_is_marked_resumed() {
+        let dir = tempfile::tempdir().unwrap();
+        company_with_samples(dir.path());
+        let p = |v: u16| nscore::Permille::new(v).unwrap();
+        let answer = |id: &str| {
+            nscore::Classification::new(std::collections::BTreeMap::from([(
+                id.to_string(),
+                p(1000),
+            )]))
+            .unwrap()
+        };
+        let queued: Arc<dyn nscore::TurnClassifier> = Arc::new(Queued(std::sync::Mutex::new(
+            [answer("returns"), answer("general"), answer("returns")].into(),
+        )));
+        let admin = admin_with(dir.path(), Arc::new(move || Some(queued.clone())));
+        let mut outs = Vec::new();
+        for text in [
+            "Chci vrátit kávu.",
+            "Máte bezkofeinovou?",
+            "ano, pokračujme",
+        ] {
+            let response = post(
+                &admin,
+                "/api/try/turn?company=acme",
+                serde_json::json!({ "chat": "pause", "flow": order_flow(), "text": text }),
+            )
+            .await;
+            assert_eq!(
+                response.status,
+                200,
+                "{}",
+                String::from_utf8_lossy(&response.body)
+            );
+            outs.push(json_of(&response));
+        }
+        assert_eq!(outs[0]["paused"], serde_json::Value::Null);
+        assert_eq!(outs[1]["flow"]["why"], "interrupted");
+        assert_eq!(outs[1]["flow"]["resumed"], false);
+        assert_eq!(
+            outs[1]["paused"],
+            serde_json::json!({"flow": "returns", "since": 2, "last_turn": 4, "turns_left": 2})
+        );
+        assert_eq!(outs[2]["flow"]["on"], "returns");
+        assert_eq!(outs[2]["flow"]["why"], "switched");
+        assert_eq!(outs[2]["flow"]["resumed"], true);
+        assert_eq!(outs[2]["paused"], serde_json::Value::Null);
     }
 
     #[test]
@@ -1133,7 +1337,10 @@ mod tests {
             String::from_utf8_lossy(&response.body)
         );
         let out = json_of(&response);
-        assert_eq!(out["flows"], serde_json::json!(["order_status", "returns"]));
+        assert_eq!(
+            out["flows"],
+            serde_json::json!(["arrange_pickup", "order_status", "returns", "triage"])
+        );
         assert_eq!(out["flow"]["on"], "returns");
         assert_eq!(out["flow"]["why"], "switched");
         assert_eq!(out["flow"]["probabilities"]["returns"], 1000);
@@ -1213,5 +1420,290 @@ mod tests {
             "one flow: nothing to decide"
         );
         assert_eq!(out["after"]["on"], "order_status");
+    }
+
+    // ---- flow handoffs (FH-3): edges and the rest node in the company test chat ----
+
+    /// A model that plays one list of proposals per turn, in order, then nothing.
+    fn scripted_turns(turns: Vec<Vec<Proposal>>) -> ModelFactory {
+        let turns = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from(
+            turns,
+        )));
+        Arc::new(move |_cfg: AppConfig| {
+            let next = turns.lock().unwrap().pop_front().unwrap_or_default();
+            Ok(Model {
+                emitter: Box::new(ScriptedEmitter::new(next)),
+                schema_profile: SchemaProfile::default(),
+                describe: "scripted".into(),
+            })
+        })
+    }
+
+    fn call(tool: &str, args: serde_json::Value) -> Proposal {
+        Proposal {
+            rationale: "the flow's next step".into(),
+            action: tool.into(),
+            args,
+        }
+    }
+
+    /// A flow naming `roles` with one action on `tool`, open once `gate` is filled, and its edges.
+    fn edge_flow(
+        id: &str,
+        roles: serde_json::Value,
+        tool: &str,
+        gate: &[&str],
+        then: serde_json::Value,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "id": id,
+            "version": 1,
+            "description": format!("{id}, for the handoff tests"),
+            "roles": roles,
+            "required_roles": [],
+            "actions": [{
+                "name": format!("{id}_step"),
+                "component": tool,
+                "reads": [],
+                "writes": [],
+                "write_scope": "conversation",
+                "args": {},
+                "when": { "when": "roles_filled", "value": gate },
+                "then": then,
+            }],
+            "fast_path": [],
+            "reply_template": null,
+            "templates": {},
+            "follow_up_ms": null,
+        })
+    }
+
+    /// Company `acme` resting on `lookup`: `lookup` finds the customer, then hands off to `orders`;
+    /// `orders` checks an order, then goes back to `lookup`, forgetting the email. Returns `lookup`.
+    fn company_with_a_loop(root: &Path) -> serde_json::Value {
+        std::fs::create_dir_all(root.join("tenants")).unwrap();
+        std::fs::write(
+            root.join("tenants").join("acme.toml"),
+            "[library]\nrest_flow = \"lookup\"\n",
+        )
+        .unwrap();
+        let own = crate::tenant::company_flow_root(root, "acme");
+        let lookup = edge_flow(
+            "lookup",
+            serde_json::json!({ "email": "customer.email" }),
+            "find_customer",
+            &["email"],
+            serde_json::json!([{ "to": "orders" }]),
+        );
+        let orders = edge_flow(
+            "orders",
+            serde_json::json!({ "email": "customer.email", "order_number": "order.number" }),
+            "order_status",
+            &["email", "order_number"],
+            serde_json::json!([{ "to": "lookup", "forget": ["email"] }]),
+        );
+        for f in [&lookup, &orders] {
+            crate::flowlib::put(&own, &serde_json::from_value(f.clone()).unwrap()).unwrap();
+        }
+        lookup
+    }
+
+    async fn set_by_hand(
+        admin: &Arc<super::super::Admin>,
+        chat: &str,
+        flow: &serde_json::Value,
+        key: &str,
+        value: &str,
+    ) {
+        let response = post(
+            admin,
+            "/api/try/state?company=acme",
+            serde_json::json!({ "chat": chat, "flow": flow, "set": { "key": key, "value": value } }),
+        )
+        .await;
+        assert_eq!(
+            response.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&response.body)
+        );
+    }
+
+    async fn turn_ok(
+        admin: &Arc<super::super::Admin>,
+        chat: &str,
+        flow: &serde_json::Value,
+    ) -> serde_json::Value {
+        let response = post(
+            admin,
+            "/api/try/turn?company=acme",
+            serde_json::json!({ "chat": chat, "flow": flow, "text": "dobrý den" }),
+        )
+        .await;
+        assert_eq!(
+            response.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&response.body)
+        );
+        json_of(&response)
+    }
+
+    /// The company's rest flow is on from the first turn, with no classifier; setup names it.
+    #[tokio::test]
+    async fn the_company_rest_flow_is_on_at_the_first_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let lookup = company_with_a_loop(dir.path());
+        let admin = Arc::new(super::super::Admin {
+            root: dir.path().to_path_buf(),
+            token: "the-token".into(),
+            chats: Chats::with_model(scripted_turns(vec![])),
+        });
+        let setup =
+            json_of(&post(&admin, "/api/try/setup?company=acme", serde_json::json!({})).await);
+        assert_eq!(setup["rest"], "lookup");
+        let out = turn_ok(&admin, "rest", &lookup).await;
+        assert_eq!(out["rest"], "lookup");
+        assert_eq!(out["flow"]["on"], "lookup");
+        assert_eq!(out["flow"]["why"], "no_classifier");
+        assert_eq!(out["after"]["on"], "lookup");
+        assert_eq!(out["after"]["rest"], true);
+        assert!(
+            out["after"]["note"]
+                .as_str()
+                .unwrap()
+                .contains("Besides general questions"),
+            "resting, the note carries the capabilities line: {}",
+            out["after"]
+        );
+    }
+
+    /// A tool's edge hands the chat to the next flow in the same turn; the turn's `decisions` list
+    /// it after the first. The edge back forgets the detail it names.
+    #[tokio::test]
+    async fn an_edge_hands_off_and_a_back_edge_clears_a_detail() {
+        let dir = tempfile::tempdir().unwrap();
+        let lookup = company_with_a_loop(dir.path());
+        let email = "jana.novakova@example.com";
+        let admin = Arc::new(super::super::Admin {
+            root: dir.path().to_path_buf(),
+            token: "the-token".into(),
+            chats: Chats::with_model(scripted_turns(vec![
+                vec![call("find_customer", serde_json::json!({ "email": email }))],
+                vec![call(
+                    "order_status",
+                    serde_json::json!({ "order_number": "ZR-1002", "email": email }),
+                )],
+            ])),
+        });
+        set_by_hand(&admin, "loop", &lookup, "customer.email", email).await;
+        let out = turn_ok(&admin, "loop", &lookup).await;
+        let whys: Vec<(&str, &str)> = out["decisions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| (d["on"].as_str().unwrap(), d["why"].as_str().unwrap()))
+            .collect();
+        assert_eq!(
+            whys,
+            vec![("lookup", "no_classifier"), ("orders", "handed_off")],
+            "{}",
+            out["steps"]
+        );
+        assert_eq!(
+            out["flow"]["on"], "lookup",
+            "`flow` stays the first decision"
+        );
+        assert_eq!(out["after"]["on"], "orders");
+
+        set_by_hand(&admin, "loop", &lookup, "order.number", "ZR-1002").await;
+        let out = turn_ok(&admin, "loop", &lookup).await;
+        let last = out["decisions"].as_array().unwrap().last().unwrap().clone();
+        assert_eq!(last["on"], "lookup");
+        assert_eq!(last["why"], "handed_off");
+        assert_eq!(out["after"]["on"], "lookup");
+        let email_slot = out["after"]["slots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["role"] == "email")
+            .unwrap()
+            .clone();
+        assert_eq!(
+            email_slot["value"],
+            serde_json::Value::Null,
+            "the back edge forgot the email: {}",
+            out["after"]
+        );
+    }
+
+    fn sample(id: &str) -> serde_json::Value {
+        let (_, text) = SAMPLE_FLOWS.iter().find(|(i, _)| *i == id).unwrap();
+        serde_json::from_str(text).unwrap()
+    }
+
+    /// FH-4: the samples form a graph with no dangling edge, both with `triage` at rest and with none.
+    #[test]
+    fn the_sample_graph_draws_no_warnings() {
+        let flows: Vec<FlowDef> = SAMPLE_FLOWS
+            .iter()
+            .map(|(_, text)| serde_json::from_str(text).unwrap())
+            .collect();
+        for rest in [Some("triage".to_string()), None] {
+            let set = FlowSet::new(flows.clone()).unwrap().with_rest(rest.clone());
+            assert!(set.warnings().is_empty(), "{rest:?}: {:?}", set.warnings());
+        }
+    }
+
+    /// FH-4: the sample graph, resting on `triage`. After the customer confirms a return, the shop's
+    /// answer picks the edge: a refusal (a shipped order) goes back to rest, an opened return goes on
+    /// to the pickup, and an opened return for a customer who wants an exchange goes back to rest.
+    #[tokio::test]
+    async fn the_sample_returns_flow_routes_by_the_shop_s_answer() {
+        let email = "jana.novakova@example.com";
+        for (order, resolution, then) in [
+            ("ZR-1002", None, "triage"),
+            ("ZR-1001", None, "arrange_pickup"),
+            ("ZR-1001", Some("exchange"), "triage"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            company_with_samples(dir.path());
+            std::fs::write(
+                dir.path().join("tenants").join("acme.toml"),
+                "[library]\nrest_flow = \"triage\"\n",
+            )
+            .unwrap();
+            let args = serde_json::json!({ "order_number": order, "email": email, "reason": "too bitter" });
+            let admin = Arc::new(super::super::Admin {
+                root: dir.path().to_path_buf(),
+                token: "the-token".into(),
+                chats: Chats::with_model(scripted_turns(vec![
+                    vec![call("request_return", args)],
+                    vec![call("confirm_pending", serde_json::json!({}))],
+                ]))
+                .with_classifier(always(0, 0, 1000)),
+            });
+            let returns = sample("returns");
+            let mut details = vec![
+                ("customer.email", email),
+                ("order.number", order),
+                ("return.reason", "too bitter"),
+            ];
+            details.extend(resolution.map(|r| ("return.resolution", r)));
+            for (key, value) in details {
+                set_by_hand(&admin, "graph", &returns, key, value).await;
+            }
+            let staged = turn_ok(&admin, "graph", &returns).await;
+            assert_eq!(staged["after"]["on"], "returns", "{}", staged["steps"]);
+            let out = turn_ok(&admin, "graph", &returns).await;
+            let last = out["decisions"].as_array().unwrap().last().unwrap().clone();
+            assert_eq!(
+                (last["on"].as_str(), last["why"].as_str()),
+                (Some(then), Some("handed_off")),
+                "{order} {resolution:?}: {}",
+                out["steps"]
+            );
+            assert_eq!(out["after"]["on"], then);
+        }
     }
 }

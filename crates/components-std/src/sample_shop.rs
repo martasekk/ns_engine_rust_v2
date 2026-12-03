@@ -1,17 +1,27 @@
-//! A made-up coffee shop for trying flows: four customers and six orders built in code, and three
+//! A made-up coffee shop for trying flows: four customers and six orders built in code, and five
 //! tools over them. Nothing here opens a socket or reads a file, so a test chat built on it can never
 //! reach a real shop, whatever keys the environment holds.
 //!
 //! Each `SampleShop` owns its own copy of the data: a return requested in one test chat changes that
 //! chat's copy only.
+//!
+//! The tools that change something (a return, a pickup) answer [`nscore::REFUSED`] when they did not
+//! act, so a flow's edge can tell a refusal from a success (flow handoffs plan, H-D1); the lookups
+//! answer "not found" as an ordinary answer.
 
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use nscore::{ActionSpec, SideEffect, Tool, ToolCtx, ToolError, ToolOutput, Trust};
+use nscore::{ActionSpec, SideEffect, Tool, ToolCtx, ToolError, ToolOutput, Trust, REFUSED};
 
 /// The tool names a `SampleShop` registers, in the order `tools()` returns them.
-pub const SAMPLE_TOOL_NAMES: [&str; 3] = ["find_customer", "order_status", "request_return"];
+pub const SAMPLE_TOOL_NAMES: [&str; 5] = [
+    "find_customer",
+    "order_status",
+    "request_return",
+    "book_pickup",
+    "cancel_pickup",
+];
 
 #[derive(Clone, Debug, serde::Serialize)]
 struct Customer {
@@ -52,6 +62,8 @@ struct Order {
     state: OrderState,
     tracking: Option<&'static str>,
     return_reason: Option<String>,
+    /// The day a courier collects a returned order, once booked.
+    pickup: Option<String>,
 }
 
 #[derive(Debug)]
@@ -70,6 +82,7 @@ fn sample_data() -> ShopData {
         state,
         tracking,
         return_reason: None,
+        pickup: None,
     };
     ShopData {
         customers: vec![
@@ -176,13 +189,18 @@ impl SampleShop {
         }
     }
 
-    /// The shop's three tools, sharing this shop's data.
+    /// The shop's five tools, sharing this shop's data.
     pub fn tools(&self) -> Vec<Arc<dyn Tool>> {
-        vec![
-            Arc::new(ShopTool::new(self.clone(), Op::FindCustomer)),
-            Arc::new(ShopTool::new(self.clone(), Op::OrderStatus)),
-            Arc::new(ShopTool::new(self.clone(), Op::RequestReturn)),
+        [
+            Op::FindCustomer,
+            Op::OrderStatus,
+            Op::RequestReturn,
+            Op::BookPickup,
+            Op::CancelPickup,
         ]
+        .into_iter()
+        .map(|op| Arc::new(ShopTool::new(self.clone(), op)) as Arc<dyn Tool>)
+        .collect()
     }
 
     /// Customers and orders as they are now, for a page to show beside the chat.
@@ -211,6 +229,8 @@ enum Op {
     FindCustomer,
     OrderStatus,
     RequestReturn,
+    BookPickup,
+    CancelPickup,
 }
 
 struct ShopTool {
@@ -254,6 +274,18 @@ impl ShopTool {
                 string_props(&[number, email, ("reason", "why the customer returns it")]),
                 SideEffect::Irreversible,
             ),
+            Op::BookPickup => (
+                SAMPLE_TOOL_NAMES[3],
+                "Book a courier to collect an order whose return is open; the email must be the one the order was placed with",
+                string_props(&[number, email, ("date", "the day the courier comes, like 2026-12-05")]),
+                SideEffect::Reversible,
+            ),
+            Op::CancelPickup => (
+                SAMPLE_TOOL_NAMES[4],
+                "Cancel the courier pickup booked for an order; the email must be the one the order was placed with",
+                string_props(&[number, email]),
+                SideEffect::Reversible,
+            ),
         };
         Self {
             shop,
@@ -285,6 +317,30 @@ fn same(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b)
 }
 
+/// A changing tool that did not act: the model still reads `why` (flow handoffs plan, H-D1).
+fn refused(why: String) -> ToolError {
+    ToolError::Failed {
+        kind: REFUSED.into(),
+        detail: why,
+    }
+}
+
+/// The order `number` placed with `email`, or the refusal that says why there is none.
+fn own_order<'a>(
+    data: &'a mut ShopData,
+    number: &str,
+    email: &str,
+    nothing: &str,
+) -> Result<&'a mut Order, ToolError> {
+    match data.orders.iter_mut().find(|o| same(o.number, number)) {
+        None => Err(refused(format!("No order {number}; {nothing}."))),
+        Some(o) if !same(o.email, email) => Err(refused(format!(
+            "Order {number} was not placed with {email}; {nothing}."
+        ))),
+        Some(o) => Ok(o),
+    }
+}
+
 fn describe(order: &Order) -> String {
     let mut line = format!(
         "Order {} placed {}: {}, {} CZK, {}",
@@ -300,11 +356,15 @@ fn describe(order: &Order) -> String {
     if let Some(r) = &order.return_reason {
         line.push_str(&format!(", return reason: {r}"));
     }
+    if let Some(d) = &order.pickup {
+        line.push_str(&format!(", pickup booked for {d}"));
+    }
     line
 }
 
-/// Answers for one call, over the shop's data. Every "not found" is an answer, not an error, so the
-/// model can tell the customer.
+/// Answers for one call, over the shop's data. A lookup's "not found" is an answer, not an error, so
+/// the model can tell the customer; a change that does not happen is a refusal (`REFUSED`), whose
+/// text the model reads the same way.
 fn answer(op: Op, data: &mut ShopData, args: &serde_json::Value) -> Result<String, ToolError> {
     match op {
         Op::FindCustomer => {
@@ -348,25 +408,52 @@ fn answer(op: Op, data: &mut ShopData, args: &serde_json::Value) -> Result<Strin
             let number = arg(args, "order_number")?;
             let email = arg(args, "email")?;
             let reason = arg(args, "reason")?;
-            Ok(
-                match data.orders.iter_mut().find(|o| same(o.number, number)) {
-                    None => format!("No order {number}."),
-                    Some(o) if !same(o.email, email) => {
-                        format!("Order {number} was not placed with {email}; no return opened.")
-                    }
-                    Some(o) if o.state != OrderState::Delivered => format!(
-                        "Order {number} is {}; only a delivered order can be returned.",
-                        o.state.label()
-                    ),
-                    Some(o) => {
-                        o.state = OrderState::ReturnRequested;
-                        o.return_reason = Some(reason.to_string());
-                        format!(
-                            "Return opened for order {number}. The customer gets a made-up return label by email."
-                        )
-                    }
-                },
-            )
+            let o = own_order(data, number, email, "no return opened")?;
+            if o.state != OrderState::Delivered {
+                return Err(refused(format!(
+                    "Order {number} is {}; only a delivered order can be returned.",
+                    o.state.label()
+                )));
+            }
+            o.state = OrderState::ReturnRequested;
+            o.return_reason = Some(reason.to_string());
+            Ok(format!(
+                "Return opened for order {number}. The customer gets a made-up return label by email."
+            ))
+        }
+        Op::BookPickup => {
+            let number = arg(args, "order_number")?;
+            let email = arg(args, "email")?;
+            let date = arg(args, "date")?;
+            let o = own_order(data, number, email, "no pickup booked")?;
+            if o.state != OrderState::ReturnRequested {
+                return Err(refused(format!(
+                    "Order {number} is {}; a pickup is booked only once its return is open.",
+                    o.state.label()
+                )));
+            }
+            if let Some(booked) = &o.pickup {
+                return Err(refused(format!(
+                    "Order {number} already has a pickup booked for {booked}; cancel it first."
+                )));
+            }
+            o.pickup = Some(date.to_string());
+            Ok(format!(
+                "Pickup booked for order {number} on {date}. The courier brings the return label."
+            ))
+        }
+        Op::CancelPickup => {
+            let number = arg(args, "order_number")?;
+            let email = arg(args, "email")?;
+            let o = own_order(data, number, email, "nothing cancelled")?;
+            match o.pickup.take() {
+                None => Err(refused(format!(
+                    "Order {number} has no pickup booked; nothing cancelled."
+                ))),
+                Some(date) => Ok(format!(
+                    "The pickup on {date} for order {number} is cancelled."
+                )),
+            }
         }
     }
 }
@@ -411,8 +498,18 @@ mod tests {
         tool.call(&args, &ctx()).await.unwrap().summary
     }
 
+    /// A call that did not act: its refusal text, after checking it is a refusal.
+    async fn refusal(shop: &SampleShop, name: &str, args: serde_json::Value) -> String {
+        let tools = shop.tools();
+        let tool = tools.iter().find(|t| t.spec().name == name).unwrap();
+        match tool.call(&args, &ctx()).await {
+            Err(ToolError::Failed { kind, detail }) if kind == REFUSED => detail,
+            other => panic!("{name} should have refused: {other:?}"),
+        }
+    }
+
     #[test]
-    fn registers_exactly_the_three_sample_tools() {
+    fn registers_exactly_the_sample_tools() {
         let names: Vec<String> = SampleShop::new()
             .tools()
             .iter()
@@ -422,12 +519,18 @@ mod tests {
     }
 
     #[test]
-    fn only_request_return_changes_anything() {
+    fn only_the_return_and_the_pickup_tools_change_anything() {
         let shop = SampleShop::new();
         let effects: Vec<SideEffect> = shop.tools().iter().map(|t| t.spec().side_effect).collect();
         assert_eq!(
             effects,
-            [SideEffect::Pure, SideEffect::Pure, SideEffect::Irreversible]
+            [
+                SideEffect::Pure,
+                SideEffect::Pure,
+                SideEffect::Irreversible,
+                SideEffect::Reversible,
+                SideEffect::Reversible
+            ]
         );
     }
 
@@ -473,7 +576,7 @@ mod tests {
     #[tokio::test]
     async fn a_return_opens_only_for_a_delivered_order_and_only_in_this_shop() {
         let shop = SampleShop::new();
-        let shipped = call(
+        let shipped = refusal(
             &shop,
             "request_return",
             serde_json::json!({"order_number": "ZR-1002", "email": "jana.novakova@example.com", "reason": "x"}),
@@ -509,6 +612,88 @@ mod tests {
         )
         .await;
         assert!(untouched.contains("delivered"), "{untouched}");
+    }
+
+    #[tokio::test]
+    async fn a_return_for_another_customer_s_order_is_refused() {
+        let shop = SampleShop::new();
+        let other = refusal(
+            &shop,
+            "request_return",
+            serde_json::json!({"order_number": "ZR-1001", "email": "petr.dvorak@example.com", "reason": "x"}),
+        )
+        .await;
+        assert!(other.contains("was not placed with"), "{other}");
+        let none = refusal(
+            &shop,
+            "request_return",
+            serde_json::json!({"order_number": "ZR-9999", "email": "petr.dvorak@example.com", "reason": "x"}),
+        )
+        .await;
+        assert!(none.starts_with("No order ZR-9999"), "{none}");
+    }
+
+    #[tokio::test]
+    async fn a_pickup_is_booked_once_a_return_is_open_and_can_be_cancelled() {
+        let shop = SampleShop::new();
+        let jana = |extra: serde_json::Value| {
+            let mut args = serde_json::json!({"order_number": "ZR-1001", "email": "jana.novakova@example.com"});
+            if let (Some(a), Some(e)) = (args.as_object_mut(), extra.as_object()) {
+                a.extend(e.clone());
+            }
+            args
+        };
+        let early = refusal(
+            &shop,
+            "book_pickup",
+            jana(serde_json::json!({"date": "2026-12-05"})),
+        )
+        .await;
+        assert!(early.contains("only once its return is open"), "{early}");
+        let nothing = refusal(&shop, "cancel_pickup", jana(serde_json::json!({}))).await;
+        assert!(nothing.contains("no pickup booked"), "{nothing}");
+
+        call(
+            &shop,
+            "request_return",
+            jana(serde_json::json!({"reason": "too bitter"})),
+        )
+        .await;
+        let booked = call(
+            &shop,
+            "book_pickup",
+            jana(serde_json::json!({"date": "2026-12-05"})),
+        )
+        .await;
+        assert!(
+            booked.starts_with("Pickup booked for order ZR-1001 on 2026-12-05"),
+            "{booked}"
+        );
+        let twice = refusal(
+            &shop,
+            "book_pickup",
+            jana(serde_json::json!({"date": "2026-12-06"})),
+        )
+        .await;
+        assert!(
+            twice.contains("already has a pickup booked for 2026-12-05"),
+            "{twice}"
+        );
+        let status = call(&shop, "order_status", jana(serde_json::json!({}))).await;
+        assert!(status.ends_with("pickup booked for 2026-12-05"), "{status}");
+
+        let cancelled = call(&shop, "cancel_pickup", jana(serde_json::json!({}))).await;
+        assert_eq!(
+            cancelled,
+            "The pickup on 2026-12-05 for order ZR-1001 is cancelled."
+        );
+        let again = call(
+            &shop,
+            "book_pickup",
+            jana(serde_json::json!({"date": "2026-12-08"})),
+        )
+        .await;
+        assert!(again.contains("on 2026-12-08"), "{again}");
     }
 
     #[tokio::test]
