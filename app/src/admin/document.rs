@@ -79,6 +79,10 @@ pub(crate) fn set(doc: &mut DocumentMut, path: &str, value: Setting) -> Result<(
     let key = segments
         .pop()
         .ok_or_else(|| EditError::UnknownField(path.into()))?;
+    if value == Setting::Unset {
+        unset(doc.as_table_mut(), &segments, key);
+        return Ok(());
+    }
     let mut table = doc.as_table_mut();
     for segment in segments {
         let entry = table
@@ -90,9 +94,8 @@ pub(crate) fn set(doc: &mut DocumentMut, path: &str, value: Setting) -> Result<(
         })?;
     }
     match value {
-        Setting::Unset => {
-            table.remove(key);
-        }
+        // Handled above, without creating the tables on the way down.
+        Setting::Unset => {}
         other => {
             let mut replacement = into_value(other);
             // The decoration is the whitespace and comments around a value,
@@ -107,6 +110,30 @@ pub(crate) fn set(doc: &mut DocumentMut, path: &str, value: Setting) -> Result<(
         }
     }
     Ok(())
+}
+
+/// Removes `key` under the tables `parents` names, creating none. A table this leaves empty goes
+/// too, up the path: an emptied `[datastore.live_stock]` header left behind would be a section with
+/// none of its required keys, which the loader refuses. Comments written on a removed header go
+/// with it.
+fn unset(table: &mut dyn toml_edit::TableLike, parents: &[&str], key: &str) {
+    match parents.split_first() {
+        None => {
+            table.remove(key);
+        }
+        Some((head, rest)) => {
+            let emptied = match table.get_mut(head).and_then(Item::as_table_like_mut) {
+                Some(child) => {
+                    unset(child, rest, key);
+                    child.is_empty()
+                }
+                None => false,
+            };
+            if emptied {
+                table.remove(head);
+            }
+        }
+    }
 }
 
 /// Reads one dotted path back, for the page's own rendering.
@@ -329,5 +356,68 @@ max_connections = 8
         assert!(std::fs::read_to_string(&path)
             .expect("reads back")
             .contains("ns-acme.sqlite"));
+    }
+    const WITH_DATASTORE: &str = "# The catalogue.
+[datastore]
+url = \"http://127.0.0.1:7700\"   # the index service
+";
+
+    /// UI-4: a path two tables deep is set inside the section, read back, and the comments stay.
+    #[test]
+    fn a_nested_datastore_path_round_trips_and_keeps_comments() {
+        let mut doc = WITH_DATASTORE.parse::<DocumentMut>().expect("parses");
+        set(
+            &mut doc,
+            "datastore.source.url",
+            Setting::Text("https://shop.test".into()),
+        )
+        .expect("sets");
+        set(
+            &mut doc,
+            "datastore.live_stock.kind",
+            Setting::Text("prestashop".into()),
+        )
+        .expect("sets");
+        let out = doc.to_string();
+        assert!(out.contains("[datastore.source]"), "{out}");
+        assert!(out.contains("# The catalogue."), "{out}");
+        assert!(out.contains("# the index service"), "{out}");
+
+        let reparsed = out.parse::<DocumentMut>().expect("reparses");
+        assert_eq!(
+            get(&reparsed, "datastore.source.url"),
+            Some(Setting::Text("https://shop.test".into()))
+        );
+        assert_eq!(
+            get(&reparsed, "datastore.url"),
+            Some(Setting::Text("http://127.0.0.1:7700".into()))
+        );
+        let table: toml::Table = toml::from_str(&out).expect("plain toml reads it");
+        assert!(table["datastore"]["source"]["url"].is_str(), "{out}");
+    }
+
+    /// Clearing the last key of a section removes the section, so a cleared optional table (say
+    /// `[datastore.live_stock]`) does not stay behind as an empty header the loader refuses.
+    #[test]
+    fn clearing_the_last_key_of_a_section_removes_the_section() {
+        let mut doc = "[datastore]\nurl = \"http://127.0.0.1:7700\"\n\
+                       [datastore.live_stock]\nkind = \"prestashop\"\n"
+            .parse::<DocumentMut>()
+            .expect("parses");
+        set(&mut doc, "datastore.live_stock.kind", Setting::Unset).expect("unsets");
+        let out = doc.to_string();
+        assert!(!out.contains("live_stock"), "{out}");
+        assert!(out.contains("url = "), "{out}");
+
+        set(&mut doc, "datastore.url", Setting::Unset).expect("unsets");
+        assert!(!doc.to_string().contains("datastore"), "{doc}");
+    }
+
+    /// Clearing a key that is not there creates nothing.
+    #[test]
+    fn clearing_an_absent_key_adds_no_section() {
+        let mut doc = COMMENTED.parse::<DocumentMut>().expect("parses");
+        set(&mut doc, "datastore.source.url", Setting::Unset).expect("unsets");
+        assert_eq!(doc.to_string(), COMMENTED);
     }
 }

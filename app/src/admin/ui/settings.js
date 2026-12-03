@@ -142,7 +142,14 @@ function control(field, value, companyId) {
     input.value = Array.isArray(value) ? value.join("\n") : (value ?? "");
   } else if (field.kind === "flag") {
     input = el("input", { type: "checkbox", id });
-    input.checked = value === true;
+    // A flag is always sent on save, so unset in a company's file it shows what the company
+    // inherits from config.toml, else its default (on for some); otherwise a save would quietly
+    // write the opposite of what runs. shortcut: the save then pins the inherited value in the
+    // company's file; send only changed flags if that ever matters.
+    if ((value === null || value === undefined) && companyId && field.owner === "company") {
+      value = ((state.process || {}).values || {})[field.path];
+    }
+    input.checked = value === true || ((value === null || value === undefined) && field.default === "on");
   } else if (field.kind === "choice") {
     input = el("select", { id }, ...[""].concat(field.choices).map((c) =>
       el("option", { value: c }, c === "" ? "(default: " + field.default + ")" : c)));
@@ -223,7 +230,7 @@ async function saveValues(section, values, key) {
 // One section with its own Save: a tab mixes the process's sections and the company's, and each
 // Save writes the one file its fields belong to. Inside a connector card it is a part of the card
 // (a div under an h3) rather than a card of its own.
-function sectionForm(section, extra, inCard) {
+function sectionForm(section, extra, inCard, shape) {
   const values = valuesFor(section);
   const id = target(section);
   const key = "settings:" + section.tab + ":" + section.title + ":" + (id || "");
@@ -237,7 +244,7 @@ function sectionForm(section, extra, inCard) {
   box.append(el("div", { class: "row" },
     el("button", { class: "do", onclick: async () => {
       msg.className = "msg"; msg.textContent = "Saving…";
-      try { await saveValues(section, collect(box), key); }
+      try { await saveValues(section, shape ? shape(collect(box)) : collect(box), key); }
       catch (e) { msg.className = "msg bad"; msg.textContent = e.message; }
     } }, "Save"),
     msg));
@@ -396,6 +403,24 @@ function card(name, status, summary, keys, ...parts) {
       ...parts));
 }
 
+// The vault's references for the company the page is on (the process's with no company) whose
+// path starts with `prefix`: what the survey resolved, as the runtime would.
+function resolvedRefs(prefix) {
+  const seen = new Set();
+  return (state.vault || []).flatMap((s) => s.referenced_by || [])
+    .filter((r) => r.path.startsWith(prefix) && (r.company || null) === (company || null))
+    .filter((r) => !seen.has(r.name) && seen.add(r.name));
+}
+
+// A section whose address is cleared is removed whole: every path under `prefix` is sent empty,
+// flags included, so no half section is left for startup to refuse.
+function clearedWith(values, addressPath, prefix) {
+  if ((values[addressPath] || "").trim()) return values;
+  const out = { ...values };
+  for (const path of Object.keys(out)) if (path.startsWith(prefix)) out[path] = null;
+  return out;
+}
+
 // The key fields of a section that name a variable, as { name, what }.
 function keysOf(section) {
   const values = valuesFor(section);
@@ -456,15 +481,37 @@ function connectorsTab() {
       endpoint ? sectionForm(endpoint, null, true) : null));
   }
 
-  // The pointer: only its key is settable here; the vault knows the key while config.toml has
-  // a [pointer] section, and that is what turns it on.
-  const pointerRef = (state.vault || []).flatMap((s) => s.referenced_by || [])
-    .find((r) => r.path === "pointer.token_env" && !r.company);
+  // Product data: on while the survey resolved a [datastore] for this company (or for the process,
+  // with no company), which is when the vault names its keys; the keys are the resolved ones.
+  const data = sectionWith("datastore.url");
+  if (data) {
+    const resolved = resolvedRefs("datastore.");
+    const keys = resolved.length
+      ? resolved.map((r) => ({ name: r.name, what: r.used_for }))
+      : keysOf(data).filter((k) => k.name);
+    const own = !!(valuesFor(data)["datastore.url"] || "").trim();
+    if (own && !resolved.length) opened.add("Product data");
+    cards.push(card("Product data", statusOf(resolved.length > 0, keys),
+      "The catalogue the bot searches" + (company ? " for " + company : "") + ". Off while it " +
+      "has no index service address" + (company ? " of its own or from config.toml" : "") +
+      (own && !resolved.length ? "; this one does not check yet, and Save says why." : "."),
+      keys,
+      sectionForm(data, null, true, (values) => clearedWith(values, "datastore.url", "datastore."))));
+  }
+
+  // The pointer: on while a [pointer] section names its token (the company's own, or config.toml's,
+  // which every company inherits).
+  const pointer = sectionWith("pointer.addr");
+  const pointerRef = resolvedRefs("pointer.token_env")[0]
+    || (state.vault || []).flatMap((s) => s.referenced_by || [])
+      .find((r) => r.path === "pointer.token_env" && !r.company) || null;
   const pointerKeys = pointerRef ? [{ name: pointerRef.name, what: "the pointer agent's token" }] : [];
   cards.push(card("Pointer", statusOf(!!pointerRef, pointerKeys),
-    "The pointer agent on another machine. Off while config.toml has no [pointer] section.",
+    "The pointer agent on another machine, offered as tools. Off while no [pointer] section " +
+    "names its address.",
     pointerKeys,
-    el("p", { class: "help" }, "address: set in config.toml (next step)")));
+    pointer ? sectionForm(pointer, null, true,
+      (values) => clearedWith(values, "pointer.addr", "pointer.")) : null));
 
   return el("div", {},
     el("div", { class: "banner" },

@@ -467,6 +467,215 @@ pub(crate) const SECTIONS: &[Section] = &[
             ),
         ],
     },
+    // `[datastore]` and `[router]` are the company's: neither is process-owned (`tenant::PROCESS_OWNED`),
+    // and a company's `[datastore]` is laid over config.toml's key by key (`tenant::resolve_datastore`).
+    Section {
+        tab: Tab::Connectors,
+        shown: Shown::Always,
+        title: "Product data",
+        note: "The searchable catalogue: an index service, filled from the shop by the importer. \
+               Saved as one section and checked the way startup checks it, so a half-filled \
+               one is refused with startup's own message. Grades under \
+               [datastore.source.conditions] are edited in the file.",
+        fields: &[
+            field(
+                C,
+                "datastore.url",
+                "Index service address",
+                Kind::Text,
+                "http(s)://host:port. Empty: no catalogue, and the whole section is removed.",
+                "unset",
+            ),
+            field(
+                C,
+                "datastore.key_env",
+                "Search key variable",
+                Kind::EnvName,
+                "The key the chatbot searches with.",
+                "NS_DATASTORE_KEY",
+            ),
+            field(
+                C,
+                "datastore.import_key_env",
+                "Import key variable",
+                Kind::EnvName,
+                "The key the importer writes with; read by the importer only. Not the search key.",
+                "NS_DATASTORE_IMPORT_KEY",
+            ),
+            field(
+                C,
+                "datastore.index_prefix",
+                "Index prefix",
+                Kind::Text,
+                "What every index name of this company starts with. Two companies on one \
+                 prefix are refused at startup.",
+                "the company id",
+            ),
+            field(
+                C,
+                "datastore.info",
+                "Information index",
+                Kind::Flag,
+                "Also search the shop's information pages (search_info).",
+                "on",
+            ),
+            field(
+                C,
+                "datastore.keep_sold_days",
+                "Keep sold items (days)",
+                Kind::Number,
+                "How long a sold piece stays findable as sold.",
+                "7",
+            ),
+            field(
+                C,
+                "datastore.quick_every",
+                "Quick sync every",
+                Kind::Text,
+                "A duration such as 90s, 5m or 2h.",
+                "1m",
+            ),
+            field(
+                C,
+                "datastore.compare_every",
+                "Compare with the shop every",
+                Kind::Text,
+                "A duration such as 90s, 5m or 2h.",
+                "30m",
+            ),
+            field(
+                C,
+                "datastore.full_sync_at",
+                "Full sync at",
+                Kind::Text,
+                "A time of day, HH:MM.",
+                "01:00",
+            ),
+            choice(
+                C,
+                "datastore.source.kind",
+                "Shop",
+                &["prestashop"],
+                "The shop the importer reads.",
+                "required",
+            ),
+            field(
+                C,
+                "datastore.source.url",
+                "Shop address",
+                Kind::Text,
+                "The shop's web service address.",
+                "required",
+            ),
+            field(
+                C,
+                "datastore.source.key_env",
+                "Shop key variable",
+                Kind::EnvName,
+                "The shop's web service key.",
+                "required",
+            ),
+            field(
+                C,
+                "datastore.source.currency",
+                "Currency",
+                Kind::Text,
+                "Three letters, e.g. CZK.",
+                "required",
+            ),
+            field(
+                C,
+                "datastore.source.page_url",
+                "Product page address",
+                Kind::Text,
+                "How a product's page address is built from the shop's.",
+                "required",
+            ),
+            field(
+                C,
+                "datastore.source.order_lines",
+                "Read order lines",
+                Kind::Flag,
+                "Also read sold quantities from the shop's orders.",
+                "off",
+            ),
+            field(
+                C,
+                "datastore.source.stock_list_every",
+                "Stock list every",
+                Kind::Text,
+                "A duration such as 90s, 5m or 2h.",
+                "the importer's",
+            ),
+            choice(
+                C,
+                "datastore.live_stock.kind",
+                "Live stock check: shop",
+                &["prestashop"],
+                "Where stock is checked at answer time. Empty: the shop above, with its key.",
+                "the shop above",
+            ),
+            field(
+                C,
+                "datastore.live_stock.url",
+                "Live stock check: address",
+                Kind::Text,
+                "Needed when a live stock shop is chosen.",
+                "the shop above",
+            ),
+            field(
+                C,
+                "datastore.live_stock.key_env",
+                "Live stock check: key variable",
+                Kind::EnvName,
+                "Needed when a live stock shop is chosen.",
+                "the shop above",
+            ),
+            field(
+                C,
+                "router.enabled",
+                "Route turns by tier",
+                Kind::Flag,
+                "On: a turn read as chat is not offered search_products, get_product and \
+                 search_info. Off: the catalogue tools are offered on every turn.",
+                "on",
+            ),
+        ],
+    },
+    // `[pointer]` is the company's: each company's tools are built from its own config.
+    Section {
+        tab: Tab::Connectors,
+        shown: Shown::Always,
+        title: "Pointer",
+        note: "The pointer agent on another machine, offered as tools. NS_POINTER_ADDR, when \
+               set in the environment ns-app starts with, wins over the address here.",
+        fields: &[
+            field(
+                C,
+                "pointer.addr",
+                "Agent address",
+                Kind::Text,
+                "host:port of the agent. Empty: no pointer, and the whole section is removed.",
+                "unset",
+            ),
+            field(
+                C,
+                "pointer.token_env",
+                "Token variable",
+                Kind::EnvName,
+                "The variable holding the agent's token. Startup refuses an address with no token.",
+                "NS_POINTER_TOKEN",
+            ),
+            field(
+                C,
+                "pointer.messages",
+                "Read the agent's compose box",
+                Kind::Flag,
+                "So the person at that machine can talk back mid-task.",
+                "on",
+            ),
+        ],
+    },
     // ---- Advanced ----
     Section {
         tab: Tab::Advanced,
@@ -617,6 +826,99 @@ pub(crate) const SECTIONS: &[Section] = &[
             "none",
         )],
     },
+    // `[recall]` is read per company (`factory.rs`, the engine's `recall_hybrid`); `[models]` is the
+    // one local model service this machine runs, process-owned (`tenant::PROCESS_OWNED`).
+    Section {
+        tab: Tab::Advanced,
+        shown: Shown::Always,
+        title: "Recall",
+        note: "How the bot finds what was said before. The hybrid path is read only on Task \
+               and Deep turns.",
+        fields: &[
+            field(
+                C,
+                "recall.hybrid",
+                "Hybrid recall",
+                Kind::Flag,
+                "Embeddings and a reranker beside the word search. Inert without an encoder: \
+                 the local model service (below) or the provider.",
+                "off",
+            ),
+            choice(
+                C,
+                "recall.encoder",
+                "Encoder",
+                &["local", "remote"],
+                "local: the model service on this machine. remote: the [llm] provider, which \
+                 then receives every stored fact, message and reply to embed.",
+                "local",
+            ),
+            field(
+                C,
+                "recall.embed_model",
+                "Embedding model",
+                Kind::Text,
+                "Recorded beside every stored vector; changing it invalidates the index.",
+                "bge-m3",
+            ),
+            field(
+                C,
+                "recall.rerank_model",
+                "Rerank model",
+                Kind::Text,
+                "The provider's reranker id. Required with the remote encoder.",
+                "unset",
+            ),
+            field(
+                C,
+                "recall.coarse_k",
+                "Candidates per arm",
+                Kind::Number,
+                "Before rank fusion. More is not better here: measured, past ten it misses more.",
+                "10",
+            ),
+            field(
+                C,
+                "recall.rerank_budget_ms",
+                "Time budget (ms)",
+                Kind::Number,
+                "After this the hybrid path gives up and the word search's list is used.",
+                "800",
+            ),
+        ],
+    },
+    Section {
+        tab: Tab::Advanced,
+        shown: Shown::Always,
+        title: "Local model service",
+        note: "config.toml's: the one model service this machine runs, for every company.",
+        fields: &[
+            field(
+                P,
+                "models.enabled",
+                "Use the local model service",
+                Kind::Flag,
+                "The scorer and the local encoder. Off: neither is built.",
+                "off",
+            ),
+            field(
+                P,
+                "models.base_url",
+                "Address",
+                Kind::Text,
+                "Where it listens.",
+                "http://127.0.0.1:7374",
+            ),
+            field(
+                P,
+                "models.timeout_ms",
+                "Timeout (ms)",
+                Kind::Number,
+                "Per call.",
+                "2000",
+            ),
+        ],
+    },
     // ---- Flows ----
     Section {
         tab: Tab::Flows,
@@ -739,8 +1041,28 @@ pub(crate) fn variables_named(
             None,
         );
     }
+    // Resolved by the caller the way the runtime resolves it (`AppConfig.datastore` is not read by
+    // serde): config.toml's own only while there is no company, each company's merged with it.
+    if let Some(datastore) = &base.datastore {
+        for (name, what, path) in datastore_keys(datastore) {
+            note(Some(&name), what, path, None);
+        }
+    }
 
     for (id, company) in companies {
+        if let Some(pointer) = &company.pointer {
+            note(
+                Some(&pointer.token_env),
+                &format!("{id}'s pointer agent token"),
+                "pointer.token_env",
+                Some(id),
+            );
+        }
+        if let Some(datastore) = &company.datastore {
+            for (name, what, path) in datastore_keys(datastore) {
+                note(Some(&name), &format!("{id}'s {what}"), path, Some(id));
+            }
+        }
         for (index, env) in company.auth.signing_key_envs.iter().enumerate() {
             let which = if index == 0 { "current" } else { "previous" };
             note(
@@ -775,6 +1097,40 @@ pub(crate) fn variables_named(
         }
     }
     named
+}
+
+/// The key variables a resolved `[datastore]` reads, with what each is for and the path naming it.
+/// The shop's key is named by its source; a live stock check with its own shop names its own.
+fn datastore_keys(
+    datastore: &nsdatastore::DatastoreConfig,
+) -> Vec<(String, &'static str, &'static str)> {
+    let mut keys = vec![
+        (
+            datastore.key_env.as_str().to_string(),
+            "product search key",
+            "datastore.key_env",
+        ),
+        (
+            datastore.import_key_env.as_str().to_string(),
+            "product import key (the importer's)",
+            "datastore.import_key_env",
+        ),
+    ];
+    if let Ok(shop) = datastore.source.key_env() {
+        keys.push((
+            shop.as_str().to_string(),
+            "shop key",
+            "datastore.source.key_env",
+        ));
+    }
+    if let Some(live) = &datastore.live_stock {
+        keys.push((
+            live.key_env.as_str().to_string(),
+            "live stock check key",
+            "datastore.live_stock.key_env",
+        ));
+    }
+    keys
 }
 
 /// The variables the admin's own test chat reads, which no config names: the Keys tab lists them
@@ -933,6 +1289,30 @@ mod tests {
                 field.path
             );
             assert_ne!(field.path, "engine.shard_worker_slots", "process-owned");
+        }
+    }
+
+    /// UI-4. Each new field writes the file its owner allows, as the loader treats it: the
+    /// datastore, router, pointer and recall are a company's (none is process-owned), the local
+    /// model service is the process's.
+    #[test]
+    fn the_ui4_fields_have_the_loader_s_owner() {
+        for path in [
+            "datastore.url",
+            "datastore.source.url",
+            "datastore.live_stock.key_env",
+            "router.enabled",
+            "pointer.addr",
+            "pointer.token_env",
+            "recall.hybrid",
+            "recall.encoder",
+        ] {
+            assert!(field_of(Owner::Company, path).is_some(), "{path}");
+            assert!(field_of(Owner::Process, path).is_none(), "{path}");
+        }
+        for path in ["models.enabled", "models.base_url", "models.timeout_ms"] {
+            assert!(field_of(Owner::Process, path).is_some(), "{path}");
+            assert!(field_of(Owner::Company, path).is_none(), "{path}");
         }
     }
 

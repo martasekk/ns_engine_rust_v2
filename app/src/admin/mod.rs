@@ -583,16 +583,23 @@ impl Admin {
         // The base config as startup reads it, so the page reports what is
         // in force rather than what the file says in isolation.
         let base_text = std::fs::read_to_string(self.config_path()).unwrap_or_default();
-        let base = AppConfig::parse(&base_text).map_err(|e| e.to_string())?;
+        let mut base = AppConfig::parse(&base_text).map_err(|e| e.to_string())?;
         let companies = self.company_ids();
         let mut configs = Vec::new();
         let mut company_values = serde_json::Map::new();
         for id in &companies {
             let doc = document::read(&self.company_path(id)).map_err(|e| e.to_string())?;
             company_values.insert(id.clone(), values_of(&doc));
-            if let Ok(cfg) = AppConfig::parse(&doc.to_string()) {
+            let text = doc.to_string();
+            if let Ok(mut cfg) = AppConfig::parse(&text) {
+                // The one section resolved merged, as the runtime does: a company's `[datastore]`
+                // is laid over config.toml's key by key, and the keys it ends up reading are its own.
+                cfg.datastore = resolved_datastore(&base_text, Some(&text), id);
                 configs.push((id.clone(), cfg));
             }
+        }
+        if companies.is_empty() {
+            base.datastore = resolved_datastore(&base_text, None, crate::DEFAULT_TENANT);
         }
         let doc = document::read(&self.config_path()).map_err(|e| e.to_string())?;
         // Deliberately the overlays *alone*: a merged config inherits the
@@ -947,6 +954,20 @@ fn env_suffix(id: &str) -> String {
 }
 
 /// Every field's current value in this file, for the page to fill its forms in.
+/// A `[datastore]` as `tenant::resolve_datastore` reads it, or `None` when there is none or it
+/// does not check: a section that does not check is refused at save and named at startup, and the
+/// survey only needs the key variables of one that would run.
+fn resolved_datastore(
+    base_text: &str,
+    overlay_text: Option<&str>,
+    id: &str,
+) -> Option<nsdatastore::DatastoreConfig> {
+    let tenant = nsdatastore::TenantId::parse(id).ok()?;
+    nsdatastore::DatastoreConfig::from_texts_if_present(base_text, overlay_text, &tenant)
+        .ok()
+        .flatten()
+}
+
 fn values_of(doc: &toml_edit::DocumentMut) -> serde_json::Value {
     let mut values = serde_json::Map::new();
     for field in schema::fields() {
@@ -2437,6 +2458,237 @@ mod tests {
             "the form drew a variable nothing names: {state}"
         );
         std::env::remove_var("NS_TEST_ADMIN_EARLY");
+    }
+
+    const DATASTORE: &str = r#"
+[datastore]
+url = "http://127.0.0.1:7700"
+
+[datastore.source]
+kind = "prestashop"
+url = "https://www.shop.example"
+key_env = "NS_TEST_ADMIN_SHOP_KEY"
+currency = "CZK"
+page_url = "https://www.shop.example"
+"#;
+
+    fn vault_entry(answered: &serde_json::Value, name: &str) -> serde_json::Value {
+        answered["entries"]
+            .as_array()
+            .and_then(|entries| entries.iter().find(|e| e["name"] == name))
+            .cloned()
+            .unwrap_or_else(|| panic!("{name} is in the vault: {answered}"))
+    }
+
+    /// UI-4. The survey resolves `[datastore]` the way the runtime does, so its keys are labelled
+    /// as used: the process's with no company, and a company's from its file laid over config.toml.
+    #[tokio::test]
+    async fn the_datastore_keys_are_labelled_as_used() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("config.toml"),
+            format!("[llm]\nprovider = \"ollama\"\n{DATASTORE}"),
+        )
+        .expect("the config");
+        let admin = admin(dir.path());
+        let vault = route(&admin, &request("GET", "/api/vault", Some("the-token"), "")).await;
+        let answered: serde_json::Value = serde_json::from_slice(&vault.body).expect("json");
+        let search = vault_entry(&answered, "NS_DATASTORE_KEY");
+        assert_eq!(
+            search["referenced_by"][0]["path"], "datastore.key_env",
+            "{search}"
+        );
+        assert_eq!(search["process"], true, "{search}");
+        let shop = vault_entry(&answered, "NS_TEST_ADMIN_SHOP_KEY");
+        assert_eq!(
+            shop["referenced_by"][0]["path"], "datastore.source.key_env",
+            "{shop}"
+        );
+
+        // With a company, the base section is that company's, and its own key wins.
+        std::fs::create_dir_all(dir.path().join("tenants")).expect("tenants");
+        std::fs::write(
+            dir.path().join("tenants").join("acme.toml"),
+            "[store]\npath = \"ns-acme.sqlite\"\n[datastore]\nkey_env = \"NS_TEST_ADMIN_ACME_SEARCH\"\n",
+        )
+        .expect("the overlay");
+        let vault = route(&admin, &request("GET", "/api/vault", Some("the-token"), "")).await;
+        let answered: serde_json::Value = serde_json::from_slice(&vault.body).expect("json");
+        let theirs = vault_entry(&answered, "NS_TEST_ADMIN_ACME_SEARCH");
+        assert_eq!(theirs["companies"], serde_json::json!(["acme"]), "{theirs}");
+        assert_eq!(
+            theirs["used_for"],
+            serde_json::json!(["acme's product search key"]),
+            "{theirs}"
+        );
+    }
+
+    /// UI-4. A half-filled `[datastore]` is refused with the datastore crate's own message, the
+    /// one startup would give, and the file is left as it was.
+    #[tokio::test]
+    async fn a_half_filled_datastore_is_refused_with_the_runtime_s_message() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let before = "[llm]\nprovider = \"ollama\"\n";
+        std::fs::write(dir.path().join("config.toml"), before).expect("the config");
+        let admin = admin(dir.path());
+
+        let refused = route(
+            &admin,
+            &request(
+                "POST",
+                "/api/settings",
+                Some("the-token"),
+                r#"{"values":{"datastore.url":"http://127.0.0.1:7700"}}"#,
+            ),
+        )
+        .await;
+        assert_eq!(refused.status, 400);
+        let said = String::from_utf8_lossy(&refused.body);
+        let tenant = nsdatastore::TenantId::parse(crate::DEFAULT_TENANT).expect("an id");
+        let runtime = nsdatastore::DatastoreConfig::from_texts(
+            "[datastore]\nurl = \"http://127.0.0.1:7700\"\n",
+            None,
+            &tenant,
+        )
+        .expect_err("half a section does not check")
+        .to_string();
+        assert!(
+            said.contains(&runtime.replace('"', "\\\"")) || said.contains(&runtime),
+            "{said} / {runtime}"
+        );
+        let after = std::fs::read_to_string(dir.path().join("config.toml")).expect("reads");
+        assert_eq!(after, before, "nothing written");
+    }
+
+    /// UI-4. The whole card in one save: one request, one file written, and what it wrote is a
+    /// section the datastore crate accepts; the router flag goes in the same write.
+    #[tokio::test]
+    async fn a_full_datastore_section_is_saved_in_one_write() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "# kept\n[llm]\nprovider = \"ollama\"\n",
+        )
+        .expect("the config");
+        let admin = admin(dir.path());
+
+        let saved = route(
+            &admin,
+            &request(
+                "POST",
+                "/api/settings",
+                Some("the-token"),
+                r#"{"values":{
+                    "datastore.url":"http://127.0.0.1:7700",
+                    "datastore.key_env":"",
+                    "datastore.info":true,
+                    "datastore.quick_every":"5m",
+                    "datastore.source.kind":"prestashop",
+                    "datastore.source.url":"https://www.shop.example",
+                    "datastore.source.key_env":"NS_TEST_ADMIN_SHOP_KEY",
+                    "datastore.source.currency":"CZK",
+                    "datastore.source.page_url":"https://www.shop.example",
+                    "datastore.source.order_lines":false,
+                    "datastore.live_stock.kind":"",
+                    "datastore.live_stock.url":"",
+                    "datastore.live_stock.key_env":"",
+                    "router.enabled":false
+                }}"#,
+            ),
+        )
+        .await;
+        assert_eq!(
+            saved.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&saved.body)
+        );
+
+        let text = std::fs::read_to_string(dir.path().join("config.toml")).expect("reads");
+        assert!(text.contains("# kept"), "{text}");
+        assert!(
+            !text.contains("live_stock"),
+            "an empty optional table: {text}"
+        );
+        let tenant = nsdatastore::TenantId::parse(crate::DEFAULT_TENANT).expect("an id");
+        let ds = nsdatastore::DatastoreConfig::from_texts(&text, None, &tenant)
+            .expect("the section checks");
+        assert_eq!(ds.url, "http://127.0.0.1:7700");
+        let cfg = AppConfig::parse(&text).expect("parses");
+        assert!(!cfg.router.enabled, "{text}");
+    }
+
+    /// UI-4. The router, pointer and recall are a company's and go to its file; `[models]` is the
+    /// process's and a company file never takes it.
+    #[tokio::test]
+    async fn router_pointer_and_recall_save_to_the_company_file_and_models_does_not() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[llm]\nprovider = \"ollama\"\n",
+        )
+        .expect("the config");
+        std::fs::create_dir_all(dir.path().join("tenants")).expect("tenants");
+        std::fs::write(
+            dir.path().join("tenants").join("acme.toml"),
+            "[store]\npath = \"ns-acme.sqlite\"\n",
+        )
+        .expect("the overlay");
+        let admin = admin(dir.path());
+
+        let saved = route(
+            &admin,
+            &request(
+                "POST",
+                "/api/settings",
+                Some("the-token"),
+                r#"{"company":"acme","values":{
+                    "router.enabled":false,
+                    "pointer.addr":"127.0.0.1:7373",
+                    "pointer.messages":true,
+                    "recall.coarse_k":"12"
+                }}"#,
+            ),
+        )
+        .await;
+        assert_eq!(
+            saved.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&saved.body)
+        );
+        let theirs =
+            std::fs::read_to_string(dir.path().join("tenants").join("acme.toml")).expect("reads");
+        assert!(theirs.contains("addr = \"127.0.0.1:7373\""), "{theirs}");
+        assert!(theirs.contains("coarse_k = 12"), "{theirs}");
+        let base = std::fs::read_to_string(dir.path().join("config.toml")).expect("reads");
+        assert!(!base.contains("pointer"), "{base}");
+
+        let refused = route(
+            &admin,
+            &request(
+                "POST",
+                "/api/settings",
+                Some("the-token"),
+                r#"{"company":"acme","values":{"models.enabled":true}}"#,
+            ),
+        )
+        .await;
+        assert_eq!(refused.status, 400);
+        let refused = route(
+            &admin,
+            &request(
+                "POST",
+                "/api/settings",
+                Some("the-token"),
+                r#"{"values":{"router.enabled":false}}"#,
+            ),
+        )
+        .await;
+        assert_eq!(
+            refused.status, 400,
+            "with a company, config.toml does not take a company's field"
+        );
     }
 
     /// The test chat's classifier key is in the Keys data though no config names it (U-D4).
