@@ -1,7 +1,7 @@
 # Flow handoffs: the company's flows as a graph (2 Dec 2026)
 
 State: **approved 2 Dec** (all decisions as proposed, the new public items, the two test changes, Q1 as proposed).
-Branch `flow-handoffs`, stacked on `company-map` (FH-3 draws on the company map, which is not in `main` yet). Step ids `FH-<n>`. Rules:
+Branch `flow-handoffs`, stacked on `company-map`; both merged into main 3 Dec (`9146717`, verify passed) with `flow-closing`. Step ids `FH-<n>`. Rules:
 `CLAUDE.md`, `docs/rust-guardrails.md`.
 Related: `2026-12-02-flow-switching.md` (the switch this extends: `FlowDecided`, its replay rule, D4 and D5),
 `2026-12-01-flow-offer-mid-turn.md` (the mid-turn offer recompute this reuses), `2026-11-26-flow-editor-fixes.md`
@@ -427,3 +427,5 @@ Files: `crates/components-std/src/sample_shop.rs`, `app/src/admin/sample_flows/`
   carrying four details spent the engine's 5 actions on four `remember_fact` calls and a status check and ended on
   "ran out of steps"; in the first run one reply came back in Czech to an English message.
   `node scripts/verify.mjs`: all steps passed in 61 s, 1,571 tests, 0 failed.
+- 2026-12-03. Merged into main with `company-map` and `flow-closing` (`9146717`); verify passed on main. Every step
+  is done, so this plan moves to `archive/`.

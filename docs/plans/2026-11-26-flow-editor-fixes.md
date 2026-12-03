@@ -328,7 +328,7 @@ lies over the canvas. Checked by `test-chat-check.mjs` steps 11-14 (trace, orpha
 
 **Left:** items 13-16 in the canvas view; merging `flow-editor-fixes` and this branch.
 
-## 8. Company map (branch `company-map`, 2 Dec 2026)
+## 8. Company map (branch `company-map`, 2 Dec 2026; merged into main 3 Dec)
 
 **Owner, 2 Dec:** "I don't understand what the flows are supposed to represent now, can you make it more visual? can
 the storage and memory be nodes as well, inputs could be from chat, or other trigger, maybe the reminders etc..? and

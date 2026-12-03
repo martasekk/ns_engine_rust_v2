@@ -4,7 +4,7 @@ State: **approved 2 Dec** (the owner: "One more fable review, then go, dont wait
 approve with changes, all taken in). The approval covers the public items and the test changes below. FC-1 measured
 on 2 Dec and missed two bars; the **amendment after FC-1** (a `closing` option for Jev, the tail clip, no hint) was
 approved by the owner on 3 Dec ("Yes") and overrides the Design where they differ. Branch `flow-closing`, stacked on
-`flow-handoffs`, which is stacked on `company-map`; none is in `main` yet. Step ids `FC-<n>`. Rules: `CLAUDE.md`,
+`flow-handoffs`, which is stacked on `company-map`; all three merged into main 3 Dec (`9146717`, verify passed). Step ids `FC-<n>`. Rules: `CLAUDE.md`,
 `docs/rust-guardrails.md`.
 Related: `2026-12-02-flow-switching.md` (the switch rule this changes, and FS-2, the Jev measurement reused here),
 `2026-12-02-flow-handoffs.md` (edges and the rest node; FH-4's live run found the problem; "sub-flows" in its "Not in
@@ -272,7 +272,7 @@ Files: `app/src/admin/flows.html`, `app/src/admin/try_chat.rs`.
 
 ## Progress
 
-- [ ] FC-1 measure: run 2 Dec, **two bars missed** (closings, continue); re-tested on a fresh set the same day; a
+- [x] FC-1 measure: run 2 Dec, **two bars missed** (closings, continue); re-tested on a fresh set the same day; a
   `closing` option and a tail clip proposed; the owner approved them 3 Dec
 - [x] FC-2 the rule: done 3 Dec (`ns-core` tests and clippy pass; the full verify runs with FC-3, since the engine
   test it flips lands there)
@@ -503,3 +503,6 @@ The owner picked "enforce once in code" from the three options after the live ch
 - 2026-12-03. The owner accepted all five changed assertions ("accept"): the two option lists from FC-3
   (`closing` added, `crates/engine/tests/flow_set.rs` and `crates/engine/tests/flow_handoff.rs`) and the three nudge
   tests in `crates/engine/tests/flow_pause.rs` listed above. Nothing on this branch waits for the owner now.
+- 2026-12-03. FC-1 ticked: its measurement is done, and the amendment the owner approved settles its two missed
+  bars. On the owner's "Yes, merge them", `flow-closing` (with `flow-handoffs` and `company-map` under it) was
+  merged into main (`9146717`); verify passed on main. Every step is done, so this plan moves to `archive/`.
