@@ -248,12 +248,9 @@ mod tests {
             Box::new(|| Timestamp(1)),
         );
         for i in 0..turns.len() {
-            e.run_turn(Incoming {
-                session: sid.clone(),
-                text: format!("turn {i}"),
-            })
-            .await
-            .unwrap();
+            e.run_turn(Incoming::text(sid.clone(), format!("turn {i}")))
+                .await
+                .unwrap();
         }
         (sid, store.load(&SessionId(name.into())).await.unwrap())
     }

@@ -300,10 +300,7 @@ impl ProbeRunner for LiveProbe {
         let engine = Engine::with_clock(parts, cfg, Box::new(|| Timestamp(0)));
         for text in d.user_inputs {
             engine
-                .run_turn(Incoming {
-                    session: sid.clone(),
-                    text,
-                })
+                .run_turn(Incoming::text(sid.clone(), text))
                 .await
                 .map_err(|e| e.to_string())?;
         }

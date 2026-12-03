@@ -1224,10 +1224,7 @@ impl Harness {
         };
         let engine = Engine::with_clock(b.build().unwrap(), cfg, clock(self.ticks.clone()));
         engine
-            .run_turn(Incoming {
-                session: session.clone(),
-                text: text.into(),
-            })
+            .run_turn(Incoming::text(session.clone(), text.into()))
             .await
             .unwrap();
         // M10 T5.1. The dispatcher, not `run_turn`, is what calls this on the

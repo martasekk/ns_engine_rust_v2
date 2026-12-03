@@ -219,10 +219,7 @@ pub(crate) async fn delivery(serve: &Arc<Serve>, request: &Request, peer: Socket
         let Some(tx) = serve.hub.sender_for(&arrival.tenant) else {
             return Response::refused(503);
         };
-        let incoming = Incoming {
-            session: arrival.session.clone(),
-            text: arrival.text.clone(),
-        };
+        let incoming = Incoming::text(arrival.session.clone(), arrival.text.clone());
         let handed =
             tokio::time::timeout(ENQUEUE_DEADLINE, serve.hub.hand_over(&tx, incoming)).await;
         if !matches!(handed, Ok(true)) {

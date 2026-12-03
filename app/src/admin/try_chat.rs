@@ -551,10 +551,7 @@ async fn turn(
     let before = run_state(chat.store.as_ref(), &scope, &set, on_before.as_deref()).await?;
     let engine = engine_for(&chat, &set, model, classifier)?;
     let reply = engine
-        .run_turn(Incoming {
-            session: session.clone(),
-            text,
-        })
+        .run_turn(Incoming::text(session.clone(), text))
         .await
         .map_err(|e| TryError::Engine(e.to_string()))?;
     let events = chat

@@ -191,10 +191,7 @@ async fn run_at(tier: Tier, name: &str, emissions: Vec<Emission>, cfg: EngineCon
         Box::new(|| Timestamp(42)),
     );
     let reply = e
-        .run_turn(Incoming {
-            session: sid.clone(),
-            text: "what is the time?".into(),
-        })
+        .run_turn(Incoming::text(sid.clone(), "what is the time?".into()))
         .await
         .unwrap();
     let taken = answer_offered.lock().expect("answer_offered").clone();
@@ -556,10 +553,7 @@ async fn the_engine_stops_at_the_request_cap() {
             },
             Box::new(|| Timestamp(42)),
         );
-        let say = |text: &str| Incoming {
-            session: sid.clone(),
-            text: text.into(),
-        };
+        let say = |text: &str| Incoming::text(sid.clone(), text.into());
         let first = e.run_turn(say("first")).await;
         assert!(first.is_ok(), "the first turn must complete: {first:?}");
         let second = e.run_turn(say("second")).await.map_err(|e| e.to_string());

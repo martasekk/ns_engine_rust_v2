@@ -351,10 +351,7 @@ async fn connection(listen: &Listen, stream: TcpStream, peer: SocketAddr) {
                 continue;
             }
         };
-        let incoming = Incoming {
-            session: session.clone(),
-            text,
-        };
+        let incoming = Incoming::text(session.clone(), text);
         // Looked up now rather than at the hello, so this waits on the
         // queue this company has at this moment and holds up nobody else.
         let Some(tx) = listen.hub.sender_for(&tenant) else {

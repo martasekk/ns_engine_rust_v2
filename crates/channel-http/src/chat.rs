@@ -174,10 +174,7 @@ pub(crate) async fn serve(
                 continue;
             }
         };
-        let incoming = Incoming {
-            session: session.clone(),
-            text,
-        };
+        let incoming = Incoming::text(session.clone(), text);
         // Looked up per message, so this waits on the queue that company has
         // at this moment and holds up nobody else's.
         let Some(tx) = serve.hub.sender_for(&tenant) else {

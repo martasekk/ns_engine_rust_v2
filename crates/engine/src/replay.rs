@@ -414,10 +414,7 @@ pub async fn replay_with(
     // 3. Re-feed the user inputs.
     for text in d.user_inputs {
         engine
-            .run_turn(Incoming {
-                session: session.clone(),
-                text,
-            })
+            .run_turn(Incoming::text(session.clone(), text))
             .await
             .map_err(|e| ReplayError::Engine(e.to_string()))?;
     }
@@ -502,12 +499,9 @@ mod tests {
             EngineConfig::default(),
             Box::new(|| Timestamp(42)),
         );
-        e.run_turn(Incoming {
-            session: sid.clone(),
-            text: "please replay me".into(),
-        })
-        .await
-        .unwrap();
+        e.run_turn(Incoming::text(sid.clone(), "please replay me".into()))
+            .await
+            .unwrap();
         let events = store.load(&sid).await.unwrap();
         (sid, events)
     }
@@ -575,12 +569,9 @@ mod tests {
             EngineConfig::default(),
             Box::new(|| Timestamp(1)),
         );
-        e.run_turn(Incoming {
-            session: sid.clone(),
-            text: "say hi".into(),
-        })
-        .await
-        .unwrap();
+        e.run_turn(Incoming::text(sid.clone(), "say hi".into()))
+            .await
+            .unwrap();
         let recorded = store.load(&sid).await.unwrap();
         let rejected_at = normalize(&recorded)
             .iter()

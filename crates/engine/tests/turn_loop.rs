@@ -136,10 +136,7 @@ async fn happy_path_tool_then_reply() {
     let e = engine_with(vec![echo_proposal("hi")], vec![], store.clone());
     let sid = SessionId("s1".into());
     let reply = e
-        .run_turn(Incoming {
-            session: sid.clone(),
-            text: "say hi".into(),
-        })
+        .run_turn(Incoming::text(sid.clone(), "say hi".into()))
         .await
         .unwrap();
     assert!(
@@ -174,10 +171,7 @@ async fn guard_denial_is_logged_and_turn_still_replies() {
     let e = engine_with(vec![echo_proposal("hi")], vec![guard], store.clone());
     let sid = SessionId("s2".into());
     let reply = e
-        .run_turn(Incoming {
-            session: sid.clone(),
-            text: "say hi".into(),
-        })
+        .run_turn(Incoming::text(sid.clone(), "say hi".into()))
         .await
         .unwrap();
     assert!(
@@ -209,10 +203,7 @@ async fn illegal_action_is_rejected_then_falls_through() {
     let e = engine_with(vec![bad], vec![], store.clone());
     let sid = SessionId("s3".into());
     let _ = e
-        .run_turn(Incoming {
-            session: sid.clone(),
-            text: "x".into(),
-        })
+        .run_turn(Incoming::text(sid.clone(), "x".into()))
         .await
         .unwrap();
     let events = store.load(&sid).await.unwrap();
@@ -238,18 +229,12 @@ async fn second_turn_continues_same_log() {
         store.clone(),
     );
     let sid = SessionId("s4".into());
-    e.run_turn(Incoming {
-        session: sid.clone(),
-        text: "one".into(),
-    })
-    .await
-    .unwrap();
-    e.run_turn(Incoming {
-        session: sid.clone(),
-        text: "two".into(),
-    })
-    .await
-    .unwrap();
+    e.run_turn(Incoming::text(sid.clone(), "one".into()))
+        .await
+        .unwrap();
+    e.run_turn(Incoming::text(sid.clone(), "two".into()))
+        .await
+        .unwrap();
     let events = store.load(&sid).await.unwrap();
     assert_eq!(
         events
@@ -327,10 +312,7 @@ async fn an_ungrounded_reply_is_flagged_logged_and_still_the_reply() {
         Box::new(|| Timestamp(42)),
     );
     let reply = e
-        .run_turn(Incoming {
-            session: sid.clone(),
-            text: "anything new?".into(),
-        })
+        .run_turn(Incoming::text(sid.clone(), "anything new?".into()))
         .await
         .unwrap();
     // What the emitter wrote, verbatim.
@@ -380,10 +362,7 @@ async fn a_reply_copied_out_of_its_own_prompt_is_logged_but_not_regenerated() {
         Box::new(|| Timestamp(42)),
     );
     let reply = e
-        .run_turn(Incoming {
-            session: sid.clone(),
-            text: "whats my name".into(),
-        })
+        .run_turn(Incoming::text(sid.clone(), "whats my name".into()))
         .await
         .unwrap();
     // The draft stands: observed, not overridden.
@@ -418,12 +397,9 @@ async fn grounded_reply_is_not_flagged_and_check_can_be_disabled() {
     let sid = SessionId("ground2".into());
     // ScriptedReplier echoes the trace, which is material by definition.
     let e = engine_with(vec![echo_proposal("hi")], vec![], store.clone());
-    e.run_turn(Incoming {
-        session: sid.clone(),
-        text: "say hi".into(),
-    })
-    .await
-    .unwrap();
+    e.run_turn(Incoming::text(sid.clone(), "say hi".into()))
+        .await
+        .unwrap();
     let events = store.load(&sid).await.unwrap();
     assert!(!events
         .iter()
@@ -444,10 +420,10 @@ async fn grounded_reply_is_not_flagged_and_check_can_be_disabled() {
     };
     let e = Engine::with_clock(b.build().unwrap(), cfg, Box::new(|| Timestamp(42)));
     let reply = e
-        .run_turn(Incoming {
-            session: SessionId("off".into()),
-            text: "anything new?".into(),
-        })
+        .run_turn(Incoming::text(
+            SessionId("off".into()),
+            "anything new?".into(),
+        ))
         .await
         .unwrap();
     assert_eq!(reply, "You have 42 orders waiting in Oslo.");
@@ -504,12 +480,9 @@ async fn emitter_context_includes_this_turn_actions() {
         EngineConfig::default(),
         Box::new(|| Timestamp(42)),
     );
-    e.run_turn(Incoming {
-        session: SessionId("c1".into()),
-        text: "say hi".into(),
-    })
-    .await
-    .unwrap();
+    e.run_turn(Incoming::text(SessionId("c1".into()), "say hi".into()))
+        .await
+        .unwrap();
 
     let seen = seen.lock().unwrap();
     assert!(seen.len() >= 2, "emitter consulted at least twice");
@@ -550,10 +523,7 @@ async fn persona_flows_from_config_to_the_model_that_answers() {
     };
     let e = Engine::with_clock(b.build().unwrap(), cfg, Box::new(|| Timestamp(42)));
     let reply = e
-        .run_turn(Incoming {
-            session: SessionId("p1".into()),
-            text: "hi".into(),
-        })
+        .run_turn(Incoming::text(SessionId("p1".into()), "hi".into()))
         .await
         .unwrap();
     assert_eq!(reply, "persona was: Tomáš the salesbot");
@@ -588,10 +558,7 @@ async fn the_answering_call_sees_the_user_text_and_the_verbatim_window() {
         Box::new(|| Timestamp(42)),
     );
     let r1 = e
-        .run_turn(Incoming {
-            session: sid.clone(),
-            text: "say first".into(),
-        })
+        .run_turn(Incoming::text(sid.clone(), "say first".into()))
         .await
         .unwrap();
     assert!(
@@ -599,10 +566,10 @@ async fn the_answering_call_sees_the_user_text_and_the_verbatim_window() {
         "no completed turn yet: {r1}"
     );
     let r2 = e
-        .run_turn(Incoming {
-            session: sid.clone(),
-            text: "what did you do before?".into(),
-        })
+        .run_turn(Incoming::text(
+            sid.clone(),
+            "what did you do before?".into(),
+        ))
         .await
         .unwrap();
     assert!(
@@ -632,12 +599,9 @@ async fn real_classification_tags_user_input_and_residual() {
         store.clone(),
     );
     let sid = SessionId("cls1".into());
-    e.run_turn(Incoming {
-        session: sid.clone(),
-        text: "please say hi now".into(),
-    })
-    .await
-    .unwrap();
+    e.run_turn(Incoming::text(sid.clone(), "please say hi now".into()))
+        .await
+        .unwrap();
     let events = store.load(&sid).await.unwrap();
     let called_args = events
         .iter()
@@ -728,10 +692,7 @@ async fn irreversible_action_is_staged_not_executed() {
     );
     let sid = SessionId("se1".into());
     let reply = e
-        .run_turn(Incoming {
-            session: sid.clone(),
-            text: "wipe it".into(),
-        })
+        .run_turn(Incoming::text(sid.clone(), "wipe it".into()))
         .await
         .unwrap();
     assert!(
@@ -775,12 +736,9 @@ async fn denied_action_is_removed_from_next_legal_set() {
         store.clone(),
     );
     let sid = SessionId("nar1".into());
-    e.run_turn(Incoming {
-        session: sid.clone(),
-        text: "x".into(),
-    })
-    .await
-    .unwrap();
+    e.run_turn(Incoming::text(sid.clone(), "x".into()))
+        .await
+        .unwrap();
     let events = store.load(&sid).await.unwrap();
     let reasons: Vec<&RejectReason> = events
         .iter()
@@ -859,10 +817,7 @@ async fn never_residual_rejection_forces_clarification() {
     );
     let sid = SessionId("clar1".into());
     let reply = e
-        .run_turn(Incoming {
-            session: sid.clone(),
-            text: "cancel my order".into(),
-        })
+        .run_turn(Incoming::text(sid.clone(), "cancel my order".into()))
         .await
         .unwrap();
     assert_eq!(reply, "Which order should I cancel?");
@@ -896,12 +851,9 @@ async fn confirmation_flow_executes_on_next_turn_yes() {
             vec![Arc::new(WipeTool::new())],
             store.clone(),
         );
-        e.run_turn(Incoming {
-            session: sid.clone(),
-            text: "wipe it".into(),
-        })
-        .await
-        .unwrap();
+        e.run_turn(Incoming::text(sid.clone(), "wipe it".into()))
+            .await
+            .unwrap();
     }
     // Turn 2: user says yes; emitter proposes confirm_pending.
     {
@@ -915,10 +867,7 @@ async fn confirmation_flow_executes_on_next_turn_yes() {
             store.clone(),
         );
         let reply = e
-            .run_turn(Incoming {
-                session: sid.clone(),
-                text: "yes".into(),
-            })
+            .run_turn(Incoming::text(sid.clone(), "yes".into()))
             .await
             .unwrap();
         assert!(
@@ -953,20 +902,17 @@ async fn pending_confirmation_expires_after_one_turn() {
             vec![Arc::new(WipeTool::new())],
             store.clone(),
         );
-        e.run_turn(Incoming {
-            session: sid.clone(),
-            text: "wipe it".into(),
-        })
-        .await
-        .unwrap();
+        e.run_turn(Incoming::text(sid.clone(), "wipe it".into()))
+            .await
+            .unwrap();
     }
     // Turn 2: user changes the subject; scripted emitter falls through to respond_directly.
     {
         let e = engine_with_tools(vec![], vec![Arc::new(WipeTool::new())], store.clone());
-        e.run_turn(Incoming {
-            session: sid.clone(),
-            text: "actually, what time is it?".into(),
-        })
+        e.run_turn(Incoming::text(
+            sid.clone(),
+            "actually, what time is it?".into(),
+        ))
         .await
         .unwrap();
     }
@@ -981,12 +927,9 @@ async fn pending_confirmation_expires_after_one_turn() {
             vec![Arc::new(WipeTool::new())],
             store.clone(),
         );
-        e.run_turn(Incoming {
-            session: sid.clone(),
-            text: "yes do it".into(),
-        })
-        .await
-        .unwrap();
+        e.run_turn(Incoming::text(sid.clone(), "yes do it".into()))
+            .await
+            .unwrap();
     }
     let events = store.load(&sid).await.unwrap();
     assert!(!events
@@ -1034,10 +977,7 @@ async fn remember_fact_stores_classified_fact_and_recall_bumps_uses() {
             Box::new(|| Timestamp(42)),
         );
         let reply = e
-            .run_turn(Incoming {
-                session: sid.clone(),
-                text: "my name is Martin".into(),
-            })
+            .run_turn(Incoming::text(sid.clone(), "my name is Martin".into()))
             .await
             .unwrap();
         // The turn recalls the fact it just stored. `uses` is still 0 in
@@ -1096,12 +1036,9 @@ async fn remember_fact_restatement_keeps_uses_and_raises_confidence() {
 
     // A grounded restatement promotes an unverified fact to full confidence.
     let e = engine_with(vec![remember("Martin")], vec![], store.clone());
-    e.run_turn(Incoming {
-        session: sid.clone(),
-        text: "my name is Martin".into(),
-    })
-    .await
-    .unwrap();
+    e.run_turn(Incoming::text(sid.clone(), "my name is Martin".into()))
+        .await
+        .unwrap();
     let f = store.facts("global", "user.name").await.unwrap().remove(0);
     assert_eq!(f.uses, 4, "3 kept, then one recall bump in the reply path");
     assert!((f.confidence - 1.0).abs() < 1e-6, "got {}", f.confidence);
@@ -1116,12 +1053,9 @@ async fn remember_fact_restatement_keeps_uses_and_raises_confidence() {
 
     // A new value supersedes: the old version stays in history with valid_to.
     let e = engine_with(vec![remember("Peter")], vec![], store.clone());
-    e.run_turn(Incoming {
-        session: sid.clone(),
-        text: "call me Peter".into(),
-    })
-    .await
-    .unwrap();
+    e.run_turn(Incoming::text(sid.clone(), "call me Peter".into()))
+        .await
+        .unwrap();
     let f = store.facts("global", "user.name").await.unwrap().remove(0);
     assert_eq!(f.value, serde_json::json!("Peter"));
     assert_eq!(f.uses, 5);
@@ -1135,12 +1069,9 @@ async fn remember_fact_restatement_keeps_uses_and_raises_confidence() {
     // An ungrounded value is flagged under the default policy: half
     // confidence, and a residual restatement only creeps up.
     let e = engine_with(vec![remember("Zed")], vec![], store.clone());
-    e.run_turn(Incoming {
-        session: sid.clone(),
-        text: "whatever".into(),
-    })
-    .await
-    .unwrap();
+    e.run_turn(Incoming::text(sid.clone(), "whatever".into()))
+        .await
+        .unwrap();
     let f = store.facts("global", "user.name").await.unwrap().remove(0);
     assert_eq!(f.value, serde_json::json!("Zed"));
     assert!((f.confidence - 0.5).abs() < 1e-6, "got {}", f.confidence);
@@ -1151,12 +1082,9 @@ async fn remember_fact_restatement_keeps_uses_and_raises_confidence() {
         "coarse clock: still sorts after the previous version"
     );
     let e = engine_with(vec![remember("Zed")], vec![], store.clone());
-    e.run_turn(Incoming {
-        session: sid.clone(),
-        text: "ok".into(),
-    })
-    .await
-    .unwrap();
+    e.run_turn(Incoming::text(sid.clone(), "ok".into()))
+        .await
+        .unwrap();
     let f = store.facts("global", "user.name").await.unwrap().remove(0);
     assert!((f.confidence - 0.6).abs() < 1e-6, "got {}", f.confidence);
     assert_eq!(
@@ -1215,10 +1143,10 @@ async fn facts_in_context_are_pinned_plus_relevant_with_previous_values() {
         Box::new(|| Timestamp(42)),
     );
     let reply = e
-        .run_turn(Incoming {
-            session: SessionId("sel".into()),
-            text: "is my order shipped?".into(),
-        })
+        .run_turn(Incoming::text(
+            SessionId("sel".into()),
+            "is my order shipped?".into(),
+        ))
         .await
         .unwrap();
     // pinned user.* first (newest validated first), the superseded value
@@ -1317,12 +1245,9 @@ async fn rolling_summary_follows_the_window_rebuilds_periodically_and_carries_tr
     );
     let mut appended = Vec::new();
     for turn in 1..=8 {
-        e.run_turn(Incoming {
-            session: sid.clone(),
-            text: format!("message {turn}"),
-        })
-        .await
-        .unwrap();
+        e.run_turn(Incoming::text(sid.clone(), format!("message {turn}")))
+            .await
+            .unwrap();
         appended.push(e.maybe_summarize(&sid).await.unwrap());
     }
     // window 2, every 2: summaries after turns 4, 6 and 8; the third is a
@@ -1363,10 +1288,7 @@ async fn rolling_summary_follows_the_window_rebuilds_periodically_and_carries_tr
         Box::new(|| Timestamp(42)),
     );
     let reply = e
-        .run_turn(Incoming {
-            session: sid.clone(),
-            text: "so?".into(),
-        })
+        .run_turn(Incoming::text(sid.clone(), "so?".into()))
         .await
         .unwrap();
     assert!(
@@ -1401,12 +1323,9 @@ async fn summarizer_failure_appends_nothing_and_zero_cadence_disables() {
         2,
     );
     for turn in 1..=4 {
-        e.run_turn(Incoming {
-            session: sid.clone(),
-            text: format!("m{turn}"),
-        })
-        .await
-        .unwrap();
+        e.run_turn(Incoming::text(sid.clone(), format!("m{turn}")))
+            .await
+            .unwrap();
         assert!(!e.maybe_summarize(&sid).await.unwrap());
     }
     let events = store.load(&sid).await.unwrap();
@@ -1418,12 +1337,9 @@ async fn summarizer_failure_appends_nothing_and_zero_cadence_disables() {
     let sid = SessionId("sumoff".into());
     let e = summarizing_engine(vec![], store.clone(), ScriptedSummarizer::default(), 0);
     for turn in 1..=6 {
-        e.run_turn(Incoming {
-            session: sid.clone(),
-            text: format!("m{turn}"),
-        })
-        .await
-        .unwrap();
+        e.run_turn(Incoming::text(sid.clone(), format!("m{turn}")))
+            .await
+            .unwrap();
         assert!(!e.maybe_summarize(&sid).await.unwrap());
     }
 }
@@ -1450,12 +1366,7 @@ async fn recall_searches_turns_beyond_the_window_and_facts() {
         } else {
             format!("chatter {turn}")
         };
-        e.run_turn(Incoming {
-            session: sid.clone(),
-            text,
-        })
-        .await
-        .unwrap();
+        e.run_turn(Incoming::text(sid.clone(), text)).await.unwrap();
     }
     // Turn 9: the emitter recalls; the window (6) hides turns 1–2.
     let e = engine_with(
@@ -1468,10 +1379,10 @@ async fn recall_searches_turns_beyond_the_window_and_facts() {
         store.clone(),
     );
     let reply = e
-        .run_turn(Incoming {
-            session: sid.clone(),
-            text: "what was the budget and my previous name?".into(),
-        })
+        .run_turn(Incoming::text(
+            sid.clone(),
+            "what was the budget and my previous name?".into(),
+        ))
         .await
         .unwrap();
     assert!(
@@ -1540,10 +1451,10 @@ async fn recall_searches_turns_beyond_the_window_and_facts() {
         store.clone(),
     );
     let reply = e
-        .run_turn(Incoming {
-            session: sid.clone(),
-            text: "did I mention a spaceship?".into(),
-        })
+        .run_turn(Incoming::text(
+            sid.clone(),
+            "did I mention a spaceship?".into(),
+        ))
         .await
         .unwrap();
     assert!(reply.contains("ToolReturned(ok: no matches)"), "{reply}");
@@ -1573,10 +1484,10 @@ async fn remember_fact_never_residual_policy_denies_ungrounded_values() {
     };
     let e = Engine::with_clock(b.build().unwrap(), cfg, Box::new(|| Timestamp(42)));
     let sid = SessionId("never".into());
-    e.run_turn(Incoming {
-        session: sid.clone(),
-        text: "can you reset the memory".into(),
-    })
+    e.run_turn(Incoming::text(
+        sid.clone(),
+        "can you reset the memory".into(),
+    ))
     .await
     .unwrap();
     // Seen live: "true" was never said by the user and got stored anyway.
@@ -1599,19 +1510,13 @@ async fn remember_fact_canonicalizes_key_spelling_variants() {
     };
     let sid = SessionId("canon".into());
     let e = engine_with(vec![remember("user.city")], vec![], store.clone());
-    e.run_turn(Incoming {
-        session: sid.clone(),
-        text: "I live in Brno".into(),
-    })
-    .await
-    .unwrap();
+    e.run_turn(Incoming::text(sid.clone(), "I live in Brno".into()))
+        .await
+        .unwrap();
     let e = engine_with(vec![remember("User_City")], vec![], store.clone());
-    e.run_turn(Incoming {
-        session: sid.clone(),
-        text: "Brno, as I said".into(),
-    })
-    .await
-    .unwrap();
+    e.run_turn(Incoming::text(sid.clone(), "Brno, as I said".into()))
+        .await
+        .unwrap();
     let facts = store.facts("global", "").await.unwrap();
     assert_eq!(facts.len(), 1, "one key, not two spellings");
     assert_eq!(facts[0].key, "user.city");
@@ -1642,10 +1547,7 @@ async fn forget_fact_soft_deletes_and_unknown_key_is_malformed() {
         store.clone(),
     );
     let reply = e
-        .run_turn(Incoming {
-            session: sid.clone(),
-            text: "forget my name".into(),
-        })
+        .run_turn(Incoming::text(sid.clone(), "forget my name".into()))
         .await
         .unwrap();
     assert!(reply.contains("forgot user.name"), "{reply}");
@@ -1689,12 +1591,9 @@ async fn forgetting_is_illegal_after_a_write_this_turn() {
         vec![],
         store.clone(),
     );
-    e.run_turn(Incoming {
-        session: sid.clone(),
-        text: "my name is now Peter".into(),
-    })
-    .await
-    .unwrap();
+    e.run_turn(Incoming::text(sid.clone(), "my name is now Peter".into()))
+        .await
+        .unwrap();
     let facts = store.facts("global", "user.name").await.unwrap();
     assert_eq!(facts.len(), 1, "the fresh fact survives the turn");
     let events = store.load(&sid).await.unwrap();
@@ -1727,12 +1626,9 @@ async fn forgetting_is_illegal_after_a_write_this_turn() {
         store.clone(),
     );
     let sid2 = SessionId("empty".into());
-    e.run_turn(Incoming {
-        session: sid2.clone(),
-        text: "reset".into(),
-    })
-    .await
-    .unwrap();
+    e.run_turn(Incoming::text(sid2.clone(), "reset".into()))
+        .await
+        .unwrap();
     let events = store.load(&sid2).await.unwrap();
     let reasons = rejection_reasons(&events);
     assert!(
@@ -1773,12 +1669,9 @@ async fn second_forget_fact_miss_narrows_the_schema() {
         vec![],
         store.clone(),
     );
-    e.run_turn(Incoming {
-        session: sid.clone(),
-        text: "forget it".into(),
-    })
-    .await
-    .unwrap();
+    e.run_turn(Incoming::text(sid.clone(), "forget it".into()))
+        .await
+        .unwrap();
     let events = store.load(&sid).await.unwrap();
     let reasons = rejection_reasons(&events);
     assert!(matches!(reasons[0], RejectReason::Malformed { .. }));
@@ -1814,10 +1707,10 @@ async fn forget_all_is_staged_then_purges_on_confirmation() {
     // junk fact instead).
     let e = engine_with(vec![forget_all()], vec![], store.clone());
     let reply = e
-        .run_turn(Incoming {
-            session: sid.clone(),
-            text: "can you reset the memory".into(),
-        })
+        .run_turn(Incoming::text(
+            sid.clone(),
+            "can you reset the memory".into(),
+        ))
         .await
         .unwrap();
     assert!(reply.contains("irreversible"), "{reply}");
@@ -1837,10 +1730,7 @@ async fn forget_all_is_staged_then_purges_on_confirmation() {
         store.clone(),
     );
     let reply = e
-        .run_turn(Incoming {
-            session: sid.clone(),
-            text: "yes".into(),
-        })
+        .run_turn(Incoming::text(sid.clone(), "yes".into()))
         .await
         .unwrap();
     assert!(reply.contains("forgot 2 facts"), "{reply}");
@@ -1874,12 +1764,9 @@ async fn remember_fact_without_value_is_malformed() {
         store.clone(),
     );
     let sid = SessionId("facts2".into());
-    e.run_turn(Incoming {
-        session: sid.clone(),
-        text: "hi".into(),
-    })
-    .await
-    .unwrap();
+    e.run_turn(Incoming::text(sid.clone(), "hi".into()))
+        .await
+        .unwrap();
     let events = store.load(&sid).await.unwrap();
     assert!(events.iter().any(|ev| matches!(
         &ev.kind,
@@ -1906,12 +1793,9 @@ async fn remember_fact_trims_stray_punctuation_from_key() {
         store.clone(),
     );
     let sid = SessionId("facts4".into());
-    e.run_turn(Incoming {
-        session: sid.clone(),
-        text: "my name is Martin".into(),
-    })
-    .await
-    .unwrap();
+    e.run_turn(Incoming::text(sid.clone(), "my name is Martin".into()))
+        .await
+        .unwrap();
     let stored = store.facts("global", "user.name").await.unwrap();
     assert_eq!(
         stored.len(),
@@ -1964,10 +1848,7 @@ async fn identical_call_repeated_in_one_turn_is_denied_every_time() {
     );
     let sid = SessionId("rep1".into());
     let reply = e
-        .run_turn(Incoming {
-            session: sid.clone(),
-            text: "say hi".into(),
-        })
+        .run_turn(Incoming::text(sid.clone(), "say hi".into()))
         .await
         .unwrap();
     let events = store.load(&sid).await.unwrap();
@@ -2003,12 +1884,9 @@ async fn same_action_with_different_args_is_not_a_repeat() {
         store.clone(),
     );
     let sid = SessionId("rep2".into());
-    e.run_turn(Incoming {
-        session: sid.clone(),
-        text: "x".into(),
-    })
-    .await
-    .unwrap();
+    e.run_turn(Incoming::text(sid.clone(), "x".into()))
+        .await
+        .unwrap();
     let events = store.load(&sid).await.unwrap();
     assert_eq!(tool_calls(&events, "echo"), 2);
     assert!(rejection_reasons(&events).is_empty());
@@ -2024,12 +1902,9 @@ async fn remember_fact_repeated_in_one_turn_is_denied_then_narrowed() {
     let store = Arc::new(InMemoryStore::new());
     let e = engine_with(vec![fact(), fact(), fact()], vec![], store.clone());
     let sid = SessionId("rep3".into());
-    e.run_turn(Incoming {
-        session: sid.clone(),
-        text: "my name is Martin".into(),
-    })
-    .await
-    .unwrap();
+    e.run_turn(Incoming::text(sid.clone(), "my name is Martin".into()))
+        .await
+        .unwrap();
     let events = store.load(&sid).await.unwrap();
     assert_eq!(tool_calls(&events, "remember_fact"), 1);
     let reasons = rejection_reasons(&events);
@@ -2057,12 +1932,9 @@ async fn remember_fact_with_junk_key_is_malformed() {
         store.clone(),
     );
     let sid = SessionId("facts3".into());
-    e.run_turn(Incoming {
-        session: sid.clone(),
-        text: "my name is Martin".into(),
-    })
-    .await
-    .unwrap();
+    e.run_turn(Incoming::text(sid.clone(), "my name is Martin".into()))
+        .await
+        .unwrap();
     let events = store.load(&sid).await.unwrap();
     assert!(events.iter().any(|ev| matches!(
         &ev.kind,
@@ -2125,10 +1997,7 @@ async fn fallback_reply_explains_provider_error() {
         EngineConfig::default(),
     );
     let reply = e
-        .run_turn(Incoming {
-            session: SessionId("why1".into()),
-            text: "hi".into(),
-        })
+        .run_turn(Incoming::text(SessionId("why1".into()), "hi".into()))
         .await
         .unwrap();
     assert!(
@@ -2180,10 +2049,7 @@ async fn a_terminal_provider_status_is_not_retried() {
         Box::new(|| Timestamp(42)),
     );
     let reply = e
-        .run_turn(Incoming {
-            session: sid.clone(),
-            text: "hi".into(),
-        })
+        .run_turn(Incoming::text(sid.clone(), "hi".into()))
         .await
         .unwrap();
     assert_eq!(
@@ -2228,12 +2094,9 @@ async fn a_transient_provider_status_uses_the_retry_budget() {
         Box::new(EmitProviderStatus(429, calls.clone())),
         EngineConfig::default(), // max_emit_retries = 3
     );
-    e.run_turn(Incoming {
-        session: SessionId("transient".into()),
-        text: "hi".into(),
-    })
-    .await
-    .unwrap();
+    e.run_turn(Incoming::text(SessionId("transient".into()), "hi".into()))
+        .await
+        .unwrap();
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
 }
 
@@ -2248,10 +2111,7 @@ async fn fallback_reply_explains_step_exhaustion() {
         EngineConfig::default(), // max_iterations = 5
     );
     let reply = e
-        .run_turn(Incoming {
-            session: SessionId("why2".into()),
-            text: "go".into(),
-        })
+        .run_turn(Incoming::text(SessionId("why2".into()), "go".into()))
         .await
         .unwrap();
     assert!(
@@ -2308,10 +2168,7 @@ async fn a_turn_that_settles_without_an_answer_falls_back_and_says_so() {
     );
     let sid = SessionId("why3".into());
     let reply = e
-        .run_turn(Incoming {
-            session: sid.clone(),
-            text: "hi".into(),
-        })
+        .run_turn(Incoming::text(sid.clone(), "hi".into()))
         .await
         .unwrap();
     assert!(
@@ -2342,10 +2199,7 @@ async fn cant_help_template_receives_reason_var() {
     };
     let e = engine_from(Box::new(EmitFailsWith(RATE_LIMITED)), cfg);
     let reply = e
-        .run_turn(Incoming {
-            session: SessionId("why4".into()),
-            text: "hi".into(),
-        })
+        .run_turn(Incoming::text(SessionId("why4".into()), "hi".into()))
         .await
         .unwrap();
     assert!(reply.starts_with("Nezvládnu: "), "{reply}");
@@ -2372,10 +2226,7 @@ async fn registered_cant_help_template_replaces_fallback() {
     };
     let e = Engine::with_clock(b.build().unwrap(), cfg, Box::new(|| Timestamp(42)));
     let reply = e
-        .run_turn(Incoming {
-            session: SessionId("tpl1".into()),
-            text: "x".into(),
-        })
+        .run_turn(Incoming::text(SessionId("tpl1".into()), "x".into()))
         .await
         .unwrap();
     assert_eq!(reply, "Promiň, to nezvládnu.");
@@ -2392,12 +2243,9 @@ async fn tool_args_failing_schema_are_rejected_as_malformed_not_called() {
     };
     let e = engine_with(vec![bad, echo_proposal("ok")], vec![], store.clone());
     let sid = SessionId("val".into());
-    e.run_turn(Incoming {
-        session: sid.clone(),
-        text: "go".into(),
-    })
-    .await
-    .unwrap();
+    e.run_turn(Incoming::text(sid.clone(), "go".into()))
+        .await
+        .unwrap();
     let events = store.load(&sid).await.unwrap();
     let reasons = rejection_reasons(&events);
     assert_eq!(reasons.len(), 1);
@@ -2449,12 +2297,9 @@ async fn alias_action_rewrites_a_near_miss_name_but_proposed_event_keeps_the_raw
     };
     let e = engine_with_rules(vec![p], store.clone(), rules);
     let sid = SessionId("alias".into());
-    e.run_turn(Incoming {
-        session: sid.clone(),
-        text: "go".into(),
-    })
-    .await
-    .unwrap();
+    e.run_turn(Incoming::text(sid.clone(), "go".into()))
+        .await
+        .unwrap();
     let events = store.load(&sid).await.unwrap();
     assert!(events
         .iter()
@@ -2482,10 +2327,7 @@ async fn normalize_arg_repairs_args_before_validation() {
     let e = engine_with_rules(vec![p], store.clone(), rules);
     let sid = SessionId("norm".into());
     let reply = e
-        .run_turn(Incoming {
-            session: sid.clone(),
-            text: "go".into(),
-        })
+        .run_turn(Incoming::text(sid.clone(), "go".into()))
         .await
         .unwrap();
     assert!(reply.contains("echo: hi"), "{reply}");
@@ -2521,12 +2363,9 @@ async fn aliased_action_still_goes_through_guards() {
     };
     let e = Engine::with_clock(b.build().unwrap(), cfg, Box::new(|| Timestamp(42)));
     let sid = SessionId("alias-guard".into());
-    e.run_turn(Incoming {
-        session: sid.clone(),
-        text: "go".into(),
-    })
-    .await
-    .unwrap();
+    e.run_turn(Incoming::text(sid.clone(), "go".into()))
+        .await
+        .unwrap();
     let events = store.load(&sid).await.unwrap();
     assert_eq!(tool_calls(&events, "echo"), 0);
     assert!(matches!(
@@ -2559,12 +2398,9 @@ async fn guidance_reaches_the_emitter_scoped_to_legal_actions() {
         ..EngineConfig::default()
     };
     let e = Engine::with_clock(b.build().unwrap(), cfg, Box::new(|| Timestamp(42)));
-    e.run_turn(Incoming {
-        session: SessionId("g".into()),
-        text: "go".into(),
-    })
-    .await
-    .unwrap();
+    e.run_turn(Incoming::text(SessionId("g".into()), "go".into()))
+        .await
+        .unwrap();
     assert_eq!(
         seen.lock().unwrap()[0],
         vec!["G".to_string(), "E".to_string()]
@@ -2610,10 +2446,7 @@ impl Channel for ScriptedChannel {
             let next = self.0.lock().unwrap().pop_front();
             match next {
                 Some(Step::Say(t)) => {
-                    return Ok(Incoming {
-                        session: SessionId("idle".into()),
-                        text: t.into(),
-                    })
+                    return Ok(Incoming::text(SessionId("idle".into()), t.into()))
                 }
                 Some(Step::Idle) => tokio::time::sleep(IDLE_STEP).await,
                 None => return Err(ChannelError::Closed),
@@ -2722,10 +2555,10 @@ impl Channel for HandshakeChannel {
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
             + 1;
         match received {
-            n @ (1 | 2) => Ok(Incoming {
-                session: SessionId("concurrent".into()),
-                text: format!("message {n}"),
-            }),
+            n @ (1 | 2) => Ok(Incoming::text(
+                SessionId("concurrent".into()),
+                format!("message {n}"),
+            )),
             _ => {
                 self.at_channel.notify_one();
                 self.summarized.notified().await;
@@ -2820,10 +2653,10 @@ async fn recall_reaches_earlier_sessions_of_the_same_scope() {
     // for it once it had a rolling summary.
     let legal = Arc::new(std::sync::Mutex::new(Vec::new()));
     let e = routed_engine(vec![], store.clone(), legal.clone());
-    e.run_turn(Incoming {
-        session: old.clone(),
-        text: "the deployment password is kept in the vault".into(),
-    })
+    e.run_turn(Incoming::text(
+        old.clone(),
+        "the deployment password is kept in the vault".into(),
+    ))
     .await
     .unwrap();
     store
@@ -2847,10 +2680,10 @@ async fn recall_reaches_earlier_sessions_of_the_same_scope() {
     // A new conversation, asking about it. The recall cue routes this Deep,
     // so the engine searches before proposing anything.
     let e = routed_engine(vec![], store.clone(), legal.clone());
-    e.run_turn(Incoming {
-        session: new.clone(),
-        text: "what did i tell you earlier about the deployment password".into(),
-    })
+    e.run_turn(Incoming::text(
+        new.clone(),
+        "what did i tell you earlier about the deployment password".into(),
+    ))
     .await
     .unwrap();
 
@@ -2938,10 +2771,10 @@ async fn a_chat_turn_is_offered_no_tools() {
     let store = Arc::new(InMemoryStore::new());
     let legal = Arc::new(std::sync::Mutex::new(Vec::new()));
     let e = routed_engine(vec![], store.clone(), legal.clone());
-    e.run_turn(Incoming {
-        session: SessionId("chat".into()),
-        text: "hello there, how are you".into(),
-    })
+    e.run_turn(Incoming::text(
+        SessionId("chat".into()),
+        "hello there, how are you".into(),
+    ))
     .await
     .unwrap();
 
@@ -2972,10 +2805,10 @@ async fn a_tool_proposed_on_a_chat_turn_widens_the_tier_instead_of_being_refused
         store.clone(),
         legal.clone(),
     );
-    e.run_turn(Incoming {
-        session: sid.clone(),
-        text: "hello there, how are you".into(),
-    })
+    e.run_turn(Incoming::text(
+        sid.clone(),
+        "hello there, how are you".into(),
+    ))
     .await
     .unwrap();
 
@@ -3033,10 +2866,10 @@ async fn a_time_question_on_the_chat_tier_carries_exactly_get_time() {
         },
         Box::new(|| Timestamp(42)),
     );
-    e.run_turn(Incoming {
-        session: sid.clone(),
-        text: "What time is it right now?".into(),
-    })
+    e.run_turn(Incoming::text(
+        sid.clone(),
+        "What time is it right now?".into(),
+    ))
     .await
     .unwrap();
 
@@ -3074,12 +2907,9 @@ async fn a_time_question_on_the_chat_tier_carries_exactly_get_time() {
     }
 
     // A chat turn with no cue of its own carries nothing, exactly as before.
-    e.run_turn(Incoming {
-        session: sid.clone(),
-        text: "thanks!".into(),
-    })
-    .await
-    .unwrap();
+    e.run_turn(Incoming::text(sid.clone(), "thanks!".into()))
+        .await
+        .unwrap();
     let after = store.load(&sid).await.unwrap();
     let second: Vec<Vec<String>> = registered_names(&after)
         .into_iter()
@@ -3103,10 +2933,10 @@ async fn a_deep_turn_recalls_before_the_first_proposal() {
     let sid = SessionId("deep".into());
     let legal = Arc::new(std::sync::Mutex::new(Vec::new()));
     let e = routed_engine(vec![], store.clone(), legal.clone());
-    e.run_turn(Incoming {
-        session: sid.clone(),
-        text: "what did i tell you earlier about the budget".into(),
-    })
+    e.run_turn(Incoming::text(
+        sid.clone(),
+        "what did i tell you earlier about the budget".into(),
+    ))
     .await
     .unwrap();
 
@@ -3156,10 +2986,10 @@ async fn budgeted_run(mode: BudgetMode, limit: u32, turns: u32) -> Vec<(Usage, C
         Box::new(|| Timestamp(42)),
     );
     for turn in 1..=turns {
-        e.run_turn(Incoming {
-            session: sid.clone(),
-            text: format!("message number {turn}, long enough to fill a window record"),
-        })
+        e.run_turn(Incoming::text(
+            sid.clone(),
+            format!("message number {turn}, long enough to fill a window record"),
+        ))
         .await
         .unwrap();
     }
@@ -3339,12 +3169,9 @@ async fn a_clipped_result_is_addressable_and_inspect_result_reaches_past_the_cap
         },
         Box::new(|| Timestamp(42)),
     );
-    e.run_turn(Incoming {
-        session: sid.clone(),
-        text: "what is on the screen".into(),
-    })
-    .await
-    .unwrap();
+    e.run_turn(Incoming::text(sid.clone(), "what is on the screen".into()))
+        .await
+        .unwrap();
 
     // Offered only once there is something to inspect.
     let legal = legal.lock().expect("legal").clone();
@@ -3465,12 +3292,9 @@ async fn a_turn_records_what_a_model_call_cost_and_was_shown() {
         },
         Box::new(|| Timestamp(42)),
     );
-    e.run_turn(Incoming {
-        session: sid.clone(),
-        text: "say hi".into(),
-    })
-    .await
-    .unwrap();
+    e.run_turn(Incoming::text(sid.clone(), "say hi".into()))
+        .await
+        .unwrap();
 
     let events = store.load(&sid).await.unwrap();
     let calls: Vec<(&Usage, &ContextManifest)> = events
@@ -3617,12 +3441,9 @@ async fn a_side_effect_is_persisted_before_the_reply_model_runs() {
         &sid,
         seen.clone(),
     );
-    e.run_turn(Incoming {
-        session: sid.clone(),
-        text: "my name is Martin".into(),
-    })
-    .await
-    .unwrap();
+    e.run_turn(Incoming::text(sid.clone(), "my name is Martin".into()))
+        .await
+        .unwrap();
 
     let seen = seen.lock().expect("seen").clone();
     assert!(
@@ -3656,12 +3477,9 @@ async fn a_pure_tool_result_is_not_flushed_early() {
     let sid = SessionId("pure".into());
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
     let e = engine_watching_the_store(vec![echo_proposal("hi")], store.clone(), &sid, seen.clone());
-    e.run_turn(Incoming {
-        session: sid.clone(),
-        text: "say hi".into(),
-    })
-    .await
-    .unwrap();
+    e.run_turn(Incoming::text(sid.clone(), "say hi".into()))
+        .await
+        .unwrap();
 
     assert!(
         seen.lock().expect("seen").is_empty(),
@@ -3689,10 +3507,7 @@ impl Channel for SessionsChannel {
     async fn recv(&self) -> Result<Incoming, ChannelError> {
         let next = self.0.lock().unwrap().pop_front();
         match next {
-            Some((s, t)) => Ok(Incoming {
-                session: SessionId(s.into()),
-                text: t.into(),
-            }),
+            Some((s, t)) => Ok(Incoming::text(SessionId(s.into()), t.into())),
             None => Err(ChannelError::Closed),
         }
     }
@@ -3847,10 +3662,7 @@ async fn usage_from_two_overlapping_turns_lands_on_their_own_model_calls() {
         },
         Box::new(|| Timestamp(42)),
     );
-    let message = |sid: &str| Incoming {
-        session: SessionId(sid.into()),
-        text: format!("hello from {sid}"),
-    };
+    let message = |sid: &str| Incoming::text(SessionId(sid.into()), format!("hello from {sid}"));
     let (reply_a, reply_b) = tokio::join!(e.run_turn(message("a")), e.run_turn(message("b")));
     reply_a.unwrap();
     reply_b.unwrap();
@@ -4384,10 +4196,7 @@ async fn a_fact_remembered_in_one_scope_is_invisible_from_another() {
         store.clone(),
     );
     let reply_a = e
-        .run_turn(Incoming {
-            session: a.clone(),
-            text: "I live in Brno".into(),
-        })
+        .run_turn(Incoming::text(a.clone(), "I live in Brno".into()))
         .await
         .unwrap();
     assert!(
@@ -4397,17 +4206,11 @@ async fn a_fact_remembered_in_one_scope_is_invisible_from_another() {
 
     let e = per_session_scope_engine(vec![recall_proposal("city")], store.clone());
     let recall_reply = e
-        .run_turn(Incoming {
-            session: b.clone(),
-            text: "which city do I live in?".into(),
-        })
+        .run_turn(Incoming::text(b.clone(), "which city do I live in?".into()))
         .await
         .unwrap();
     let plain_reply = e
-        .run_turn(Incoming {
-            session: b.clone(),
-            text: "are you sure?".into(),
-        })
+        .run_turn(Incoming::text(b.clone(), "are you sure?".into()))
         .await
         .unwrap();
 
@@ -4438,10 +4241,7 @@ async fn a_fact_remembered_in_one_scope_is_invisible_from_another() {
     // The same recall in `a`'s scope finds the fact: the fixture bites.
     let e = per_session_scope_engine(vec![recall_proposal("city")], store.clone());
     let reply_a = e
-        .run_turn(Incoming {
-            session: a.clone(),
-            text: "which city do I live in?".into(),
-        })
+        .run_turn(Incoming::text(a.clone(), "which city do I live in?".into()))
         .await
         .unwrap();
     assert!(
@@ -4533,12 +4333,9 @@ async fn probed_turn(
         ..EngineConfig::default()
     };
     let e = Engine::with_clock(b.build().unwrap(), cfg, Box::new(|| Timestamp(42)));
-    e.run_turn(Incoming {
-        session: sid.clone(),
-        text: "what is my name".into(),
-    })
-    .await
-    .unwrap();
+    e.run_turn(Incoming::text(sid.clone(), "what is my name".into()))
+        .await
+        .unwrap();
     let events = store.load(&sid).await.unwrap();
     let manifests = events
         .iter()
@@ -4676,17 +4473,17 @@ async fn obligations_drop_after_the_window_and_before_facts() {
         Box::new(|| Timestamp(42)),
     );
     for turn in 1..=3 {
-        e.run_turn(Incoming {
-            session: sid.clone(),
-            text: format!("earlier message {turn}, long enough to fill a window record"),
-        })
+        e.run_turn(Incoming::text(
+            sid.clone(),
+            format!("earlier message {turn}, long enough to fill a window record"),
+        ))
         .await
         .unwrap();
     }
-    e.run_turn(Incoming {
-        session: sid.clone(),
-        text: "where is my order? and what is the invoice status? show me the delivery".into(),
-    })
+    e.run_turn(Incoming::text(
+        sid.clone(),
+        "where is my order? and what is the invoice status? show me the delivery".into(),
+    ))
     .await
     .unwrap();
 
@@ -4753,10 +4550,7 @@ async fn a_reply_leaving_an_obligation_unaddressed_is_flagged_and_still_sent() {
             Box::new(|| Timestamp(42)),
         );
         let reply = e
-            .run_turn(Incoming {
-                session: sid.clone(),
-                text: "where is my order?".into(),
-            })
+            .run_turn(Incoming::text(sid.clone(), "where is my order?".into()))
             .await
             .unwrap();
         let flagged = store
@@ -4819,12 +4613,9 @@ async fn a_reply_quoting_a_fact_value_records_that_fact_as_cited() {
             ..EngineConfig::default()
         };
         let e = Engine::with_clock(b.build().unwrap(), cfg, Box::new(|| Timestamp(42)));
-        e.run_turn(Incoming {
-            session: sid.clone(),
-            text: "what is my name".into(),
-        })
-        .await
-        .unwrap();
+        e.run_turn(Incoming::text(sid.clone(), "what is my name".into()))
+            .await
+            .unwrap();
         store
             .load(&sid)
             .await
@@ -4897,10 +4688,7 @@ async fn offered(
     let legal = Arc::new(std::sync::Mutex::new(Vec::new()));
     let e = probe_engine(store, legal.clone(), cfg);
     let _ = e
-        .run_turn(Incoming {
-            session: SessionId(sid.into()),
-            text: text.into(),
-        })
+        .run_turn(Incoming::text(SessionId(sid.into()), text.into()))
         .await;
     let seen = legal.lock().expect("legal").clone();
     seen.into_iter().next().unwrap_or_default()
@@ -5139,12 +4927,9 @@ async fn depth_run(depth: nscore::Depth, text: &str, proposals: Vec<Proposal>) -
         },
         Box::new(|| Timestamp(42)),
     );
-    e.run_turn(Incoming {
-        session: sid.clone(),
-        text: text.into(),
-    })
-    .await
-    .unwrap();
+    e.run_turn(Incoming::text(sid.clone(), text.into()))
+        .await
+        .unwrap();
     // Taken before the await: a `MutexGuard` held across one is not `Send`.
     let taken_arrays = arrays.lock().expect("arrays").clone();
     let taken_traces = traces.lock().expect("traces").clone();
@@ -5445,10 +5230,10 @@ async fn a_turn_never_calls_embed_on_the_shipped_default() {
     let dir = tempfile::tempdir().unwrap();
     let (store, embeds) = hybrid_store(&dir);
     let e = hybrid_engine(store.clone(), Tier::Deep, EngineConfig::default());
-    e.run_turn(Incoming {
-        session: SessionId("s".into()),
-        text: "what did I say about the invoices".into(),
-    })
+    e.run_turn(Incoming::text(
+        SessionId("s".into()),
+        "what did I say about the invoices".into(),
+    ))
     .await
     .unwrap();
     assert_eq!(
@@ -5484,10 +5269,10 @@ async fn a_chat_tier_turn_issues_no_embed_call() {
         ..EngineConfig::default()
     };
     let chat = hybrid_engine(store.clone(), Tier::Chat, on());
-    chat.run_turn(Incoming {
-        session: sid.clone(),
-        text: "where do I find billing documents".into(),
-    })
+    chat.run_turn(Incoming::text(
+        sid.clone(),
+        "where do I find billing documents".into(),
+    ))
     .await
     .unwrap();
     assert_eq!(
@@ -5499,10 +5284,10 @@ async fn a_chat_tier_turn_issues_no_embed_call() {
     // And the same message on the deep tier does dial it — otherwise the
     // assertion above would pass on a knob that never works anywhere.
     let deep = hybrid_engine(store, Tier::Deep, on());
-    deep.run_turn(Incoming {
-        session: sid,
-        text: "where do I find billing documents".into(),
-    })
+    deep.run_turn(Incoming::text(
+        sid,
+        "where do I find billing documents".into(),
+    ))
     .await
     .unwrap();
     assert!(
@@ -5551,10 +5336,10 @@ async fn exemplars_enter_as_a_tool_returned_not_as_a_context_block() {
             ..EngineConfig::default()
         },
     );
-    e.run_turn(Incoming {
-        session: sid.clone(),
-        text: "print the invoices again".into(),
-    })
+    e.run_turn(Incoming::text(
+        sid.clone(),
+        "print the invoices again".into(),
+    ))
     .await
     .unwrap();
 
@@ -5615,10 +5400,10 @@ async fn a_chat_tier_turn_retrieves_no_exemplars() {
             ..EngineConfig::default()
         },
     );
-    e.run_turn(Incoming {
-        session: sid.clone(),
-        text: "print the invoices again".into(),
-    })
+    e.run_turn(Incoming::text(
+        sid.clone(),
+        "print the invoices again".into(),
+    ))
     .await
     .unwrap();
     let events = store.load(&sid).await.unwrap();
@@ -5737,12 +5522,9 @@ async fn a_chat_turn_selects_facts_lexically_even_with_hybrid_on() {
     );
     // A query the lexical retriever can serve on its own — the whole claim is
     // that a Chat turn still gets its facts, just without the round trip.
-    e.run_turn(Incoming {
-        session: sid.clone(),
-        text: "what is my city".into(),
-    })
-    .await
-    .unwrap();
+    e.run_turn(Incoming::text(sid.clone(), "what is my city".into()))
+        .await
+        .unwrap();
 
     assert!(
         !saw_fact_docs(&docs, "user city"),
@@ -5770,12 +5552,9 @@ async fn a_deep_turn_selects_facts_hybrid_when_on() {
     docs.lock().unwrap().clear();
 
     let off = fact_engine(store.clone(), Tier::Deep, EngineConfig::default());
-    off.run_turn(Incoming {
-        session: sid.clone(),
-        text: "kde bydlím?".into(),
-    })
-    .await
-    .unwrap();
+    off.run_turn(Incoming::text(sid.clone(), "kde bydlím?".into()))
+        .await
+        .unwrap();
     assert!(
         !saw_fact_docs(&docs, "user city"),
         "with the knob off the fact path is `search_facts`, as it always was"
@@ -5790,12 +5569,9 @@ async fn a_deep_turn_selects_facts_hybrid_when_on() {
             ..EngineConfig::default()
         },
     );
-    on.run_turn(Incoming {
-        session: sid,
-        text: "kde bydlím?".into(),
-    })
-    .await
-    .unwrap();
+    on.run_turn(Incoming::text(sid, "kde bydlím?".into()))
+        .await
+        .unwrap();
     assert!(
         saw_fact_docs(&docs, "user city"),
         "a Deep turn with [recall] hybrid on reranks fact documents: {:?}",
@@ -5823,10 +5599,7 @@ struct BurstChannel(std::sync::Mutex<std::collections::VecDeque<&'static str>>);
 impl Channel for BurstChannel {
     async fn recv(&self) -> Result<Incoming, ChannelError> {
         match self.0.lock().unwrap().pop_front() {
-            Some(t) => Ok(Incoming {
-                session: SessionId("burst".into()),
-                text: t.into(),
-            }),
+            Some(t) => Ok(Incoming::text(SessionId("burst".into()), t.into())),
             None => Err(ChannelError::Closed),
         }
     }
@@ -5957,12 +5730,9 @@ async fn every_manifest_of_a_turn_names_the_session_scope() {
         },
         Box::new(|| Timestamp(42)),
     );
-    e.run_turn(Incoming {
-        session: sid.clone(),
-        text: "hello from zeta".into(),
-    })
-    .await
-    .unwrap();
+    e.run_turn(Incoming::text(sid.clone(), "hello from zeta".into()))
+        .await
+        .unwrap();
     assert!(
         e.maybe_summarize(&sid).await.unwrap(),
         "the summary boundary was crossed"
@@ -6040,17 +5810,11 @@ async fn two_engines_on_separate_stores_do_not_see_each_others_events() {
     // The same session id on both, so nothing but the store separates them.
     let sid = SessionId("shared".into());
     engine_a
-        .run_turn(Incoming {
-            session: sid.clone(),
-            text: "i live in Praha".into(),
-        })
+        .run_turn(Incoming::text(sid.clone(), "i live in Praha".into()))
         .await
         .unwrap();
     engine_b
-        .run_turn(Incoming {
-            session: sid.clone(),
-            text: "my name is Bruno".into(),
-        })
+        .run_turn(Incoming::text(sid.clone(), "my name is Bruno".into()))
         .await
         .unwrap();
 

@@ -413,10 +413,10 @@ mod tests {
                 parked: true,
                 ..Queue::default()
             });
-            q.messages.push_back(Incoming {
-                session: SessionId(format!("{tenant}/s1")),
-                text: text.to_string(),
-            });
+            q.messages.push_back(Incoming::text(
+                SessionId(format!("{tenant}/s1")),
+                text.to_string(),
+            ));
             let notify = q.notify.clone();
             let wake = if q.parked && !q.woken {
                 q.woken = true;

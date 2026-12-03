@@ -62,10 +62,7 @@ pub(crate) async fn one_message(
         // The shard is shutting down. Retryable, and said so.
         return Response::refused(503);
     };
-    let incoming = Incoming {
-        session: session.clone(),
-        text: body.text,
-    };
+    let incoming = Incoming::text(session.clone(), body.text);
     if !serve.hub.hand_over(&tx, incoming).await {
         return Response::refused(503);
     }

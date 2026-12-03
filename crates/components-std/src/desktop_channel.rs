@@ -145,7 +145,7 @@ impl<C: Channel> Channel for WithDesktop<C> {
                     // model needs in the turn.
                     let session = self.session.lock().expect("session lock").clone();
                     println!("desk> {}", m.text);
-                    Ok(Incoming { session, text: m.text })
+                    Ok(Incoming::text(session, m.text))
                 }
                 // The poller is gone; the desktop is an addition, not a
                 // dependency, so fall back to the inner channel for good.
@@ -207,10 +207,7 @@ mod tests {
             match next {
                 // Deliberately not "cli": the desktop line must pick this up
                 // rather than assume the CLI channel's id.
-                Some(text) => Ok(Incoming {
-                    session: SessionId("wrapped".into()),
-                    text,
-                }),
+                Some(text) => Ok(Incoming::text(SessionId("wrapped".into()), text)),
                 // Nothing scripted: block, so the desktop branch is the only
                 // one that can complete.
                 None => {

@@ -42,10 +42,7 @@ async fn full_turn_persists_to_sqlite_and_chain_survives_reopen() {
             Box::new(|| Timestamp(42)),
         );
         let reply = e
-            .run_turn(Incoming {
-                session: sid.clone(),
-                text: "say hello".into(),
-            })
+            .run_turn(Incoming::text(sid.clone(), "say hello".into()))
             .await
             .unwrap();
         assert!(reply.contains("echo: hello"));
@@ -72,12 +69,9 @@ async fn full_turn_persists_to_sqlite_and_chain_survives_reopen() {
             EngineConfig::default(),
             Box::new(|| Timestamp(43)),
         );
-        e.run_turn(Incoming {
-            session: sid.clone(),
-            text: "and again".into(),
-        })
-        .await
-        .unwrap();
+        e.run_turn(Incoming::text(sid.clone(), "and again".into()))
+            .await
+            .unwrap();
 
         let events = store.load(&sid).await.unwrap();
         assert_eq!(events.last().unwrap().turn, 2);
@@ -128,14 +122,8 @@ async fn two_overlapping_turns_on_one_session_lose_one_silently() {
         Box::new(|| Timestamp(42)),
     );
 
-    let first = Incoming {
-        session: sid.clone(),
-        text: "first message".into(),
-    };
-    let second = Incoming {
-        session: sid.clone(),
-        text: "second message".into(),
-    };
+    let first = Incoming::text(sid.clone(), "first message".into());
+    let second = Incoming::text(sid.clone(), "second message".into());
     let (r1, r2) = tokio::join!(e.run_turn(first), e.run_turn(second));
     // Both messages were answered ...
     assert!(!r1.unwrap().is_empty());

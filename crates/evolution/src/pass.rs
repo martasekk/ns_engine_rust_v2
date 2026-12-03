@@ -1206,12 +1206,9 @@ mod tests {
             EngineConfig::default(),
             Box::new(|| Timestamp(1)),
         );
-        e.run_turn(Incoming {
-            session: SessionId(name.into()),
-            text: "go".into(),
-        })
-        .await
-        .unwrap();
+        e.run_turn(Incoming::text(SessionId(name.into()), "go".into()))
+            .await
+            .unwrap();
     }
 
     /// A reply that answers in the user's own words — and, when the user
@@ -1278,12 +1275,9 @@ mod tests {
             EngineConfig::default(),
             Box::new(|| Timestamp(1)),
         );
-        e.run_turn(Incoming {
-            session: SessionId(name.into()),
-            text: text.into(),
-        })
-        .await
-        .unwrap();
+        e.run_turn(Incoming::text(SessionId(name.into()), text.into()))
+            .await
+            .unwrap();
     }
 
     fn typo() -> Proposal {

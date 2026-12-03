@@ -330,6 +330,13 @@ pub struct Incoming {
     pub text: String,
 }
 
+impl Incoming {
+    /// A plain text message: what every channel sends today.
+    pub fn text(session: SessionId, text: String) -> Self {
+        Self { session, text }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

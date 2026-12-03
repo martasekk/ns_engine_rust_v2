@@ -268,10 +268,7 @@ impl Chat {
             ..EngineConfig::default()
         };
         Engine::with_clock(b.build().unwrap(), cfg, Box::new(|| Timestamp(42)))
-            .run_turn(Incoming {
-                session: self.sid.clone(),
-                text: text.into(),
-            })
+            .run_turn(Incoming::text(self.sid.clone(), text.into()))
             .await
             .unwrap();
         self.seen.lock().unwrap()[before..].to_vec()
