@@ -1,0 +1,261 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ns-engine admin</title>
+<!-- The shell of `ns-app admin`: one bar (title, company picker, tabs) and one container per part.
+     The flow editor is the Flows tab (#flows-app); Bot, Connectors, Keys and Advanced are the
+     settings (#settings-app). The scripts and the one sheet are compiled in and served at
+     /ui/<name>. docs/plans/2026-12-03-one-app-ui.md, steps UI-1 and UI-2. -->
+<link rel="stylesheet" href="/ui/app.css">
+<style>
+  /* --top is the bar's height: the settings start below it, the editor's panels move down by it. */
+  :root { --top: 44px; }
+  * { box-sizing: border-box; }
+  /* Both scripts hide things with the `hidden` attribute, the tab containers included; a rule that
+     sets `display` must not win over it. */
+  [hidden] { display: none !important; }
+  body { margin: 0; }
+  #shell-bar { position: fixed; top: 0; left: 0; right: 0; height: var(--top); z-index: 20;
+    display: flex; align-items: center; gap: 16px; padding: 0 14px;
+    background: #1c1f26; border-bottom: 1px solid #2a2e38; color: #d7dae0;
+    font: 14px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  #shell-bar .shell-title { font-weight: 600; white-space: nowrap; }
+  #shell-company { font: inherit; color: #d7dae0; background: #14161a; border: 1px solid #2a2e38;
+    border-radius: 6px; padding: 3px 8px; max-width: 220px; }
+  #shell-tabs { display: flex; gap: 2px; height: 100%; overflow-x: auto; }
+  #shell-tabs button { background: none; border: none; border-bottom: 2px solid transparent;
+    color: #8a90a0; font: inherit; padding: 0 12px; cursor: pointer; white-space: nowrap; }
+  #shell-tabs button:hover { color: #d7dae0; }
+  #shell-tabs button[aria-selected="true"] { color: #d7dae0; border-bottom-color: #5b9dd9; }
+  #shell-notice { margin: 0; padding: calc(var(--top) + 24px) 24px 0;
+    font: 15px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif; }
+</style>
+</head>
+<body>
+<header id="shell-bar">
+  <span class="shell-title">ns-engine</span>
+  <select id="shell-company" title="the company these tabs are for" hidden></select>
+  <nav id="shell-tabs">
+    <button data-tab="flows" aria-selected="false">Flows</button>
+    <button data-tab="bot" aria-selected="false">Bot</button>
+    <button data-tab="connectors" aria-selected="false">Connectors</button>
+    <button data-tab="keys" aria-selected="false">Keys</button>
+    <button data-tab="advanced" aria-selected="false">Advanced</button>
+  </nav>
+</header>
+<p id="shell-notice" hidden>No token for this run: open the link <code>ns-app admin</code> printed.</p>
+
+<div id="settings-app" hidden>
+  <div class="where" id="settings-root"></div>
+  <main id="settings-main"></main>
+</div>
+
+<div id="flows-app" hidden>
+<!-- In heading order: the page (h1), the open flow (h2), then its nodes and the inspector (h3).
+     Every block is position: fixed, so this order decides nothing about where it is drawn. -->
+<div id="left" class="panel">
+  <h1>Flows</h1>
+  <div id="flowlist" class="muted">loading…</div>
+  <div id="tree"></div>
+  <div class="foot">
+    <button onclick="newFlow()">+ flow</button>
+    <button id="cmapbtn" onclick="setMapMode('company')" hidden
+      title="every flow of the company: what switches them on, the tools they unlock, the details they share">company map</button>
+    <button id="mapbtn" onclick="setMapMode(mapMode === 'lanes' ? 'canvas' : 'lanes')">canvas view</button>
+    <button class="canvasonly" onclick="fitView()">fit view</button>
+    <button class="canvasonly" onclick="autoLayout(true); fitView()">auto-layout</button>
+  </div>
+</div>
+
+<div id="topbar" class="panel" hidden>
+  <h2 id="title"></h2>
+  <span class="muted" style="white-space:nowrap">latest v<span id="latest">?</span>
+    → saves as v<span id="nextv">?</span></span>
+  <span id="history"></span>
+  <button id="chatbtn" onclick="toggleChat()"
+    title="type as a customer and watch this flow drive the engine, against a made-up shop">Test chat</button>
+  <button onclick="runValidate()">Validate</button>
+  <button class="primary" onclick="save()"
+    title="saves a new version; restart ns-app for companies running this flow to pick it up">Save</button>
+</div>
+<div id="report"></div>
+
+<div id="viewport"><div id="world"><svg id="edges"></svg></div></div>
+
+<div id="lanes" hidden><div id="lanesin"></div><div id="usedby" class="hint"></div></div>
+
+<div id="cmap" hidden><div id="cmapin"></div></div>
+
+<div id="right" class="panel" hidden>
+  <div id="modetoggle"><b id="mode-ui" onclick="setMode('ui')">UI</b><b id="mode-json"
+    onclick="setMode('json')">JSON</b></div>
+  <h3 id="objtitle">nothing selected</h3>
+  <div class="path" id="objpath"></div>
+  <div id="objnote" class="notrun" hidden></div>
+  <div id="objform" hidden></div>
+  <textarea id="objedit"></textarea>
+  <div class="btns" id="jsonbtns">
+    <button class="primary" onclick="applyObj()">Apply</button>
+    <button class="row-del" id="objdel" onclick="deleteObj()" hidden>delete</button>
+  </div>
+  <div class="hint" id="objhint"></div>
+</div>
+
+<div id="chat" class="panel" hidden>
+  <h3>Test chat <span class="muted" id="chatmodel"></span><b onclick="toggleChat()" title="close">✕</b></h3>
+  <div id="slots"></div>
+  <div id="offer"></div>
+  <div id="log"></div>
+  <form id="chatform" onsubmit="sendChat(event)">
+    <input id="chatin" autocomplete="off" placeholder="Where is my order ZR-1002?">
+    <button class="primary" id="chatsend">Send</button>
+  </form>
+  <div class="foot">
+    <button onclick="resetChat()" title="forget this chat's messages and details, and restock the sample shop">reset chat</button>
+    <button onclick="seedSamples()" title="adds the sample flows (order_status, returns, arrange_pickup, triage) that are not there yet; never overwrites one">load sample flows</button>
+    <button onclick="toggleShop()">sample shop data</button>
+  </div>
+  <div id="shopdata" hidden></div>
+</div>
+
+<div id="zoomhud" hidden><b onclick="undo()" title="undo (Ctrl+Z)">↶</b><b onclick="redo()"
+    title="redo (Ctrl+Shift+Z)">↷</b> ·
+  <b onclick="zoomBy(1/1.2)">−</b>
+  <span id="zoomlvl">100%</span> <b onclick="zoomBy(1.2)">+</b>
+  <b onclick="fitView()" title="fit the whole flow into the window">fit</b>
+  <span class="muted" style="margin-left:6px"
+    title="Ctrl+Z undo · Ctrl+Shift+Z redo · Ctrl+C/X/V copy/cut/paste the selected object · Ctrl+D duplicate · Del delete · Ctrl+S save · Esc cancel">keys?</span></div>
+
+<div id="ctx" hidden></div>
+</div>
+
+<script>
+// The shell. It runs before either part's script: it takes the token out of the link, settles which
+// company the page is for, then loads /ui/flows.js and /ui/settings.js. flows.js is a global script
+// (its buttons call its functions by name); settings.js keeps to a scope of its own. The one name
+// the shell adds to the page is window.nsShell.
+(() => {
+  const TABS = ["flows", "bot", "connectors", "keys", "advanced"];
+  const KEY = "ns_admin_token";
+  const flowsApp = document.getElementById("flows-app");
+  const settingsApp = document.getElementById("settings-app");
+  const notice = document.getElementById("shell-notice");
+  const picker = document.getElementById("shell-company");
+  const buttons = [...document.querySelectorAll("#shell-tabs button")];
+
+  // The token is in the link's fragment, which is never sent with a request. Kept in sessionStorage
+  // so a reload of this browser tab still works; the fragment then names the tab instead.
+  const fromHash = new URLSearchParams(location.hash.slice(1)).get("token");
+  if (fromHash) sessionStorage.setItem(KEY, fromHash);
+  const token = sessionStorage.getItem(KEY) || "";
+
+  const named = location.hash.slice(1);
+  // The page opens on Flows, at / and at /flows alike.
+  let tab = TABS.includes(named) ? named : "flows";
+  // The company is a load-time value for both scripts: switching it reloads the page.
+  let company = new URLSearchParams(location.search).get("company");
+
+  function address() {
+    const query = new URLSearchParams(location.search);
+    if (company) query.set("company", company);
+    const q = query.toString();
+    return location.pathname + (q ? "?" + q : "") + "#" + tab;
+  }
+
+  function showTab(name) {
+    // The no-token line stays the whole page: there is nothing behind the tabs.
+    if (!notice.hidden) return;
+    tab = name;
+    document.body.dataset.tab = name;
+    document.body.classList.toggle("tab-flows", name === "flows");
+    flowsApp.hidden = name !== "flows";
+    settingsApp.hidden = name === "flows";
+    for (const b of buttons) b.setAttribute("aria-selected", String(b.dataset.tab === name));
+    try { history.replaceState(null, "", address()); } catch (e) {}
+    window.dispatchEvent(new CustomEvent("ns:tab", { detail: name }));
+    // The editor measures its lanes and company map, which measure as nothing while hidden.
+    if (name === "flows" && typeof flowsTabShown === "function") {
+      try { flowsTabShown(); } catch (e) { console.error(e); }
+    }
+  }
+
+  // A full reload with ?company=<id>, keeping the tab; the editor asks first about unsaved edits.
+  // False when the user keeps them, and nothing is reloaded.
+  function switchCompany(id) {
+    if (typeof flowsMayLeave === "function" && !flowsMayLeave()) {
+      picker.value = company || "";
+      return false;
+    }
+    // The same company: the address would differ at most in its fragment, so assign would not
+    // reload. Reload instead, so the picker and the lists are rebuilt.
+    if (id === company) { location.reload(); return true; }
+    const query = new URLSearchParams(location.search);
+    query.set("company", id);
+    location.assign(location.pathname + "?" + query.toString() + "#" + tab);
+    return true;
+  }
+
+  function noToken(text) {
+    notice.textContent = text;
+    notice.hidden = false;
+    flowsApp.hidden = true;
+    settingsApp.hidden = true;
+    // Without a token neither part's script loads, so there is no tab to show.
+    document.getElementById("shell-tabs").hidden = true;
+    picker.hidden = true;
+  }
+
+  function loadScripts() {
+    for (const name of ["flows.js", "settings.js"]) {
+      const script = document.createElement("script");
+      script.src = "/ui/" + name;
+      script.async = false;
+      document.body.append(script);
+    }
+  }
+
+  window.nsShell = { showTab, switchCompany };
+  for (const b of buttons) b.addEventListener("click", () => showTab(b.dataset.tab));
+  picker.addEventListener("change", () => switchCompany(picker.value));
+  window.addEventListener("hashchange", () => {
+    const h = location.hash.slice(1);
+    const again = new URLSearchParams(h).get("token");
+    // A new link pasted into this browser tab: a new run's token.
+    if (again) { sessionStorage.setItem(KEY, again); location.reload(); return; }
+    if (TABS.includes(h)) showTab(h);
+  });
+
+  if (!token) { noToken(notice.textContent); return; }
+  showTab(tab);
+
+  // The companies decide the picker. With none, the editor edits the shared flows/ (no ?company=);
+  // with one or more and none named, the first is used. The picker
+  // shows only when there is a choice to make.
+  fetch("/api/state", { headers: { "authorization": "Bearer " + token } })
+    .then(async (res) => {
+      if (res.status === 401) {
+        noToken("This token is not this run's: open the link ns-app admin printed.");
+        return;
+      }
+      const state = await res.json().catch(() => ({}));
+      const ids = Array.isArray(state.companies) ? state.companies : [];
+      if (!company && ids.length) {
+        company = ids[0];
+        try { history.replaceState(null, "", address()); } catch (e) {}
+      }
+      if (ids.length > 1) {
+        for (const id of ids) picker.append(new Option(id, id));
+        if (company && !ids.includes(company)) picker.append(new Option(company + " (unknown)", company));
+        picker.value = company || "";
+        picker.hidden = false;
+      }
+      loadScripts();
+    })
+    // The server did not answer as expected: the scripts load anyway and say what they get.
+    .catch(() => loadScripts());
+})();
+</script>
+</body>
+</html>
