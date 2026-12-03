@@ -31,7 +31,7 @@ type Seen = Arc<Mutex<Vec<(Vec<String>, Vec<String>)>>>;
 /// Records each emitter call, proposes what is queued, and answers when nothing is.
 struct Probe {
     seen: Seen,
-    queued: Arc<Mutex<VecDeque<&'static str>>>,
+    queued: Arc<Mutex<VecDeque<(&'static str, serde_json::Value)>>>,
 }
 
 #[async_trait::async_trait]
@@ -46,16 +46,16 @@ impl Emitter for Probe {
             .lock()
             .unwrap()
             .push((names, ctx.guidance.clone()));
-        let action = self
+        let (action, args) = self
             .queued
             .lock()
             .unwrap()
             .pop_front()
-            .unwrap_or("respond_directly");
+            .unwrap_or(("respond_directly", json!({})));
         Ok(Proposal {
             rationale: "".into(),
             action: action.into(),
-            args: json!({}),
+            args,
         })
     }
 }
@@ -228,7 +228,7 @@ struct Chat {
     store: Arc<FlakyFacts>,
     jev: Arc<Jev>,
     seen: Seen,
-    queued: Arc<Mutex<VecDeque<&'static str>>>,
+    queued: Arc<Mutex<VecDeque<(&'static str, serde_json::Value)>>>,
     flows: Arc<FlowSet>,
     sid: SessionId,
 }
@@ -352,8 +352,8 @@ async fn a_side_question_pauses_the_flow_and_naming_it_brings_it_back() {
         nudge(&calls[0]).as_deref(),
         Some(
             "The customer was in the middle of weather, which still needs: city. Do not ask for \
-             these here. If an earlier reply has not already offered it, and the customer has not \
-             declined or ended the conversation, offer once, briefly, to continue it."
+             these here. After answering, unless they said they do not want to go on, ask whether \
+             they want to continue with it, as one short yes-or-no question."
         )
     );
     assert!(
@@ -387,18 +387,27 @@ async fn a_side_question_pauses_the_flow_and_naming_it_brings_it_back() {
 }
 
 #[tokio::test]
-async fn the_pause_holds_through_side_questions_and_low_confidence_then_runs_out() {
-    let chat = Chat::new(set(vec![weather(), travel()]));
+async fn the_pause_is_offered_once_and_holds_through_side_questions_then_runs_out() {
+    let flows = set(vec![weather(), travel()]);
+    let chat = Chat::new(flows.clone());
     chat.turn("weather?", says(WEATHER)).await;
-    chat.turn("do you sell umbrellas?", says(GENERAL)).await;
+    let second = chat.turn("do you sell umbrellas?", says(GENERAL)).await;
+    assert!(nudge(&second[0]).is_some(), "offered on turn 2: {second:?}");
     let third = chat.turn("and raincoats?", says(GENERAL)).await;
-    assert!(nudge(&third[0]).is_some(), "turn 3 of the pause: {third:?}");
+    assert_eq!(nudge(&third[0]), None, "offered once: {third:?}");
     let fourth = chat
         .turn("hmm", says(&[("general", 500), ("travel", 500)]))
         .await;
-    assert!(nudge(&fourth[0]).is_some(), "turn 4, the last: {fourth:?}");
+    assert_eq!(nudge(&fourth[0]), None, "{fourth:?}");
+    let state = fold(&chat.events().await);
+    assert_eq!(
+        state.live_pause(&flows, 4).map(|p| p.flow.as_str()),
+        Some("weather"),
+        "turn 4, the last"
+    );
+    assert_eq!(state.live_pause(&flows, 5), None, "run out on turn 5");
     let fifth = chat.turn("and boots?", says(GENERAL)).await;
-    assert_eq!(nudge(&fifth[0]), None, "run out on turn 5: {fifth:?}");
+    assert_eq!(nudge(&fifth[0]), None, "{fifth:?}");
     chat.turn("the weather, then", says(WEATHER)).await;
     assert_eq!(
         chat.decisions().await,
@@ -430,7 +439,7 @@ async fn an_edge_into_the_paused_flow_clears_the_pause_in_the_same_turn() {
     .unwrap();
     let chat = Chat::new(set(vec![weather(), hop]));
     chat.turn("weather?", says(WEATHER)).await;
-    chat.queued.lock().unwrap().push_back("other");
+    chat.queued.lock().unwrap().push_back(("other", json!({})));
     let calls = chat.turn("hop!", says(&[("hop", 1000)])).await;
     assert!(
         nudge(&calls[0]).is_some_and(|n| n.contains("middle of weather")),
@@ -529,19 +538,38 @@ async fn a_closing_ends_a_waiting_flow_with_nothing_paused() {
 }
 
 #[tokio::test]
-async fn the_nudge_says_when_the_paused_flow_has_what_it_needs() {
+async fn the_nudge_offers_again_once_on_the_turn_the_paused_flow_gets_what_it_needs() {
+    let chat = Chat::new(set(vec![weather(), travel()]));
+    chat.turn("weather?", says(WEATHER)).await;
+    chat.turn("do you sell umbrellas?", says(GENERAL)).await;
+    chat.queued.lock().unwrap().push_back((
+        "remember_fact",
+        json!({"key": "user.city", "value": "Oslo"}),
+    ));
+    let calls = chat.turn("thanks, I'm in Oslo", says(GENERAL)).await;
+    assert_eq!(nudge(&calls[0]), None, "{calls:?}");
+    assert_eq!(
+        nudge(calls.last().unwrap()).as_deref(),
+        Some(
+            "The customer was in the middle of weather, which now has what it needs. After \
+             answering, ask whether they want to go ahead with it now, as one short yes-or-no \
+             question."
+        ),
+        "{calls:?}"
+    );
+    let next = chat.turn("and boots?", says(GENERAL)).await;
+    assert_eq!(nudge(&next[0]), None, "offered once: {next:?}");
+    chat.replays().await;
+}
+
+#[tokio::test]
+async fn a_paused_flow_complete_before_the_turn_is_not_offered_again() {
     let chat = Chat::new(set(vec![weather(), travel()]));
     chat.turn("weather?", says(WEATHER)).await;
     chat.turn("do you sell umbrellas?", says(GENERAL)).await;
     chat.know_city().await;
     let calls = chat.turn("thanks", says(GENERAL)).await;
-    assert_eq!(
-        nudge(&calls[0]).as_deref(),
-        Some(
-            "The customer was in the middle of weather, which now has what it needs. Offer once to \
-             go ahead with it, unless an earlier reply already did or they declined."
-        )
-    );
+    assert_eq!(nudge(&calls[0]), None, "{calls:?}");
 }
 
 #[tokio::test]

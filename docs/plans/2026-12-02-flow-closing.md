@@ -81,8 +81,9 @@ this plan" is the larger cousin of this).
 - **Coming back** is Jev's ordinary choice: the paused flow is already one of its options. The decision is a plain
   `Switched`, which clears the pause. Precedence: if the flow on also waits when Jev names the paused flow, that
   flow is `Interrupted` in turn and becomes the new pause. Two flows swap; neither is lost.
-- **The nudge.** While a pause is live, the note of whatever is on (the general bot, the rest flow or another flow)
-  gains a line:
+- **The nudge.** (Changed after the FC-4 live check: see "Nudge fix" below. The line now goes out only on the turn
+  that paused the flow and on the turn the flow gets the last detail it needs, worded as a yes-or-no question.)
+  While a pause is live, the note of whatever is on (the general bot, the rest flow or another flow) gains a line:
   - with something still missing: "The customer was in the middle of <flow id>, which still needs: <roles>. Do not
     ask for these here. If an earlier reply has not already offered it, and the customer has not declined or ended
     the conversation, offer once, briefly, to continue it.";
@@ -276,8 +277,10 @@ Files: `app/src/admin/flows.html`, `app/src/admin/try_chat.rs`.
 - [x] FC-2 the rule: done 3 Dec (`ns-core` tests and clippy pass; the full verify runs with FC-3, since the engine
   test it flips lands there)
 - [x] FC-3 the turn: done 3 Dec (verify passed)
-- [x] FC-4 the editor and a live check: built 3 Dec (verify passed); **the live check found two problems with the
-  nudge** (see Log), waiting for the owner's call
+- [x] FC-4 the editor and a live check: built 3 Dec (verify passed); the live check found two problems with the
+  nudge (see Log)
+- [x] Nudge fix (owner: "Fix", 3 Dec): once enforced in code, a yes-or-no question; Jev rerun and a second live
+  check pass; verify passed. **Five changed test assertions wait for the owner's OK** (see Log)
 
 ## Log
 
@@ -442,3 +445,57 @@ Files: `app/src/admin/flows.html`, `app/src/admin/try_chat.rs`.
      untouched), then offered again on the next side question ("If you'd like to continue with your return, I can
      help with that too."). The model ignores the bound whether or not the customer declined.
   - Stopped here for the owner's call; no fix made.
+
+## Nudge fix (owner: "Fix", 3 Dec)
+
+The owner picked "enforce once in code" from the three options after the live check.
+
+- **When:** the nudge goes out only on the turn that paused the flow (`Pause::since`), and once more on the turn the
+  paused flow gets the last detail it needs (it needed something when the turn began and needs nothing after a fact
+  write). Never on other turns, whatever the model would do. A flow that was already complete when a turn began is
+  not offered again.
+- **How it reads:** a yes-or-no question, so a bare "yes" reads as an answer to it. Still missing: "The customer was
+  in the middle of <flow>, which still needs: <roles>. Do not ask for these here. After answering, unless they said
+  they do not want to go on, ask whether they want to continue with it, as one short yes-or-no question." Nothing
+  missing: "... which now has what it needs. After answering, ask whether they want to go ahead with it now, as one
+  short yes-or-no question."
+- **Step h** now rebuilds the note when only the nudge changed: a fact write that completes a paused flow need not
+  change the offer of the flow on. The tools array still changes only when the offer does.
+- No new public item; `PausedNeeds` is private to `turn/run.rs`.
+
+## Log (continued)
+
+- 2026-12-03. Nudge fix, Jev rerun (`fc5-offer.mjs` in the session's temp folder `fc1/`, 48 calls, $0.0015). A side
+  question answered, then an offer, then the customer's reply; the engine's options with `closing` and the tail clip.
+  Offers written by hand, so the live check covers the model's own wording:
+  - yes-or-no question offers (English and Czech, short and long replies, "still needs" and "has what it needs"):
+    "yes", "yes please", "sure", "ok", "ano", "jo", "ano, prosím", "dobře" brought `returns` back **28 of 28**. The
+    weak spot: "ok" after the long English reply scored exactly 0.70, the bar;
+  - the statement the live check produced ("I can also continue helping with your return whenever you're ready."):
+    **1 of 4**, which is the failure seen live;
+  - declines ("no thanks", "not now", "ne, díky", "teď ne"): **0 of 16** came back, all at `closing`.
+- 2026-12-03. Nudge fix built in `crates/engine/src/turn/run.rs` (`paused_needs`, `pause_nudge` with what the pause
+  needed at the turn's start, step h). `docs/flows-spec.md` updated. **Existing assertions changed** (committed
+  before the owner's OK; the owner chose the behaviour, not these edits), all in `crates/engine/tests/flow_pause.rs`
+  from FC-3:
+  1. `a_side_question_pauses_the_flow_and_naming_it_brings_it_back`: the expected nudge text is the new wording;
+  2. `the_pause_holds_through_side_questions_and_low_confidence_then_runs_out`, renamed
+     `the_pause_is_offered_once_and_holds_through_side_questions_then_runs_out`: turns 3 and 4 expected a nudge
+     (`is_some`), now none; that the pause still holds on turn 4 and has run out on turn 5 is checked through
+     `live_pause` instead of the nudge; turn 2 now asserts the offer;
+  3. `the_nudge_says_when_the_paused_flow_has_what_it_needs` (city stored between turns, nudge expected) is
+     replaced by `a_paused_flow_complete_before_the_turn_is_not_offered_again` (same setup, no nudge expected) and
+     `the_nudge_offers_again_once_on_the_turn_the_paused_flow_gets_what_it_needs` (city remembered inside the turn:
+     the new "has what it needs" line after the write, none on the next turn, replayed).
+  The test emitter's queue now carries arguments, so a turn can remember a fact. The two option-list assertions from
+  FC-3 (`closing` added) are still waiting for the owner's OK too.
+- 2026-12-03. Nudge fix, second live check (`fc4live/run2.txt`, same driver, model and set). All three failures are
+  gone:
+  - Jana: the side-question reply ended "Would you like to continue with your return?"; "yes" scored `returns` 0.99,
+    resumed, and the bot asked for the order number; the return went on to confirmation and the pickup handoff;
+  - Petr: offered on the side question; the next side question (opening hours) got no offer; the details brought
+    `returns` back, resumed;
+  - Eva: offered; "no thanks" scored `closing` 0.95; the next side question got no offer;
+  - the cycle took another path this run (the model said ZR-1002 was not delivered yet) but nothing in it was
+    paused, and "No, that's all for now, thank you." ended at `closing` 1.0 again.
+  verify passed (fmt, check-deps, lint-debt 13 of 13, clippy, test; cargo-deny not installed).

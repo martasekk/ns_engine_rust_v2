@@ -183,8 +183,18 @@ impl Engine {
             .decide_flow(&mut log, &scope, &incoming.text, turn, &usage)
             .await;
         let mut flow_offer = self.flow_view(&scope, decided.as_deref()).await;
+        // What a paused flow needed as the turn began, so the nudge can tell the turn that completes it.
+        let paused_at_start = self
+            .paused_needs(log.events(), &scope, turn, decided.as_deref())
+            .await;
         let nudge = self
-            .pause_nudge(log.events(), &scope, turn, decided.as_deref())
+            .pause_nudge(
+                log.events(),
+                &scope,
+                turn,
+                decided.as_deref(),
+                paused_at_start.as_ref(),
+            )
             .await;
         let mut flow_note = self.flow_note(flow_offer.as_ref(), decided.as_deref(), nudge);
 
@@ -680,7 +690,13 @@ impl Engine {
                             decided = to;
                             if let Some(fresh) = self.flow_view(&scope, decided.as_deref()).await {
                                 let nudge = self
-                                    .pause_nudge(log.events(), &scope, turn, decided.as_deref())
+                                    .pause_nudge(
+                                        log.events(),
+                                        &scope,
+                                        turn,
+                                        decided.as_deref(),
+                                        paused_at_start.as_ref(),
+                                    )
                                     .await;
                                 flow_note = self.flow_note(Some(&fresh), decided.as_deref(), nudge);
                                 flow_offer = Some(fresh);
@@ -692,7 +708,9 @@ impl Engine {
                     // replaced only when it changed: a write that unlocks nothing (or failed) leaves the
                     // `tools` array byte for byte the same. A turn that started un-narrowed (no flow, or
                     // a store error) stays so, and a store error here keeps the offer already shown
-                    // rather than widening the array halfway through the turn.
+                    // rather than widening the array halfway through the turn. The note is also rebuilt
+                    // when only the nudge changed: a write that completes a paused flow need not change
+                    // the offer of the flow on.
                     if flow_offer.is_some()
                         && matches!(
                             proposal.action.as_str(),
@@ -700,11 +718,18 @@ impl Engine {
                         )
                     {
                         if let Some(fresh) = self.flow_view(&scope, decided.as_deref()).await {
-                            if flow_offer.as_ref() != Some(&fresh) {
-                                let nudge = self
-                                    .pause_nudge(log.events(), &scope, turn, decided.as_deref())
-                                    .await;
-                                flow_note = self.flow_note(Some(&fresh), decided.as_deref(), nudge);
+                            let nudge = self
+                                .pause_nudge(
+                                    log.events(),
+                                    &scope,
+                                    turn,
+                                    decided.as_deref(),
+                                    paused_at_start.as_ref(),
+                                )
+                                .await;
+                            let note = self.flow_note(Some(&fresh), decided.as_deref(), nudge);
+                            if flow_offer.as_ref() != Some(&fresh) || note != flow_note {
+                                flow_note = note;
                                 flow_offer = Some(fresh);
                             }
                         }
@@ -1019,16 +1044,16 @@ impl Engine {
         Some(!flow.offer(&filled).missing.is_empty())
     }
 
-    /// The line that reminds the model of a paused flow (flow-closing plan, the nudge), from the log
-    /// as it is now, so an edge or a decision that put the flow on again drops it. `None` without a
-    /// live pause, with the paused flow on, or when the store cannot say what it still needs.
-    async fn pause_nudge(
+    /// The paused flow and what it still needs, from the log as it is now, so an edge or a decision
+    /// that put the flow on again drops it. `None` without a live pause, with the paused flow on, or
+    /// when the store cannot say what it still needs.
+    async fn paused_needs(
         &self,
         events: &[nscore::Event],
         scope: &str,
         turn: u32,
         decided: Option<&str>,
-    ) -> Option<String> {
+    ) -> Option<PausedNeeds> {
         let set = self.cfg.flows.as_deref().filter(|s| s.len() > 1)?;
         let state = fold(events);
         let pause = state.live_pause(set, turn)?;
@@ -1038,20 +1063,46 @@ impl Engine {
         let flow = set.get(&pause.flow)?;
         let facts = self.parts.memory.facts(scope, "").await.ok()?;
         let filled: std::collections::BTreeSet<String> = facts.into_iter().map(|f| f.key).collect();
-        let missing = flow.offer(&filled).missing;
-        Some(if missing.is_empty() {
+        Some(PausedNeeds {
+            flow: flow.id.clone(),
+            since: pause.since,
+            missing: flow.offer(&filled).missing,
+        })
+    }
+
+    /// The line that offers a paused flow back (flow-closing plan, the nudge). Once is enforced here,
+    /// not left to the model, which the live check showed offering again on every side question: the
+    /// offer goes out on the turn that interrupted the flow, and once more on the turn the paused flow
+    /// gets the last thing it needs (`at_start` is what it needed when the turn began). It is a
+    /// yes-or-no question, so a bare "yes" reads as an answer to it (Jev scored "yes" after a
+    /// statement as general).
+    async fn pause_nudge(
+        &self,
+        events: &[nscore::Event],
+        scope: &str,
+        turn: u32,
+        decided: Option<&str>,
+        at_start: Option<&PausedNeeds>,
+    ) -> Option<String> {
+        let now = self.paused_needs(events, scope, turn, decided).await?;
+        let completed_now = now.missing.is_empty()
+            && at_start.is_some_and(|s| s.flow == now.flow && !s.missing.is_empty());
+        if now.since != turn && !completed_now {
+            return None;
+        }
+        Some(if now.missing.is_empty() {
             format!(
-                "The customer was in the middle of {}, which now has what it needs. Offer once to go \
-                 ahead with it, unless an earlier reply already did or they declined.",
-                flow.id
+                "The customer was in the middle of {}, which now has what it needs. After answering, \
+                 ask whether they want to go ahead with it now, as one short yes-or-no question.",
+                now.flow
             )
         } else {
             format!(
                 "The customer was in the middle of {}, which still needs: {}. Do not ask for these \
-                 here. If an earlier reply has not already offered it, and the customer has not \
-                 declined or ended the conversation, offer once, briefly, to continue it.",
-                flow.id,
-                missing.join(", ")
+                 here. After answering, unless they said they do not want to go on, ask whether they \
+                 want to continue with it, as one short yes-or-no question.",
+                now.flow,
+                now.missing.join(", ")
             )
         })
     }
@@ -1186,6 +1237,14 @@ struct Here<'a> {
     scope: &'a str,
     turn: u32,
     n_loaded: usize,
+}
+
+/// A live pause, read for the nudge: the paused flow, the turn that paused it, and the details it
+/// still needs (flow-closing plan).
+struct PausedNeeds {
+    flow: String,
+    since: u32,
+    missing: Vec<String>,
 }
 
 /// What a tool's return means to an edge: done, refused (the error kind `nscore::REFUSED`), or, for

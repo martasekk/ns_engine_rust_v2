@@ -64,8 +64,10 @@ one chunk at a time (log: `docs/haiku-trial-log.md`).
 - **Pause** (since 3 Dec 2026, `docs/plans/2026-12-02-flow-closing.md`). `decide` no longer keeps a flow that
   waits for a detail:
   - a confident `general` or another flow leaves it, recorded `interrupted`; the engine pauses the flow left
-    (`nscore::flow::Pause`, one at a time) for `PAUSE_TURNS` = 3 turns, and while the pause is live the note of
-    whatever is on offers once to continue it. Naming the paused flow brings it back, with its details;
+    (`nscore::flow::Pause`, one at a time) for `PAUSE_TURNS` = 3 turns. The note of whatever is on asks, as one
+    yes-or-no question, whether to continue it: on the turn that paused it, and once more on the turn the paused
+    flow gets the last detail it needs; never on other turns. Naming the paused flow, or a "yes" to that question,
+    brings it back, with its details;
   - the rest flow is never interrupted, and an edge (`handed_off`) pauses nothing;
   - the classifier has a third kind of option, `closing` (the customer ends the conversation or drops what they
     were doing): it leads to the rest node like `general`, recorded `ended`, and pauses nothing. `closing` is a
