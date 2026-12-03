@@ -475,10 +475,13 @@ impl Admin {
             Ok(survey) => survey,
             Err(e) => return Response::json(200, &serde_json::json!({ "error": e })),
         };
+        // The config's variables, and the one the test chat reads though no config names it (U-D4).
+        let mut wanted = survey.named;
+        wanted.extend(schema::test_chat_variables());
         Response::json(
             200,
             &serde_json::json!({
-                "entries": secrets::vault(&self.root, &survey.named),
+                "entries": secrets::vault(&self.root, &wanted),
                 "secretsFile": secrets::SECRETS_FILE,
             }),
         )
@@ -2434,6 +2437,72 @@ mod tests {
             "the form drew a variable nothing names: {state}"
         );
         std::env::remove_var("NS_TEST_ADMIN_EARLY");
+    }
+
+    /// The test chat's classifier key is in the Keys data though no config names it (U-D4).
+    #[tokio::test]
+    async fn the_keys_list_the_test_chat_classifier_key() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[llm]\nprovider = \"ollama\"\n",
+        )
+        .expect("the config");
+        let admin = admin(dir.path());
+
+        let vault = route(&admin, &request("GET", "/api/vault", Some("the-token"), "")).await;
+        assert_eq!(vault.status, 200);
+        let answered: serde_json::Value =
+            serde_json::from_slice(&vault.body).expect("the vault is json");
+        let entries = answered["entries"].as_array().expect("entries");
+        let jev = entries
+            .iter()
+            .find(|e| e["name"] == "OPENROUTER_API_KEY")
+            .expect("the classifier key is listed");
+        assert_eq!(
+            jev["used_for"],
+            serde_json::json!(["test chat classifier (Jev)"]),
+            "{jev}"
+        );
+        assert_eq!(jev["shared"], false, "{jev}");
+    }
+
+    /// The test chat reading a key a company names does not make that key shared: the line is a
+    /// listing, not an owner.
+    #[tokio::test]
+    async fn the_test_chat_line_does_not_make_a_company_key_shared() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[llm]\nprovider = \"ollama\"\n",
+        )
+        .expect("the config");
+        std::fs::create_dir_all(dir.path().join("tenants")).expect("tenants");
+        std::fs::write(
+            dir.path().join("tenants").join("acme.toml"),
+            "[store]\npath = \"ns-acme.sqlite\"\n\
+             [llm]\nprovider = \"openrouter\"\napi_key_env = \"OPENROUTER_API_KEY\"\n",
+        )
+        .expect("the overlay");
+        let admin = admin(dir.path());
+
+        let vault = route(&admin, &request("GET", "/api/vault", Some("the-token"), "")).await;
+        let answered: serde_json::Value =
+            serde_json::from_slice(&vault.body).expect("the vault is json");
+        let entries = answered["entries"].as_array().expect("entries");
+        let key = entries
+            .iter()
+            .find(|e| e["name"] == "OPENROUTER_API_KEY")
+            .expect("the key");
+        assert_eq!(key["companies"], serde_json::json!(["acme"]), "{key}");
+        assert_eq!(key["process"], false, "{key}");
+        assert_eq!(key["shared"], false, "{key}");
+        assert!(
+            key["used_for"]
+                .as_array()
+                .is_some_and(|u| u.iter().any(|w| w == "test chat classifier (Jev)")),
+            "{key}"
+        );
     }
 
     #[test]

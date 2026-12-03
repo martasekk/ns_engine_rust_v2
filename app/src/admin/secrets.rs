@@ -30,6 +30,11 @@ use std::path::Path;
 /// thing they already know to do.
 pub(crate) const SECRETS_FILE: &str = ".env";
 
+/// The path of a reference the admin makes itself, for a variable its own test chat reads (U-D4).
+/// Listed on the Keys tab, but no owner of the key: it makes nothing shared, and it does not stop a
+/// company from removing a key it names.
+pub(crate) const TEST_CHAT_PATH: &str = "the test chat (a fixed name, not a setting)";
+
 /// One place in the configuration that names a variable.
 ///
 /// The page needs the place and not just the name: a key is picked for a
@@ -257,6 +262,7 @@ fn gather(
                     entry.companies.push(company.clone());
                 }
             }
+            None if reference.path == TEST_CHAT_PATH => {}
             None => entry.process = true,
         }
         entry.shared = entry.companies.len() + usize::from(entry.process) > 1;

@@ -70,6 +70,15 @@ body { background: var(--bg); color: var(--text); }
 #settings-app .switch { display: flex; gap: 16px; margin: 0 0 10px; }
 #settings-app .switch label { font-weight: 400; display: flex; gap: 6px; align-items: center; margin: 0; }
 #settings-app .switch input { width: auto; }
+/* Connectors: one card per connector, a status pill in its header, its keys inline. */
+#settings-app .card-head { display: flex; align-items: center; gap: 10px; }
+#settings-app .card-head h2 { margin: 0; flex: 1; }
+#settings-app section.card > .card-body { margin-top: 12px; }
+#settings-app section.card .part { border-top: 1px solid var(--line); padding-top: 12px; margin-top: 14px; }
+#settings-app section.card .part h3 { margin-top: 0; }
+#settings-app .keyrow { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin: 0 0 8px; }
+#settings-app .keyrow .mono { min-width: 200px; }
+#settings-app .keyrow input[type=password] { width: 220px; }
 #settings-app h3 { font-size: 14px; margin: 18px 0 6px; }
 
 /* ---- the flow editor ---- */

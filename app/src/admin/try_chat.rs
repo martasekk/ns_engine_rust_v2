@@ -60,14 +60,15 @@ type ModelFactory = Arc<dyn Fn(AppConfig) -> Result<Model, TryError> + Send + Sy
 /// The classifier a chat's turns are switched by, or `None` to keep a set of several flows general.
 type ClassifierFactory = Arc<dyn Fn() -> Option<Arc<dyn TurnClassifier>> + Send + Sync>;
 
-/// Jev on OpenRouter's Decisions API, when `OPENROUTER_API_KEY` is set (FS-2 measured it). Read per
-/// turn, so a key set in the vault while the editor is open takes effect on the next message.
+/// The variable the test chat's classifier key is read from; the Keys tab lists it (U-D4).
 // shortcut: the key variable is fixed to OPENROUTER_API_KEY, not configurable; make it a setting when
 // a company needs Jev on another key.
+pub(crate) const JEV_KEY_ENV: &str = "OPENROUTER_API_KEY";
+
+/// Jev on OpenRouter's Decisions API, when `OPENROUTER_API_KEY` is set (FS-2 measured it). Read per
+/// turn, so a key set in the vault while the editor is open takes effect on the next message.
 fn jev() -> Option<Arc<dyn TurnClassifier>> {
-    let key = std::env::var("OPENROUTER_API_KEY")
-        .ok()
-        .filter(|k| !k.is_empty())?;
+    let key = std::env::var(JEV_KEY_ENV).ok().filter(|k| !k.is_empty())?;
     let transport = Arc::new(nsllm::transport::ReqwestTransport::new());
     Some(Arc::new(nsllm::decide::JevClient::new(transport, key)))
 }

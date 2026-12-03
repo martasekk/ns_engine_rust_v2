@@ -709,6 +709,28 @@ pub(crate) fn variables_named(
         "http.whatsapp_verify_token_env",
         None,
     );
+    // With no company the process is the one company, and its WhatsApp account is in config.toml.
+    if let Some(whatsapp) = &base.whatsapp {
+        for (name, what, path) in [
+            (
+                &whatsapp.access_token_env,
+                "the WhatsApp access token",
+                "whatsapp.access_token_env",
+            ),
+            (
+                &whatsapp.app_secret_env,
+                "the WhatsApp app secret",
+                "whatsapp.app_secret_env",
+            ),
+            (
+                &whatsapp.session_salt_env,
+                "the WhatsApp session salt",
+                "whatsapp.session_salt_env",
+            ),
+        ] {
+            note(Some(name), what, path, None);
+        }
+    }
     if let Some(pointer) = &base.pointer {
         note(
             Some(&pointer.token_env),
@@ -753,6 +775,20 @@ pub(crate) fn variables_named(
         }
     }
     named
+}
+
+/// The variables the admin's own test chat reads, which no config names: the Keys tab lists them
+/// anyway, so the one key the test chat needs is not a name to know by heart (U-D4).
+///
+/// Kept out of [`variables_named`], which is what the config names: a config on a local provider
+/// names no key, and that stays true.
+pub(crate) fn test_chat_variables() -> Vec<Reference> {
+    vec![Reference {
+        name: super::try_chat::JEV_KEY_ENV.to_string(),
+        used_for: "test chat classifier (Jev)".to_string(),
+        company: None,
+        path: super::secrets::TEST_CHAT_PATH.to_string(),
+    }]
 }
 
 /// Which key a company's own `[llm]` reaches for, and nothing more.
@@ -928,6 +964,39 @@ mod tests {
     fn a_choice_field_offers_the_values_the_config_accepts() {
         let auth = field_of(Owner::Process, "serve.auth").expect("the field");
         assert_eq!(auth.choices, &["shared", "jwt"]);
+    }
+
+    /// With no company, config.toml's WhatsApp account is the one in use, and its keys are named.
+    #[test]
+    fn the_process_s_own_whatsapp_keys_are_named() {
+        let base = AppConfig::parse(
+            "[llm]\nprovider = \"ollama\"\n\
+             [whatsapp]\nphone_number_id = \"1\"\naccess_token_env = \"WA_TOKEN\"\n\
+             app_secret_env = \"WA_SECRET\"\nsession_salt_env = \"WA_SALT\"\n",
+        )
+        .expect("parses");
+        let named = variables_named(&base, &[]);
+        for (name, path) in [
+            ("WA_TOKEN", "whatsapp.access_token_env"),
+            ("WA_SECRET", "whatsapp.app_secret_env"),
+            ("WA_SALT", "whatsapp.session_salt_env"),
+        ] {
+            let found = named
+                .iter()
+                .find(|r| r.name == name)
+                .unwrap_or_else(|| panic!("{name} is named: {named:?}"));
+            assert_eq!(found.path, path);
+            assert_eq!(found.company, None, "the process's own");
+        }
+    }
+
+    /// U-D4: the test chat's classifier key, listed though no config names it.
+    #[test]
+    fn the_test_chat_names_its_classifier_key() {
+        let listed = test_chat_variables();
+        assert!(listed.iter().any(|r| r.name == "OPENROUTER_API_KEY"
+            && r.used_for == "test chat classifier (Jev)"
+            && r.company.is_none()));
     }
 
     #[test]

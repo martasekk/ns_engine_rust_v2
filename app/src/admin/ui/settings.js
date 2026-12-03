@@ -221,14 +221,15 @@ async function saveValues(section, values, key) {
 }
 
 // One section with its own Save: a tab mixes the process's sections and the company's, and each
-// Save writes the one file its fields belong to.
-function sectionForm(section, extra) {
+// Save writes the one file its fields belong to. Inside a connector card it is a part of the card
+// (a div under an h3) rather than a card of its own.
+function sectionForm(section, extra, inCard) {
   const values = valuesFor(section);
   const id = target(section);
   const key = "settings:" + section.tab + ":" + section.title + ":" + (id || "");
   const msg = savedLine(key);
-  const box = el("section", {},
-    el("h2", {}, section.title, " ",
+  const box = el(inCard ? "div" : "section", { class: inCard ? "part" : null },
+    el(inCard ? "h3" : "h2", {}, section.title, " ",
       el("span", { class: "pill" }, id ? id + "'s file" : "config.toml")),
     section.note ? el("p", { class: "note" }, section.note) : null,
     extra || null,
@@ -320,13 +321,159 @@ function botTab() {
     libraryEditor());
 }
 
+// The cards a person opened with "Set up", kept across the redraw a save causes.
+const opened = new Set();
+
+// The variable a key field names as the config reads it: its value, else its default when the
+// default is a variable name (NS_SERVE_TOKEN) rather than a word ("unset").
+function keyNameOf(field, values) {
+  const value = (values[field.path] || "").trim();
+  if (value) return value;
+  return /^[A-Z][A-Z0-9_]*$/.test(field.default || "") ? field.default : null;
+}
+
+function keyIsSet(name) {
+  const known = vaultEntry(name);
+  return !!(known && known.set);
+}
+
+// One key in a card: its name, set or not, and a field to give it a value. The value goes to the
+// vault (/api/secret, as on the Keys tab) and is never sent back.
+function keySetter(name, what) {
+  const key = "key:" + name;
+  const msg = savedLine(key);
+  const set = keyIsSet(name);
+  const input = el("input", { type: "password", placeholder: set ? "replace it" : "paste the value" });
+  const save = async () => {
+    if (!input.value) return;
+    msg.className = "msg"; msg.textContent = "Saving…";
+    try {
+      await api("/api/secret", { name, value: input.value });
+      input.value = "";
+      await reloadSaying(key, "Saved to the vault.");
+    } catch (e) { msg.className = "msg bad"; msg.textContent = e.message; }
+  };
+  input.addEventListener("keydown", (e) => { if (e.key === "Enter") save(); });
+  return el("div", { class: "keyrow" },
+    el("span", { class: "mono" }, name),
+    el("span", { class: "pill " + (set ? "set" : "missing") }, set ? "set" : "not set"),
+    what ? el("span", { class: "help" }, what) : null,
+    input,
+    el("button", { class: "quiet", onclick: save }, "Save"),
+    msg);
+}
+
+// off: not configured; missing: configured, but a key it names has no value; ready.
+const STATUS = {
+  off: ["pill", "off"],
+  missing: ["pill missing", "missing a key"],
+  ready: ["pill set", "ready"],
+};
+
+function statusOf(configured, keys) {
+  if (!configured) return "off";
+  return keys.every((k) => keyIsSet(k.name)) ? "ready" : "missing";
+}
+
+// One connector: a header with its status; collapsed to the header and "Set up" while it is off
+// and nobody has opened it, open otherwise.
+function card(name, status, summary, keys, ...parts) {
+  const [pillClass, pillText] = STATUS[status];
+  const head = el("div", { class: "card-head" },
+    el("h2", {}, name), el("span", { class: pillClass }, pillText));
+  if (status === "off" && !opened.has(name)) {
+    return el("section", { class: "card" }, head,
+      el("p", { class: "note" }, summary),
+      el("button", { class: "quiet", onclick: () => { opened.add(name); render(); } }, "Set up"));
+  }
+  return el("section", { class: "card" }, head,
+    el("div", { class: "card-body" },
+      el("p", { class: "note" }, summary),
+      keys.length
+        ? el("div", { class: "part" }, el("h3", {}, "Keys"),
+            ...keys.map((k) => keySetter(k.name, k.what)))
+        : null,
+      ...parts));
+}
+
+// The key fields of a section that name a variable, as { name, what }.
+function keysOf(section) {
+  const values = valuesFor(section);
+  return section.fields
+    .filter((f) => f.kind === "envname" && fieldShown(f))
+    .map((f) => ({ name: keyNameOf(f, values), what: f.label }))
+    .filter((k) => k.name);
+}
+
 function connectorsTab() {
+  const sections = sectionsOn("connectors");
+  const used = new Set();
+  const sectionWith = (path) => {
+    const found = sections.find((s) => s.fields.some((f) => f.path === path)) || null;
+    if (found) used.add(found);
+    return found;
+  };
+  const cards = [];
+
+  // The socket: `serve.listen` has a default, so `ns-app serve` always opens it.
+  const socket = sectionWith("serve.listen");
+  if (socket) {
+    const keys = keysOf(socket);
+    cards.push(card("Socket", statusOf(true, keys),
+      "One JSON object per line, for a desktop app or a script. Always open: its address " +
+      "has a default." + (shared() ? "" :
+        " Under jwt each client signs with its company's key (Advanced), not a shared token."),
+      keys, sectionForm(socket, null, true)));
+  }
+
+  // Web chat: never opened while `http.listen` is empty.
+  const web = sectionWith("http.listen");
+  if (web) {
+    const on = !!(valuesFor(web)["http.listen"] || "").trim();
+    cards.push(card("Web chat", statusOf(on, []),
+      "The HTTP endpoint: web chat windows, one-shot requests and platform webhooks. Off " +
+      "while it has no address to listen on.",
+      [], sectionForm(web, null, true)));
+  }
+
+  // WhatsApp: the company's account and the process's endpoint, one card, each saving its own
+  // file with its own Save.
+  const account = sectionWith("whatsapp.phone_number_id");
+  const endpoint = sectionWith("http.whatsapp_verify_token_env");
+  if (account || endpoint) {
+    const on = !!account && !!(valuesFor(account)["whatsapp.phone_number_id"] || "").trim();
+    const keys = (account ? keysOf(account) : []).concat(endpoint ? keysOf(endpoint) : []);
+    const noVerify = endpoint && !keysOf(endpoint).length;
+    cards.push(card("WhatsApp", statusOf(on, keys),
+      "Off while no business phone number id is set" + (company ? " for " + company : "") +
+      ". The account is " + (company ? company + "'s" : "the process's") + "; the endpoint " +
+      "deliveries arrive on is the process's. Each part saves its own file.",
+      keys,
+      noVerify ? el("p", { class: "help" },
+        "No verify token variable is named yet: pick one under the endpoint for Meta's " +
+        "one-off verification.") : null,
+      account ? sectionForm(account, null, true) : null,
+      endpoint ? sectionForm(endpoint, null, true) : null));
+  }
+
+  // The pointer: only its key is settable here; the vault knows the key while config.toml has
+  // a [pointer] section, and that is what turns it on.
+  const pointerRef = (state.vault || []).flatMap((s) => s.referenced_by || [])
+    .find((r) => r.path === "pointer.token_env" && !r.company);
+  const pointerKeys = pointerRef ? [{ name: pointerRef.name, what: "the pointer agent's token" }] : [];
+  cards.push(card("Pointer", statusOf(!!pointerRef, pointerKeys),
+    "The pointer agent on another machine. Off while config.toml has no [pointer] section.",
+    pointerKeys,
+    el("p", { class: "help" }, "address: set in config.toml (next step)")));
+
   return el("div", {},
     el("div", { class: "banner" },
       "How messages reach the bot. The socket, the web chat endpoint and the WhatsApp endpoint " +
       "are the process's, shared by every company; a WhatsApp account is one company's. A key " +
-      "is never typed here: a field names a variable, and the Keys tab gives it its value."),
-    ...sectionsOn("connectors").map((s) => sectionForm(s)));
+      "field names a variable; its value is set in the card or on the Keys tab, never shown."),
+    ...cards,
+    // Anything the schema adds to this tab that no card draws yet, as a plain section.
+    ...sections.filter((s) => !used.has(s)).map((s) => sectionForm(s)));
 }
 
 // `ns-app serve` refuses more than one company under `shared`; said here for as long as it is
