@@ -1,100 +1,16 @@
-<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>ns-engine — settings</title>
-<style>
-  :root {
-    color-scheme: light dark;
-    --bg: #fbfbfa; --panel: #fff; --fg: #1a1a19; --dim: #6b6b66;
-    --line: #e2e2dd; --accent: #2f6f4f; --bad: #a33; --ok: #2f6f4f;
-  }
-  @media (prefers-color-scheme: dark) {
-    :root { --bg: #16171a; --panel: #1c1e22; --fg: #e8e8e6; --dim: #9a9a94;
-            --line: #2c2e33; --accent: #79c0a0; --bad: #e08a8a; --ok: #79c0a0; }
-  }
-  * { box-sizing: border-box; }
-  body { margin: 0; background: var(--bg); color: var(--fg);
-         font: 15px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif; }
-  header { padding: 20px 24px 0; max-width: 860px; margin: 0 auto; }
-  h1 { font-size: 20px; margin: 0 0 2px; }
-  .where { color: var(--dim); font-size: 13px; font-family: ui-monospace, Menlo, Consolas, monospace; }
-  nav { display: flex; gap: 4px; margin: 18px 0 0; border-bottom: 1px solid var(--line); }
-  nav button { background: none; border: none; border-bottom: 2px solid transparent;
-               color: var(--dim); font: inherit; padding: 8px 12px; cursor: pointer; }
-  nav button[aria-selected="true"] { color: var(--fg); border-bottom-color: var(--accent); }
-  nav.subtabs { margin: 0 0 14px; }
-  main { max-width: 860px; margin: 0 auto; padding: 20px 24px 64px; }
-  section { background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
-            padding: 16px 18px; margin: 0 0 16px; }
-  section h2 { font-size: 15px; margin: 0 0 4px; }
-  section .note { color: var(--dim); font-size: 13px; margin: 0 0 14px; }
-  .field { margin: 0 0 14px; }
-  .field label { display: block; font-weight: 600; font-size: 13px; margin: 0 0 4px; }
-  .field .help { color: var(--dim); font-size: 12px; margin: 4px 0 0; }
-  input[type=text], input[type=number], input[type=password], textarea, select {
-    width: 100%; font: inherit; padding: 7px 10px; border-radius: 7px;
-    border: 1px solid var(--line); background: var(--bg); color: inherit; }
-  textarea { min-height: 84px; resize: vertical; }
-  textarea.tall { min-height: 180px; font-family: ui-monospace, Menlo, Consolas, monospace;
-                  font-size: 13px; }
-  label.check { font-weight: 400; margin: 0 0 4px; }
-  label.check input { width: auto; }
-  .row { display: flex; gap: 10px; align-items: center; }
-  .row input[type=checkbox] { width: auto; }
-  button.do { background: var(--accent); color: #fff; border: none; border-radius: 7px;
-              padding: 8px 16px; font: inherit; cursor: pointer; }
-  button.quiet { background: none; border: 1px solid var(--line); color: inherit;
-                 border-radius: 7px; padding: 7px 12px; font: inherit; cursor: pointer; }
-  .bar { position: sticky; bottom: 0; background: var(--bg); border-top: 1px solid var(--line);
-         padding: 12px 0; display: flex; gap: 12px; align-items: center; }
-  .msg { font-size: 13px; }
-  .msg.bad { color: var(--bad); }
-  .msg.ok { color: var(--ok); }
-  table { width: 100%; border-collapse: collapse; font-size: 14px; }
-  th, td { text-align: left; padding: 8px 6px; border-bottom: 1px solid var(--line);
-           vertical-align: top; }
-  th { font-size: 12px; color: var(--dim); font-weight: 600; }
-  code, .mono { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 13px; }
-  .pill { font-size: 11px; padding: 2px 7px; border-radius: 99px; border: 1px solid var(--line); }
-  .pill.set { color: var(--ok); border-color: var(--ok); }
-  .pill.missing { color: var(--bad); border-color: var(--bad); }
-  .help.sharing { color: var(--fg); border-left: 2px solid var(--bad); padding-left: 8px;
-                  margin: 6px 0 0; }
-  table.pick tbody tr { cursor: pointer; }
-  table.pick tbody tr.chosen { background: color-mix(in srgb, var(--accent) 12%, transparent); }
-  .chosen-name { font-size: 15px; margin: 22px 0 10px; color: var(--dim); }
-  .banner { background: var(--panel); border: 1px solid var(--line); border-left: 3px solid var(--accent);
-            border-radius: 8px; padding: 12px 14px; margin: 0 0 16px; font-size: 13px; color: var(--dim); }
-</style>
-</head>
-<body>
-<header>
-  <h1>ns-engine settings</h1>
-  <div class="where" id="root"></div>
-  <nav>
-    <button data-tab="process" aria-selected="true">Process</button>
-    <button data-tab="companies" aria-selected="false">Companies</button>
-    <button data-tab="library" aria-selected="false">Library</button>
-    <button data-tab="secrets" aria-selected="false">Vault</button>
-    <a id="flows-link" href="/flows" title="The shared flows a company names with [library] flow. A company's own flows are under Companies, Flows." style="padding: 8px 12px; font: inherit; border-bottom: 2px solid transparent; color: var(--dim); text-decoration: none;">Shared flows ↗</a>
-  </nav>
-</header>
-<main id="main"></main>
+// The settings tabs of the shell (index.html): Process, Companies, Library and Vault. In a scope of
+// its own, because flows.js shares the page and has a TOKEN, an api and an el of its own.
+(() => {
+// The token came in the link's fragment, which is never sent with a request; the shell has moved
+// it into sessionStorage and out of the address bar.
+const TOKEN = sessionStorage.getItem("ns_admin_token") || "";
 
-<script>
-// The token is in the fragment, which is never sent with a request. It is
-// read once, then taken out of the address bar.
-const TOKEN = new URLSearchParams(location.hash.slice(1)).get("token") || "";
-try { history.replaceState(null, "", location.pathname); } catch (e) {}
-document.getElementById("flows-link").href = "/flows#token=" + encodeURIComponent(TOKEN);
-
-const main = document.getElementById("main");
+const main = document.getElementById("settings-main");
 let state = null;
-let tab = "process";
-let company = null;
-let companyView = "settings";
+// The shell's tab: flows, process, companies, library or vault. It says when it changes.
+let tab = document.body.dataset.tab || "process";
+// The company the page is for: the shell's ?company=, switched with a reload of the whole page.
+let company = new URLSearchParams(location.search).get("company");
 
 async function api(path, body) {
   const res = await fetch(path, {
@@ -315,7 +231,7 @@ function companiesTab() {
 
   const rows = (state.summaries || []).map((s) => el("tr", {
       class: s.id === company ? "chosen" : null,
-      onclick: () => { company = s.id; render(); },
+      onclick: () => { if (s.id !== company) window.nsShell.switchCompany(s.id); },
     },
     el("td", {}, el("div", { class: "mono" }, s.id),
       s.problem ? el("div", { class: "msg bad" }, s.problem) : null),
@@ -349,7 +265,11 @@ function companiesTab() {
       el("button", { class: "quiet", onclick: async () => {
         const id = document.getElementById("newid").value.trim();
         if (!id) return;
-        try { await api("/api/company", { id }); company = id; await load(); }
+        try {
+          await api("/api/company", { id });
+          // Kept on the company it was on (the editor has unsaved edits): the list still shows the new one.
+          if (!window.nsShell.switchCompany(id)) await load();
+        }
         catch (e) { alert(e.message); }
       } }, "Add"),
     ),
@@ -359,44 +279,10 @@ function companiesTab() {
       "follow. Choose it as you would a directory name."));
 
   if (!company) return el("div", {}, picker);
-  const pick = (view, label) => el("button", {
-    "aria-selected": companyView === view ? "true" : "false",
-    onclick: () => { companyView = view; render(); },
-  }, label);
-  const views = el("nav", { class: "subtabs" }, pick("settings", "Settings"), pick("flows", "Flows"));
   return el("div", {}, picker,
     el("h2", { class: "chosen-name mono" }, company),
-    views,
-    companyView === "flows"
-      ? flowsSection(company)
-      : el("div", {},
-          settingsForm(state.company.sections, state.company.values[company] || {}, company),
-          groupsSection(company)));
-}
-
-// The company's own flow editor, the same page as /flows, scoped to this company: its flows live in
-// tenants/<id>/flows/ and its test chat runs on this company's model (flow-switching plan, FS-1).
-function flowsSection(id) {
-  const src = "/flows?company=" + encodeURIComponent(id) + "#token=" + encodeURIComponent(TOKEN);
-  const summary = (state.summaries || []).find((s) => s.id === id);
-  return el("section", {},
-    el("p", { class: "note" },
-      "This company's flows, kept in tenants/" + id + "/flows/. With one flow, it is on for every " +
-      "turn. With more, the bot is general until a message is about one of them, and the test chat " +
-      "below switches between them with the Jev classifier (OPENROUTER_API_KEY). In production a " +
-      "company with two or more running flows does not start yet; its Settings still save. A flow " +
-      "is switched off under \"about\" in the editor, or removed by deleting tenants/" + id +
-      "/flows/<flow>/. The test chat answers with this company's model" +
-      (summary && summary.model && summary.model !== "—" ? " (" + summary.model + ")" : "") +
-      ", which is set in its Settings."),
-    el("p", {}, el("a", { href: src, target: "_blank", rel: "noopener" }, "Open the editor in its own tab ↗")),
-    el("iframe", {
-      src, title: "Flow editor for " + id,
-      // Wider than the settings column: the editor is a canvas with three panels, and at the
-      // column's width the flow's name and the messages crowd its top bar.
-      style: "width:calc(100vw - 64px); margin-left:calc(50% - 50vw + 32px); display:block; " +
-        "height:85vh; border:1px solid var(--line); border-radius:8px; background:var(--panel);",
-    }));
+    settingsForm(state.company.sections, state.company.values[company] || {}, company),
+    groupsSection(company));
 }
 
 // Where a variable is named, in a sentence. The company first, because on
@@ -643,9 +529,7 @@ function libraryTab() {
 }
 
 function render() {
-  for (const button of document.querySelectorAll("header nav button")) {
-    button.setAttribute("aria-selected", String(button.dataset.tab === tab));
-  }
+  if (tab === "flows") return;
   main.replaceChildren(
     tab === "process" ? processTab()
       : tab === "companies" ? companiesTab()
@@ -659,13 +543,14 @@ async function load() {
   // not — a key minted before anything names it.
   state.vault = (await api("/api/vault")).entries || [];
   state.library = (await api("/api/library")).entries || [];
-  document.getElementById("root").textContent = state.root;
+  document.getElementById("settings-root").textContent = state.root;
   render();
 }
 
-for (const button of document.querySelectorAll("header nav button")) {
-  button.addEventListener("click", () => { tab = button.dataset.tab; render(); });
-}
+window.addEventListener("ns:tab", (e) => {
+  tab = e.detail;
+  if (state) render();
+});
 
 load().catch((e) => {
   main.replaceChildren(el("section", {},
@@ -674,6 +559,4 @@ load().catch((e) => {
     el("p", { class: "help" },
       "If this says 401, open the link ns-app printed — it carries the token for this run.")));
 });
-</script>
-</body>
-</html>
+})();

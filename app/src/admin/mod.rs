@@ -61,10 +61,32 @@ use crate::config::AppConfig;
 use document::Setting;
 
 /// The page itself, compiled in: a setup tool that cannot find its own
-/// assets is worse than one file that is bigger than it looks.
-const PAGE: &str = include_str!("page.html");
-/// The flow editor (docs/flows-spec.md): the old flow engine's page, on this server's endpoints.
-const FLOWS_PAGE: &str = include_str!("flows.html");
+/// assets is worse than one file that is bigger than it looks. One shell
+/// (docs/plans/2026-12-03-one-app-ui.md): a bar with the tabs, the flow
+/// editor (docs/flows-spec.md) as the Flows tab and the settings as the rest.
+const SHELL: &str = include_str!("ui/index.html");
+/// The settings tabs' script, kept apart so its tests can read it.
+const SETTINGS_JS: &str = include_str!("ui/settings.js");
+/// What the shell loads from `/ui/<name>`: these names exactly, nothing
+/// else under `/ui/`. (name, content type, body).
+const ASSETS: [(&str, &str, &str); 4] = [
+    (
+        "settings.css",
+        "text/css; charset=utf-8",
+        include_str!("ui/settings.css"),
+    ),
+    ("settings.js", "text/javascript; charset=utf-8", SETTINGS_JS),
+    (
+        "flows.css",
+        "text/css; charset=utf-8",
+        include_str!("ui/flows.css"),
+    ),
+    (
+        "flows.js",
+        "text/javascript; charset=utf-8",
+        include_str!("ui/flows.js"),
+    ),
+];
 
 /// The most a save may be. A persona is prose; nothing here is a file
 /// upload.
@@ -171,20 +193,29 @@ async fn connection(admin: &Arc<Admin>, stream: TcpStream, peer: SocketAddr) {
 async fn route(admin: &Arc<Admin>, request: &Request) -> Response {
     // The page carries no data, so it is served before anything is checked;
     // everything it then asks for is not.
-    if request.method == "GET" && (request.path() == "/" || request.path() == "/index.html") {
+    // `/flows` is the same shell, opening on the Flows tab; no redirect, so
+    // its `?company=` stays in the address for the editor to read.
+    if request.method == "GET" && matches!(request.path(), "/" | "/index.html" | "/flows") {
         return Response {
             status: 200,
             content_type: "text/html; charset=utf-8",
             headers: Vec::new(),
-            body: PAGE.as_bytes().to_vec(),
-        };
+            body: SHELL.as_bytes().to_vec(),
+        }
+        .with_header("cache-control", "no-store");
     }
-    if request.method == "GET" && request.path() == "/flows" {
-        return Response {
-            status: 200,
-            content_type: "text/html; charset=utf-8",
-            headers: Vec::new(),
-            body: FLOWS_PAGE.as_bytes().to_vec(),
+    // The shell's scripts and sheets carry no data either. An unknown name is
+    // a 404 with or without the token, so nothing under /ui/ is a guess at it.
+    if let Some(name) = request.path().strip_prefix("/ui/") {
+        return match ASSETS.iter().find(|(asset, _, _)| *asset == name) {
+            Some((_, content_type, body)) if request.method == "GET" => Response {
+                status: 200,
+                content_type,
+                headers: Vec::new(),
+                body: body.as_bytes().to_vec(),
+            }
+            .with_header("cache-control", "no-store"),
+            _ => Response::refused(404),
         };
     }
     if !authorised(admin, request) {
@@ -1012,9 +1043,92 @@ mod tests {
         let page = route(&admin, &request("GET", "/flows", None, "")).await;
         assert_eq!(page.status, 200);
         let html = String::from_utf8(page.body).expect("the page is UTF-8");
+        // The editor is the shell's Flows tab; its script is an asset of its own.
+        let script = route(&admin, &request("GET", "/ui/flows.js", None, "")).await;
+        assert_eq!(script.status, 200);
+        let js = String::from_utf8(script.body).expect("the script is UTF-8");
         assert!(html.contains("Flows"), "the editor");
-        assert!(html.contains("/api/flows"), "the flows endpoints it calls");
+        assert!(js.contains("/api/flows"), "the flows endpoints it calls");
         assert!(!html.contains("/admin/api"), "no call to the old paths");
+        assert!(!js.contains("/admin/api"), "no call to the old paths");
+    }
+
+    /// UI-1. Every asset the shell loads is served without the token, as
+    /// what it is, and never cached: the binary is the only copy.
+    #[tokio::test]
+    async fn each_asset_is_served_without_the_token_with_its_type_and_no_store() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let admin = admin(dir.path());
+        for (name, content_type) in [
+            ("settings.css", "text/css; charset=utf-8"),
+            ("settings.js", "text/javascript; charset=utf-8"),
+            ("flows.css", "text/css; charset=utf-8"),
+            ("flows.js", "text/javascript; charset=utf-8"),
+        ] {
+            let path = format!("/ui/{name}");
+            let asset = route(&admin, &request("GET", &path, None, "")).await;
+            assert_eq!(asset.status, 200, "{path}");
+            assert_eq!(asset.content_type, content_type, "{path}");
+            assert!(
+                asset
+                    .headers
+                    .iter()
+                    .any(|(k, v)| k == "cache-control" && v == "no-store"),
+                "{path} is not cached"
+            );
+            assert!(!asset.body.is_empty(), "{path}");
+        }
+    }
+
+    /// UI-1. The asset list and the shell cannot drift apart: every name it
+    /// serves is one the shell loads.
+    #[test]
+    fn the_shell_loads_every_asset_it_is_served_with() {
+        for (name, _, _) in ASSETS {
+            let quoted = format!("\"{name}\"");
+            let linked = format!("/ui/{name}");
+            assert!(
+                SHELL.contains(&quoted) || SHELL.contains(&linked),
+                "the shell loads {name}"
+            );
+        }
+    }
+
+    /// UI-1. Only the listed names, exactly, and only by GET; with the token
+    /// or without, anything else under /ui/ is not there.
+    #[tokio::test]
+    async fn an_unknown_asset_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let admin = admin(dir.path());
+        for path in [
+            "/ui/x",
+            "/ui/",
+            "/ui/flows.js/",
+            "/ui/FLOWS.JS",
+            "/ui/../mod.rs",
+            "/ui/index.html",
+        ] {
+            for token in [None, Some("the-token")] {
+                let refused = route(&admin, &request("GET", path, token, "")).await;
+                assert_eq!(refused.status, 404, "{path}");
+            }
+        }
+        let posted = route(&admin, &request("POST", "/ui/flows.js", None, "")).await;
+        assert_eq!(posted.status, 404, "an asset is only read");
+    }
+
+    /// UI-1. A company's editor is the shell with its `?company=`: the
+    /// address keeps it, and the shell's scripts read it from there.
+    #[tokio::test]
+    async fn flows_with_a_company_serves_the_shell() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let admin = admin(dir.path());
+        let page = route(&admin, &request("GET", "/flows?company=acme", None, "")).await;
+        assert_eq!(page.status, 200);
+        assert_eq!(page.content_type, "text/html; charset=utf-8");
+        assert_eq!(page.body, SHELL.as_bytes());
+        let root = route(&admin, &request("GET", "/", None, "")).await;
+        assert_eq!(root.body, SHELL.as_bytes(), "one page for both addresses");
     }
 
     /// A flow document with no roles, as the editor posts it.
@@ -1201,14 +1315,23 @@ mod tests {
         assert!(!dir.path().join("tenants").join("beta").exists());
     }
 
-    /// FS-1. The company page carries its flow editor, scoped to the company.
+    /// FS-1, UI-1. The company's flow editor is the shell's Flows tab, and
+    /// the bar's company picker is what scopes it to a company (a reload
+    /// with `?company=<id>`).
     #[tokio::test]
-    async fn the_settings_page_embeds_each_company_s_flow_editor() {
+    async fn the_shell_carries_the_flows_tab_and_the_company_picker() {
         let dir = tempfile::tempdir().expect("tempdir");
         let admin = admin(dir.path());
         let page = route(&admin, &request("GET", "/", None, "")).await;
         let html = String::from_utf8(page.body).expect("the page is UTF-8");
-        assert!(html.contains("/flows?company="), "the editor, per company");
+        assert!(html.contains(r#"data-tab="flows""#), "the Flows tab");
+        assert!(html.contains(r#"id="flows-app""#), "the editor's container");
+        assert!(html.contains(r#"id="shell-company""#), "the company picker");
+        assert!(
+            html.contains(r#"query.set("company", id)"#),
+            "a company is chosen by ?company="
+        );
+        assert!(!html.contains("<iframe"), "no editor in a frame");
     }
 
     #[tokio::test]
@@ -1885,9 +2008,18 @@ mod tests {
     /// nothing is enforced, and names the plan that owns the enforcement.
     #[test]
     fn the_page_says_groups_are_not_enforced_and_which_plan_owns_it() {
-        assert!(PAGE.contains("Nothing enforces this yet"), "the notice");
-        assert!(PAGE.contains("Phase 8"), "the plan that owns enforcement");
-        assert!(PAGE.contains("grants"), "the seam it will arrive through");
+        assert!(
+            SETTINGS_JS.contains("Nothing enforces this yet"),
+            "the notice"
+        );
+        assert!(
+            SETTINGS_JS.contains("Phase 8"),
+            "the plan that owns enforcement"
+        );
+        assert!(
+            SETTINGS_JS.contains("grants"),
+            "the seam it will arrive through"
+        );
     }
 
     /// T3.4 / H4, through the routes: a persona two companies name comes

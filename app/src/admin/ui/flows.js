@@ -1,429 +1,3 @@
-<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Flow editor</title>
-<style>
-  :root {
-    --bg: #14161a; --panel: rgba(28, 31, 38, .92); --line: #2a2e38; --text: #d7dae0;
-    --dim: #8a90a0; --accent: #5b9dd9; --ok: #4caf7d; --warn: #d9a441; --err: #d95b5b;
-    --node: #232733; --nodeline: #3a4152;
-  }
-  * { box-sizing: border-box; }
-  /* The script hides panels with the `hidden` attribute, and any rule here that
-     sets `display` (#right's flex) would otherwise win over it: the inspector
-     stayed on screen with nothing selected, and its Apply did nothing. */
-  [hidden] { display: none !important; }
-  html, body { height: 100%; }
-  body { margin: 0; background: var(--bg); color: var(--text);
-         font: 14px/1.5 system-ui, sans-serif; overflow: hidden; }
-  button, input, select, textarea {
-    font: inherit; color: var(--text); background: var(--bg);
-    border: 1px solid var(--line); border-radius: 6px; padding: 5px 8px; }
-  input:focus, textarea:focus { outline: 1px solid var(--accent); }
-  button { cursor: pointer; }
-  .muted { color: var(--dim); }
-
-  /* ---- endless canvas: a fixed viewport, a transformed world ---- */
-  #viewport { position: fixed; inset: 0; overflow: hidden; cursor: grab;
-    background: radial-gradient(circle, #20242c 1px, transparent 1px) 0 0 / 22px 22px var(--bg); }
-  #viewport.panning { cursor: grabbing; }
-  #world { position: absolute; left: 0; top: 0; width: 0; height: 0;
-    transform-origin: 0 0; }
-  #edges { position: absolute; left: 0; top: 0; width: 1px; height: 1px;
-    overflow: visible; pointer-events: none; }
-  #edges path { fill: none; stroke-width: 2; pointer-events: stroke; cursor: pointer; }
-  #edges path.out { stroke: var(--accent); }
-  #edges path.replyout { stroke: var(--ok); }
-  #edges path.role { stroke: var(--warn); stroke-dasharray: 6 4; }
-  #edges path.mem { stroke: var(--dim); stroke-dasharray: 2 4; }
-  #edges text { fill: var(--dim); font-size: 11px; pointer-events: none; }
-  .node { position: absolute; min-width: 150px; max-width: 220px; background: var(--node);
-    border: 1px solid var(--nodeline); border-radius: 10px; padding: 8px 10px;
-    cursor: grab; user-select: none; box-shadow: 0 3px 10px rgba(0,0,0,.35); }
-  .node.sel { border-color: var(--accent); }
-  .node.pseudo { border-style: dashed; opacity: .8; }
-  .node h3 { margin: 0; font-size: 13px; }
-  .node .comp { color: var(--accent); font-size: 12px; }
-  .node .guard { color: var(--dim); font-size: 11px; }
-  .node .writes { color: var(--warn); font-size: 11px; }
-  /* What v2 keeps in the flow file but does not act on yet. */
-  .notrun { color: var(--warn); }
-  .port { position: absolute; width: 12px; height: 12px; border-radius: 50%;
-    background: var(--accent); top: 50%; transform: translateY(-50%); cursor: crosshair; }
-  .port.outp { right: -6px; }
-  .port.inp { left: -6px; background: var(--dim); }
-
-  /* ---- floating panels ---- */
-  .panel { position: fixed; background: var(--panel); border: 1px solid var(--line);
-    border-radius: 12px; box-shadow: 0 8px 30px rgba(0,0,0,.5);
-    backdrop-filter: blur(6px); z-index: 10; }
-  /* Centred in the space to the right of the left panel (12 + 250 + 12), so on a narrow window that
-     panel no longer covers the flow's name. The name and the version pills give way first. */
-  #topbar { top: 12px; left: 274px; right: 12px; width: fit-content; margin: 0 auto;
-    max-width: calc(100vw - 286px);
-    display: flex; gap: 10px; align-items: center; padding: 8px 14px; }
-  #topbar h2 { font-size: 15px; margin: 0 8px 0 0; white-space: nowrap;
-    overflow: hidden; text-overflow: ellipsis; min-width: 3em; }
-  #topbar button, #topbar .muted { flex: none; }
-  #topbar .primary { background: var(--accent); border-color: var(--accent); color: #fff; }
-  #history { white-space: nowrap; overflow-x: auto; max-width: 34vw; min-width: 0; font-size: 13px; }
-  #history span.v { display: inline-block; padding: 3px 9px; margin: 0 3px 0 0;
-    border: 1px solid var(--line); border-radius: 12px; cursor: pointer; white-space: nowrap; }
-  #history span.v:hover { border-color: var(--accent); }
-  #history span.v.current { border-color: var(--ok); color: var(--ok); }
-  #history b.x { margin-left: 5px; color: var(--dim); font-weight: normal; cursor: pointer; }
-  #history b.x:hover { color: var(--err); }
-
-  #report { position: fixed; top: 64px; left: 274px; right: 12px; margin: 0 auto;
-    z-index: 11; max-width: min(620px, calc(100vw - 286px)); width: max-content; }
-  /* With the inspector open on a wide window the messages stay in the gap between the two panels
-     (274 on the left, 12 + 360 + 12 on the right), so they do not cover the inspector's title.
-     On a narrower window that gap is too small for a sentence and they lie over the inspector. */
-  @media (min-width: 1100px) {
-    body:has(#right:not([hidden])) #report { right: 384px;
-      max-width: min(620px, calc(100vw - 658px)); }
-  }
-  #report div { padding: 6px 12px; border-radius: 8px; margin-bottom: 4px; font-size: 13px;
-    box-shadow: 0 4px 16px rgba(0,0,0,.4); }
-  #report .e { background: #472525; color: #f0b0b0; }
-  #report .w { background: #453d22; color: #e8d29a; }
-  #report .k { background: #234233; color: #a9e2c3; }
-
-  #left { top: 12px; left: 12px; bottom: 12px; width: 250px;
-    display: flex; flex-direction: column; padding: 12px; }
-  #left h1 { font-size: 14px; margin: 0 0 8px; }
-  #flowlist { margin-bottom: 10px; max-height: 25vh; overflow-y: auto; }
-  #flowlist .flow { padding: 4px 8px; border-radius: 6px; cursor: pointer; font-size: 13px; }
-  #flowlist .flow:hover { background: var(--line); }
-  #flowlist .flow.active { background: var(--accent); color: #fff; }
-  #tree { flex: 1; overflow-y: auto; font-size: 13px; border-top: 1px solid var(--line);
-    padding-top: 8px; }
-  #tree .t-group { color: var(--dim); text-transform: uppercase; font-size: 11px;
-    letter-spacing: .05em; margin: 8px 0 2px; display: flex; align-items: center; }
-  #tree .t-group b { margin-left: auto; color: var(--dim); font-weight: normal;
-    cursor: pointer; padding: 0 4px; }
-  #tree .t-group b:hover { color: var(--text); }
-  #tree .t-group .notrun { margin-left: 6px; text-transform: none; letter-spacing: 0; }
-  #tree .t-item { padding: 4px 8px; border-radius: 5px; cursor: pointer;
-    display: flex; align-items: center; }
-  #tree .t-item:hover { background: var(--line); }
-  #tree .t-item.sel { background: var(--accent); color: #fff; }
-  #tree .t-item small { margin-left: 6px; opacity: .65; overflow: hidden;
-    text-overflow: ellipsis; white-space: nowrap; }
-  #tree .t-item b.x { margin-left: auto; color: inherit; opacity: .5; font-weight: normal;
-    cursor: pointer; padding: 0 3px; }
-  #tree .t-item b.x:hover { opacity: 1; color: var(--err); }
-  #left .foot { border-top: 1px solid var(--line); padding-top: 8px; margin-top: 8px;
-    display: flex; gap: 6px; flex-wrap: wrap; }
-  #left .foot button { font-size: 12px; padding: 3px 8px; background: none;
-    border-style: dashed; color: var(--dim); }
-  #left .foot button:hover { color: var(--text); }
-
-  /* The inspector starts below the top bar, which is centred at the same height, so on a narrow window it no longer covers Save. */
-  #right { top: 64px; right: 12px; width: 360px; max-height: calc(100vh - 76px);
-    display: flex; flex-direction: column; padding: 12px; }
-  #right h3 { margin: 0 0 2px; font-size: 13px; }
-  #modetoggle { position: absolute; top: 10px; right: 12px; display: flex; gap: 2px; }
-  #modetoggle b { font-weight: normal; font-size: 11px; padding: 3px 9px; cursor: pointer;
-    border: 1px solid var(--line); color: var(--dim); }
-  #modetoggle b:first-child { border-radius: 6px 0 0 6px; }
-  #modetoggle b:last-child { border-radius: 0 6px 6px 0; }
-  #modetoggle b.on { color: var(--text); border-color: var(--accent); background: var(--node); }
-  #objform { flex: 1; overflow-y: auto; max-height: calc(100vh - 180px); }
-  #objform .f-row { margin-bottom: 10px; }
-  #objform label { display: block; font-size: 11px; color: var(--dim);
-    text-transform: uppercase; letter-spacing: .05em; margin-bottom: 3px; }
-  #objform input[type=text], #objform input[type=number], #objform select {
-    width: 100%; }
-  #objform .chips { display: flex; flex-wrap: wrap; gap: 4px; }
-  #objform .chip { display: inline-flex; align-items: center; gap: 5px;
-    border: 1px solid var(--line); border-radius: 12px; padding: 3px 9px; font-size: 12px; }
-  #objform .chip.out { border-color: var(--accent); }
-  #objform .chip b { color: var(--dim); cursor: pointer; font-weight: normal; }
-  #objform .chip b:hover { color: var(--err); }
-  #objform .adders { display: flex; gap: 4px; margin-top: 5px; flex-wrap: wrap; }
-  #objform .adders select, #objform .adders button { font-size: 12px; padding: 4px 8px;
-    width: auto; background: none; border-style: dashed; color: var(--dim); }
-  #objform .adders select:hover, #objform .adders button:hover { color: var(--text); }
-  #objform .check { display: flex; align-items: center; gap: 6px; font-size: 13px;
-    padding: 1px 0; }
-  #objform .check input { width: auto; }
-  #objform .edges { display: flex; flex-direction: column; gap: 4px; }
-  #objform .edge-row { display: flex; align-items: center; gap: 4px; flex-wrap: wrap;
-    border-top: 1px solid var(--line); padding-top: 6px; }
-  #objform .edge-row select, #objform .edge-row input[type=text] { width: auto; flex: 1 1 90px;
-    font-size: 12px; padding: 4px 6px; }
-  #objform .edge-row button { font-size: 12px; padding: 3px 7px; background: none; color: var(--dim); }
-  #objform .edge-row button:hover { color: var(--text); }
-  #objform .edge-forget { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 10px;
-    font-size: 12px; padding-left: 4px; }
-  #objform .edge-forget label.check { display: inline-flex; text-transform: none; letter-spacing: 0;
-    font-size: 12px; color: var(--text); margin: 0; }
-  #objform table { border-collapse: collapse; width: 100%; }
-  #objform td { padding: 2px 4px 2px 0; }
-  #objform td input { width: 100%; }
-  #objform .f-note { font-size: 12px; margin: 14px 0 10px; padding-top: 10px;
-    border-top: 1px solid var(--line); }
-  #objnote { font-size: 12px; margin-bottom: 8px; }
-  .node.replynode { border-color: var(--ok); }
-  .node.replynode h3 { color: var(--ok); }
-  #right .path { color: var(--dim); font-size: 12px; margin-bottom: 8px;
-    font-family: ui-monospace, monospace; }
-  #objedit { flex: 1; width: 100%; font: 12px/1.5 ui-monospace, monospace;
-    min-height: 200px; max-height: calc(100vh - 180px); white-space: pre; resize: vertical; }
-  #objedit.text { white-space: pre-wrap; font-family: inherit; }
-  #right .btns { display: flex; gap: 6px; margin-top: 8px; }
-  #right .hint { color: var(--dim); font-size: 12px; margin-top: 6px; }
-  .row-del { color: var(--err); background: none; }
-
-  /* ---- context menu ---- */
-  #ctx { position: fixed; z-index: 30; background: var(--panel); border: 1px solid var(--line);
-    border-radius: 10px; box-shadow: 0 8px 30px rgba(0,0,0,.6); backdrop-filter: blur(6px);
-    min-width: 180px; padding: 4px; font-size: 13px; }
-  #ctx .h { padding: 4px 10px 2px; color: var(--dim); font-size: 11px;
-    text-transform: uppercase; letter-spacing: .05em; }
-  #ctx .i { padding: 5px 10px; border-radius: 6px; cursor: pointer; white-space: nowrap; }
-  #ctx .i:hover { background: var(--accent); color: #fff; }
-  #ctx .i.danger:hover { background: var(--err); }
-  #ctx hr { border: none; border-top: 1px solid var(--line); margin: 4px 6px; }
-
-  #zoomhud { position: fixed; right: 386px; bottom: 12px; z-index: 10; font-size: 12px;
-    color: var(--dim); background: var(--panel); border: 1px solid var(--line);
-    border-radius: 8px; padding: 3px 10px; user-select: none; }
-  #zoomhud b { cursor: pointer; color: var(--text); font-weight: normal; padding: 0 4px; }
-  /* Narrow window: the gap between the two side panels is smaller than the zoom bar, so the bar
-     moves to the foot of the canvas beside the left panel and the inspector ends above it. */
-  @media (max-width: 920px) {
-    #zoomhud { left: 274px; right: auto; }
-    #right { max-height: calc(100vh - 116px); }
-    #objform, #objedit { max-height: calc(100vh - 220px); }
-  }
-
-  /* ---- lane map: details → gates → tools, laid out by the page, not by hand ---- */
-  #lanes { position: fixed; top: 64px; left: 274px; right: 12px; bottom: 12px; overflow: auto; }
-  /* On a wide window the lanes end where an open inspector or chat begins; on a narrower one the
-     panel lies over the last lane, as it lies over the canvas, and closing it shows the lane again. */
-  @media (min-width: 1100px) {
-    body:has(#right:not([hidden])) #lanes, body:has(#chat:not([hidden])) #lanes { right: 384px; }
-  }
-  #lanesin { position: relative; min-width: 480px; padding: 4px 4px 12px; min-height: calc(100% - 44px); }
-  #lanesvg { position: absolute; left: 0; top: 0; width: 100%; height: 100%; overflow: visible;
-    pointer-events: none; }
-  #lanesvg path { fill: none; stroke: var(--nodeline); stroke-width: 1.5; }
-  #lanesvg path.miss { stroke-dasharray: 5 4; }
-  #lanesvg path.on { stroke: var(--accent); stroke-width: 2.5; }
-  #lanesvg path.off { opacity: .15; }
-  .lanegrid.four { grid-template-columns: repeat(4, minmax(0, 1fr)); }
-  #lanesvg path.then { stroke-dasharray: 2 3; }
-  .lanegrid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0 56px;
-    position: relative; }
-  .lane h3 { font-size: 11px; color: var(--dim); text-transform: uppercase; letter-spacing: .05em;
-    margin: 4px 0 8px; font-weight: normal; }
-  .lbox { background: var(--node); border: 1px solid var(--nodeline); border-radius: 10px;
-    padding: 7px 10px; margin-bottom: 12px; cursor: pointer; user-select: none; }
-  .lbox b { display: block; font-size: 13px; overflow-wrap: anywhere; }
-  .lbox small { display: block; color: var(--dim); font-size: 11px; overflow-wrap: anywhere; }
-  .lbox small.key { font-family: ui-monospace, monospace; }
-  .lbox small.val { color: var(--ok); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .lbox small.warn { color: var(--warn); }
-  .lbox.sel { border-color: var(--accent); }
-  .lbox.focus { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
-  .lbox.dim { opacity: .3; }
-  .lbox.have, .lbox.live { border-color: var(--ok); }
-  .lbox.need { border-color: var(--warn); }
-  .lbox.idle { opacity: .45; }
-  .lane .ladd { font-size: 12px; padding: 3px 8px; background: none; border-style: dashed; color: var(--dim); }
-  .lane .ladd:hover { color: var(--text); }
-  #lanenotrun { font-size: 12px; color: var(--dim); margin-top: 8px; }
-  #usedby { position: sticky; bottom: 0; background: var(--panel); border: 1px solid var(--line);
-    border-radius: 8px; padding: 6px 12px; font-size: 13px; margin: 0 4px; }
-  #usedby.hint { color: var(--dim); }
-
-  /* ---- company map: every flow of the company, what switches them, what they share ---- */
-  #cmap { position: fixed; top: 64px; left: 274px; right: 12px; bottom: 12px; overflow: auto; }
-  @media (min-width: 1100px) {
-    body:has(#right:not([hidden])) #cmap, body:has(#chat:not([hidden])) #cmap { right: 384px; }
-  }
-  #cmapin { position: relative; min-width: 760px; padding: 4px 4px 12px; }
-  #cmapsvg { position: absolute; left: 0; top: 0; width: 100%; height: 100%; overflow: visible;
-    pointer-events: none; }
-  #cmapsvg path { fill: none; stroke: var(--nodeline); stroke-width: 1.5; }
-  #cmapsvg path.hand { stroke: var(--warn); }
-  #cmapsvg marker path { fill: context-stroke; stroke: none; }
-  #cmapsvg path.dash { stroke-dasharray: 5 4; }
-  #cmapsvg path.hot { stroke: var(--accent); stroke-width: 2.5; }
-  #cmapsvg path.ran { stroke: var(--ok); stroke-width: 2.5; }
-  #cmapsvg path.faint { opacity: .18; }
-  .cmapbar { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--dim);
-    margin: 0 0 12px; min-height: 28px; flex-wrap: wrap; }
-  .cmapbar button { font-size: 12px; padding: 2px 8px; }
-  .cmapbar b { font-weight: normal; color: var(--text); }
-  .cgrid { display: grid; gap: 0 48px; position: relative; align-items: start;
-    grid-template-columns: minmax(120px, .8fr) minmax(150px, .9fr) minmax(210px, 1.4fr) minmax(150px, 1fr); }
-  .lbox small.now { color: var(--ok); }
-  .lbox.on { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
-  .lbox.ran { border-color: var(--ok); box-shadow: 0 0 0 1px var(--ok); }
-  .lbox.planned { border-style: dashed; opacity: .6; cursor: default; }
-  .lbox.off { opacity: .45; }
-  .lbox.hl { border-color: var(--warn); }
-  .lbox .prob { float: right; font-size: 11px; color: var(--dim); margin-left: 6px; }
-  .lbox.on .prob { color: var(--accent); }
-  .chips { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 5px; }
-  .chip { font-size: 11px; padding: 0 7px; border-radius: 10px; border: 1px dashed var(--line);
-    color: var(--dim); white-space: nowrap; }
-  .chip.req { border-style: solid; }
-  .chip.have { border: 1px solid var(--ok); color: var(--ok); }
-  .cband { display: grid; grid-template-columns: minmax(0, 3fr) minmax(150px, 1fr); gap: 0 48px;
-    margin-top: 16px; }
-  .cband .lbox { cursor: default; }
-  .mkeys { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
-  .mkey { border: 1px solid var(--nodeline); border-radius: 8px; padding: 4px 9px; font-size: 12px;
-    background: var(--bg); max-width: 100%; }
-  .mkey code { font-family: ui-monospace, monospace; font-size: 12px; }
-  .mkey small { display: block; color: var(--dim); font-size: 11px; }
-  .mkey small.val { color: var(--ok); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .mkey .shared { color: var(--warn); }
-  .mkey.hl { border-color: var(--warn); }
-  .mkey.dim { opacity: .3; }
-
-  /* ---- test chat: same place as the inspector; one of the two is open at a time ---- */
-  #chat { top: 64px; right: 12px; bottom: 12px; width: 360px;
-    display: flex; flex-direction: column; padding: 12px; gap: 8px; }
-  @media (max-width: 920px) { #chat { bottom: 52px; } }
-  #chat h3 { margin: 0; font-size: 13px; display: flex; align-items: center; gap: 6px;
-    white-space: nowrap; min-width: 0; }
-  #chat h3 .muted { font-weight: normal; font-size: 12px; overflow: hidden; text-overflow: ellipsis;
-    white-space: nowrap; }
-  #chat h3 b { margin-left: auto; font-weight: normal; color: var(--dim); cursor: pointer; padding: 0 4px; }
-  #chat h3 b:hover { color: var(--text); }
-  #slots { display: flex; flex-wrap: wrap; gap: 4px; }
-  #slots .slot { font-size: 12px; padding: 3px 9px; border-radius: 12px; cursor: pointer;
-    border: 1px dashed var(--line); color: var(--dim); max-width: 100%; overflow: hidden;
-    text-overflow: ellipsis; white-space: nowrap; }
-  #slots .slot.need { border-color: var(--warn); color: var(--warn); }
-  #slots .slot.have { border: 1px solid var(--ok); color: var(--ok); }
-  #slots .slot:hover { background: var(--line); }
-  #offer { font-size: 12px; color: var(--dim); }
-  #offer b { font-weight: normal; color: var(--text); }
-  #log { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 6px;
-    border-top: 1px solid var(--line); padding-top: 8px; min-height: 80px; }
-  #log .msg { padding: 6px 10px; border-radius: 10px; font-size: 13px; max-width: 88%;
-    white-space: pre-wrap; overflow-wrap: anywhere; }
-  #log .user { align-self: flex-end; background: var(--accent); color: #fff; }
-  #log .bot { align-self: flex-start; background: var(--node); border: 1px solid var(--nodeline); }
-  #log .sys { align-self: stretch; font-size: 12px; color: var(--dim); }
-  #log .sys.e { color: var(--err); }
-  #log details { font-size: 12px; color: var(--dim); align-self: stretch;
-    border-left: 2px solid var(--line); padding: 0 0 0 8px; }
-  #log details summary { cursor: pointer; }
-  #log details li { margin: 2px 0; overflow-wrap: anywhere; }
-  #log details li b { font-weight: normal; color: var(--text); }
-  #log details li.k-called b, #log details li.k-returned b { color: var(--accent); }
-  #log details li.k-rejected b, #log details li.k-failed b { color: var(--err); }
-  #log details li.k-confirm b, #log details li.k-refused b { color: var(--warn); }
-  #log details ul { margin: 4px 0; padding-left: 16px; }
-  #chatform { display: flex; gap: 6px; }
-  #chatform input { flex: 1; min-width: 0; }
-  #chat .foot { display: flex; gap: 6px; flex-wrap: wrap; font-size: 12px; }
-  #chat .foot button { font-size: 12px; padding: 3px 8px; background: none; border-style: dashed;
-    color: var(--dim); }
-  #chat .foot button:hover { color: var(--text); }
-  #shopdata { font-size: 12px; color: var(--dim); max-height: 30vh; overflow-y: auto; }
-  #shopdata table { border-collapse: collapse; width: 100%; }
-  #shopdata td { padding: 1px 6px 1px 0; vertical-align: top; }
-  /* While the test chat is open the map shows which gates hold. */
-  .node.live { border-color: var(--ok); }
-  .node.idle { opacity: .45; }
-  .node .fill { color: var(--ok); font-size: 11px; }
-
-  dialog { background: #1c1f26; color: var(--text); border: 1px solid var(--line);
-           border-radius: 10px; }
-  dialog::backdrop { background: rgba(0,0,0,.6); }
-</style>
-</head>
-<body>
-
-<!-- In heading order: the page (h1), the open flow (h2), then its nodes and the inspector (h3).
-     Every block is position: fixed, so this order decides nothing about where it is drawn. -->
-<div id="left" class="panel">
-  <h1>Flows</h1>
-  <a id="settingslink" href="/" style="display:block; margin: 0 0 8px; font-size:13px; color: var(--accent); text-decoration: none;">← Settings</a>
-  <div id="flowlist" class="muted">loading…</div>
-  <div id="tree"></div>
-  <div class="foot">
-    <button onclick="newFlow()">+ flow</button>
-    <button id="cmapbtn" onclick="setMapMode('company')" hidden
-      title="every flow of the company: what switches them on, the tools they unlock, the details they share">company map</button>
-    <button id="mapbtn" onclick="setMapMode(mapMode === 'lanes' ? 'canvas' : 'lanes')">canvas view</button>
-    <button class="canvasonly" onclick="fitView()">fit view</button>
-    <button class="canvasonly" onclick="autoLayout(true); fitView()">auto-layout</button>
-  </div>
-</div>
-
-<div id="topbar" class="panel" hidden>
-  <h2 id="title"></h2>
-  <span class="muted" style="white-space:nowrap">latest v<span id="latest">?</span>
-    → saves as v<span id="nextv">?</span></span>
-  <span id="history"></span>
-  <button id="chatbtn" onclick="toggleChat()"
-    title="type as a customer and watch this flow drive the engine, against a made-up shop">Test chat</button>
-  <button onclick="runValidate()">Validate</button>
-  <button class="primary" onclick="save()"
-    title="saves a new version; restart ns-app for companies running this flow to pick it up">Save</button>
-</div>
-<div id="report"></div>
-
-<div id="viewport"><div id="world"><svg id="edges"></svg></div></div>
-
-<div id="lanes" hidden><div id="lanesin"></div><div id="usedby" class="hint"></div></div>
-
-<div id="cmap" hidden><div id="cmapin"></div></div>
-
-<div id="right" class="panel" hidden>
-  <div id="modetoggle"><b id="mode-ui" onclick="setMode('ui')">UI</b><b id="mode-json"
-    onclick="setMode('json')">JSON</b></div>
-  <h3 id="objtitle">nothing selected</h3>
-  <div class="path" id="objpath"></div>
-  <div id="objnote" class="notrun" hidden></div>
-  <div id="objform" hidden></div>
-  <textarea id="objedit"></textarea>
-  <div class="btns" id="jsonbtns">
-    <button class="primary" onclick="applyObj()">Apply</button>
-    <button class="row-del" id="objdel" onclick="deleteObj()" hidden>delete</button>
-  </div>
-  <div class="hint" id="objhint"></div>
-</div>
-
-<div id="chat" class="panel" hidden>
-  <h3>Test chat <span class="muted" id="chatmodel"></span><b onclick="toggleChat()" title="close">✕</b></h3>
-  <div id="slots"></div>
-  <div id="offer"></div>
-  <div id="log"></div>
-  <form id="chatform" onsubmit="sendChat(event)">
-    <input id="chatin" autocomplete="off" placeholder="Where is my order ZR-1002?">
-    <button class="primary" id="chatsend">Send</button>
-  </form>
-  <div class="foot">
-    <button onclick="resetChat()" title="forget this chat's messages and details, and restock the sample shop">reset chat</button>
-    <button onclick="seedSamples()" title="adds the sample flows (order_status, returns, arrange_pickup, triage) that are not there yet; never overwrites one">load sample flows</button>
-    <button onclick="toggleShop()">sample shop data</button>
-  </div>
-  <div id="shopdata" hidden></div>
-</div>
-
-<div id="zoomhud" hidden><b onclick="undo()" title="undo (Ctrl+Z)">↶</b><b onclick="redo()"
-    title="redo (Ctrl+Shift+Z)">↷</b> ·
-  <b onclick="zoomBy(1/1.2)">−</b>
-  <span id="zoomlvl">100%</span> <b onclick="zoomBy(1.2)">+</b>
-  <b onclick="fitView()" title="fit the whole flow into the window">fit</b>
-  <span class="muted" style="margin-left:6px"
-    title="Ctrl+Z undo · Ctrl+Shift+Z redo · Ctrl+C/X/V copy/cut/paste the selected object · Ctrl+D duplicate · Del delete · Ctrl+S save · Esc cancel">keys?</span></div>
-
-<div id="ctx" hidden></div>
-
-<script>
 'use strict';
 let flow = null;
 let latest = null;
@@ -447,19 +21,17 @@ let lastMouse = { x: 200, y: 200 };  // last cursor position, world coords (past
 
 const $ = id => document.getElementById(id);
 // ns-app admin prints one link per run with the token in the fragment, which is never sent with a
-// request. Kept in sessionStorage so a reload of this tab still works, then taken out of the address bar.
-const TOKEN = (() => {
-  const fromHash = new URLSearchParams(location.hash.slice(1)).get('token');
-  if (fromHash) sessionStorage.setItem('ns_admin_token', fromHash);
-  // The query stays: it names the company this editor is open for.
-  try { history.replaceState(null, '', location.pathname + location.search); } catch (e) {}
-  return fromHash || sessionStorage.getItem('ns_admin_token') || '';
-})();
+// request. The shell (index.html) has already moved it into sessionStorage and out of the address bar.
+const TOKEN = sessionStorage.getItem('ns_admin_token') || '';
 const token = () => TOKEN;
-// The company whose flows these are (tenants/<id>/flows/), or null for the shared library. The
-// settings page opens this editor inside a company with /flows?company=<id>.
+// The company whose flows these are (tenants/<id>/flows/), or null for the shared library. Read once
+// at load: the shell's company picker switches company with a full reload of /?company=<id>.
 const COMPANY = new URLSearchParams(location.search).get('company');
-const EMBEDDED = window.self !== window.top;
+// The editor is one tab of the shell; its window-level keys and clicks act only while that tab shows.
+function flowsShown() { return document.body.classList.contains('tab-flows'); }
+// The shell calls this when the Flows tab is shown: lanes and the company map measure their boxes,
+// which measure as nothing while the tab is hidden.
+function flowsTabShown() { if (COMPANY || flow) drawGraph(); }
 
 async function api(path, opts = {}) {
   if (COMPANY) path += (path.includes('?') ? '&' : '?') + 'company=' + encodeURIComponent(COMPANY);
@@ -510,9 +82,17 @@ function unsaved() { return flow !== null && savedDoc !== null && docKey(flow) !
 function okToDiscard() {
   return !unsaved() || confirm(`${flow.id} has edits that are not saved. Drop them?`);
 }
-// Leaving the page (← Settings, reload, closing the tab): the browser asks in its own words.
+// Set once the user has agreed to drop the edits (the shell's company switch asks first), so the
+// reload that follows does not ask a second time.
+let leaving = false;
+function flowsMayLeave() {
+  if (!okToDiscard()) return false;
+  leaving = true;
+  return true;
+}
+// Leaving the page (reload, closing the tab), from any tab: the browser asks in its own words.
 window.addEventListener('beforeunload', (e) => {
-  if (unsaved()) { e.preventDefault(); e.returnValue = ''; }
+  if (unsaved() && !leaving) { e.preventDefault(); e.returnValue = ''; }
 });
 
 // ================= flows =================
@@ -1375,7 +955,9 @@ function zoomBy(factor) {
 function fitView() {
   const names = flow ? flow.actions.map(a => a.name)
     .concat(flow.actions.length || flow.reply_template != null ? [MEMORY, REPLY] : []) : [];
-  const margin = { left: 290, right: 400, top: 70, bottom: 40 };
+  // The panels start below the shell's bar (--top); the canvas itself still starts at the window's top.
+  const bar = parseFloat(getComputedStyle(document.body).getPropertyValue('--top')) || 0;
+  const margin = { left: 290, right: 400, top: 70 + bar, bottom: 40 };
   const vw = window.innerWidth - margin.left - margin.right;
   const vh = window.innerHeight - margin.top - margin.bottom;
   if (!names.length) { view = { x: margin.left + 40, y: margin.top + 40, z: 1 }; applyView(); return; }
@@ -1428,8 +1010,8 @@ $('viewport').addEventListener('pointerdown', (e) => {
 
 // ================= context menu =================
 function hideCtx() { $('ctx').hidden = true; }
-window.addEventListener('click', hideCtx);
-window.addEventListener('blur', hideCtx);
+window.addEventListener('click', () => { if (flowsShown()) hideCtx(); });
+window.addEventListener('blur', () => { if (flowsShown()) hideCtx(); });
 
 function showCtx(x, y, items) {
   const c = $('ctx');
@@ -1620,9 +1202,13 @@ function pasteClip() {
 
 // ================= keyboard =================
 window.addEventListener('keydown', (e) => {
-  // Never hijack keys while the user is typing.
+  // Another tab of the shell is showing: Ctrl+C, Ctrl+S or Delete there are not about a flow.
+  if (!flowsShown()) return;
+  // Never hijack keys while the user is typing, picking from a list or has text selected.
   const t = e.target;
-  const typing = t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable);
+  const picked = window.getSelection();
+  const typing = (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' ||
+    t.isContentEditable)) || (picked && !picked.isCollapsed && picked.toString() !== '');
 
   if (e.key === 'Escape') {
     if (pendingConnect) { pendingConnect = null; report({ errors: [], warnings: [] }); }
@@ -1658,7 +1244,9 @@ window.addEventListener('keydown', (e) => {
 });
 
 // ================= graph =================
-function layoutKey() { return 'layout:' + selectedId; }
+// Per company and flow: the sample flows put the same ids into every company. The shared flows keep
+// the key they always had, so a layout saved before the shell is still found.
+function layoutKey() { return 'layout:' + (COMPANY ? COMPANY + '/' : '') + selectedId; }
 function loadLayout() {
   try { layout = JSON.parse(localStorage.getItem(layoutKey())) || {}; }
   catch { layout = {}; }
@@ -2931,21 +2519,12 @@ async function loadShop() {
   table(body.orders.map(o => [o.number, o.email.split('@')[0], o.state.replace('_', ' ')]));
 }
 
-$('settingslink').href = '/#token=' + encodeURIComponent(TOKEN);
-if (COMPANY) {
-  // Whose flows these are, under the page's heading. Inside the settings page the way back is the
-  // page around it, so the link is not shown there.
+{
+  // Whose flows these are, under the page's heading.
   const who = document.createElement('div');
   who.className = 'muted';
   who.style.cssText = 'margin: -4px 0 8px; font-size: 13px';
-  who.textContent = COMPANY + ' · its own flows';
-  $('settingslink').before(who);
-  document.title = 'Flows · ' + COMPANY;
-  if (EMBEDDED) $('settingslink').hidden = true;
-} else {
-  $('settingslink').textContent = '← Settings (shared flows)';
+  who.textContent = COMPANY ? COMPANY + ' · its own flows' : 'shared flows (flows/)';
+  document.querySelector('#left h1').after(who);
 }
 boot();
-</script>
-</body>
-</html>
