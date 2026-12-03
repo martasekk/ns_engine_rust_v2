@@ -2462,7 +2462,9 @@ function stepList(steps) {
 function turnDetails(out) {
   const d = document.createElement('details');
   const sum = document.createElement('summary');
-  const learned = out.after.slots.filter((s, i) => s.value != null && out.before.slots[i].value !== s.value)
+  // Matched by role, not position: a turn that switches flow starts and ends with different slot lists.
+  const before = new Map(out.before.slots.map(s => [s.role, s.value]));
+  const learned = out.after.slots.filter(s => s.value != null && before.get(s.role) !== s.value)
     .map(s => s.role);
   const calls = out.steps.filter(s => s.kind === 'called').map(s => s.text.split(' ')[0]);
   sum.textContent = `turn ${out.turn}` + (learned.length ? ` · learned ${learned.join(', ')}` : '')
