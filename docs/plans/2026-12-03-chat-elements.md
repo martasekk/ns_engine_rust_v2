@@ -1,6 +1,6 @@
 # Chat elements: buttons, choice lists, forms and cards in the conversation (3 Dec 2026)
 
-State: **draft 3 Dec, reviewed, not approved**. One Fable review (approve with changes: all nine required changes
+State: **approved 3 Dec 2026 (C-D1 to C-D10 as proposed, the new public items and the test changes; owner: "yes" to "Approve the chat-elements plan as recommended?")**. Nothing built yet. One Fable review (approve with changes: all nine required changes
 and most suggestions are in this text, see Log). Nothing built. Step ids `CE-<n>`, decisions `C-D<n>`. Rules:
 `CLAUDE.md`, `docs/rust-guardrails.md`.
 Related: `archive/2026-12-02-flow-closing.md` (the nudge fix: the paused-flow offer is decided in code, as a
@@ -300,6 +300,8 @@ the first shop is Czech. They come from the company config (C-D4): `[chat.labels
 
 ## Decisions (owner)
 
+Approved 3 Dec 2026: every row as proposed, so C-D2 (a) (CE-0 is not run), C-D4 (a) and C-D5 (a).
+
 | # | Question | Proposed |
 |---|---|---|
 | C-D1 | The core types and the port change | **Approve the "New public items" below.** Additive: no existing `Channel` impl other than the two wrappers and no `run_turn` caller changes; old logs and flow files read as before |
@@ -475,8 +477,8 @@ WhatsApp's fallback (`cta_url` per product, or text). Not before DS-8's real-ind
 ## Progress
 
 - [x] Fable review (3 Dec, approve with changes, taken in)
-- [ ] Owner's decisions C-D1 to C-D10 and the test changes
-- [ ] CE-1 to CE-5 (CE-0 only under C-D2 (b); CE-6 later)
+- [x] Owner's decisions C-D1 to C-D10, the new public items and the test changes (3 Dec, as proposed)
+- [ ] CE-1 to CE-5 (CE-0 not needed: C-D2 (a); CE-6 later, with its own approval)
 
 ## Log
 
@@ -504,3 +506,6 @@ WhatsApp's fallback (`cta_url` per product, or text). Not before DS-8's real-ind
   element (`Offer`); Continue while another flow waits swaps the pause; a single production flow writes no
   `FlowDecided`; bodies over 1024 are never cut; option ids capped; labels checked at 20 characters; `check`'s length
   caps; CE-2 split into three. Counts corrected to 138 literals and 125 callers.
+- 2026-12-03. **Approved** by the owner: "yes" to "Approve the chat-elements plan as recommended?". C-D1 to C-D10
+  take the proposed answer, and the new public items and the listed test changes are approved. CE-0 drops out
+  (C-D2 (a)). Next: CE-1.
