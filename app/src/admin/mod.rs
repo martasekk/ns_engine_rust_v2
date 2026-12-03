@@ -62,7 +62,7 @@ use document::Setting;
 
 /// The page itself, compiled in: a setup tool that cannot find its own
 /// assets is worse than one file that is bigger than it looks. One shell
-/// (docs/plans/2026-12-03-one-app-ui.md): a bar with the tabs, the flow
+/// (docs/plans/archive/2026-12-03-one-app-ui.md): a bar with the tabs, the flow
 /// editor (docs/flows-spec.md) as the Flows tab and the settings as the rest.
 const SHELL: &str = include_str!("ui/index.html");
 /// The settings tabs' script, kept apart so its tests can read it.

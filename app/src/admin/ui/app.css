@@ -3,7 +3,7 @@
    :where(#flows-app), so they weigh what they weighed as a page of their own and never reach the
    settings forms; its IDs and class names are its alone). The editor's panels sit --top (the shell's
    bar) lower; the canvas (#viewport) stays at inset 0, because toWorld() takes window coordinates.
-   docs/plans/2026-12-03-one-app-ui.md, step UI-2. */
+   docs/plans/archive/2026-12-03-one-app-ui.md, step UI-2. */
 :root {
   color-scheme: dark;
   --bg: #14161a; --panel: rgba(28, 31, 38, .92); --card: #1c1f26; --line: #2a2e38; --text: #d7dae0;
