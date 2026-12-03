@@ -188,6 +188,9 @@
       picker.value = company || "";
       return false;
     }
+    // The same company: the address would differ at most in its fragment, so assign would not
+    // reload. Reload instead, so the picker and the lists are rebuilt.
+    if (id === company) { location.reload(); return true; }
     const query = new URLSearchParams(location.search);
     query.set("company", id);
     location.assign(location.pathname + "?" + query.toString() + "#" + tab);

@@ -412,10 +412,13 @@ function resolvedRefs(prefix) {
     .filter((r) => !seen.has(r.name) && seen.add(r.name));
 }
 
-// A section whose address is cleared is removed whole: every path under `prefix` is sent empty,
-// flags included, so no half section is left for startup to refuse.
-function clearedWith(values, addressPath, prefix) {
+// A section whose own address is cleared is removed whole: every path under `prefix` is sent
+// empty, flags included, so no half section is left for startup to refuse. Only when this file had
+// an address of its own: an address inherited from config.toml leaves the company's other values
+// (its own key, prefix or shop) as they are, and the server's startup check judges them.
+function clearedWith(values, saved, addressPath, prefix) {
   if ((values[addressPath] || "").trim()) return values;
+  if (!(saved[addressPath] || "").trim()) return values;
   const out = { ...values };
   for (const path of Object.keys(out)) if (path.startsWith(prefix)) out[path] = null;
   return out;
@@ -496,7 +499,7 @@ function connectorsTab() {
       "has no index service address" + (company ? " of its own or from config.toml" : "") +
       (own && !resolved.length ? "; this one does not check yet, and Save says why." : "."),
       keys,
-      sectionForm(data, null, true, (values) => clearedWith(values, "datastore.url", "datastore."))));
+      sectionForm(data, null, true, (values) => clearedWith(values, valuesFor(data), "datastore.url", "datastore."))));
   }
 
   // The pointer: on while a [pointer] section names its token (the company's own, or config.toml's,
@@ -511,7 +514,7 @@ function connectorsTab() {
     "names its address.",
     pointerKeys,
     pointer ? sectionForm(pointer, null, true,
-      (values) => clearedWith(values, "pointer.addr", "pointer.")) : null));
+      (values) => clearedWith(values, valuesFor(pointer), "pointer.addr", "pointer.")) : null));
 
   return el("div", {},
     el("div", { class: "banner" },

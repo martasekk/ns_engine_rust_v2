@@ -115,23 +115,23 @@ pub(crate) fn set(doc: &mut DocumentMut, path: &str, value: Setting) -> Result<(
 /// Removes `key` under the tables `parents` names, creating none. A table this leaves empty goes
 /// too, up the path: an emptied `[datastore.live_stock]` header left behind would be a section with
 /// none of its required keys, which the loader refuses. Comments written on a removed header go
-/// with it.
-fn unset(table: &mut dyn toml_edit::TableLike, parents: &[&str], key: &str) {
+/// with it. Only a table this call emptied: one that was already empty (a placeholder someone wrote,
+/// with its comment) stays. True when `key` was there to remove.
+fn unset(table: &mut dyn toml_edit::TableLike, parents: &[&str], key: &str) -> bool {
     match parents.split_first() {
-        None => {
-            table.remove(key);
-        }
+        None => table.remove(key).is_some(),
         Some((head, rest)) => {
-            let emptied = match table.get_mut(head).and_then(Item::as_table_like_mut) {
+            let (removed, emptied) = match table.get_mut(head).and_then(Item::as_table_like_mut) {
                 Some(child) => {
-                    unset(child, rest, key);
-                    child.is_empty()
+                    let removed = unset(child, rest, key);
+                    (removed, removed && child.is_empty())
                 }
-                None => false,
+                None => (false, false),
             };
             if emptied {
                 table.remove(head);
             }
+            removed
         }
     }
 }
@@ -419,5 +419,14 @@ url = \"http://127.0.0.1:7700\"   # the index service
         let mut doc = COMMENTED.parse::<DocumentMut>().expect("parses");
         set(&mut doc, "datastore.source.url", Setting::Unset).expect("unsets");
         assert_eq!(doc.to_string(), COMMENTED);
+    }
+
+    /// A section that was empty before the clear is someone's placeholder: it stays, comment and all.
+    #[test]
+    fn clearing_an_absent_key_keeps_an_empty_section_already_there() {
+        const PLACEHOLDER: &str = "# fill in later\n[library]\n\n[llm]\nprovider = \"ollama\"\n";
+        let mut doc = PLACEHOLDER.parse::<DocumentMut>().expect("parses");
+        set(&mut doc, "library.rest_flow", Setting::Unset).expect("unsets");
+        assert_eq!(doc.to_string(), PLACEHOLDER);
     }
 }
