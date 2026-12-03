@@ -280,7 +280,8 @@ Files: `app/src/admin/flows.html`, `app/src/admin/try_chat.rs`.
 - [x] FC-4 the editor and a live check: built 3 Dec (verify passed); the live check found two problems with the
   nudge (see Log)
 - [x] Nudge fix (owner: "Fix", 3 Dec): once enforced in code, a yes-or-no question; Jev rerun and a second live
-  check pass; verify passed. **Five changed test assertions wait for the owner's OK** (see Log)
+  check pass; verify passed. The five changed test assertions were accepted by the owner on 3 Dec
+  ("accept"; see Log)
 
 ## Log
 
@@ -499,3 +500,6 @@ The owner picked "enforce once in code" from the three options after the live ch
   - the cycle took another path this run (the model said ZR-1002 was not delivered yet) but nothing in it was
     paused, and "No, that's all for now, thank you." ended at `closing` 1.0 again.
   verify passed (fmt, check-deps, lint-debt 13 of 13, clippy, test; cargo-deny not installed).
+- 2026-12-03. The owner accepted all five changed assertions ("accept"): the two option lists from FC-3
+  (`closing` added, `crates/engine/tests/flow_set.rs` and `crates/engine/tests/flow_handoff.rs`) and the three nudge
+  tests in `crates/engine/tests/flow_pause.rs` listed above. Nothing on this branch waits for the owner now.
