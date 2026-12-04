@@ -1,0 +1,583 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+//! Chat-elements plan: the elements the engine offers under a reply, and what an answer does.
+//! CE-2a: confirm / cancel on a staged action.
+
+use nscore::chat::{Answer, Choice, Element, ElementId, Given, Labels, Purpose, Shape};
+use nscore::flow::{FlowDef, FlowSet, FlowWhy};
+use nscore::*;
+use nsengine::replay::{diff, replay_with, ReplayOptions};
+use nsengine::router::{Route, RouteInput, Router};
+use nsengine::script::*;
+use nsengine::store::{InMemoryStore, NoopConsolidator};
+use nsengine::turn::{Engine, EngineConfig};
+use std::sync::{Arc, Mutex};
+
+struct NullChannel;
+#[async_trait::async_trait]
+impl Channel for NullChannel {
+    async fn recv(&self) -> Result<Incoming, ChannelError> {
+        Err(ChannelError::Closed)
+    }
+    async fn send(&self, _s: &SessionId, _t: &str) -> Result<(), ChannelError> {
+        Ok(())
+    }
+}
+
+/// An irreversible tool, so a proposal of it is staged behind a confirmation.
+struct WipeTool {
+    spec: ActionSpec,
+    /// Whether it describes what it would do when staged. A replay's tool doubles do not, so a
+    /// recording to replay is made without it.
+    describes: bool,
+}
+
+impl WipeTool {
+    fn new() -> Self {
+        Self {
+            spec: ActionSpec {
+                name: "wipe".into(),
+                description: "wipe the database".into(),
+                args_schema: serde_json::json!({"type": "object", "properties": {}}),
+                side_effect: SideEffect::Irreversible,
+                residual_policy: Default::default(),
+                dedupe_tag: None,
+            },
+            describes: true,
+        }
+    }
+
+    fn undescribed() -> Self {
+        Self {
+            describes: false,
+            ..Self::new()
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl Tool for WipeTool {
+    fn spec(&self) -> &ActionSpec {
+        &self.spec
+    }
+    async fn call(&self, _a: &serde_json::Value, _c: &ToolCtx) -> Result<ToolOutput, ToolError> {
+        Ok(ToolOutput {
+            summary: "wiped".into(),
+            artifact: None,
+            trust: Trust::System,
+        })
+    }
+    async fn stage(&self, _a: &serde_json::Value, _c: &ToolCtx) -> Option<StagedEffect> {
+        self.describes.then(|| StagedEffect {
+            description: "would delete 3 rows".into(),
+        })
+    }
+}
+
+fn wipe() -> Proposal {
+    Proposal {
+        rationale: "wipe".into(),
+        action: "wipe".into(),
+        args: serde_json::json!({}),
+    }
+}
+
+fn confirm_pending() -> Proposal {
+    Proposal {
+        rationale: "the user said yes".into(),
+        action: "confirm_pending".into(),
+        args: serde_json::json!({}),
+    }
+}
+
+/// An engine over `store` whose emitter proposes `proposals` in order, then answers with the trace.
+fn engine(cfg: EngineConfig, proposals: Vec<Proposal>, store: &Arc<InMemoryStore>) -> Engine {
+    engine_with(cfg, proposals, store, WipeTool::new())
+}
+
+fn engine_with(
+    cfg: EngineConfig,
+    proposals: Vec<Proposal>,
+    store: &Arc<InMemoryStore>,
+    wipe: WipeTool,
+) -> Engine {
+    let mut b = HarnessBuilder::new();
+    b.set_emitter(Box::new(ScriptedEmitter::new(proposals)));
+    b.set_memory(store.clone());
+    b.set_channel(Box::new(NullChannel));
+    b.set_consolidator(Box::new(NoopConsolidator));
+    b.add_tool(Arc::new(wipe));
+    b.add_tool(Arc::new(EchoTool::new()));
+    Engine::with_clock(b.build().unwrap(), cfg, Box::new(|| Timestamp(42)))
+}
+
+fn on() -> EngineConfig {
+    EngineConfig {
+        chat_elements: true,
+        ..EngineConfig::default()
+    }
+}
+
+fn czech() -> Labels {
+    Labels {
+        confirm: "Potvrdit".into(),
+        cancel: "Zrušit".into(),
+        ..Labels::default()
+    }
+}
+
+/// A press of `choice` on element `element`, sent with `text` as the channel's readable form.
+fn press(sid: &SessionId, element: &str, choice: &str, text: &str) -> Incoming {
+    Incoming {
+        answer: Some(Answer {
+            element: ElementId(element.into()),
+            given: Given::Choice(choice.into()),
+        }),
+        ..Incoming::text(sid.clone(), text.into())
+    }
+}
+
+fn kind_name(k: &EventKind) -> &'static str {
+    match k {
+        EventKind::UserSaid { .. } => "UserSaid",
+        EventKind::Proposed { .. } => "Proposed",
+        EventKind::Rejected { .. } => "Rejected",
+        EventKind::ToolCalled { .. } => "ToolCalled",
+        EventKind::ToolReturned { .. } => "ToolReturned",
+        EventKind::PendingConfirmation { .. } => "PendingConfirmation",
+        EventKind::Confirmed { .. } => "Confirmed",
+        EventKind::Corrected { .. } => "Corrected",
+        EventKind::Settled { .. } => "Settled",
+        EventKind::Said { .. } => "Said",
+        EventKind::Replied { .. } => "Replied",
+        EventKind::ReplyFailed { .. } => "ReplyFailed",
+        EventKind::ReplyFlagged { .. } => "ReplyFlagged",
+        EventKind::ReplyEchoed { .. } => "ReplyEchoed",
+        EventKind::ReplyCited { .. } => "ReplyCited",
+        EventKind::Summarized { .. } => "Summarized",
+        EventKind::ModelCall { .. } => "ModelCall",
+        EventKind::Graded { .. } => "Graded",
+        EventKind::FlowDecided { .. } => "FlowDecided",
+        EventKind::Offered { .. } => "Offered",
+        EventKind::Answered { .. } => "Answered",
+    }
+}
+
+/// The kinds of one turn's events, leaving out the bookkeeping ones.
+fn kinds_of(events: &[Event], turn: u32) -> Vec<&'static str> {
+    events
+        .iter()
+        .filter(|e| e.turn == turn)
+        .map(|e| kind_name(&e.kind))
+        .filter(|k| {
+            !matches!(
+                *k,
+                "ModelCall" | "ReplyFlagged" | "ReplyEchoed" | "ReplyCited"
+            )
+        })
+        .collect()
+}
+
+fn of_turn(events: &[Event], turn: u32) -> Vec<&Event> {
+    events.iter().filter(|e| e.turn == turn).collect()
+}
+
+/// Turn 1 of every test here: "wipe it", staged behind a confirmation.
+async fn staged(cfg: EngineConfig, store: &Arc<InMemoryStore>, sid: &SessionId) -> chat::Reply {
+    engine(cfg, vec![wipe()], store)
+        .run_turn_full(Incoming::text(sid.clone(), "wipe it".into()))
+        .await
+        .unwrap()
+}
+
+fn ran_wipe(events: &[Event]) -> bool {
+    events
+        .iter()
+        .any(|e| matches!(&e.kind, EventKind::ToolCalled { action, .. } if action == "wipe"))
+}
+
+#[tokio::test]
+async fn a_staged_action_offers_confirm_and_cancel_in_the_companys_words() {
+    let store = Arc::new(InMemoryStore::new());
+    let sid = SessionId("offer".into());
+    let reply = staged(
+        EngineConfig {
+            labels: czech(),
+            ..on()
+        },
+        &store,
+        &sid,
+    )
+    .await;
+    assert!(reply.text.contains("would delete 3 rows"), "{}", reply.text);
+    assert_eq!(
+        reply.elements,
+        vec![Element {
+            id: ElementId("1-1".into()),
+            shape: Shape::Choices {
+                options: vec![
+                    Choice {
+                        id: "confirm".into(),
+                        label: "Potvrdit".into(),
+                    },
+                    Choice {
+                        id: "cancel".into(),
+                        label: "Zrušit".into(),
+                    },
+                ],
+            },
+        }]
+    );
+
+    let events = store.load(&sid).await.unwrap();
+    let pending = events
+        .iter()
+        .find(|e| matches!(e.kind, EventKind::PendingConfirmation { .. }))
+        .unwrap()
+        .id;
+    let n = events.len();
+    assert_eq!(kind_name(&events[n - 1].kind), "Replied");
+    match &events[n - 2].kind {
+        EventKind::Offered { offers } => {
+            assert_eq!(offers.len(), 1);
+            assert_eq!(offers[0].element, reply.elements[0]);
+            assert_eq!(offers[0].purpose, Purpose::Confirm { pending });
+        }
+        other => panic!("Offered goes just before Replied, got {other:?}"),
+    }
+    assert!(!ran_wipe(&events));
+}
+
+#[tokio::test]
+async fn a_confirm_press_runs_the_staged_action_with_no_emitter_call_for_it() {
+    let store = Arc::new(InMemoryStore::new());
+    let sid = SessionId("confirm".into());
+    staged(on(), &store, &sid).await;
+    // The channel's text is not what the log keeps: the engine composes it from its own offer.
+    let reply = engine(on(), vec![], &store)
+        .run_turn_full(press(&sid, "1-1", "confirm", "whatever the client sent"))
+        .await
+        .unwrap();
+    assert!(reply.text.contains("wiped"), "{}", reply.text);
+    assert!(reply.elements.is_empty(), "nothing is pending any more");
+
+    let events = store.load(&sid).await.unwrap();
+    // No `Proposed` before the tool ran: the emitter was first asked after it, for the reply.
+    assert_eq!(
+        kinds_of(&events, 2),
+        vec![
+            "UserSaid",
+            "Answered",
+            "Confirmed",
+            "ToolCalled",
+            "ToolReturned",
+            "Proposed",
+            "Settled",
+            "Replied"
+        ]
+    );
+    let turn2 = of_turn(&events, 2);
+    assert!(matches!(&turn2[0].kind, EventKind::UserSaid { text } if text == "Confirm"));
+    let pending = events
+        .iter()
+        .find(|e| matches!(e.kind, EventKind::PendingConfirmation { .. }))
+        .unwrap()
+        .id;
+    assert!(matches!(turn2[2].kind, EventKind::Confirmed { pending: p } if p == pending));
+    assert!(EventLog::from_events(sid, events).verify_chain().is_ok());
+}
+
+/// The press and a typed "yes" the model turns into `confirm_pending` do the same thing: the only
+/// difference in the turn is the `Answered` where the typed path has its `Proposed`.
+#[tokio::test]
+async fn a_confirm_press_is_the_typed_yes_without_the_proposal() {
+    let typed_store = Arc::new(InMemoryStore::new());
+    let pressed_store = Arc::new(InMemoryStore::new());
+    let sid = SessionId("same".into());
+
+    staged(EngineConfig::default(), &typed_store, &sid).await;
+    engine(
+        EngineConfig::default(),
+        vec![confirm_pending()],
+        &typed_store,
+    )
+    .run_turn(Incoming::text(sid.clone(), "yes".into()))
+    .await
+    .unwrap();
+    staged(on(), &pressed_store, &sid).await;
+    engine(on(), vec![], &pressed_store)
+        .run_turn(press(&sid, "1-1", "confirm", "Confirm"))
+        .await
+        .unwrap();
+
+    let typed = typed_store.load(&sid).await.unwrap();
+    let pressed = pressed_store.load(&sid).await.unwrap();
+    let mut expected = kinds_of(&typed, 2);
+    assert_eq!(expected[1], "Proposed", "{expected:?}");
+    expected[1] = "Answered";
+    assert_eq!(kinds_of(&pressed, 2), expected);
+    let call = |events: &[Event]| {
+        events
+            .iter()
+            .find_map(|e| match &e.kind {
+                EventKind::ToolCalled { action, args } if e.turn == 2 => {
+                    Some((action.clone(), args.clone()))
+                }
+                _ => None,
+            })
+            .unwrap()
+    };
+    assert_eq!(call(&typed), call(&pressed));
+}
+
+#[tokio::test]
+async fn a_cancel_press_cannot_confirm_even_when_the_model_proposes_it() {
+    let store = Arc::new(InMemoryStore::new());
+    let sid = SessionId("cancel".into());
+    staged(on(), &store, &sid).await;
+    engine(on(), vec![confirm_pending()], &store)
+        .run_turn(press(&sid, "1-1", "cancel", "Cancel"))
+        .await
+        .unwrap();
+
+    let events = store.load(&sid).await.unwrap();
+    let turn2 = of_turn(&events, 2);
+    assert!(matches!(&turn2[0].kind, EventKind::UserSaid { text } if text == "Cancel"));
+    assert!(matches!(
+        &turn2[1].kind,
+        EventKind::Answered { typed: None, .. }
+    ));
+    assert!(!events
+        .iter()
+        .any(|e| matches!(e.kind, EventKind::Confirmed { .. })));
+    assert!(!ran_wipe(&events));
+    assert!(turn2.iter().any(|e| matches!(
+        &e.kind,
+        EventKind::Rejected { reason: RejectReason::IllegalAction { action }, .. }
+            if action == "confirm_pending"
+    )));
+}
+
+#[tokio::test]
+async fn a_confirm_press_one_turn_late_is_plain_text() {
+    let store = Arc::new(InMemoryStore::new());
+    let sid = SessionId("late".into());
+    staged(on(), &store, &sid).await;
+    let between = engine(on(), vec![], &store)
+        .run_turn_full(Incoming::text(sid.clone(), "hm, what time is it?".into()))
+        .await
+        .unwrap();
+    assert!(between.elements.is_empty(), "the offer is not repeated");
+    engine(on(), vec![], &store)
+        .run_turn(press(&sid, "1-1", "confirm", "Confirm"))
+        .await
+        .unwrap();
+
+    let events = store.load(&sid).await.unwrap();
+    let turn3 = of_turn(&events, 3);
+    assert!(matches!(&turn3[0].kind, EventKind::UserSaid { text } if text == "Confirm"));
+    assert!(!events.iter().any(|e| matches!(
+        e.kind,
+        EventKind::Answered { .. } | EventKind::Confirmed { .. }
+    )));
+    assert!(!ran_wipe(&events));
+}
+
+/// A bare number never confirms an irreversible action: a web user sees buttons without numbers.
+#[tokio::test]
+async fn a_typed_one_after_the_offer_is_text() {
+    let store = Arc::new(InMemoryStore::new());
+    let sid = SessionId("typed".into());
+    staged(on(), &store, &sid).await;
+    engine(on(), vec![], &store)
+        .run_turn(Incoming::text(sid.clone(), "1".into()))
+        .await
+        .unwrap();
+
+    let events = store.load(&sid).await.unwrap();
+    assert!(matches!(&of_turn(&events, 2)[0].kind, EventKind::UserSaid { text } if text == "1"));
+    assert!(!events.iter().any(|e| matches!(
+        e.kind,
+        EventKind::Answered { .. } | EventKind::Confirmed { .. }
+    )));
+    assert!(!ran_wipe(&events));
+}
+
+#[tokio::test]
+async fn an_answer_naming_an_unknown_element_or_option_is_text() {
+    for (element, choice) in [("9-9", "confirm"), ("1-1", "delete_everything")] {
+        let store = Arc::new(InMemoryStore::new());
+        let sid = SessionId("forged".into());
+        staged(on(), &store, &sid).await;
+        engine(on(), vec![], &store)
+            .run_turn(press(&sid, element, choice, "Confirm"))
+            .await
+            .unwrap();
+        let events = store.load(&sid).await.unwrap();
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e.kind, EventKind::Answered { .. })),
+            "{element} {choice}"
+        );
+        assert!(!ran_wipe(&events), "{element} {choice}");
+    }
+}
+
+#[tokio::test]
+async fn with_elements_off_nothing_is_offered_and_an_answer_is_text() {
+    let store = Arc::new(InMemoryStore::new());
+    let sid = SessionId("off".into());
+    let reply = staged(EngineConfig::default(), &store, &sid).await;
+    assert!(reply.elements.is_empty());
+    engine(EngineConfig::default(), vec![], &store)
+        .run_turn(press(&sid, "1-1", "confirm", "Confirm please"))
+        .await
+        .unwrap();
+
+    let events = store.load(&sid).await.unwrap();
+    assert!(!events.iter().any(|e| matches!(
+        e.kind,
+        EventKind::Offered { .. } | EventKind::Answered { .. } | EventKind::Confirmed { .. }
+    )));
+    assert!(
+        matches!(&of_turn(&events, 2)[0].kind, EventKind::UserSaid { text } if text == "Confirm please")
+    );
+    assert!(!ran_wipe(&events));
+}
+
+#[tokio::test]
+async fn a_recorded_confirm_press_replays_with_no_divergence() {
+    for labels in [Labels::default(), czech()] {
+        let store = Arc::new(InMemoryStore::new());
+        let sid = SessionId("replay".into());
+        let cfg = || EngineConfig {
+            labels: labels.clone(),
+            ..on()
+        };
+        engine_with(cfg(), vec![wipe()], &store, WipeTool::undescribed())
+            .run_turn(Incoming::text(sid.clone(), "wipe it".into()))
+            .await
+            .unwrap();
+        engine_with(cfg(), vec![], &store, WipeTool::undescribed())
+            .run_turn(press(&sid, "1-1", "confirm", &labels.confirm))
+            .await
+            .unwrap();
+        let recorded = store.load(&sid).await.unwrap();
+        let replayed = replay_with(
+            sid.clone(),
+            &recorded,
+            ReplayOptions {
+                labels: labels.clone(),
+                // Without the spec the double would not be irreversible, and nothing would be staged.
+                known_specs: vec![WipeTool::new().spec],
+                ..ReplayOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            diff(&recorded, &replayed.events).is_ok(),
+            "{:?}",
+            diff(&recorded, &replayed.events)
+        );
+        assert!(ran_wipe(&replayed.events));
+    }
+}
+
+/// What the router was told on each turn.
+#[derive(Default)]
+struct SeenRouter(Mutex<Vec<bool>>);
+
+impl Router for SeenRouter {
+    fn route(&self, input: &RouteInput<'_>) -> Route {
+        self.0.lock().unwrap().push(input.pending_confirmation);
+        Route {
+            tier: Tier::Task,
+            cues: vec![],
+            tools: None,
+        }
+    }
+}
+
+/// A press is routed as the typed "yes" is: with the confirmation still pending, so a router that
+/// keys on it sends the whole legal set.
+#[tokio::test]
+async fn the_router_sees_the_confirmation_pending_on_a_press() {
+    let store = Arc::new(InMemoryStore::new());
+    let sid = SessionId("route".into());
+    let router = Arc::new(SeenRouter::default());
+    let cfg = || EngineConfig {
+        router: Some(router.clone()),
+        ..on()
+    };
+    staged(cfg(), &store, &sid).await;
+    engine(cfg(), vec![], &store)
+        .run_turn(press(&sid, "1-1", "confirm", "Confirm"))
+        .await
+        .unwrap();
+    assert_eq!(*router.0.lock().unwrap(), vec![false, true]);
+    assert!(ran_wipe(&store.load(&sid).await.unwrap()));
+}
+
+/// Fails the first call (so the bot stays general) and panics on any later one.
+#[derive(Default)]
+struct OnceThenNever(Mutex<u32>);
+
+#[async_trait::async_trait]
+impl TurnClassifier for OnceThenNever {
+    async fn classify(
+        &self,
+        _req: &ClassifyRequest<'_>,
+    ) -> Result<router::Classification, ClassifyError> {
+        let mut calls = self.0.lock().unwrap();
+        *calls += 1;
+        assert_eq!(*calls, 1, "the classifier was asked about a press");
+        Err(ClassifyError::Unavailable("first turn".into()))
+    }
+}
+
+fn city_flow(id: &str) -> FlowDef {
+    serde_json::from_value(serde_json::json!({
+        "id": id, "version": 1, "description": format!("Everything about {id}."),
+        "roles": {"city": "user.city"},
+        "required_roles": ["city"],
+        "actions": [{
+            "name": "say", "component": "echo", "reads": [], "writes": [],
+            "write_scope": "conversation", "args": {},
+            "when": {"when": "roles_filled", "value": ["city"]}
+        }],
+        "fast_path": [], "reply_template": null
+    }))
+    .unwrap()
+}
+
+/// With a set of flows, a press asks the classifier nothing, as a typed "yes" to a pending
+/// confirmation does (classifier-router D3): the flow decision is `kept_waiting`.
+#[tokio::test]
+async fn a_press_asks_the_flow_classifier_nothing() {
+    let store = Arc::new(InMemoryStore::new());
+    let sid = SessionId("flows".into());
+    let cfg = || EngineConfig {
+        flows: Some(Arc::new(
+            FlowSet::new(vec![city_flow("weather"), city_flow("travel")]).unwrap(),
+        )),
+        flow_classifier: Some(Arc::new(OnceThenNever::default())),
+        ..on()
+    };
+    let reply = staged(cfg(), &store, &sid).await;
+    assert_eq!(reply.elements.len(), 1);
+    engine(cfg(), vec![], &store)
+        .run_turn(press(&sid, "1-1", "confirm", "Confirm"))
+        .await
+        .unwrap();
+
+    let events = store.load(&sid).await.unwrap();
+    assert!(of_turn(&events, 2).iter().any(|e| matches!(
+        &e.kind,
+        EventKind::FlowDecided {
+            why: FlowWhy::KeptWaiting,
+            ..
+        }
+    )));
+    assert!(ran_wipe(&events));
+}

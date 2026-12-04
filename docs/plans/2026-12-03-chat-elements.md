@@ -1,6 +1,6 @@
 # Chat elements: buttons, choice lists, forms and cards in the conversation (3 Dec 2026)
 
-State: **approved 3 Dec 2026 (C-D1 to C-D10 as proposed, the new public items and the test changes; owner: "yes" to "Approve the chat-elements plan as recommended?")**. CE-1 built 4 Dec on `claude/competent-keller-3fbade` (verify: all green but cargo-deny's advisories, as on main). One Fable review (approve with changes: all nine required changes
+State: **approved 3 Dec 2026 (C-D1 to C-D10 as proposed, the new public items and the test changes; owner: "yes" to "Approve the chat-elements plan as recommended?")**. CE-1 and CE-2a built 4 Dec on `claude/competent-keller-3fbade` (verify: all green but cargo-deny's advisories, as on main). One Fable review (approve with changes: all nine required changes
 and most suggestions are in this text, see Log). Step ids `CE-<n>`, decisions `C-D<n>`. Rules:
 `CLAUDE.md`, `docs/rust-guardrails.md`.
 Related: `archive/2026-12-02-flow-closing.md` (the nudge fix: the paused-flow offer is decided in code, as a
@@ -479,7 +479,8 @@ WhatsApp's fallback (`cta_url` per product, or text). Not before DS-8's real-ind
 - [x] Fable review (3 Dec, approve with changes, taken in)
 - [x] Owner's decisions C-D1 to C-D10, the new public items and the test changes (3 Dec, as proposed)
 - [x] CE-1, the types and the port (4 Dec; no behaviour: nothing offers an element yet)
-- [ ] CE-2a, CE-2b, CE-2c (engine)
+- [x] CE-2a, confirm and cancel (4 Dec)
+- [ ] CE-2b, CE-2c (engine)
 - [ ] CE-3 (hub, web chat, socket)
 - [ ] CE-4 (test chat and editor). `one-app-ui` is merged into main (3 Dec, `51fa635`); this branch was cut at
   `312ae8a` and needs main merged in first
@@ -536,3 +537,30 @@ WhatsApp's fallback (`cta_url` per product, or text). Not before DS-8's real-ind
   - `node scripts/verify.mjs`: fmt, check-deps, lint-debt (13 of 13), clippy and tests (1613 passed, 0 failed, 8
     ignored) ok; **failed at cargo-deny** on 9 RUSTSEC advisories (rustls, tokio, libsqlite3-sys, url), the same
     failure as on main. Not fixed here (outside this plan).
+- 2026-12-04. **CE-2a built: confirm and cancel.** With `chat_elements` on, a turn that stages an action (a
+  registered irreversible tool or `forget_all`) ends with `Offered` (element `<turn>-1`, options `confirm` and
+  `cancel` in the company's labels, `Purpose::Confirm`) just before `Replied`, and the reply carries it. New
+  `crates/engine/src/turn/elements.rs`: the offer and `accept`, which reads an answer against
+  `SessionState::offers` (now folded: confirm and continue offers live until the next message, confirm ones not past
+  their `Confirmed`, a flow's details offer until that flow offers again) and the pending's own expiry rule.
+  Accepted: `UserSaid` is the option's label from the recorded offer, then `Answered`. Confirm runs the staged
+  proposal through the same f2-i as the typed path, on the first iteration, with no emitter call and no
+  `Proposed`, under the staged proposal's id; `Confirmed` is appended inside that iteration, not before the loop,
+  so the router and the flow decision still see the confirmation pending, as for a typed "yes". Cancel takes
+  `confirm_pending` out of the legal set for the turn. Anything else (unknown element or option, one turn late, a
+  typed "1", elements off) is the channel's text.
+  - **Changed from CE-1:** `factory.rs` passes `chat_elements: false` whatever `[chat] elements` says (a
+    `shortcut:` comment). With CE-2a an on switch writes real offers, and the evolution pass would replay a
+    company's non-default labels wrongly and the hub would send text only. CE-2c reads the switch, once both are
+    carried. The labels are still passed.
+  - Tests (`crates/engine/tests/chat_elements.rs`, 11, and one `fold` unit test): the offer in Czech labels and
+    its place before `Replied`; a Confirm press's turn is exactly `UserSaid, Answered, Confirmed, ToolCalled,
+    ToolReturned, Proposed, Settled, Replied`; the press equals the typed "yes" with `Answered` where that has its
+    `Proposed`, and the same tool call; Cancel with the model proposing `confirm_pending` is refused as illegal;
+    a press one turn late, a typed "1", a forged element and a forged option are text; elements off writes no new
+    kind; a recorded press replays with no divergence with default and with Czech labels (`ReplayOptions::labels`);
+    the router sees the confirmation pending on a press; with a set of flows the classifier is not asked
+    (`kept_waiting`). Replay note: a tool double has no `stage`, so a staged tool that describes its plan cannot
+    be replayed exactly; that was so before this plan, and the replay test uses one that does not.
+  - `node scripts/verify.mjs`: fmt, check-deps, lint-debt (13 of 13), clippy and tests (1625 passed, 0 failed, 8
+    ignored) ok; **failed at cargo-deny** on the same 9 advisories.

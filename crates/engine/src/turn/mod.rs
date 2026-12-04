@@ -19,6 +19,7 @@
 //! | [`specs`]       | the actions the engine itself owns                |
 //! | [`config`]      | every knob, and the defaults                      |
 //! | [`diagnostics`] | turning a failure into a sentence                 |
+//! | [`elements`]    | the buttons and forms under a reply, and answers  |
 //!
 //! One iteration of the loop reads as that list, in order: project the log,
 //! decide the legal set, compose the prompt, ask for a proposal, then either
@@ -28,6 +29,7 @@ mod accounting;
 mod builtins;
 pub mod config;
 mod diagnostics;
+mod elements;
 mod gate;
 mod legal;
 mod memory;

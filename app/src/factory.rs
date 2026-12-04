@@ -656,9 +656,11 @@ pub(crate) async fn build_engine(
         flows: None,
         flow_classifier: None,
         flow_min_confidence: nsengine::turn::EngineConfig::default().flow_min_confidence,
-        // Chat-elements plan: the company's `[chat]`. Nothing offers an element before CE-2, so
-        // the switch changes nothing yet.
-        chat_elements: cfg.chat.elements,
+        // Chat-elements plan: the company's `[chat]` labels.
+        // shortcut: elements stay off in production whatever `[chat] elements` says, because the
+        // evolution pass still replays with the default labels and no single flow, and the hub
+        // still sends text only; CE-2c reads `cfg.chat.elements` here, once both are carried.
+        chat_elements: false,
         labels: cfg.chat.labels.clone(),
     };
     let engine = Arc::new(Engine::new(parts, engine_cfg));

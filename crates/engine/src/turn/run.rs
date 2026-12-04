@@ -8,6 +8,7 @@
 use super::accounting::last_proposal_ran;
 use super::builtins::{Bookkeeping, Ctx, Step};
 use super::diagnostics::explain_error;
+use super::elements;
 use super::gate::classify;
 use super::legal::Offer;
 use super::prompt::{Compose, Prompt};
@@ -50,21 +51,60 @@ impl Engine {
         // (multi-conversation plan Phase 1, findings §2.6).
         let usage = std::sync::Arc::new(nscore::UsageSink::new());
 
-        let turn = fold(log.events()).turn + 1;
+        let before = fold(log.events());
+        let turn = before.turn + 1;
         let now = &self.clock;
         // One rules snapshot per turn: a driver may swap the set mid-session.
         let rules = self.cfg.learned.load_full();
+        // Chat-elements plan: an answer to an element counts only against what the log says was
+        // offered and is still live; anything else is the text the channel sent with it. Off, every
+        // answer is text, so nothing here writes an event an older binary cannot read (C-D10).
+        let accepted = if self.cfg.chat_elements {
+            incoming
+                .answer
+                .as_ref()
+                .and_then(|a| elements::accept(&before, log.events(), turn, a))
+        } else {
+            None
+        };
+        // What the turn reads as the message: an accepted answer's own label, composed from the
+        // engine's offer rather than taken from the client.
+        let user_text = accepted
+            .as_ref()
+            .map_or_else(|| incoming.text.clone(), |a| a.said.clone());
         log.append(
             turn,
             now(),
             EventKind::UserSaid {
-                text: incoming.text.clone(),
+                text: user_text.clone(),
             },
         );
+        if let Some(a) = &accepted {
+            log.append(
+                turn,
+                now(),
+                EventKind::Answered {
+                    answer: a.answer.clone(),
+                    typed: None,
+                },
+            );
+        }
+        // A Confirm press runs the staged action on the first iteration, without asking the
+        // emitter; a Cancel press leaves nothing to confirm this turn, so a model that proposes
+        // `confirm_pending` anyway is refused as illegal.
+        let (mut pressed_confirm, cancelled) = match accepted.map(|a| a.meaning) {
+            Some(elements::Meaning::Confirm {
+                pending,
+                proposal_of,
+                proposal,
+            }) => (Some((pending, proposal_of, proposal)), false),
+            Some(elements::Meaning::Cancel) => (None, true),
+            None => (None, false),
+        };
 
         // M7 Phase 3: what kind of turn this is, decided once and before any
         // model call, from the message and this turn's own history only.
-        let routed = self.route_turn(&incoming.text, log.events(), turn);
+        let routed = self.route_turn(&user_text, log.events(), turn);
         let mut tier = routed.tier;
         // M10 T2.1: which registered tools ride this turn, chosen once here
         // and held across every iteration. `None` is the full set.
@@ -83,7 +123,7 @@ impl Engine {
         // Recorded as a real call rather than injected as prompt text, so it
         // enters the provenance index, carries its own trust, and replays.
         if tier == nscore::Tier::Deep {
-            let args = serde_json::json!({ "query": incoming.text });
+            let args = serde_json::json!({ "query": user_text });
             let spec = recall_spec(self.cfg.schema_profile);
             let classified = classify(log.events(), &args, &spec, turn);
             let call_id = log
@@ -97,7 +137,7 @@ impl Engine {
                 )
                 .id;
             let outcome = self
-                .recall_outcome(&sid, &scope, &incoming.text, turn, tier)
+                .recall_outcome(&sid, &scope, &user_text, turn, tier)
                 .await;
             log.append(
                 turn,
@@ -122,7 +162,7 @@ impl Engine {
             // and the store returns nothing without an encoder, so this is
             // two comparisons on the ordinary path.
             if self.cfg.exemplars_max > 0 {
-                let args = serde_json::json!({ "query": incoming.text });
+                let args = serde_json::json!({ "query": user_text });
                 let spec = exemplars_spec();
                 let classified = classify(log.events(), &args, &spec, turn);
                 let call_id = log
@@ -135,7 +175,7 @@ impl Engine {
                         },
                     )
                     .id;
-                let outcome = self.exemplars_outcome(&sid, &scope, &incoming.text).await;
+                let outcome = self.exemplars_outcome(&sid, &scope, &user_text).await;
                 log.append(
                     turn,
                     now(),
@@ -195,7 +235,7 @@ impl Engine {
         // Owned and mutable, because an edge of the flow on can hand the turn to another flow right after
         // a tool returns (handoffs plan, FH-2).
         let mut decided = self
-            .decide_flow(&mut log, &scope, &incoming.text, turn, &usage)
+            .decide_flow(&mut log, &scope, &user_text, turn, &usage)
             .await;
         let mut flow_offer = self.flow_view(&scope, decided.as_deref()).await;
         // What a paused flow needed as the turn began, so the nudge can tell the turn that completes it.
@@ -259,387 +299,405 @@ impl Engine {
             let state = fold(log.events());
             // A pending confirmation is active only on the turn immediately
             // following its creation (expiry rule, spec §9).
-            let active_pending = state.pending_confirmation.filter(|_| {
-                state.pending_turn == Some(turn)
-                    || state.pending_turn.map(|pt| pt + 1 == turn).unwrap_or(false)
-            });
-            // Which actions the emitter is offered, and why each is or is not
-            // in the array (`legal.rs`).
-            let legal = self.legal_actions(&Offer {
-                book: &book,
-                events: log.events(),
-                turn,
-                tier,
-                selected_tools: selected_tools.as_ref(),
-                recall_applies,
-                scope_holds_facts,
-                active_pending: active_pending.is_some(),
-                flow_tools: flow_offer.as_ref().map(|o| &o.tools),
-            });
-
-            // b. emitter context: what the model is shown, and the manifest
-            // that says what it cost (`prompt.rs`).
-            let Prompt {
-                ctx,
-                manifest,
-                offered_answer,
-            } = self
-                .compose_prompt(&Compose {
-                    events: log.events(),
-                    state: &state,
-                    legal: &legal,
-                    rules: &rules,
-                    usage: &usage,
-                    rejections: &book.rejections,
-                    route_cues: &routed.cues,
-                    user_text: &incoming.text,
-                    scope: &scope,
-                    turn,
-                    tier,
-                    active_pending: active_pending.is_some(),
-                    flow_note: flow_note.as_deref(),
+            let active_pending = state
+                .pending_confirmation
+                .filter(|_| {
+                    state.pending_turn == Some(turn)
+                        || state.pending_turn.map(|pt| pt + 1 == turn).unwrap_or(false)
                 })
-                .await;
-
-            // c. propose
-            let mut confirmed_now = false;
-            let proposed = self.parts.emitter.propose_or_answer(ctx, &legal).await;
-            self.record_model_calls(&usage, &mut log, turn, &manifest);
-            // Carried as far as the `respond_directly` branch below, or to
-            // the top of the next iteration when it rode beside an action.
-            let mut emitted_answer: Option<String>;
-            // M13 T4.1: the line to say now, before the action runs.
-            let mut emitted_say: Option<String>;
-            let mut proposal = match proposed {
-                Ok(e) => {
-                    // An answer is only ever taken from a call that was
-                    // offered the choice. A double may return one anyway;
-                    // with the knob off this turn must be the turn it was
-                    // before M12, event for event.
-                    emitted_answer = offered_answer.then_some(e.answer).flatten();
-                    emitted_say = offered_answer.then_some(e.say).flatten();
-                    e.proposal
-                }
-                Err(e) => {
-                    // Four failure classes, three recoveries. A refused or
-                    // failed endpoint is not a malformed proposal, and a
-                    // terminal one (a model name that does not exist, an
-                    // empty balance) will not become one by asking again.
-                    let retryable = e.is_retryable();
-                    let reason = match &e {
-                        nscore::EmitError::Provider { status, detail } => {
-                            RejectReason::ProviderUnavailable {
-                                status: *status,
-                                detail: detail.clone(),
-                            }
-                        }
-                        other => RejectReason::Malformed {
-                            detail: other.to_string(),
-                        },
-                    };
-                    log.append(
+                .filter(|_| !cancelled);
+            // Chat-elements plan: a Confirm press is the typed path's f3 with no emitter call and no
+            // `Proposed`. `Confirmed` is appended here rather than before the loop, so the router
+            // and the flow decision saw the confirmation still pending, as they do for a typed
+            // "yes"; the staged proposal then runs through f2-i under its own id.
+            let (proposal, pid, confirmed_now, active_pending) =
+                if let Some((pending, proposal_of, staged)) = pressed_confirm.take() {
+                    log.append(turn, now(), EventKind::Confirmed { pending });
+                    (staged, proposal_of, true, Some(pending))
+                } else {
+                    // Which actions the emitter is offered, and why each is or is not
+                    // in the array (`legal.rs`).
+                    let legal = self.legal_actions(&Offer {
+                        book: &book,
+                        events: log.events(),
                         turn,
-                        now(),
-                        EventKind::Rejected {
-                            proposal_of: nscore::EventId(0),
-                            reason,
-                        },
-                    );
-                    book.rejections.push(match &e {
-                        nscore::EmitError::Provider { status, .. } => {
-                            format!("provider unavailable: HTTP {status}")
-                        }
-                        other => format!("emitter failure: {other}"),
+                        tier,
+                        selected_tools: selected_tools.as_ref(),
+                        recall_applies,
+                        scope_holds_facts,
+                        active_pending: active_pending.is_some(),
+                        flow_tools: flow_offer.as_ref().map(|o| &o.tools),
                     });
-                    last_emit_error = Some(e.to_string());
-                    emit_failures += 1;
-                    if !retryable || emit_failures >= self.cfg.max_emit_retries {
+
+                    // b. emitter context: what the model is shown, and the manifest
+                    // that says what it cost (`prompt.rs`).
+                    let Prompt {
+                        ctx,
+                        manifest,
+                        offered_answer,
+                    } = self
+                        .compose_prompt(&Compose {
+                            events: log.events(),
+                            state: &state,
+                            legal: &legal,
+                            rules: &rules,
+                            usage: &usage,
+                            rejections: &book.rejections,
+                            route_cues: &routed.cues,
+                            user_text: &user_text,
+                            scope: &scope,
+                            turn,
+                            tier,
+                            active_pending: active_pending.is_some(),
+                            flow_note: flow_note.as_deref(),
+                        })
+                        .await;
+
+                    // c. propose
+                    let mut confirmed_now = false;
+                    let proposed = self.parts.emitter.propose_or_answer(ctx, &legal).await;
+                    self.record_model_calls(&usage, &mut log, turn, &manifest);
+                    // Carried as far as the `respond_directly` branch below, or to
+                    // the top of the next iteration when it rode beside an action.
+                    let mut emitted_answer: Option<String>;
+                    // M13 T4.1: the line to say now, before the action runs.
+                    let mut emitted_say: Option<String>;
+                    let mut proposal = match proposed {
+                        Ok(e) => {
+                            // An answer is only ever taken from a call that was
+                            // offered the choice. A double may return one anyway;
+                            // with the knob off this turn must be the turn it was
+                            // before M12, event for event.
+                            emitted_answer = offered_answer.then_some(e.answer).flatten();
+                            emitted_say = offered_answer.then_some(e.say).flatten();
+                            e.proposal
+                        }
+                        Err(e) => {
+                            // Four failure classes, three recoveries. A refused or
+                            // failed endpoint is not a malformed proposal, and a
+                            // terminal one (a model name that does not exist, an
+                            // empty balance) will not become one by asking again.
+                            let retryable = e.is_retryable();
+                            let reason = match &e {
+                                nscore::EmitError::Provider { status, detail } => {
+                                    RejectReason::ProviderUnavailable {
+                                        status: *status,
+                                        detail: detail.clone(),
+                                    }
+                                }
+                                other => RejectReason::Malformed {
+                                    detail: other.to_string(),
+                                },
+                            };
+                            log.append(
+                                turn,
+                                now(),
+                                EventKind::Rejected {
+                                    proposal_of: nscore::EventId(0),
+                                    reason,
+                                },
+                            );
+                            book.rejections.push(match &e {
+                                nscore::EmitError::Provider { status, .. } => {
+                                    format!("provider unavailable: HTTP {status}")
+                                }
+                                other => format!("emitter failure: {other}"),
+                            });
+                            last_emit_error = Some(e.to_string());
+                            emit_failures += 1;
+                            if !retryable || emit_failures >= self.cfg.max_emit_retries {
+                                break;
+                            }
+                            continue;
+                        }
+                    };
+
+                    // d. record proposal
+                    proposed_this_turn = true;
+                    let pid = log
+                        .append(
+                            turn,
+                            now(),
+                            EventKind::Proposed {
+                                proposal: proposal.clone(),
+                            },
+                        )
+                        .id;
+
+                    // f0. learned input repairs (spec M5 §3.2). The Proposed event above
+                    // keeps the raw model output; ToolCalled records what actually ran.
+                    // Repairs only rewrite the proposal — legality, validation and
+                    // guards below judge the rewritten proposal exactly as raw output.
+                    if let Some(to) = rules.alias(&proposal.action) {
+                        proposal.action = to.to_string();
+                    }
+                    rules.normalize(&proposal.action, &mut proposal.args);
+
+                    // e. direct reply
+                    if proposal.action == "respond_directly" {
+                        // M12 T4.3. `Settled { Generate }` either way: what changes
+                        // is who drafts, not what the log says happened, so a replay
+                        // of this turn is the shape it always was.
+                        pre_draft = emitted_answer.take();
+                        let e = log.append(
+                            turn,
+                            now(),
+                            EventKind::Settled {
+                                policy: ReplyPolicy::Generate,
+                            },
+                        );
+                        settled = Some(match &e.kind {
+                            EventKind::Settled { policy } => policy.clone(),
+                            _ => unreachable!(),
+                        });
                         break;
                     }
-                    continue;
-                }
-            };
 
-            // d. record proposal
-            proposed_this_turn = true;
-            let pid = log
-                .append(
-                    turn,
-                    now(),
-                    EventKind::Proposed {
-                        proposal: proposal.clone(),
-                    },
-                )
-                .id;
-
-            // f0. learned input repairs (spec M5 §3.2). The Proposed event above
-            // keeps the raw model output; ToolCalled records what actually ran.
-            // Repairs only rewrite the proposal — legality, validation and
-            // guards below judge the rewritten proposal exactly as raw output.
-            if let Some(to) = rules.alias(&proposal.action) {
-                proposal.action = to.to_string();
-            }
-            rules.normalize(&proposal.action, &mut proposal.args);
-
-            // e. direct reply
-            if proposal.action == "respond_directly" {
-                // M12 T4.3. `Settled { Generate }` either way: what changes
-                // is who drafts, not what the log says happened, so a replay
-                // of this turn is the shape it always was.
-                pre_draft = emitted_answer.take();
-                let e = log.append(
-                    turn,
-                    now(),
-                    EventKind::Settled {
-                        policy: ReplyPolicy::Generate,
-                    },
-                );
-                settled = Some(match &e.kind {
-                    EventKind::Settled { policy } => policy.clone(),
-                    _ => unreachable!(),
-                });
-                break;
-            }
-
-            // e2. M13 T3.1: an answer beside a real action. The model said
-            // both what it is doing and that it is doing it, which is the one
-            // turn shape act-or-answer could not express: "act" and "answer"
-            // were alternatives, so a turn that did something always bought a
-            // second call to say so.
-            //
-            // Held rather than settled, because the action has not run yet
-            // (the check at the top of the next iteration collects it), and
-            // the text is written *before* the outcome is known. That is the
-            // real limit of this knob: the reply can say what is being done
-            // and never what came back. An answer that needs the result is
-            // one the model must write on a later iteration.
-            if self.cfg.act_and_answer {
-                answer_with_action = emitted_answer.take();
-            }
-
-            // e3. M13 T4.1: and the other half of that pair — a line said
-            // now, with the turn carrying on. "Let me check the database for
-            // that product" is not an answer and silence is not a reply, and
-            // this is the only branch that can be either.
-            //
-            // Sent *before* the action, because being told you are about to
-            // wait is the whole value of it. Nothing can hold it back, so a
-            // guard refusing the action afterwards leaves the user told about
-            // a check that did not happen — the loop still goes round and
-            // still owes them an answer, which is the honest trade for not
-            // narrating after the fact.
-            if let Some(text) = emitted_say.take() {
-                // The channel, not the return value: the turn's one reply is
-                // still to come, and `send` is documented for exactly this.
-                if let Err(e) = self.parts.channel.send(&sid, &text).await {
-                    eprintln!("said: {e}");
-                }
-                log.append(turn, now(), EventKind::Said { text });
-                // Flushed like a side effect, because it is one: it has left
-                // the machine, and a crash before the next flush must not
-                // lose the record of what the user was told.
-                self.flush(&sid, &log, n_loaded).await;
-            }
-
-            // f. legality
-            if !legal.contains(&proposal.action) {
-                // A misroute is not the model's mistake. If the action exists
-                // and only the tier was hiding it, widen the tier and ask
-                // again rather than recording a refusal: a refusal here would
-                // teach the emitter that a real action is illegal, and the
-                // narrowed schema would then keep it illegal for the rest of
-                // the turn. One iteration is the honest price of a wrong
-                // guess about the message (MemFlow's validator-retries, with
-                // no second model). The tier only ever rises, so this cannot
-                // loop.
-                let registered = self
-                    .parts
-                    .tools
-                    .iter()
-                    .any(|t| t.spec().name == proposal.action);
-                let tiered_out = tier < nscore::Tier::Task && registered;
-                // M10 T2.2: escalation is adaptive depth's discovery path,
-                // and the same argument as the tier's. The cue table is a
-                // guess about the message; a proposal naming a real tool is
-                // the model telling us the guess was wrong, and one widening
-                // is cheaper than a turn that cannot reach the action at
-                // all. It widens to the *full* set for the rest of the turn
-                // rather than adding one name, because a task that needed
-                // `pointer_scroll` needs whatever comes after it too — and
-                // it is the one legitimate mid-turn change to the route's
-                // selection, so it happens once and never again. (The other
-                // mid-turn change to the registered tools is the flow's
-                // offer, after a fact write: step h.)
-                //
-                // A tool already refused this turn is excluded: widening
-                // would not make it legal, and the loop would spin.
-                let withheld = registered
-                    && !book.denied.contains(&proposal.action)
-                    && selected_tools
-                        .as_ref()
-                        .is_some_and(|sel| !sel.contains(&proposal.action));
-                if tiered_out || withheld {
-                    if tiered_out {
-                        tier = nscore::Tier::Task;
+                    // e2. M13 T3.1: an answer beside a real action. The model said
+                    // both what it is doing and that it is doing it, which is the one
+                    // turn shape act-or-answer could not express: "act" and "answer"
+                    // were alternatives, so a turn that did something always bought a
+                    // second call to say so.
+                    //
+                    // Held rather than settled, because the action has not run yet
+                    // (the check at the top of the next iteration collects it), and
+                    // the text is written *before* the outcome is known. That is the
+                    // real limit of this knob: the reply can say what is being done
+                    // and never what came back. An answer that needs the result is
+                    // one the model must write on a later iteration.
+                    if self.cfg.act_and_answer {
+                        answer_with_action = emitted_answer.take();
                     }
-                    if withheld {
-                        selected_tools = None;
-                        // Recorded, because an escalation is a request
-                        // already spent and T0.2's `rejections by reason` is
-                        // where that is read — the rate this depth is gated
-                        // on (under 5 per 100 proposals) has to come from
-                        // the log rather than from a counter nothing
-                        // persists.
+
+                    // e3. M13 T4.1: and the other half of that pair — a line said
+                    // now, with the turn carrying on. "Let me check the database for
+                    // that product" is not an answer and silence is not a reply, and
+                    // this is the only branch that can be either.
+                    //
+                    // Sent *before* the action, because being told you are about to
+                    // wait is the whole value of it. Nothing can hold it back, so a
+                    // guard refusing the action afterwards leaves the user told about
+                    // a check that did not happen — the loop still goes round and
+                    // still owes them an answer, which is the honest trade for not
+                    // narrating after the fact.
+                    if let Some(text) = emitted_say.take() {
+                        // The channel, not the return value: the turn's one reply is
+                        // still to come, and `send` is documented for exactly this.
+                        if let Err(e) = self.parts.channel.send(&sid, &text).await {
+                            eprintln!("said: {e}");
+                        }
+                        log.append(turn, now(), EventKind::Said { text });
+                        // Flushed like a side effect, because it is one: it has left
+                        // the machine, and a crash before the next flush must not
+                        // lose the record of what the user was told.
+                        self.flush(&sid, &log, n_loaded).await;
+                    }
+
+                    // f. legality
+                    if !legal.contains(&proposal.action) {
+                        // A misroute is not the model's mistake. If the action exists
+                        // and only the tier was hiding it, widen the tier and ask
+                        // again rather than recording a refusal: a refusal here would
+                        // teach the emitter that a real action is illegal, and the
+                        // narrowed schema would then keep it illegal for the rest of
+                        // the turn. One iteration is the honest price of a wrong
+                        // guess about the message (MemFlow's validator-retries, with
+                        // no second model). The tier only ever rises, so this cannot
+                        // loop.
+                        let registered = self
+                            .parts
+                            .tools
+                            .iter()
+                            .any(|t| t.spec().name == proposal.action);
+                        let tiered_out = tier < nscore::Tier::Task && registered;
+                        // M10 T2.2: escalation is adaptive depth's discovery path,
+                        // and the same argument as the tier's. The cue table is a
+                        // guess about the message; a proposal naming a real tool is
+                        // the model telling us the guess was wrong, and one widening
+                        // is cheaper than a turn that cannot reach the action at
+                        // all. It widens to the *full* set for the rest of the turn
+                        // rather than adding one name, because a task that needed
+                        // `pointer_scroll` needs whatever comes after it too — and
+                        // it is the one legitimate mid-turn change to the route's
+                        // selection, so it happens once and never again. (The other
+                        // mid-turn change to the registered tools is the flow's
+                        // offer, after a fact write: step h.)
                         //
-                        // Recorded but *not* denied: the denied set
-                        // would keep the tool illegal for the rest of the
-                        // turn, which is exactly what the widening just
-                        // undid. It differs from the tier's escalation
-                        // (which records nothing) for one reason — the tier
-                        // is bounded and self-announcing, while the cue
-                        // table is a guess whose error rate is the number
-                        // `depth = adaptive` ships on, and a guess nobody
-                        // counts is a guess nobody can retire. The line
-                        // reaches the emitter through the trace, and it is
-                        // true: that proposal was refused on that
-                        // iteration. It is left out of
-                        // the rejection lines so it is said once.
+                        // A tool already refused this turn is excluded: widening
+                        // would not make it legal, and the loop would spin.
+                        let withheld = registered
+                            && !book.denied.contains(&proposal.action)
+                            && selected_tools
+                                .as_ref()
+                                .is_some_and(|sel| !sel.contains(&proposal.action));
+                        if tiered_out || withheld {
+                            if tiered_out {
+                                tier = nscore::Tier::Task;
+                            }
+                            if withheld {
+                                selected_tools = None;
+                                // Recorded, because an escalation is a request
+                                // already spent and T0.2's `rejections by reason` is
+                                // where that is read — the rate this depth is gated
+                                // on (under 5 per 100 proposals) has to come from
+                                // the log rather than from a counter nothing
+                                // persists.
+                                //
+                                // Recorded but *not* denied: the denied set
+                                // would keep the tool illegal for the rest of the
+                                // turn, which is exactly what the widening just
+                                // undid. It differs from the tier's escalation
+                                // (which records nothing) for one reason — the tier
+                                // is bounded and self-announcing, while the cue
+                                // table is a guess whose error rate is the number
+                                // `depth = adaptive` ships on, and a guess nobody
+                                // counts is a guess nobody can retire. The line
+                                // reaches the emitter through the trace, and it is
+                                // true: that proposal was refused on that
+                                // iteration. It is left out of
+                                // the rejection lines so it is said once.
+                                log.append(
+                                    turn,
+                                    now(),
+                                    EventKind::Rejected {
+                                        proposal_of: pid,
+                                        reason: RejectReason::IllegalAction {
+                                            action: proposal.action.clone(),
+                                        },
+                                    },
+                                );
+                            }
+                            continue;
+                        }
+                        let reason = RejectReason::IllegalAction {
+                            action: proposal.action.clone(),
+                        };
                         log.append(
                             turn,
                             now(),
                             EventKind::Rejected {
                                 proposal_of: pid,
-                                reason: RejectReason::IllegalAction {
-                                    action: proposal.action.clone(),
-                                },
+                                reason,
                             },
                         );
-                    }
-                    continue;
-                }
-                let reason = RejectReason::IllegalAction {
-                    action: proposal.action.clone(),
-                };
-                log.append(
-                    turn,
-                    now(),
-                    EventKind::Rejected {
-                        proposal_of: pid,
-                        reason,
-                    },
-                );
-                book.rejections
-                    .push(format!("illegal action: {}", proposal.action));
-                // A registered tool the flow hides is refused but not denied. It is already missing from
-                // the array, so denying it changes nothing now and would keep it hidden after a fact write
-                // unlocks it later in this turn (step h).
-                let flow_hidden = registered
-                    && flow_offer
-                        .as_ref()
-                        .is_some_and(|o| !o.tools.contains(&proposal.action));
-                if !flow_hidden {
-                    book.denied.insert(proposal.action.clone());
-                }
-                continue;
-            }
-
-            // f1. repeat gate (engine-owned): an identical (action, args) call
-            // already executed this turn yields no new information. Seen live
-            // with small models that ignore "never repeat a completed action"
-            // in the prompt. Recorded as a guard denial so the narrowed schema
-            // drops the action for the rest of the turn.
-            // `inspect_result` is the exception, and not a weakening of the
-            // gate: the gate's premise is that an identical call yields no
-            // new information, and for a paging action that premise is
-            // simply false — the same call is how the next page is asked
-            // for. It cannot run away either: the pages end, and an
-            // exhausted result leaves the schema.
-            if proposal.action != INSPECT_RESULT && book.calls.contains(&Self::call_key(&proposal))
-            {
-                let reason = format!(
-                    "identical call to '{}' already executed this turn",
-                    proposal.action
-                );
-                log.append(
-                    turn,
-                    now(),
-                    EventKind::Rejected {
-                        proposal_of: pid,
-                        reason: RejectReason::GuardDenied {
-                            guard: "repeat_gate".into(),
-                            reason: reason.clone(),
-                        },
-                    },
-                );
-                book.rejections.push(format!("guard repeat_gate: {reason}"));
-                // The call is refused either way. Whether the *action* also
-                // leaves the schema depends on whether repeating it could ever
-                // have told the model anything: for an engine-owned call it
-                // could not, and withdrawing it ends the loop for good.
-                //
-                // For a registered tool it could. The desktop moves — pages
-                // load, dialogs open — so the same click is a different act a
-                // second later, and withdrawing the action takes away the only
-                // way to perform it. Measured on a browsing run: one repeat
-                // each of `pointer_click`, `pointer_type`, `pointer_ui_find`
-                // and `pointer_clipboard_write` left the model, by iteration
-                // 35, with no way to click or type at all. It reported to the
-                // user that no such tools were available, which by then was
-                // exactly true.
-                if is_engine_owned(&proposal.action) {
-                    book.denied.insert(proposal.action.clone());
-                }
-                continue;
-            }
-
-            // f3. confirmation: legality already guaranteed an ACTIVE pending
-            // exists (confirm_pending is legal only then). Append the Confirmed
-            // event and swap in the original staged proposal — it re-enters the
-            // normal classify→guards→perform pipeline with the gate unlocked.
-            if proposal.action == CONFIRM_PENDING {
-                let pending_id = active_pending.expect("legality guaranteed an active pending");
-                log.append(
-                    turn,
-                    now(),
-                    EventKind::Confirmed {
-                        pending: pending_id,
-                    },
-                );
-                let original = log
-                    .events()
-                    .iter()
-                    .find(|e| e.id == pending_id)
-                    .and_then(|e| match &e.kind {
-                        EventKind::PendingConfirmation { proposal_of, .. } => Some(*proposal_of),
-                        _ => None,
-                    })
-                    .and_then(|orig_id| log.events().iter().find(|e| e.id == orig_id))
-                    .and_then(|e| match &e.kind {
-                        EventKind::Proposed { proposal } => Some(proposal.clone()),
-                        _ => None,
-                    });
-                match original {
-                    Some(orig) => {
-                        proposal = orig;
-                        confirmed_now = true;
-                        // fall through to g with the staged proposal
-                    }
-                    None => {
-                        log.append(
-                            turn,
-                            now(),
-                            EventKind::Rejected {
-                                proposal_of: pid,
-                                reason: RejectReason::Malformed {
-                                    detail: "pending confirmation chain is broken".into(),
-                                },
-                            },
-                        );
-                        book.rejections.push("broken confirmation chain".into());
+                        book.rejections
+                            .push(format!("illegal action: {}", proposal.action));
+                        // A registered tool the flow hides is refused but not denied. It is already missing from
+                        // the array, so denying it changes nothing now and would keep it hidden after a fact write
+                        // unlocks it later in this turn (step h).
+                        let flow_hidden = registered
+                            && flow_offer
+                                .as_ref()
+                                .is_some_and(|o| !o.tools.contains(&proposal.action));
+                        if !flow_hidden {
+                            book.denied.insert(proposal.action.clone());
+                        }
                         continue;
                     }
-                }
-            }
+
+                    // f1. repeat gate (engine-owned): an identical (action, args) call
+                    // already executed this turn yields no new information. Seen live
+                    // with small models that ignore "never repeat a completed action"
+                    // in the prompt. Recorded as a guard denial so the narrowed schema
+                    // drops the action for the rest of the turn.
+                    // `inspect_result` is the exception, and not a weakening of the
+                    // gate: the gate's premise is that an identical call yields no
+                    // new information, and for a paging action that premise is
+                    // simply false — the same call is how the next page is asked
+                    // for. It cannot run away either: the pages end, and an
+                    // exhausted result leaves the schema.
+                    if proposal.action != INSPECT_RESULT
+                        && book.calls.contains(&Self::call_key(&proposal))
+                    {
+                        let reason = format!(
+                            "identical call to '{}' already executed this turn",
+                            proposal.action
+                        );
+                        log.append(
+                            turn,
+                            now(),
+                            EventKind::Rejected {
+                                proposal_of: pid,
+                                reason: RejectReason::GuardDenied {
+                                    guard: "repeat_gate".into(),
+                                    reason: reason.clone(),
+                                },
+                            },
+                        );
+                        book.rejections.push(format!("guard repeat_gate: {reason}"));
+                        // The call is refused either way. Whether the *action* also
+                        // leaves the schema depends on whether repeating it could ever
+                        // have told the model anything: for an engine-owned call it
+                        // could not, and withdrawing it ends the loop for good.
+                        //
+                        // For a registered tool it could. The desktop moves — pages
+                        // load, dialogs open — so the same click is a different act a
+                        // second later, and withdrawing the action takes away the only
+                        // way to perform it. Measured on a browsing run: one repeat
+                        // each of `pointer_click`, `pointer_type`, `pointer_ui_find`
+                        // and `pointer_clipboard_write` left the model, by iteration
+                        // 35, with no way to click or type at all. It reported to the
+                        // user that no such tools were available, which by then was
+                        // exactly true.
+                        if is_engine_owned(&proposal.action) {
+                            book.denied.insert(proposal.action.clone());
+                        }
+                        continue;
+                    }
+
+                    // f3. confirmation: legality already guaranteed an ACTIVE pending
+                    // exists (confirm_pending is legal only then). Append the Confirmed
+                    // event and swap in the original staged proposal — it re-enters the
+                    // normal classify→guards→perform pipeline with the gate unlocked.
+                    if proposal.action == CONFIRM_PENDING {
+                        let pending_id =
+                            active_pending.expect("legality guaranteed an active pending");
+                        log.append(
+                            turn,
+                            now(),
+                            EventKind::Confirmed {
+                                pending: pending_id,
+                            },
+                        );
+                        let original = log
+                            .events()
+                            .iter()
+                            .find(|e| e.id == pending_id)
+                            .and_then(|e| match &e.kind {
+                                EventKind::PendingConfirmation { proposal_of, .. } => {
+                                    Some(*proposal_of)
+                                }
+                                _ => None,
+                            })
+                            .and_then(|orig_id| log.events().iter().find(|e| e.id == orig_id))
+                            .and_then(|e| match &e.kind {
+                                EventKind::Proposed { proposal } => Some(proposal.clone()),
+                                _ => None,
+                            });
+                        match original {
+                            Some(orig) => {
+                                proposal = orig;
+                                confirmed_now = true;
+                                // fall through to g with the staged proposal
+                            }
+                            None => {
+                                log.append(
+                                    turn,
+                                    now(),
+                                    EventKind::Rejected {
+                                        proposal_of: pid,
+                                        reason: RejectReason::Malformed {
+                                            detail: "pending confirmation chain is broken".into(),
+                                        },
+                                    },
+                                );
+                                book.rejections.push("broken confirmation chain".into());
+                                continue;
+                            }
+                        }
+                    }
+                    (proposal, pid, confirmed_now, active_pending)
+                };
 
             // f2-i. run it.
             //
@@ -829,7 +887,7 @@ impl Engine {
                 self.generate_reply(
                     Draft {
                         scope: &scope,
-                        user_text: &incoming.text,
+                        user_text: &user_text,
                         rules: &rules,
                         turn,
                         usage: &usage,
@@ -842,13 +900,34 @@ impl Engine {
             }
         };
 
+        // 4b. the element under the reply (chat-elements plan): confirm / cancel when the turn
+        // settled on staging an action. Recorded just before `Replied`, so a replay compares it.
+        let mut elements = Vec::new();
+        if self.cfg.chat_elements {
+            let after = fold(log.events());
+            if let Some(pending) = after
+                .pending_confirmation
+                .filter(|_| after.pending_turn == Some(turn))
+            {
+                let offer = elements::confirm_offer(turn, pending, &self.cfg.labels);
+                elements.push(offer.element.clone());
+                log.append(
+                    turn,
+                    now(),
+                    EventKind::Offered {
+                        offers: vec![offer],
+                    },
+                );
+            }
+        }
+
         // 5. record + persist new events only
         log.append(turn, now(), EventKind::Replied { text: text.clone() });
         self.parts
             .memory
             .append(&sid, &log.events()[n_loaded..])
             .await?;
-        Ok(nscore::chat::Reply::text(text))
+        Ok(nscore::chat::Reply { text, elements })
     }
 
     /// FS-5: which of several flows is on for this turn. Asks the classifier about the message (or,
