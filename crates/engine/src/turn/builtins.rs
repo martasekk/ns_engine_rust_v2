@@ -122,6 +122,9 @@ pub(super) struct Ctx<'a> {
     /// is only confirmable on the turn after it was staged (spec §9).
     pub active_pending: Option<nscore::EventId>,
     pub at: Timestamp,
+    /// The flow on at this iteration. With chat elements on, a value the model stores into one of
+    /// its details that has an input is checked as a form would check it (chat-elements plan).
+    pub flow: Option<&'a nscore::flow::FlowDef>,
 }
 
 impl Ctx<'_> {
@@ -301,7 +304,37 @@ impl Engine {
             );
         }
         let fact_spec = remember_fact_spec(self.cfg.schema_profile);
-        let classified_args = classify(cx.log.events(), &cx.proposal.args, &fact_spec, cx.turn);
+        let mut classified_args = classify(cx.log.events(), &cx.proposal.args, &fact_spec, cx.turn);
+        // Chat-elements plan: a detail with an input takes from the model only what its form would
+        // take from the customer. A choice's label becomes its id, derived from the words it was
+        // read from; anything the input refuses is malformed, for the model to ask again.
+        let mut value = value;
+        if let Some((label, input)) = self.detail_input(cx.flow, &key) {
+            match input.check(&value) {
+                Ok(checked) => {
+                    if matches!(input, nscore::chat::Input::Choice { .. }) && checked != value {
+                        for (k, tv) in classified_args.iter_mut() {
+                            if k == "value" {
+                                tv.value = serde_json::json!(checked);
+                                tv.prov = nscore::Provenance::Transform {
+                                    func: CHOICE_TRANSFORM.into(),
+                                    inputs: vec![tv.prov.clone()],
+                                };
+                            }
+                        }
+                    }
+                    value = checked;
+                }
+                Err(bad) => {
+                    return cx.malformed(
+                        format!("remember_fact {key}: {label} was not valid ({bad})"),
+                        format!(
+                            "remember_fact {key} refused: {label} was not valid ({bad}); ask for it again"
+                        ),
+                    );
+                }
+            }
+        }
         let prov = classified_args
             .iter()
             .find(|(k, _)| k == "value")
@@ -342,85 +375,18 @@ impl Engine {
             cx.book.denied.insert(REMEMBER_FACT.to_string());
             return Step::Again;
         }
-        let grounded_confidence = if residual { 0.5 } else { 1.0 };
-        // Key canonicalization (M6 §6.1): a spelling variant of an
-        // existing key is that key (seen live: memory_reset_requested
-        // next to memory.reset.requested).
-        let current = self
-            .parts
-            .memory
-            .facts(cx.scope, "")
-            .await
-            .unwrap_or_default();
-        let key = match current.iter().find(|f| f.key == key) {
-            Some(_) => key,
-            None => current
-                .iter()
-                .find(|f| nscore::squash(&f.key) == nscore::squash(&key))
-                .map(|f| f.key.clone())
-                .unwrap_or(key),
-        };
-        let existing = current.into_iter().find(|f| f.key == key);
-        // A new version must sort after the one it supersedes even
-        // under a coarse clock.
-        let version_at = |prev: &nscore::Fact| {
-            let t = cx.now();
-            if t > prev.valid_from {
-                t
-            } else {
-                Timestamp(prev.valid_from.0 + 1)
-            }
-        };
-        let fact = match existing {
-            Some(prev) if prev.value == value_json => nscore::Fact {
-                confidence: if residual {
-                    (prev.confidence + 0.1).min(1.0)
-                } else {
-                    1.0
-                },
-                last_validated: cx.now(),
-                prov,
-                trust: value_trust,
-                // a restated cold fact is current again (M6 §6.2)
-                state: nscore::FactState::Current,
-                ..prev
-            },
-            Some(prev) => nscore::Fact {
+        let fact = self
+            .fact_version(Written {
+                scope: cx.scope,
                 key: key.clone(),
-                value: value_json,
-                confidence: grounded_confidence,
-                uses: prev.uses,
-                last_validated: cx.now(),
+                value_json,
                 prov,
-                scope: cx.scope.to_string(),
                 trust: value_trust,
-                valid_from: version_at(&prev),
-                valid_to: None,
-                state: nscore::FactState::Current,
-                last_used: prev.last_used,
-                // M9 T4.1: a new *value* is a new version, and it has
-                // not been shown to anything yet. The counters stay
-                // with the version whose exposures earned them —
-                // inheriting them would credit "Peter" for the calls
-                // that showed "Martin". The restatement arm above
-                // keeps them, via `..prev`, because there the version
-                // is the same one.
-                exposures: 0,
-                credits: 0,
-            },
-            None => nscore::Fact {
-                key: key.clone(),
-                value: value_json,
-                confidence: grounded_confidence,
-                uses: 0,
-                last_validated: cx.now(),
-                prov,
-                scope: cx.scope.to_string(),
-                trust: value_trust,
-                valid_from: cx.now(),
-                ..Default::default()
-            },
-        };
+                residual,
+                at: cx.now(),
+            })
+            .await;
+        let key = fact.key.clone();
         let call_id = cx.called(REMEMBER_FACT, classified_args);
         let outcome = match self.parts.memory.put_fact(fact).await {
             Ok(()) => ToolOutcome::Ok {
@@ -653,5 +619,215 @@ impl Engine {
         cx.returned(call_id, outcome);
         self.flush(cx.sid, cx.log, cx.n_loaded).await;
         Step::Again
+    }
+}
+
+/// The provenance function of a choice's id, derived from the words of its label.
+const CHOICE_TRANSFORM: &str = "choice";
+
+/// One fact write before it is merged with the store (`Engine::fact_version`).
+struct Written<'a> {
+    scope: &'a str,
+    key: String,
+    value_json: serde_json::Value,
+    prov: nscore::Provenance,
+    trust: nscore::Trust,
+    /// Nothing in the session grounds the value: a new fact is stored at half confidence.
+    residual: bool,
+    at: Timestamp,
+}
+
+impl Engine {
+    /// The label and input of the detail of `flow` stored under fact key `key`, with chat elements
+    /// on. `None` for any other key, or with elements off: the model's value is then stored as it
+    /// always was.
+    fn detail_input<'f>(
+        &self,
+        flow: Option<&'f nscore::flow::FlowDef>,
+        key: &str,
+    ) -> Option<(&'f str, &'f nscore::chat::Input)> {
+        if !self.cfg.chat_elements {
+            return None;
+        }
+        let flow = flow?;
+        let (role, _) = flow.roles.iter().find(|(_, slot)| slot.as_str() == key)?;
+        flow.inputs.get(role).map(|d| (d.label.as_str(), &d.input))
+    }
+
+    /// The fact a write of `new` (its key, value, provenance, trust and scope, at `new.valid_from`)
+    /// becomes, merged with what its scope holds (M6 §6.1). A spelling variant of an existing key is
+    /// that key, so the fact returned names the key it is stored under.
+    async fn fact_version(&self, new: Written<'_>) -> nscore::Fact {
+        let Written {
+            scope,
+            key,
+            value_json,
+            prov,
+            trust: value_trust,
+            residual,
+            at,
+        } = new;
+        let grounded_confidence = if residual { 0.5 } else { 1.0 };
+        // Key canonicalization (M6 §6.1): a spelling variant of an
+        // existing key is that key (seen live: memory_reset_requested
+        // next to memory.reset.requested).
+        let current = self.parts.memory.facts(scope, "").await.unwrap_or_default();
+        let key = match current.iter().find(|f| f.key == key) {
+            Some(_) => key,
+            None => current
+                .iter()
+                .find(|f| nscore::squash(&f.key) == nscore::squash(&key))
+                .map(|f| f.key.clone())
+                .unwrap_or(key),
+        };
+        let existing = current.into_iter().find(|f| f.key == key);
+        // A new version must sort after the one it supersedes even
+        // under a coarse clock.
+        let version_at = |prev: &nscore::Fact| {
+            let t = at;
+            if t > prev.valid_from {
+                t
+            } else {
+                Timestamp(prev.valid_from.0 + 1)
+            }
+        };
+        match existing {
+            Some(prev) if prev.value == value_json => nscore::Fact {
+                confidence: if residual {
+                    (prev.confidence + 0.1).min(1.0)
+                } else {
+                    1.0
+                },
+                last_validated: at,
+                prov,
+                trust: value_trust,
+                // a restated cold fact is current again (M6 §6.2)
+                state: nscore::FactState::Current,
+                ..prev
+            },
+            Some(prev) => nscore::Fact {
+                key: key.clone(),
+                value: value_json,
+                confidence: grounded_confidence,
+                uses: prev.uses,
+                last_validated: at,
+                prov,
+                scope: scope.to_string(),
+                trust: value_trust,
+                valid_from: version_at(&prev),
+                valid_to: None,
+                state: nscore::FactState::Current,
+                last_used: prev.last_used,
+                // M9 T4.1: a new *value* is a new version, and it has
+                // not been shown to anything yet. The counters stay
+                // with the version whose exposures earned them —
+                // inheriting them would credit "Peter" for the calls
+                // that showed "Martin". The restatement arm above
+                // keeps them, via `..prev`, because there the version
+                // is the same one.
+                exposures: 0,
+                credits: 0,
+            },
+            None => nscore::Fact {
+                key: key.clone(),
+                value: value_json,
+                confidence: grounded_confidence,
+                uses: 0,
+                last_validated: at,
+                prov,
+                scope: scope.to_string(),
+                trust: value_trust,
+                valid_from: at,
+                ..Default::default()
+            },
+        }
+    }
+
+    /// Chat-elements plan: the details a customer gave in a form or by a choice, written by the
+    /// engine as `remember_fact` calls before the turn is routed, so no model extracts them. Each
+    /// value is grounded in the composed `UserSaid` of `turn` (a choice's id derived from its label)
+    /// and stored at full confidence: the residual policy has nothing to refuse. Flushed, as a
+    /// model's write is.
+    pub(super) async fn remember_answer(
+        &self,
+        log: &mut EventLog,
+        here: &super::run::Here<'_>,
+        at: Timestamp,
+        fills: &[super::elements::Fill],
+    ) {
+        let turn = here.turn;
+        for fill in fills {
+            let span = nscore::Provenance::UserInput {
+                turn,
+                start: u32::try_from(fill.span.0).unwrap_or(u32::MAX),
+                end: u32::try_from(fill.span.1).unwrap_or(u32::MAX),
+            };
+            let prov = if fill.choice {
+                nscore::Provenance::Transform {
+                    func: CHOICE_TRANSFORM.into(),
+                    inputs: vec![span],
+                }
+            } else {
+                span
+            };
+            let value_json = serde_json::json!(fill.value);
+            let fact = self
+                .fact_version(Written {
+                    scope: here.scope,
+                    key: fill.key.clone(),
+                    value_json: value_json.clone(),
+                    prov: prov.clone(),
+                    trust: nscore::Trust::User,
+                    residual: false,
+                    at,
+                })
+                .await;
+            let args = vec![
+                (
+                    "key".to_string(),
+                    nscore::TaggedValue {
+                        value: serde_json::json!(fact.key),
+                        prov: nscore::Provenance::Constant,
+                        trust: nscore::Trust::System,
+                    },
+                ),
+                (
+                    "value".to_string(),
+                    nscore::TaggedValue {
+                        value: value_json,
+                        prov,
+                        trust: nscore::Trust::User,
+                    },
+                ),
+            ];
+            let key = fact.key.clone();
+            let call = log
+                .append(
+                    turn,
+                    at,
+                    EventKind::ToolCalled {
+                        action: REMEMBER_FACT.into(),
+                        args,
+                    },
+                )
+                .id;
+            let outcome = match self.parts.memory.put_fact(fact).await {
+                Ok(()) => ToolOutcome::Ok {
+                    output: nscore::ToolOutput {
+                        summary: format!("remembered {key}"),
+                        artifact: None,
+                        trust: nscore::Trust::System,
+                    },
+                },
+                Err(e) => ToolOutcome::Err {
+                    kind: "store".into(),
+                    detail: e.to_string(),
+                },
+            };
+            log.append(turn, at, EventKind::ToolReturned { call, outcome });
+        }
+        if !fills.is_empty() {
+            self.flush(here.sid, log, here.n_loaded).await;
+        }
     }
 }

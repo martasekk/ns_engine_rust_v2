@@ -607,3 +607,33 @@ WhatsApp's fallback (`cta_url` per product, or text). Not before DS-8's real-ind
     C-D11 and typed numbers the hub's text fallback works, and the evolution pass is the one blocker.
     `node scripts/verify.mjs` again: lint-debt, clippy and tests (1635 passed, 0 failed, 8 ignored) ok; cargo-deny
     fails on the same 9 advisories.
+- **4 Dec, CE-2c part 1 (engine: forms and choice details).** `turn/elements.rs`: `details_offer` (only roles with
+  an input; the one missing choice is a choice, otherwise one form), `accept` reads a details answer against the flow
+  on as the turn begins **or the live paused flow** (`DetailsAt`), for roles the offer asked that are still missing;
+  a form naming any other key, or a choice whose role cannot be told exactly, is text; a value its input refuses is
+  not written and the note gains "<label> was not valid (<reason>); ask for it again." `typed_choice` now reads only
+  the last turn's `Offered` and applies the same liveness. `turn/run.rs`: the engine writes the values itself, as
+  `remember_fact` calls right after `Answered` and before routing or the flow decision (`remember_answer` in
+  `builtins.rs`, sharing `fact_version` with the model's write): grounded as `UserInput` spans of the composed
+  `UserSaid` ("Order number: ZR-1001, Email: …"; a choice id is a `choice` transform of its label), trust `User`,
+  confidence 1.0, so `remember_residual = never` has nothing to refuse. A details answer decides the flow like
+  Continue (routed `Task`, no classifier): the flow on stays on (`answered`), a paused one is put back on; a single
+  flow records no decision. 4b offers Confirm > Resume > Details; a details offer goes out when the flow on starts
+  waiting and when the roles it waits for change (shortcut, commented: never again for the same roles, even after a
+  forget). With elements on, the model's own `remember_fact` into a role with an input is checked (a choice label
+  becomes its id with the `choice` transform; a refused value is malformed), and the note lists a missing choice's
+  options. `docs/flows-spec.md` says it under Inputs.
+  - Tests (`chat_elements.rs`, 10 more, 29 in all): the form for two roles without the conversational one, not
+    repeated; a full valid form fills both facts (spans, confidence 1.0, trust `User`, under `never`), `echo` legal and
+    run on the first emitter call under `KeywordRouter`, no `FlowDecided`, replays; one detail given in text offers a
+    one-field form and the old form becomes text; an invalid email is not stored and the note says so; a form with
+    `admin.password`, with the conversational role, or blank, writes nothing; a single choice is offered as a choice
+    and a press stores the id with the `choice` transform (replays); a typed "2" answers it, "2 kusy" is text; the
+    model's "wrong item" is stored as `wrong_item`, "broken" is malformed; Czech labels and a single flow replay
+    with `ReplayOptions::flow`; a form answered after a side question resumes its paused flow (`answered`, no
+    classifier call, the pause cleared, replays after a later classifier turn).
+  - Sample flows keep no `inputs`: the CE-1 test `every_sample_flow_round_trips_and_has_no_inputs` asserts it, so
+    adding them waits for the owner (drop that half of the test, or add inputs in the editor in CE-4).
+  - `node scripts/verify.mjs`: fmt, check-deps, lint-debt (13 of 13), clippy and tests (1645 passed, 0 failed, 8
+    ignored) ok; **failed at cargo-deny** on the same 9 advisories (main fixed them on 4 Dec in `162077a`; this
+    branch has not merged main yet).

@@ -15,7 +15,7 @@ use super::prompt::{Compose, Prompt};
 use super::reply::{render_template, Draft, FALLBACK_REPLY};
 use super::specs::*;
 use super::{Engine, EngineError};
-use crate::state::fold;
+use crate::state::{fold, SessionState};
 use nscore::{EventKind, EventLog, Incoming, RejectReason, ReplyPolicy};
 
 impl Engine {
@@ -61,15 +61,33 @@ impl Engine {
         // answer is text, so nothing here writes an event an older binary cannot read (C-D10).
         // A message that is only an option's number answers the one numbered choice live, and
         // keeps the raw text as `typed`, so a replay feeds that text and takes this path again.
+        // A details answer (CE-2c) is read against the flow on as the turn begins, the live paused
+        // flow, and the facts the scope holds; with the store silent, no details answer counts.
+        let filled_at_start = self.filled_at_start(&scope).await;
+        let details_at = elements::DetailsAt {
+            on: self.flow_on_at_start(&before),
+            paused: self
+                .cfg
+                .flows
+                .as_deref()
+                .filter(|set| set.len() > 1)
+                .and_then(|set| set.get(&before.live_pause(set, turn)?.flow)),
+            filled: filled_at_start.as_ref(),
+        };
         let (accepted, typed) = match (&incoming.answer, self.cfg.chat_elements) {
             (_, false) => (None, None),
-            (Some(a), true) => (elements::accept(&before, log.events(), turn, a), None),
-            (None, true) => match elements::typed_choice(&before, &incoming.text)
-                .and_then(|a| elements::accept(&before, log.events(), turn, &a))
-            {
-                Some(a) => (Some(a), Some(incoming.text.clone())),
-                None => (None, None),
-            },
+            (Some(a), true) => (
+                elements::accept(&before, log.events(), turn, a, &details_at),
+                None,
+            ),
+            (None, true) => {
+                match elements::typed_choice(&before, log.events(), &incoming.text, &details_at)
+                    .and_then(|a| elements::accept(&before, log.events(), turn, &a, &details_at))
+                {
+                    Some(a) => (Some(a), Some(incoming.text.clone())),
+                    None => (None, None),
+                }
+            }
         };
         // What the turn reads as the message: an accepted answer's own label, composed from the
         // engine's offer rather than taken from the client.
@@ -93,6 +111,21 @@ impl Engine {
                 },
             );
         }
+        // A details answer's values are written now, by the engine, before the turn is routed or its
+        // flow decided, so the flow's view already holds them and no model extracts them (CE-2c).
+        if let Some(elements::Accepted {
+            meaning: elements::Meaning::Details { fills, .. },
+            ..
+        }) = &accepted
+        {
+            let here = Here {
+                sid: &sid,
+                scope: &scope,
+                turn,
+                n_loaded,
+            };
+            self.remember_answer(&mut log, &here, now(), fills).await;
+        }
         // A Confirm press runs the staged action on the first iteration, without asking the
         // emitter; a Cancel press leaves nothing to confirm this turn, so a model that proposes
         // `confirm_pending` anyway is refused as illegal.
@@ -104,9 +137,17 @@ impl Engine {
                 proposal,
             }) => (Some((*pending, *proposal_of, proposal.clone())), false),
             Some(elements::Meaning::Cancel) => (None, true),
-            Some(elements::Meaning::Resume { .. } | elements::Meaning::NotNow) | None => {
-                (None, false)
-            }
+            Some(
+                elements::Meaning::Resume { .. }
+                | elements::Meaning::NotNow
+                | elements::Meaning::Details { .. },
+            )
+            | None => (None, false),
+        };
+        // The lines a details answer adds to the flow note: the values it refused.
+        let answer_lines: Vec<String> = match &meaning {
+            Some(elements::Meaning::Details { invalid, .. }) => invalid.clone(),
+            _ => Vec::new(),
         };
 
         // M7 Phase 3: what kind of turn this is, decided once and before any
@@ -282,6 +323,7 @@ impl Engine {
             flow_offer.as_ref(),
             decided.as_deref(),
             nudge.map(|(_, line)| line),
+            &answer_lines,
         );
 
         // What this turn accumulates as it goes: the refusals the emitter is
@@ -751,6 +793,7 @@ impl Engine {
                 confirmed_now,
                 active_pending,
                 at: now(),
+                flow: self.active_flow(decided.as_deref()),
             };
             let before_run = cx.log.events().len();
             let (step, registered) = match self.run_builtin(&mut cx).await {
@@ -807,6 +850,7 @@ impl Engine {
                                     Some(&fresh),
                                     decided.as_deref(),
                                     nudge.map(|(_, line)| line),
+                                    &answer_lines,
                                 );
                                 flow_offer = Some(fresh);
                             }
@@ -841,6 +885,7 @@ impl Engine {
                                 Some(&fresh),
                                 decided.as_deref(),
                                 nudge.map(|(_, line)| line),
+                                &answer_lines,
                             );
                             if flow_offer.as_ref() != Some(&fresh) || note != flow_note {
                                 flow_note = note;
@@ -943,8 +988,8 @@ impl Engine {
 
         // 4b. the element under the reply (chat-elements plan), one at most, by priority:
         // confirm / cancel when the turn settled on staging an action, else continue / not now
-        // when the note offered a paused flow back. Recorded just before `Replied`, so a replay
-        // compares it.
+        // when the note offered a paused flow back, else the form or choice for the details the flow
+        // on still misses. Recorded just before `Replied`, so a replay compares it.
         let mut elements = Vec::new();
         if self.cfg.chat_elements {
             let after = fold(log.events());
@@ -953,9 +998,10 @@ impl Engine {
                 .filter(|_| after.pending_turn == Some(turn))
             {
                 Some(pending) => Some(elements::confirm_offer(turn, pending, &self.cfg.labels)),
-                None => nudged
-                    .as_deref()
-                    .map(|flow| elements::resume_offer(turn, flow, &self.cfg.labels)),
+                None => match nudged.as_deref() {
+                    Some(flow) => Some(elements::resume_offer(turn, flow, &self.cfg.labels)),
+                    None => self.details_due(&after, turn, decided.as_deref(), flow_offer.as_ref()),
+                },
             };
             if let Some(offer) = offer {
                 elements.push(offer.element.clone());
@@ -1018,6 +1064,29 @@ impl Engine {
                     std::collections::BTreeMap::new(),
                 )
             }
+            // A details answer for the paused flow puts it back on, as Continue does; for the flow on,
+            // it stays on. Neither asks the classifier.
+            (
+                _,
+                Some(elements::Meaning::Details {
+                    flow,
+                    resumes: true,
+                    ..
+                }),
+            ) => {
+                let waiting = self.waiting_on(on.as_deref(), scope).await;
+                (
+                    elements::resume(set, on.as_deref(), flow, waiting),
+                    std::collections::BTreeMap::new(),
+                )
+            }
+            (_, Some(elements::Meaning::Details { .. })) => (
+                FlowDecision {
+                    on: on.clone(),
+                    why: FlowWhy::Answered,
+                },
+                std::collections::BTreeMap::new(),
+            ),
             (_, Some(elements::Meaning::NotNow)) => (
                 elements::not_now(set, on.as_deref()),
                 std::collections::BTreeMap::new(),
@@ -1325,6 +1394,7 @@ impl Engine {
         offer: Option<&nscore::flow::FlowOffer>,
         decided: Option<&str>,
         nudge: Option<String>,
+        answer_lines: &[String],
     ) -> Option<String> {
         let offer = offer?;
         let mut lines: Vec<String> = match self.active_flow(decided) {
@@ -1337,6 +1407,9 @@ impl Engine {
                 .collect(),
             Some(flow) => {
                 let mut lines: Vec<String> = flow.note(offer).into_iter().collect();
+                if self.cfg.chat_elements {
+                    lines.extend(choice_hints(flow, &offer.missing));
+                }
                 if self
                     .cfg
                     .flows
@@ -1352,7 +1425,58 @@ impl Engine {
             }
         };
         lines.extend(nudge);
+        lines.extend(answer_lines.iter().cloned());
         (!lines.is_empty()).then(|| lines.join("\n"))
+    }
+
+    /// The facts `scope` holds as the turn begins, read only with chat elements on and a flow to
+    /// read them for. `None` when the store cannot say.
+    async fn filled_at_start(&self, scope: &str) -> Option<std::collections::BTreeSet<String>> {
+        if !self.cfg.chat_elements || (self.cfg.flow.is_none() && self.cfg.flows.is_none()) {
+            return None;
+        }
+        let facts = self.parts.memory.facts(scope, "").await.ok()?;
+        Some(facts.into_iter().map(|f| f.key).collect())
+    }
+
+    /// The flow on as the turn begins, before this turn decides anything: with a set of several,
+    /// the one the log left on (else the rest flow), as `decide_flow` reads it; otherwise the only
+    /// flow.
+    fn flow_on_at_start(&self, before: &SessionState) -> Option<&nscore::flow::FlowDef> {
+        match self.cfg.flows.as_deref().filter(|s| s.len() > 1) {
+            Some(set) => before
+                .active_flow
+                .as_deref()
+                .and_then(|id| set.get(id))
+                .or_else(|| set.rest()),
+            None => self.active_flow(None),
+        }
+    }
+
+    /// The details offer due under this reply (CE-2c): the flow on misses details that have an
+    /// input, and its latest details offer did not ask for exactly those. Shown when the flow starts
+    /// waiting and whenever what it waits for changes, never again for the same set.
+    ///
+    /// shortcut: an offer for the same roles is never repeated, even after those roles were filled
+    /// and forgotten again (a handoff's `forget`); upgrade when a live log shows a flow asking twice.
+    fn details_due(
+        &self,
+        after: &SessionState,
+        turn: u32,
+        decided: Option<&str>,
+        offer: Option<&nscore::flow::FlowOffer>,
+    ) -> Option<nscore::chat::Offer> {
+        let flow = self.active_flow(decided)?;
+        let fresh = elements::details_offer(turn, flow, &offer?.missing)?;
+        let roles = |o: &nscore::chat::Offer| -> std::collections::BTreeSet<String> {
+            elements::offer_roles(o, flow).into_iter().collect()
+        };
+        let asked = roles(&fresh);
+        let repeated = after.offers.iter().any(|o| {
+            matches!(&o.purpose, nscore::chat::Purpose::Details { flow: f } if f == &flow.id)
+                && roles(o) == asked
+        });
+        (!repeated).then_some(fresh)
     }
 
     /// Runs the engine on its channel until the channel closes: every
@@ -1389,11 +1513,11 @@ impl Engine {
 }
 
 /// Where a turn is, for a step that appends and flushes on its own.
-struct Here<'a> {
-    sid: &'a nscore::SessionId,
-    scope: &'a str,
-    turn: u32,
-    n_loaded: usize,
+pub(super) struct Here<'a> {
+    pub(super) sid: &'a nscore::SessionId,
+    pub(super) scope: &'a str,
+    pub(super) turn: u32,
+    pub(super) n_loaded: usize,
 }
 
 /// A live pause, read for the nudge: the paused flow, the turn that paused it, and the details it
@@ -1414,6 +1538,28 @@ fn edge_outcome(outcome: &nscore::ToolOutcome) -> Option<nscore::flow::EdgeOn> {
         }
         nscore::ToolOutcome::Err { .. } => None,
     }
+}
+
+/// With chat elements on, a line for each missing role of `flow` whose input is a choice: its
+/// options, so the model stores an id (`remember_fact` maps a label it stores to the id anyway).
+fn choice_hints(flow: &nscore::flow::FlowDef, missing: &[String]) -> Vec<String> {
+    missing
+        .iter()
+        .filter_map(|role| {
+            let nscore::chat::Input::Choice { options } = &flow.inputs.get(role)?.input else {
+                return None;
+            };
+            let slot = flow.roles.get(role).map_or(role.as_str(), String::as_str);
+            let list = options
+                .iter()
+                .map(|c| format!("{} ({})", c.id, c.label))
+                .collect::<Vec<_>>()
+                .join(", ");
+            Some(format!(
+                "{role} (key {slot}) is one of: {list}. Store the id."
+            ))
+        })
+        .collect()
 }
 
 /// The line naming, for each role a `role_is` edge of `flow` reads, the values it looks for, in the

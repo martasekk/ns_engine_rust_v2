@@ -86,7 +86,13 @@ one chunk at a time (log: `docs/haiku-trial-log.md`).
   ill-formed ids (1 to 64 of `A-Z a-z 0-9 _ . -`). `FlowDef::warnings` says where WhatsApp would fall back to
   numbered text (a label over 20 characters with 3 options or fewer, over 24 with 4 to 10) and where a `role_is`
   edge names a value a choice does not offer. Read from CE-2 on, while the company's `[chat] elements` is on: a role
-  with an input is asked for in a form field, or as buttons or a list when it is the one missing choice.
+  with an input is asked for in a form field, or as buttons or a list when it is the one missing choice. From CE-2c
+  (4 Dec): the form or choice goes under the reply when the flow on starts waiting, and again only when the details
+  it waits for change; it stays answerable after a side question (answering it then puts its paused flow back on,
+  recorded `answered`, as continue does). The engine writes what the customer gave itself, as `remember_fact`
+  calls grounded in the composed message (`Order number: ZR-1001, Email: …`; a choice id is a `choice` transform
+  of its label), at full confidence; a value its input refuses is not written and the note asks for it again. A value
+  the model stores for such a role is checked the same way (a choice label becomes its id).
 - **Editor.** v1's `admin_ui.html` (working-tree copy, which has the `[hidden]` fix) becomes
   `app/src/admin/flows.html`, served at `GET /flows` by `ns-app admin`, with v1's six endpoints under
   `/api/flows…` and v2's per-run token. The settings page gets a "Flows" link that carries the token.

@@ -955,3 +955,581 @@ async fn with_elements_off_a_pause_offers_nothing_and_a_typed_one_is_text() {
         EventKind::Offered { .. } | EventKind::Answered { .. }
     )));
 }
+
+// ------------------------------------------------------------------ CE-2c: forms and choices
+
+/// A returns flow: the order number and email have inputs, the name has none (asked for in
+/// conversation). `echo` is unlocked by the order number and email.
+fn form_flow(id: &str) -> FlowDef {
+    serde_json::from_value(serde_json::json!({
+        "id": id, "version": 1, "description": format!("Everything about {id}."),
+        "roles": {"order": "order.number", "email": "customer.email", "name": "customer.name"},
+        "required_roles": ["order", "email", "name"],
+        "actions": [{
+            "name": "look", "component": "echo", "reads": [], "writes": [],
+            "write_scope": "conversation", "args": {},
+            "when": {"when": "roles_filled", "value": ["order", "email"]}
+        }],
+        "fast_path": [], "reply_template": null,
+        "inputs": {
+            "order": {"label": "Order number", "input": {"type": "text"}},
+            "email": {"label": "Email", "input": {"type": "email"}}
+        }
+    }))
+    .unwrap()
+}
+
+fn reasons() -> Vec<Choice> {
+    [
+        ("damaged", "Damaged"),
+        ("wrong_item", "Wrong item"),
+        ("other", "Something else"),
+    ]
+    .into_iter()
+    .map(|(id, label)| Choice {
+        id: id.into(),
+        label: label.into(),
+    })
+    .collect()
+}
+
+/// One detail, a choice of reason.
+fn choice_flow() -> FlowDef {
+    serde_json::from_value(serde_json::json!({
+        "id": "why", "version": 1, "description": "Why it goes back.",
+        "roles": {"reason": "return.reason"},
+        "required_roles": ["reason"],
+        "actions": [{
+            "name": "look", "component": "echo", "reads": [], "writes": [],
+            "write_scope": "conversation", "args": {},
+            "when": {"when": "roles_filled", "value": ["reason"]}
+        }],
+        "fast_path": [], "reply_template": null,
+        "inputs": {"reason": {"label": "Reason", "input": {"type": "choice", "options": reasons()}}}
+    }))
+    .unwrap()
+}
+
+/// What each emitter call of a turn saw: the legal action names and the guidance lines.
+type Seen = Arc<Mutex<Vec<(Vec<String>, Vec<String>)>>>;
+
+/// Plays `steps`, one per emitter call, then answers "ok". Records what each call saw.
+struct Script {
+    steps: Mutex<std::collections::VecDeque<(String, serde_json::Value)>>,
+    seen: Seen,
+}
+
+impl Script {
+    fn next(&self, ctx: &EmitterContext, legal: &LegalActionSet) -> Emission {
+        let names = legal.actions.iter().map(|a| a.name.clone()).collect();
+        self.seen
+            .lock()
+            .unwrap()
+            .push((names, ctx.guidance.clone()));
+        match self.steps.lock().unwrap().pop_front() {
+            Some((action, args)) => Emission {
+                proposal: Proposal {
+                    rationale: String::new(),
+                    action,
+                    args,
+                },
+                answer: None,
+                say: None,
+            },
+            None => Emission {
+                proposal: Proposal {
+                    rationale: String::new(),
+                    action: "respond_directly".into(),
+                    args: serde_json::json!({}),
+                },
+                answer: Some("ok".into()),
+                say: None,
+            },
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl Emitter for Script {
+    async fn propose(
+        &self,
+        ctx: EmitterContext,
+        legal: &LegalActionSet,
+    ) -> Result<Proposal, EmitError> {
+        Ok(self.next(&ctx, legal).proposal)
+    }
+    async fn propose_or_answer(
+        &self,
+        ctx: EmitterContext,
+        legal: &LegalActionSet,
+    ) -> Result<Emission, EmitError> {
+        Ok(self.next(&ctx, legal))
+    }
+}
+
+/// One conversation with a single flow (no set), chat elements on, the keyword router, and
+/// unground values refused (`remember_residual = never`), with an engine built per turn.
+struct Form {
+    store: Arc<InMemoryStore>,
+    sid: SessionId,
+    flow: Arc<FlowDef>,
+    labels: Labels,
+}
+
+impl Form {
+    fn new(flow: FlowDef) -> Self {
+        Self {
+            store: Arc::new(InMemoryStore::new()),
+            sid: SessionId("form".into()),
+            flow: Arc::new(flow),
+            labels: Labels::default(),
+        }
+    }
+
+    /// One turn, the emitter playing `steps`. The reply, and what each emitter call saw.
+    async fn turn(
+        &self,
+        incoming: Incoming,
+        steps: &[(&str, serde_json::Value)],
+    ) -> (chat::Reply, Vec<(Vec<String>, Vec<String>)>) {
+        let seen: Seen = Arc::default();
+        let mut b = HarnessBuilder::new();
+        b.set_emitter(Box::new(Script {
+            steps: Mutex::new(
+                steps
+                    .iter()
+                    .map(|(a, v)| (a.to_string(), v.clone()))
+                    .collect(),
+            ),
+            seen: seen.clone(),
+        }));
+        b.set_memory(self.store.clone());
+        b.set_channel(Box::new(NullChannel));
+        b.set_consolidator(Box::new(NoopConsolidator));
+        b.add_tool(Arc::new(EchoTool::new()));
+        let cfg = EngineConfig {
+            flow: Some(self.flow.clone()),
+            router: Some(Arc::new(nsengine::router::KeywordRouter::default())),
+            remember_residual: nsengine::turn::RememberResidual::Never,
+            labels: self.labels.clone(),
+            ..on()
+        };
+        let reply = Engine::with_clock(b.build().unwrap(), cfg, Box::new(|| Timestamp(42)))
+            .run_turn_full(incoming)
+            .await
+            .unwrap();
+        let seen = seen.lock().unwrap().clone();
+        (reply, seen)
+    }
+
+    async fn typed(&self, text: &str) -> chat::Reply {
+        self.turn(Incoming::text(self.sid.clone(), text.into()), &[])
+            .await
+            .0
+    }
+
+    fn filled(&self, element: &str, values: &[(&str, &str)]) -> Incoming {
+        form_answer(&self.sid, element, values)
+    }
+
+    async fn events(&self) -> Vec<Event> {
+        self.store.load(&self.sid).await.unwrap()
+    }
+
+    async fn fact(&self, key: &str) -> Option<Fact> {
+        let scope = (EngineConfig::default().scope_for)(&self.sid);
+        self.store
+            .facts(&scope, "")
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|f| f.key == key)
+    }
+
+    async fn replays(&self) {
+        let recorded = self.events().await;
+        let replayed = replay_with(
+            self.sid.clone(),
+            &recorded,
+            ReplayOptions {
+                flow: Some(self.flow.clone()),
+                labels: self.labels.clone(),
+                known_specs: vec![EchoTool::new().spec().clone()],
+                ..ReplayOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            diff(&recorded, &replayed.events).is_ok(),
+            "{:?}",
+            diff(&recorded, &replayed.events)
+        );
+    }
+}
+
+/// A form sent back for `element`, with the channel's readable text beside it.
+fn form_answer(sid: &SessionId, element: &str, values: &[(&str, &str)]) -> Incoming {
+    Incoming {
+        answer: Some(Answer {
+            element: ElementId(element.into()),
+            given: Given::Form(
+                values
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+            ),
+        }),
+        ..Incoming::text(sid.clone(), "(form)".into())
+    }
+}
+
+fn form_of(id: &str, fields: &[(&str, &str, chat::Input)]) -> Element {
+    Element {
+        id: ElementId(id.into()),
+        shape: Shape::Form {
+            fields: fields
+                .iter()
+                .map(|(role, label, input)| chat::Field {
+                    role: role.to_string(),
+                    label: label.to_string(),
+                    input: input.clone(),
+                })
+                .collect(),
+        },
+    }
+}
+
+fn user_said(events: &[Event], turn: u32) -> String {
+    of_turn(events, turn)
+        .iter()
+        .find_map(|e| match &e.kind {
+            EventKind::UserSaid { text } => Some(text.clone()),
+            _ => None,
+        })
+        .unwrap()
+}
+
+fn answered(events: &[Event]) -> bool {
+    events
+        .iter()
+        .any(|e| matches!(e.kind, EventKind::Answered { .. }))
+}
+
+fn remembered(events: &[Event], turn: u32) -> Vec<String> {
+    of_turn(events, turn)
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EventKind::ToolCalled { action, args } if action == "remember_fact" => args
+                .iter()
+                .find(|(k, _)| k == "key")
+                .and_then(|(_, v)| v.value.as_str().map(String::from)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_flow_waiting_for_two_details_offers_one_form_without_the_conversational_one() {
+    let chat = Form::new(form_flow("returns"));
+    let reply = chat.typed("I want to send something back").await;
+    assert_eq!(
+        reply.elements,
+        vec![form_of(
+            "1-1",
+            &[
+                ("order", "Order number", chat::Input::Text),
+                ("email", "Email", chat::Input::Email)
+            ]
+        )]
+    );
+    assert!(chat.events().await.iter().any(|e| matches!(
+        &e.kind,
+        EventKind::Offered { offers } if offers[0].purpose == Purpose::Details { flow: "returns".into() }
+    )));
+    // Nothing changed, so nothing is offered again.
+    let again = chat.typed("hmm").await;
+    assert!(again.elements.is_empty(), "{:?}", again.elements);
+}
+
+/// The form fills the details itself: grounded in the composed message at full confidence under
+/// `remember_residual = never`, no model extraction, and the action they unlock is legal on the
+/// very first emitter call, under the keyword router.
+#[tokio::test]
+async fn a_full_valid_form_fills_the_details_and_unlocks_the_action_at_once() {
+    let chat = Form::new(form_flow("returns"));
+    chat.typed("I want to send something back").await;
+    let (reply, seen) = chat
+        .turn(
+            chat.filled(
+                "1-1",
+                &[("order", "ZR-1001"), ("email", " jana@example.com ")],
+            ),
+            &[("echo", serde_json::json!({"text": "look"}))],
+        )
+        .await;
+
+    assert!(seen[0].0.contains(&"echo".to_string()), "{:?}", seen[0].0);
+    let events = chat.events().await;
+    let said = user_said(&events, 2);
+    assert_eq!(said, "Order number: ZR-1001, Email: jana@example.com");
+    assert_eq!(remembered(&events, 2), ["order.number", "customer.email"]);
+    assert!(of_turn(&events, 2)
+        .iter()
+        .any(|e| matches!(&e.kind, EventKind::ToolCalled { action, .. } if action == "echo")));
+    assert!(!of_turn(&events, 2)
+        .iter()
+        .any(|e| matches!(e.kind, EventKind::Rejected { .. })));
+    // A single flow decides nothing.
+    assert!(!events
+        .iter()
+        .any(|e| matches!(e.kind, EventKind::FlowDecided { .. })));
+    for (key, value) in [
+        ("order.number", "ZR-1001"),
+        ("customer.email", "jana@example.com"),
+    ] {
+        let fact = chat.fact(key).await.unwrap();
+        assert_eq!(fact.value, serde_json::json!(value));
+        assert_eq!(fact.confidence, 1.0);
+        assert_eq!(fact.trust, Trust::User);
+        match fact.prov {
+            Provenance::UserInput { turn, start, end } => {
+                assert_eq!(turn, 2);
+                assert_eq!(&said[start as usize..end as usize], value);
+            }
+            other => panic!("{key}: {other:?}"),
+        }
+    }
+    // The name has no input, so nothing more is offered.
+    assert!(reply.elements.is_empty());
+    chat.replays().await;
+}
+
+#[tokio::test]
+async fn one_detail_given_in_text_offers_the_form_again_with_one_field() {
+    let chat = Form::new(form_flow("returns"));
+    chat.typed("I want to send something back").await;
+    let (reply, _) = chat
+        .turn(
+            Incoming::text(chat.sid.clone(), "it is order ZR-1001".into()),
+            &[(
+                "remember_fact",
+                serde_json::json!({"key": "order.number", "value": "ZR-1001"}),
+            )],
+        )
+        .await;
+    assert_eq!(
+        reply.elements,
+        vec![form_of("2-1", &[("email", "Email", chat::Input::Email)])]
+    );
+    // The first form is replaced: answering it now is text.
+    chat.turn(chat.filled("1-1", &[("email", "jana@example.com")]), &[])
+        .await;
+    let events = chat.events().await;
+    assert!(!answered(&events));
+    assert!(chat.fact("customer.email").await.is_none());
+}
+
+#[tokio::test]
+async fn an_invalid_value_is_not_stored_and_the_note_says_so() {
+    let chat = Form::new(form_flow("returns"));
+    chat.typed("I want to send something back").await;
+    let (reply, seen) = chat
+        .turn(
+            chat.filled("1-1", &[("order", "ZR-1001"), ("email", "not an email")]),
+            &[],
+        )
+        .await;
+    assert!(chat.fact("order.number").await.is_some());
+    assert!(chat.fact("customer.email").await.is_none());
+    assert!(
+        seen[0]
+            .1
+            .iter()
+            .any(|g| g
+                .contains("Email was not valid (it is not an email address); ask for it again.")),
+        "{:?}",
+        seen[0].1
+    );
+    assert_eq!(
+        user_said(&chat.events().await, 2),
+        "Order number: ZR-1001, Email: not an email"
+    );
+    assert_eq!(
+        reply.elements,
+        vec![form_of("2-1", &[("email", "Email", chat::Input::Email)])]
+    );
+}
+
+/// A form naming a key its offer did not ask for, or a detail with no input, is refused whole: it
+/// is the channel's text, and nothing is written.
+#[tokio::test]
+async fn a_form_naming_anything_else_writes_nothing() {
+    for values in [
+        vec![("order", "ZR-1001"), ("admin.password", "hunter2")],
+        vec![("name", "Jana")],
+        vec![("order", "  ")],
+    ] {
+        let chat = Form::new(form_flow("returns"));
+        chat.typed("I want to send something back").await;
+        chat.turn(chat.filled("1-1", &values), &[]).await;
+        let events = chat.events().await;
+        assert!(!answered(&events), "{values:?}");
+        assert_eq!(user_said(&events, 2), "(form)", "{values:?}");
+        assert!(remembered(&events, 2).is_empty(), "{values:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_single_choice_detail_is_offered_as_a_choice_and_stores_the_id() {
+    let chat = Form::new(choice_flow());
+    let reply = chat.typed("I want to send something back").await;
+    assert_eq!(
+        reply.elements,
+        vec![Element {
+            id: ElementId("1-1".into()),
+            shape: Shape::Choices { options: reasons() }
+        }]
+    );
+    chat.turn(press(&chat.sid, "1-1", "wrong_item", "Wrong item"), &[])
+        .await;
+    let events = chat.events().await;
+    assert_eq!(user_said(&events, 2), "Wrong item");
+    let fact = chat.fact("return.reason").await.unwrap();
+    assert_eq!(fact.value, serde_json::json!("wrong_item"));
+    assert_eq!(fact.confidence, 1.0);
+    assert_eq!(
+        fact.prov,
+        Provenance::Transform {
+            func: "choice".into(),
+            inputs: vec![Provenance::UserInput {
+                turn: 2,
+                start: 0,
+                end: 10
+            }]
+        }
+    );
+    chat.replays().await;
+}
+
+#[tokio::test]
+async fn a_typed_number_answers_the_choice_and_other_text_does_not() {
+    let chat = Form::new(choice_flow());
+    chat.typed("I want to send something back").await;
+    chat.typed("2").await;
+    assert_eq!(
+        chat.fact("return.reason").await.unwrap().value,
+        serde_json::json!("wrong_item")
+    );
+    chat.replays().await;
+
+    let chat = Form::new(choice_flow());
+    chat.typed("I want to send something back").await;
+    chat.typed("2 kusy").await;
+    assert!(!answered(&chat.events().await));
+    assert!(chat.fact("return.reason").await.is_none());
+}
+
+/// The model storing a choice detail stores what a press would: the id, derived from the label the
+/// customer typed. A value that is no option is refused as malformed.
+#[tokio::test]
+async fn the_models_choice_value_is_checked_like_a_press() {
+    let chat = Form::new(choice_flow());
+    chat.typed("I want to send something back").await;
+    chat.turn(
+        Incoming::text(chat.sid.clone(), "they sent the wrong item".into()),
+        &[(
+            "remember_fact",
+            serde_json::json!({"key": "return.reason", "value": "wrong item"}),
+        )],
+    )
+    .await;
+    let fact = chat.fact("return.reason").await.unwrap();
+    assert_eq!(fact.value, serde_json::json!("wrong_item"));
+    assert!(
+        matches!(&fact.prov, Provenance::Transform { func, inputs } if func == "choice"
+            && matches!(inputs[..], [Provenance::UserInput { turn: 2, .. }])),
+        "{:?}",
+        fact.prov
+    );
+
+    let chat = Form::new(choice_flow());
+    chat.typed("I want to send something back").await;
+    chat.turn(
+        Incoming::text(chat.sid.clone(), "it is broken".into()),
+        &[(
+            "remember_fact",
+            serde_json::json!({"key": "return.reason", "value": "broken"}),
+        )],
+    )
+    .await;
+    assert!(chat.fact("return.reason").await.is_none());
+    assert!(of_turn(&chat.events().await, 2).iter().any(|e| matches!(
+        &e.kind,
+        EventKind::Rejected {
+            reason: RejectReason::Malformed { .. },
+            ..
+        }
+    )));
+}
+
+/// With a company's own labels and a single flow, the recording replays with no divergence.
+#[tokio::test]
+async fn a_form_conversation_with_its_own_labels_replays() {
+    let mut chat = Form::new(form_flow("returns"));
+    chat.labels = czech();
+    chat.typed("Chci něco vrátit").await;
+    chat.turn(
+        chat.filled(
+            "1-1",
+            &[("order", "ZR-1001"), ("email", "jana@example.com")],
+        ),
+        &[],
+    )
+    .await;
+    chat.replays().await;
+}
+
+/// A form stays answerable after a side question paused its flow: the answer puts the flow back
+/// on, as Continue does, without asking the classifier.
+#[tokio::test]
+async fn a_form_answered_after_a_side_question_resumes_its_flow() {
+    let chat = Paused {
+        flows: Arc::new(FlowSet::new(vec![city_flow("weather"), form_flow("travel")]).unwrap()),
+        ..Paused::new(true)
+    };
+    let first = chat.typed("I want to book a trip", Some("travel")).await;
+    assert!(matches!(
+        &first.elements[..],
+        [Element {
+            shape: Shape::Form { .. },
+            ..
+        }]
+    ));
+    let side = chat.typed("and the weather?", Some("general")).await;
+    assert_eq!(chat.decision(2).await, (None, FlowWhy::Interrupted));
+    assert_eq!(
+        side.elements,
+        vec![resume_pair("2-1")],
+        "Resume before Details"
+    );
+
+    chat.turn(
+        form_answer(
+            &chat.sid,
+            "1-1",
+            &[("order", "ZR-1001"), ("email", "jana@example.com")],
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(chat.jev_calls(), 2, "the classifier was asked about a form");
+    assert_eq!(
+        chat.decision(3).await,
+        (Some("travel".into()), FlowWhy::Answered)
+    );
+    assert_eq!(chat.paused().await, None);
+    let events = chat.events().await;
+    assert_eq!(remembered(&events, 3), ["order.number", "customer.email"]);
+    chat.asks_again_and_replays().await;
+}

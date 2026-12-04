@@ -6,14 +6,17 @@
 //! it.
 //!
 //! CE-2a: the confirm / cancel pair on a staged action. CE-2b: continue / not now on the turn
-//! that offers a paused flow back, and a typed option number. A flow's details (CE-2c) come next.
+//! that offers a paused flow back, and a typed option number. CE-2c: a form or a choice for the
+//! details a flow still misses, written by the engine when answered.
 
 use crate::state::SessionState;
 use nscore::chat::{
-    Answer, Choice, Element, ElementId, Given, Labels, Offer, Purpose, Shape, CANCEL, CONFIRM,
+    Answer, Choice, Element, ElementId, Field, Given, Input, Labels, Offer, Purpose, Shape, CANCEL,
+    CONFIRM, MAX_VALUE_CHARS,
 };
-use nscore::flow::{FlowDecision, FlowSet, FlowWhy};
+use nscore::flow::{DetailInput, FlowDecision, FlowDef, FlowSet, FlowWhy};
 use nscore::{Event, EventId, EventKind, Proposal};
+use std::collections::BTreeSet;
 
 /// The option id of the button that puts a paused flow back on.
 const CONTINUE: &str = "continue";
@@ -78,7 +81,8 @@ pub(super) struct Accepted {
     /// The answer as given; recorded as `Answered`.
     pub answer: Answer,
     /// The readable form the engine composed from its own offer: the label of the option chosen,
-    /// as the customer was shown it. Recorded as the turn's `UserSaid`.
+    /// or "Order number: ZR-1001, Email: jana@example.com" for a form, as the customer was shown
+    /// the labels. Recorded as the turn's `UserSaid`; every value filled is a substring of it.
     pub said: String,
     pub meaning: Meaning,
 }
@@ -98,28 +102,145 @@ pub(super) enum Meaning {
     Resume { flow: String },
     /// Leave the paused flow paused, without asking the classifier.
     NotNow,
+    /// Details for `flow`, given in a form or by a choice. The engine writes `fills` itself;
+    /// `invalid` are the lines the flow note gains for values it refused. `resumes`: the flow
+    /// was paused, and the answer puts it back on, as Continue does.
+    Details {
+        flow: String,
+        fills: Vec<Fill>,
+        invalid: Vec<String>,
+        resumes: bool,
+    },
 }
 
 impl Meaning {
-    /// Whether the answer settles which flow is on, so the classifier is not asked.
+    /// Whether the answer settles which flow is on, so the classifier is not asked and the turn is
+    /// routed `Task` in the engine.
     pub(super) fn decides_the_flow(&self) -> bool {
-        matches!(self, Meaning::Resume { .. } | Meaning::NotNow)
+        matches!(
+            self,
+            Meaning::Resume { .. } | Meaning::NotNow | Meaning::Details { .. }
+        )
     }
 }
 
+/// One detail the engine writes from an answer: the flow's slot, the checked value, and where in
+/// the composed `said` its words are (the value itself, or a choice's label).
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Fill {
+    pub key: String,
+    pub value: String,
+    pub span: (usize, usize),
+    /// A choice: `value` is the option's id, and `span` its label.
+    pub choice: bool,
+}
+
+/// What a details answer is read against, as the turn begins: the flow on, the live paused flow,
+/// and the fact keys the scope holds. `filled` is `None` when the store could not say, and then no
+/// details answer counts.
+pub(super) struct DetailsAt<'a> {
+    pub on: Option<&'a FlowDef>,
+    pub paused: Option<&'a FlowDef>,
+    pub filled: Option<&'a BTreeSet<String>>,
+}
+
+impl DetailsAt<'_> {
+    /// The flow a details offer for `flow` may still be answered for, whether it is paused, and the
+    /// roles it still misses.
+    fn flow(&self, flow: &str) -> Option<(&FlowDef, bool, Vec<String>)> {
+        let filled = self.filled?;
+        let (def, paused) = match (self.on, self.paused) {
+            (Some(on), _) if on.id == flow => (on, false),
+            (_, Some(p)) if p.id == flow => (p, true),
+            _ => return None,
+        };
+        Some((def, paused, def.offer(filled).missing))
+    }
+}
+
+/// The roles a details offer asks for: a form's fields; for a single choice, the roles whose
+/// input offers exactly its options (normally one).
+pub(super) fn offer_roles(offer: &Offer, flow: &FlowDef) -> Vec<String> {
+    match &offer.element.shape {
+        Shape::Form { fields } => fields.iter().map(|f| f.role.clone()).collect(),
+        Shape::Choices { options } => flow
+            .inputs
+            .iter()
+            .filter(|(_, d)| matches!(&d.input, Input::Choice { options: o } if o == options))
+            .map(|(role, _)| role.clone())
+            .collect(),
+    }
+}
+
+/// A flow's details offer for the roles it misses (`missing`, in its order), or `None` when none of
+/// them has an input (C-D5: those are asked for in conversation). One choice detail is a choice;
+/// otherwise every missing role with an input is one form.
+pub(super) fn details_offer(turn: u32, flow: &FlowDef, missing: &[String]) -> Option<Offer> {
+    let asked: Vec<(&String, &DetailInput)> = missing
+        .iter()
+        .filter_map(|role| flow.inputs.get(role).map(|d| (role, d)))
+        .collect();
+    let shape = match asked.as_slice() {
+        [] => return None,
+        [(
+            _,
+            DetailInput {
+                input: Input::Choice { options },
+                ..
+            },
+        )] => Shape::Choices {
+            options: options.clone(),
+        },
+        _ => Shape::Form {
+            fields: asked
+                .iter()
+                .map(|(role, d)| Field {
+                    role: (*role).clone(),
+                    label: d.label.clone(),
+                    input: d.input.clone(),
+                })
+                .collect(),
+        },
+    };
+    Some(Offer {
+        element: Element {
+            id: element_id(turn, 1),
+            shape,
+        },
+        purpose: Purpose::Details {
+            flow: flow.id.clone(),
+        },
+    })
+}
+
+/// Whether a details offer is still answerable: it is its flow's latest (the fold keeps no other),
+/// its flow is on or the live pause, and that flow still waits for one of the roles it asks for.
+fn details_live(offer: &Offer, at: &DetailsAt<'_>) -> bool {
+    let Purpose::Details { flow } = &offer.purpose else {
+        return true;
+    };
+    at.flow(flow).is_some_and(|(def, _, missing)| {
+        offer_roles(offer, def).iter().any(|r| missing.contains(r))
+    })
+}
+
 /// Whether `answer` counts, read against the log as it stood before this turn began (`state` is
-/// that log's fold, `events` the log itself, `turn` the turn now starting). `None` reads the
-/// message as text.
+/// that log's fold, `events` the log itself, `turn` the turn now starting, `details` what a
+/// details answer is read against). `None` reads the message as text.
 pub(super) fn accept(
     state: &SessionState,
     events: &[Event],
     turn: u32,
     answer: &Answer,
+    details: &DetailsAt<'_>,
 ) -> Option<Accepted> {
     let offer = state
         .offers
         .iter()
         .find(|o| o.element.id == answer.element)?;
+    if let Purpose::Details { flow } = &offer.purpose {
+        return accept_details(offer, flow, answer, details);
+    }
     let Given::Choice(picked) = &answer.given else {
         return None;
     };
@@ -160,7 +281,6 @@ pub(super) fn accept(
                 _ => return None,
             }
         }
-        // CE-2c.
         Purpose::Details { .. } => return None,
     };
     Some(Accepted {
@@ -170,17 +290,124 @@ pub(super) fn accept(
     })
 }
 
-/// A message that is only an option's number ("2", "2.") while exactly one numbered choice is live
-/// ([`Shape::numbered`]: never the confirm pair), as the answer it stands for. This is how a channel
-/// that draws only text, or a WhatsApp list too long to draw, is answered. Anything else is text.
-pub(super) fn typed_choice(state: &SessionState, text: &str) -> Option<Answer> {
+/// A details answer: a choice or a form, for the roles its offer asks for that the flow still
+/// misses. A form naming any other key is refused whole, as is a choice whose role cannot be told
+/// exactly; a value that fails its input's check is not written, and the note says so.
+fn accept_details(
+    offer: &Offer,
+    flow: &str,
+    answer: &Answer,
+    at: &DetailsAt<'_>,
+) -> Option<Accepted> {
+    let (def, paused, missing) = at.flow(flow)?;
+    let wanted: Vec<String> = offer_roles(offer, def)
+        .into_iter()
+        .filter(|r| missing.contains(r))
+        .collect();
+    let slot = |role: &str| def.roles.get(role).cloned();
+    let (said, fills, invalid) = match (&offer.element.shape, &answer.given) {
+        (Shape::Choices { options }, Given::Choice(picked)) => {
+            // The role must be told exactly, never guessed (a flow edited since the offer).
+            let [role] = wanted.as_slice() else {
+                return None;
+            };
+            let choice = options.iter().find(|c| &c.id == picked)?;
+            let fill = Fill {
+                key: slot(role)?,
+                value: choice.id.clone(),
+                span: (0, choice.label.len()),
+                choice: true,
+            };
+            (choice.label.clone(), vec![fill], vec![])
+        }
+        (Shape::Form { fields }, Given::Form(values)) => {
+            if wanted.is_empty() || values.keys().any(|k| !wanted.contains(k)) {
+                return None;
+            }
+            let mut said = String::new();
+            let mut fills = Vec::new();
+            let mut invalid = Vec::new();
+            for field in fields {
+                let Some(raw) = values.get(&field.role).filter(|v| !v.trim().is_empty()) else {
+                    continue;
+                };
+                if !said.is_empty() {
+                    said.push_str(", ");
+                }
+                said.push_str(&field.label);
+                said.push_str(": ");
+                match field.input.check(raw) {
+                    Ok(value) => {
+                        // A choice shows its label, the words its id is derived from.
+                        let label = match &field.input {
+                            Input::Choice { options } => {
+                                options.iter().find(|c| c.id == value).map(|c| &c.label)
+                            }
+                            _ => None,
+                        };
+                        let start = said.len();
+                        said.push_str(label.unwrap_or(&value));
+                        fills.push(Fill {
+                            key: slot(&field.role)?,
+                            span: (start, said.len()),
+                            choice: label.is_some(),
+                            value,
+                        });
+                    }
+                    Err(bad) => {
+                        // Shown as typed, cut to the longest value a field takes, so the model can
+                        // say what was wrong with it.
+                        said.extend(raw.trim().chars().take(MAX_VALUE_CHARS));
+                        invalid.push(format!(
+                            "{} was not valid ({bad}); ask for it again.",
+                            field.label
+                        ));
+                    }
+                }
+            }
+            if said.is_empty() {
+                return None;
+            }
+            (said, fills, invalid)
+        }
+        _ => return None,
+    };
+    Some(Accepted {
+        answer: answer.clone(),
+        said,
+        meaning: Meaning::Details {
+            flow: flow.to_string(),
+            fills,
+            invalid,
+            resumes: paused,
+        },
+    })
+}
+
+/// A message that is only an option's number ("2", "2.") as the answer it stands for, when the
+/// reply it answers (the last turn's) carried one numbered choice ([`Shape::numbered`]: never the
+/// confirm pair) that is still answerable. A text channel numbers only the element under the reply
+/// it shows, so a number means nothing else. This is how a channel that draws only text, or a
+/// WhatsApp list too long to draw, is answered. Anything else is text.
+pub(super) fn typed_choice(
+    state: &SessionState,
+    events: &[Event],
+    text: &str,
+    details: &DetailsAt<'_>,
+) -> Option<Answer> {
     let digits = text.trim();
     let digits = digits.strip_suffix('.').unwrap_or(digits);
     if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     let n: usize = digits.parse().ok()?;
-    let mut numbered = state.offers.iter().filter(|o| o.element.shape.numbered());
+    let last = events.iter().rev().find_map(|e| match &e.kind {
+        EventKind::Offered { offers } if e.turn == state.turn => Some(offers),
+        _ => None,
+    })?;
+    let mut numbered = last.iter().filter(|o| {
+        o.element.shape.numbered() && state.offers.contains(o) && details_live(o, details)
+    });
     let offer = numbered.next()?;
     if numbered.next().is_some() {
         return None;
