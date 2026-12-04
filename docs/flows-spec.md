@@ -73,6 +73,26 @@ one chunk at a time (log: `docs/haiku-trial-log.md`).
     were doing): it leads to the rest node like `general`, recorded `ended`, and pauses nothing. `closing` is a
     reserved flow id too;
   - `kept_waiting` now means only a confirmation the flow asked for, answered on the next turn.
+  - with `[chat] elements` on (`docs/plans/2026-12-03-chat-elements.md`, CE-2b), the turn that asks whether to go
+    back also carries continue / not now buttons. A press, or the option's number typed on its own, is decided in
+    code with nothing asked, recorded `answered`: continue puts the paused flow back on (a flow on that still waits
+    is `interrupted` instead and becomes the new pause); not now leaves what is on, and the pause runs out.
+- **Inputs** (since 4 Dec 2026, `docs/plans/2026-12-03-chat-elements.md`, CE-1). A flow may carry `inputs`, what
+  kind of value a detail takes, by role; left out of the file when empty, so v1 files round-trip unchanged:
+  `"inputs": {"email": {"label": "Email", "input": {"type": "email"}}, "reason": {"label": "Reason", "input":
+  {"type": "choice", "options": [{"id": "damaged", "label": "Damaged"}]}}}`. The input types are `text`, `email`,
+  `date` (`YYYY-MM-DD`), `number` and `choice`; `nscore::chat::Input::check` says what each accepts. `validate`
+  refuses an input on a role the flow does not declare, and a choice with no options, more than 10, or duplicate or
+  ill-formed ids (1 to 64 of `A-Z a-z 0-9 _ . -`). `FlowDef::warnings` says where WhatsApp would fall back to
+  numbered text (a label over 20 characters with 3 options or fewer, over 24 with 4 to 10) and where a `role_is`
+  edge names a value a choice does not offer. Read from CE-2 on, while the company's `[chat] elements` is on: a role
+  with an input is asked for in a form field, or as buttons or a list when it is the one missing choice. From CE-2c
+  (4 Dec): the form or choice goes under the reply when the flow on starts waiting, and again only when the details
+  it waits for change; it stays answerable after a side question (answering it then puts its paused flow back on,
+  recorded `answered`, as continue does). The engine writes what the customer gave itself, as `remember_fact`
+  calls grounded in the composed message (`Order number: ZR-1001, Email: …`; a choice id is a `choice` transform
+  of its label), at full confidence; a value its input refuses is not written and the note asks for it again. A value
+  the model stores for such a role is checked the same way (a choice label becomes its id).
 - **Editor.** v1's `admin_ui.html` (working-tree copy, which has the `[hidden]` fix) becomes
   `app/src/admin/flows.html`, served at `GET /flows` by `ns-app admin`, with v1's six endpoints under
   `/api/flows…` and v2's per-run token. The settings page gets a "Flows" link that carries the token.

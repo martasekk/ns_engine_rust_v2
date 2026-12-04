@@ -656,6 +656,10 @@ pub(crate) async fn build_engine(
         flows: None,
         flow_classifier: None,
         flow_min_confidence: nsengine::turn::EngineConfig::default().flow_min_confidence,
+        // Chat-elements plan: the company's `[chat]` switch and labels. Off by default (C-D10); a
+        // channel that draws only text gets the numbered fallback, which a typed number answers.
+        chat_elements: cfg.chat.elements,
+        labels: cfg.chat.labels.clone(),
     };
     let engine = Arc::new(Engine::new(parts, engine_cfg));
     println!("ns-harness — {}", emitter_target.describe());
@@ -933,6 +937,9 @@ pub(crate) fn build_pass(
     let mut pass_cfg = cfg.evolution.pass_config(dry_run, &cfg.memory, &cfg.models);
     // M12 T0.2: the flag the pass consults before it enters a paid lane.
     pass_cfg.spend = spend;
+    // Chat-elements plan: a recording with elements replays under the flow and labels it ran with.
+    pass_cfg.flow = cfg.resolved_flow.clone().map(Arc::new);
+    pass_cfg.labels = cfg.chat.labels.clone();
     let evaluate_cfg = pass_cfg.evaluate.clone();
     let mut pass = nsevolution::pass::EvolutionPass::new(
         rules,

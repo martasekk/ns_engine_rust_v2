@@ -6,7 +6,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use nschannel_hub::{Hub, Ingress, TenantChannel};
-use nscore::Incoming;
 use nsidentity::{Hello, IdentityResolver, SharedTokenResolver};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -344,16 +343,18 @@ async fn connection(listen: &Listen, stream: TcpStream, peer: SocketAddr) {
         if trimmed.is_empty() {
             continue;
         }
-        let text = match serde_json::from_str::<Text>(trimmed) {
-            Ok(t) => t.text,
+        let incoming = match serde_json::from_str::<Text>(trimmed) {
+            Ok(t) => match crate::wire::incoming(session.clone(), t.text, t.answer) {
+                Some(incoming) => incoming,
+                None => {
+                    eprintln!("tcp: {peer}: ignoring a line whose answer names neither or both of a choice and values");
+                    continue;
+                }
+            },
             Err(e) => {
                 eprintln!("tcp: {peer}: ignoring a malformed line ({e})");
                 continue;
             }
-        };
-        let incoming = Incoming {
-            session: session.clone(),
-            text,
         };
         // Looked up now rather than at the hello, so this waits on the
         // queue this company has at this moment and holds up nobody else.

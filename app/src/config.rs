@@ -70,6 +70,10 @@ pub struct AppConfig {
     /// process's and lives in `[http]`.
     #[serde(default)]
     pub whatsapp: Option<WhatsAppSection>,
+    /// [chat] — buttons, choice lists and forms in replies (chat-elements plan). Per company and
+    /// overlayable: the switch and the words are the company's.
+    #[serde(default)]
+    pub chat: ChatSection,
     /// The flow `[library] flow` names, loaded and validated by `tenant::resolve_library`. Never read
     /// from the file itself.
     #[serde(skip)]
@@ -654,6 +658,31 @@ pub enum AuthMode {
     Shared,
     /// A signed HS256 token per person, verified against `[auth]`.
     Jwt,
+}
+
+/// `[chat]`: whether this company's replies may carry elements, and the engine's own words on them.
+///
+/// `elements` is off by default (C-D10): off, the engine offers nothing and reads every answer as
+/// text, so the log stays readable by a binary from before the elements existed. The labels are
+/// checked as they are read, so a label over 20 characters stops the company at load, whichever
+/// way its config arrives (the base file, an overlay, a settings-page save).
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Deserialize)]
+pub struct ChatSection {
+    #[serde(default)]
+    pub elements: bool,
+    #[serde(default, deserialize_with = "checked_labels")]
+    pub labels: nscore::chat::Labels,
+}
+
+fn checked_labels<'de, D>(d: D) -> Result<nscore::chat::Labels, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let labels = <nscore::chat::Labels as serde::Deserialize>::deserialize(d)?;
+    labels
+        .check()
+        .map_err(|(name, bad)| serde::de::Error::custom(format!("[chat.labels] {name}: {bad}")))?;
+    Ok(labels)
 }
 
 /// [auth] — the signing material `auth = "jwt"` verifies against. Per tenant
@@ -1769,6 +1798,10 @@ impl EvolutionSection {
             pinned_prefixes: memory.pinned_prefixes.clone(),
             embed_backfill_batch: self.embed_backfill_batch,
             embed_backfill_batches: self.embed_backfill_batches,
+            // `build_pass` sets the company's flow and `[chat]` labels, which live outside
+            // `[evolution]`.
+            flow: None,
+            labels: nscore::chat::Labels::default(),
         }
     }
     /// Driver B interval; None when disabled or set to 0.
@@ -1941,6 +1974,33 @@ mod tests {
             .unwrap_err();
         assert!(err.starts_with("[router] "), "{err}");
         assert!(err.contains("full, adaptive"), "{err}");
+    }
+
+    /// Chat-elements plan, C-D4 and C-D10: no `[chat]` means elements off and English labels; a
+    /// company's own labels are read, the ones it leaves out stay English, and a label over 20
+    /// characters (or an empty one) stops the config at load, naming the label.
+    #[test]
+    fn chat_elements_default_off_and_labels_are_checked_at_load() {
+        let plain = AppConfig::parse("").unwrap();
+        assert!(!plain.chat.elements);
+        assert_eq!(plain.chat.labels, nscore::chat::Labels::default());
+
+        let czech = AppConfig::parse(
+            "[chat]\nelements = true\n[chat.labels]\ncontinue = \"Pokračovat\"\nnot_now = \"Teď ne\"\n",
+        )
+        .unwrap();
+        assert!(czech.chat.elements);
+        assert_eq!(czech.chat.labels.resume, "Pokračovat");
+        assert_eq!(czech.chat.labels.not_now, "Teď ne");
+        assert_eq!(czech.chat.labels.confirm, "Confirm");
+
+        let long =
+            AppConfig::parse("[chat.labels]\ncancel = \"Cancel this whole thing\"\n").unwrap_err();
+        assert!(long.contains("[chat.labels] cancel"), "{long}");
+        let empty = AppConfig::parse("[chat.labels]\nchoose = \" \"\n").unwrap_err();
+        assert!(empty.contains("[chat.labels] choose"), "{empty}");
+        // Twenty characters exactly is allowed.
+        assert!(AppConfig::parse("[chat.labels]\nconfirm = \"Potvrdit objednávku!\"\n").is_ok());
     }
 
     /// M12 T3.2. Off is today's behaviour: every note reaches the prompt,

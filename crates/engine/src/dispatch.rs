@@ -647,8 +647,8 @@ async fn session_turns(
                     Some(shard) => Some(shard.acquire(&permit).await),
                     None => None,
                 };
-                let text = match engine.run_turn(incoming).await {
-                    Ok(text) => text,
+                let reply = match engine.run_turn_full(incoming).await {
+                    Ok(reply) => reply,
                     Err(e) => return Some(Failure::Turn(e)),
                 };
                 // Counted while the slot is still held, so the dispatcher
@@ -659,7 +659,11 @@ async fn session_turns(
                 // up neither this tenant's slots nor the shard's.
                 drop(shard_permit);
                 drop(permit);
-                if let Err(e) = shared.channel.send(session, &text).await {
+                if let Err(e) = shared
+                    .channel
+                    .send_reply(session, &reply, engine.labels())
+                    .await
+                {
                     return Some(Failure::Turn(EngineError::Channel(e.to_string())));
                 }
                 summary_due = true;

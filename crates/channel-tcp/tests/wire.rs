@@ -865,3 +865,165 @@ async fn a_non_loopback_listen_is_refused_before_the_port_is_bound() {
         "{err}"
     );
 }
+
+// ------------------------------------------------- chat elements (CE-3)
+//
+// The same replies and the same expected lines as `ns-channel-tcp`'s
+// `tests/wire.rs`: the two crates keep one wire, and these bytes are it.
+
+use nscore::chat::{Answer, Choice, Element, ElementId, Field, Given, Input, Labels, Reply, Shape};
+
+fn choice(id: &str, label: &str) -> Choice {
+    Choice {
+        id: id.into(),
+        label: label.into(),
+    }
+}
+
+/// Continue / not now under a reply.
+fn choices_reply() -> Reply {
+    Reply {
+        text: "Shall I go on?".into(),
+        elements: vec![Element {
+            id: ElementId("2-1".into()),
+            shape: Shape::Choices {
+                options: vec![choice("continue", "Continue"), choice("not_now", "Not now")],
+            },
+        }],
+    }
+}
+
+/// A form with a text field and a choice field.
+fn form_reply() -> Reply {
+    Reply {
+        text: "What is it about?".into(),
+        elements: vec![Element {
+            id: ElementId("1-1".into()),
+            shape: Shape::Form {
+                fields: vec![
+                    Field {
+                        role: "order".into(),
+                        label: "Order number".into(),
+                        input: Input::Text,
+                    },
+                    Field {
+                        role: "reason".into(),
+                        label: "Reason".into(),
+                        input: Input::Choice {
+                            options: vec![choice("damaged", "Damaged")],
+                        },
+                    },
+                ],
+            },
+        }],
+    }
+}
+
+fn choices_line(session: &str) -> String {
+    format!(
+        r#"{{"session":"{session}","text":"Shall I go on?","elements":[{{"id":"2-1","kind":"choices","options":[{{"id":"continue","label":"Continue"}},{{"id":"not_now","label":"Not now"}}]}}]}}"#
+    )
+}
+
+fn form_line(session: &str) -> String {
+    format!(
+        r#"{{"session":"{session}","text":"What is it about?","elements":[{{"id":"1-1","kind":"form","fields":[{{"name":"order","label":"Order number","input":"text"}},{{"name":"reason","label":"Reason","input":"choice","options":[{{"id":"damaged","label":"Damaged"}}]}}]}}]}}"#
+    )
+}
+
+/// A press of Continue, and a form's values, as a client sends them.
+const PRESS: &str = r#"{"text":"Continue","answer":{"element":"2-1","choice":"continue"}}"#;
+const FILLED: &str =
+    r#"{"text":"Order number: ZR-1001","answer":{"element":"1-1","values":{"order":"ZR-1001"}}}"#;
+/// Answers that are not one: neither a choice nor values, both, a value
+/// that is not a string, a field the shape does not have.
+const MALFORMED: [&str; 4] = [
+    r#"{"text":"x","answer":{"element":"1-1"}}"#,
+    r#"{"text":"x","answer":{"element":"1-1","choice":"a","values":{"order":"1"}}}"#,
+    r#"{"text":"x","answer":{"element":"1-1","values":{"order":1}}}"#,
+    r#"{"text":"x","answer":{"element":"1-1","choice":"a","extra":true}}"#,
+];
+
+fn press_answer() -> Answer {
+    Answer {
+        element: ElementId("2-1".into()),
+        given: Given::Choice("continue".into()),
+    }
+}
+
+fn filled_answer() -> Answer {
+    Answer {
+        element: ElementId("1-1".into()),
+        given: Given::Form([("order".to_string(), "ZR-1001".to_string())].into()),
+    }
+}
+
+/// A reply with elements reaches every connection on its session, in the
+/// shared shape; a reply without them is the line it always was.
+#[tokio::test]
+async fn a_reply_with_elements_reaches_two_connections_in_the_shared_shape() {
+    let ch = bound(8).await;
+    let mut tab = Client::connect(ch.local_addr()).await;
+    let mut phone = Client::connect(ch.local_addr()).await;
+    tab.hello("t0k", "s").await;
+    phone.hello("t0k", "s").await;
+    tab.say("one").await;
+    phone.say("two").await;
+    let local = wait_for_tenant(&ch, LOCAL).await;
+    tenant_recv(&local).await;
+    tenant_recv(&local).await;
+
+    for (reply, line) in [
+        (choices_reply(), choices_line("s")),
+        (form_reply(), form_line("s")),
+    ] {
+        local
+            .send_reply(&sid("s"), &reply, &Labels::default())
+            .await
+            .unwrap();
+        assert_eq!(tab.read().await, Some(line.clone()));
+        assert_eq!(phone.read().await, Some(line));
+    }
+    local.send(&sid("s"), "plain").await.unwrap();
+    assert_eq!(
+        tab.read().await.as_deref(),
+        Some(r#"{"session":"s","text":"plain"}"#)
+    );
+}
+
+#[tokio::test]
+async fn an_answer_line_reaches_the_engine_with_its_answer() {
+    let ch = bound(8).await;
+    let mut c = Client::connect(ch.local_addr()).await;
+    c.hello("t0k", "s").await;
+    c.line(PRESS).await;
+    c.line(FILLED).await;
+    let local = wait_for_tenant(&ch, LOCAL).await;
+    let pressed = tenant_recv(&local).await;
+    assert_eq!(pressed.text, "Continue");
+    assert_eq!(pressed.answer, Some(press_answer()));
+    let filled = tenant_recv(&local).await;
+    assert_eq!(filled.text, "Order number: ZR-1001");
+    assert_eq!(filled.answer, Some(filled_answer()));
+}
+
+/// A malformed answer is a malformed line: ignored, and the connection stays.
+#[tokio::test]
+async fn a_malformed_answer_line_is_ignored_and_the_connection_stays() {
+    let ch = bound(8).await;
+    let mut c = Client::connect(ch.local_addr()).await;
+    c.hello("t0k", "s").await;
+    for line in MALFORMED {
+        c.line(line).await;
+    }
+    c.say("after").await;
+    let local = wait_for_tenant(&ch, LOCAL).await;
+    let after = tenant_recv(&local).await;
+    assert_eq!(after.text, "after");
+    assert_eq!(after.answer, None);
+    local.send(&sid("s"), "still here").await.unwrap();
+    assert_eq!(
+        c.read().await.as_deref(),
+        Some(r#"{"session":"s","text":"still here"}"#)
+    );
+}

@@ -389,3 +389,34 @@ Checks:
 - `node scripts/verify.mjs`: all steps passed in 58s (1541 passed, 0 failed, 8 ignored).
 
 Not checked: a live turn on a real model in the map. The lit turn in the check is a recorded `/api/try/turn` answer.
+
+### 8a. The company map as a state machine (4 Dec 2026, on `claude/competent-keller-3fbade`)
+
+Owner, 4 Dec: the flows "should be visualised more intuitively, maybe as the state machine … put them in a big
+block, and also add an arrow that leads to the current state, and from the current state points to the jev, so its
+visualised how he decides". A mock-up was shown and approved ("Build it").
+
+- `drawCompanyMap` and `drawCompanyEdges` (`ui/flows.js`) and their styles (`ui/app.css`) are rewritten; nothing
+  on the server changed, since `/api/try/turn` already returns the flow on before and after, Jev's probabilities,
+  the decisions and the pause.
+- **The bot is one dashed block of states**: the rest node first (outlined twice), then every flow, then a small
+  `closing` state; the general bot is a state only when it is the rest node (with a rest flow, Jev's "general" means
+  that flow). Each state keeps its description, its pause, its handoff lines and its detail chips, and gains
+  "unlocks: <tools>" (the Tools column is gone; the rest node also lists the tools no flow names, a tool missing from
+  the sample shop is a warning line, a tool run this turn a green line).
+- **Jev is a diamond beside the block**, with its threshold, the shown turn's decision in words ("not asked this
+  turn: …" when a press or a handoff decided), and the test-chat-only note.
+- **Arrows**: the shown turn's message is a green pill just above the state it arrived in, with a short arrow into
+  it; from that state a green arrow goes to Jev when Jev was asked, and Jev's answer fans back out in amber to every
+  state it scored above 0, the width 1 + 5 × probability, the one it picked solid and labelled "0.81 · interrupted"
+  where it lands. A decision Jev did not make (a Continue press, a handoff) is a green arrow from state to state
+  labelled with its reason ("resumed"); "ended" goes through `closing` to the rest node. A flow's own handoffs are
+  thin gray arrows, dashed when they cannot act; `closing` to the rest node is dashed. With no turn shown, a faint
+  "a message" pill goes to Jev and Jev faintly to every state. Arrows pass behind the boxes.
+- Checked in headless Chrome against `ns-app admin` with `acme` (four samples, `triage` at rest) and three live
+  turns on `openai/gpt-5.6-luna` (return request: triage → Jev → returns 1.00 switched; "Where do I find my order
+  number?": returns → Jev → order_status 0.81 interrupted, 0.19 back to returns; Continue: order_status → returns
+  "resumed", Jev not asked), at 1400 px with the test chat closed and open (about 710 px for the map: one or two
+  columns of states), stepping back through the turns. No console errors. Screenshots `sm-0` to `sm-9.png` in
+  `target/ce4-live`, not committed. Not checked: a narrow window below 900 px, the canvas and lane views (not
+  touched), a company with one flow (Jev drawn idle, no arrows; not run here).

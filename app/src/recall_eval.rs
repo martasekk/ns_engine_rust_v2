@@ -1242,10 +1242,7 @@ async fn turn(
     b.set_consolidator(Box::new(NoopConsolidator));
     let engine = Engine::new(b.build()?, engine_config(arm));
     engine
-        .run_turn(Incoming {
-            session: session.clone(),
-            text: text.to_string(),
-        })
+        .run_turn(Incoming::text(session.clone(), text.to_string()))
         .await
         .map(|_reply| ())
         .map_err(|source| RunError::Turn {
@@ -2438,12 +2435,7 @@ async fn live_question(
     db: &Path,
 ) -> Result<Recorded, LiveError> {
     let session = SessionId(SESSION.into());
-    let ask = |text: &str| {
-        engine.run_turn(Incoming {
-            session: session.clone(),
-            text: text.to_string(),
-        })
-    };
+    let ask = |text: &str| engine.run_turn(Incoming::text(session.clone(), text.to_string()));
     let failed = |source| LiveError::Turn {
         id: question.id.clone(),
         source,

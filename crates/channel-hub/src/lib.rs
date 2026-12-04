@@ -17,8 +17,10 @@
 //!    up until both are gone.
 //! 2. Per arrival: resolve an identity its own way, then
 //!    [`Hub::attach`] a sink for that session and drain the receiver it
-//!    hands back — that is where replies come out, as plain text, in
-//!    whatever shape the ingress's own wire calls for.
+//!    hands back — that is where replies come out, each an [`Outgoing`]:
+//!    the reply's text and elements, and the company's words for the text
+//!    fallback, for the ingress to put in whatever shape its own wire calls
+//!    for.
 //! 3. Per message: [`Hub::sender_for`] the company, then
 //!    [`Hub::hand_over`]. A full queue waits, which is backpressure on that
 //!    company's own callers and on nobody else's.
@@ -48,6 +50,6 @@ mod queues;
 mod tenant;
 
 pub use hub::{Hub, Ingress};
-pub use outbound::{SinkHandle, OUTBOUND_DEPTH};
+pub use outbound::{Outgoing, SinkHandle, OUTBOUND_DEPTH};
 pub use queues::INBOUND_DEPTH;
 pub use tenant::TenantChannel;

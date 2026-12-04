@@ -89,10 +89,7 @@ impl<R: AsyncBufRead + Unpin + Send + Sync, W: AsyncWrite + Unpin + Send + Sync>
         if n == 0 || text == "/quit" {
             return Err(ChannelError::Closed);
         }
-        Ok(Incoming {
-            session: self.session.clone(),
-            text: text.to_string(),
-        })
+        Ok(Incoming::text(self.session.clone(), text.to_string()))
     }
 
     async fn send(&self, _session: &SessionId, text: &str) -> Result<(), ChannelError> {

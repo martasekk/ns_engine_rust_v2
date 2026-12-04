@@ -250,6 +250,13 @@ pub struct EngineConfig {
     /// How sure the classifier must be before a flow is switched on, over or off. FS-2 measured
     /// Jev on Czech and English: at 0.7 every answer above the line was right.
     pub flow_min_confidence: nscore::Permille,
+    /// Whether replies may carry elements (buttons, choice lists, forms) and answers to them are
+    /// read (chat-elements plan, C-D10): the company's `[chat] elements`. Off by default; off, the
+    /// engine offers nothing and reads every answer as text, so the log stays readable by a binary
+    /// from before the elements existed.
+    pub chat_elements: bool,
+    /// The engine's own words on elements (`[chat.labels]`), English by default.
+    pub labels: nscore::chat::Labels,
 }
 
 impl Default for EngineConfig {
@@ -307,6 +314,8 @@ impl Default for EngineConfig {
             flows: None,
             flow_classifier: None,
             flow_min_confidence: nscore::Permille::clamped(700),
+            chat_elements: false,
+            labels: nscore::chat::Labels::default(),
         }
     }
 }

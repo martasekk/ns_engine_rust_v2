@@ -145,7 +145,7 @@ impl<C: Channel> Channel for WithDesktop<C> {
                     // model needs in the turn.
                     let session = self.session.lock().expect("session lock").clone();
                     println!("desk> {}", m.text);
-                    Ok(Incoming { session, text: m.text })
+                    Ok(Incoming::text(session, m.text))
                 }
                 // The poller is gone; the desktop is an addition, not a
                 // dependency, so fall back to the inner channel for good.
@@ -185,6 +185,20 @@ impl<C: Channel> Channel for WithDesktop<C> {
             }
         }
     }
+
+    /// Passed through to the wrapped channel, so it draws the reply's elements (chat-elements
+    /// plan). A badge draws none, so a reply to the desktop goes as its fallback text.
+    async fn send_reply(
+        &self,
+        session: &SessionId,
+        reply: &nscore::chat::Reply,
+        labels: &nscore::chat::Labels,
+    ) -> Result<(), ChannelError> {
+        if !self.last_from_desktop.load(Ordering::SeqCst) {
+            return self.inner.send_reply(session, reply, labels).await;
+        }
+        self.send(session, &reply.fallback_text(labels)).await
+    }
 }
 
 #[cfg(test)]
@@ -207,10 +221,7 @@ mod tests {
             match next {
                 // Deliberately not "cli": the desktop line must pick this up
                 // rather than assume the CLI channel's id.
-                Some(text) => Ok(Incoming {
-                    session: SessionId("wrapped".into()),
-                    text,
-                }),
+                Some(text) => Ok(Incoming::text(SessionId("wrapped".into()), text)),
                 // Nothing scripted: block, so the desktop branch is the only
                 // one that can complete.
                 None => {
@@ -347,5 +358,93 @@ mod tests {
         drop(tx);
         let t = ch.recv().await.unwrap();
         assert_eq!(t.text, "still here");
+    }
+
+    /// An inner channel that draws elements: it records each reply whole.
+    struct Drawing {
+        replies: Arc<StdMutex<Vec<nscore::chat::Reply>>>,
+    }
+
+    #[async_trait]
+    impl Channel for Drawing {
+        async fn recv(&self) -> Result<Incoming, ChannelError> {
+            std::future::pending::<()>().await;
+            unreachable!()
+        }
+        async fn send(&self, _s: &SessionId, _t: &str) -> Result<(), ChannelError> {
+            panic!("a reply must reach a drawing channel through send_reply")
+        }
+        async fn send_reply(
+            &self,
+            _s: &SessionId,
+            reply: &nscore::chat::Reply,
+            _l: &nscore::chat::Labels,
+        ) -> Result<(), ChannelError> {
+            self.replies.lock().unwrap().push(reply.clone());
+            Ok(())
+        }
+    }
+
+    fn with_choices() -> nscore::chat::Reply {
+        use nscore::chat::{Choice, Element, ElementId, Reply, Shape};
+        Reply {
+            text: "Shall I go on with your return?".into(),
+            elements: vec![Element {
+                id: ElementId("3-1".into()),
+                shape: Shape::Choices {
+                    options: vec![
+                        Choice {
+                            id: "continue".into(),
+                            label: "Continue".into(),
+                        },
+                        Choice {
+                            id: "not_now".into(),
+                            label: "Not now".into(),
+                        },
+                    ],
+                },
+            }],
+        }
+    }
+
+    /// Chat-elements plan: the wrapper passes a reply on whole, so the wrapped channel can draw
+    /// its elements; a reply to the badge, which draws none, goes as its fallback text.
+    #[tokio::test]
+    async fn send_reply_passes_the_elements_through_and_the_badge_gets_the_fallback() {
+        let replies = Arc::new(StdMutex::new(Vec::new()));
+        let to_badge = Arc::new(StdMutex::new(Vec::new()));
+        let (tx, rx) = mpsc::channel(4);
+        let ch = WithDesktop {
+            inner: Drawing {
+                replies: replies.clone(),
+            },
+            rx: Mutex::new(rx),
+            badge: Box::new(Badge {
+                said: to_badge.clone(),
+                refuse: false,
+            }),
+            last_from_desktop: AtomicBool::new(false),
+            session: std::sync::Mutex::new(SessionId("cli".into())),
+        };
+        let labels = nscore::chat::Labels::default();
+        let reply = with_choices();
+
+        ch.send_reply(&SessionId("cli".into()), &reply, &labels)
+            .await
+            .unwrap();
+        assert_eq!(*replies.lock().unwrap(), vec![reply.clone()]);
+
+        tx.send(typed("from the badge")).await.unwrap();
+        let d = ch.recv().await.unwrap();
+        ch.send_reply(&d.session, &reply, &labels).await.unwrap();
+        assert_eq!(
+            *to_badge.lock().unwrap(),
+            vec![reply.fallback_text(&labels)]
+        );
+        assert_eq!(
+            replies.lock().unwrap().len(),
+            1,
+            "the badge's reply stays off the inner channel"
+        );
     }
 }

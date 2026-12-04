@@ -170,12 +170,9 @@ fn engine(
 }
 
 async fn turn(e: &Engine, sid: &SessionId, text: &str) -> String {
-    e.run_turn(Incoming {
-        session: sid.clone(),
-        text: text.into(),
-    })
-    .await
-    .unwrap()
+    e.run_turn(Incoming::text(sid.clone(), text.into()))
+        .await
+        .unwrap()
 }
 
 /// What each tool call of the session returned, in order.

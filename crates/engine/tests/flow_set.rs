@@ -141,12 +141,9 @@ async fn calls(
     b.add_tool(Arc::new(EchoTool::new()));
     b.add_tool(Arc::new(other_tool()));
     let e = Engine::with_clock(b.build().unwrap(), cfg, Box::new(|| Timestamp(42)));
-    e.run_turn(Incoming {
-        session: SessionId("flows".into()),
-        text: "go".into(),
-    })
-    .await
-    .unwrap();
+    e.run_turn(Incoming::text(SessionId("flows".into()), "go".into()))
+        .await
+        .unwrap();
     let out = seen.lock().unwrap().clone();
     out
 }
@@ -396,10 +393,7 @@ impl Session {
     async fn turn(&self, text: &str) -> (Vec<String>, Vec<String>) {
         let before = self.seen.lock().unwrap().len();
         self.engine
-            .run_turn(Incoming {
-                session: SessionId("switch".into()),
-                text: text.into(),
-            })
+            .run_turn(Incoming::text(SessionId("switch".into()), text.into()))
             .await
             .unwrap();
         let first = self.seen.lock().unwrap()[before].clone();
@@ -711,10 +705,7 @@ async fn a_yes_to_a_staged_action_asks_no_classifier_and_the_action_runs() {
     };
     for (text, action) in [("refund my trip", "refund"), ("yes", "confirm_pending")] {
         engine(action)
-            .run_turn(Incoming {
-                session: sid.clone(),
-                text: text.into(),
-            })
+            .run_turn(Incoming::text(sid.clone(), text.into()))
             .await
             .unwrap();
     }

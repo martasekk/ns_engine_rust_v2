@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // shortcut: lint debt, removed crate by crate in Phase 1
 pub mod action;
 pub mod budget;
+pub mod chat;
 pub mod event;
 pub mod flow;
 pub mod learned;

@@ -1492,6 +1492,48 @@ mod tests {
         );
     }
 
+    /// Chat-elements plan, CE-4: the Bot tab's switch and labels are written where `[chat]` reads
+    /// them, and a label over 20 characters is refused by the load gate, leaving the file as it was.
+    #[tokio::test]
+    async fn the_chat_switch_and_labels_save_and_a_long_label_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[llm]
+provider = \"ollama\"
+",
+        )
+        .expect("the config");
+        let admin = admin(dir.path());
+        let saved = save(
+            &admin,
+            r#"{"values":{"chat.elements":true,"chat.labels.continue":"Pokračovat"}}"#,
+        )
+        .await;
+        assert_eq!(saved.status, 200, "{}", body_text(&saved));
+        let text = std::fs::read_to_string(dir.path().join("config.toml")).expect("reads");
+        let cfg = crate::config::AppConfig::parse(&text).expect("it loads");
+        assert!(cfg.chat.elements, "{text}");
+        assert_eq!(cfg.chat.labels.resume, "Pokračovat", "{text}");
+
+        let refused = save(
+            &admin,
+            r#"{"values":{"chat.labels.cancel":"Cancel this whole thing"}}"#,
+        )
+        .await;
+        assert_eq!(refused.status, 400);
+        assert!(
+            body_text(&refused).contains("[chat.labels] cancel"),
+            "{}",
+            body_text(&refused)
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("config.toml")).expect("reads"),
+            text,
+            "the file on disk is what it was"
+        );
+    }
+
     async fn save(admin: &Arc<Admin>, body: &str) -> Response {
         route(
             admin,

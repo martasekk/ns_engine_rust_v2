@@ -32,6 +32,11 @@ pub struct SessionState {
     /// another interruption replaces it (flow-closing plan). Kept raw: it may have run out or left the
     /// set, which `Pause::live_at` and the set say.
     pub paused: Option<nscore::flow::Pause>,
+    /// The offers still answerable at the end of the log (chat-elements plan): a confirm / cancel
+    /// or continue / not now offer only until the next message arrives, so it is answerable on
+    /// that message alone; a confirm / cancel offer also not once its staged action is confirmed.
+    /// A flow's details offer stays until the same flow offers details again (CE-2c).
+    pub offers: Vec<nscore::chat::Offer>,
 }
 
 /// `remember_fact user.age=17` from the call's classified args; `action` for
@@ -54,6 +59,32 @@ fn call_label(action: &str, args: &[(String, nscore::TaggedValue)]) -> String {
     }
 }
 
+/// Confirm and Resume offers are answerable on the next message only (a Details offer lasts).
+fn next_message_only(offer: &nscore::chat::Offer) -> bool {
+    matches!(
+        offer.purpose,
+        nscore::chat::Purpose::Confirm { .. } | nscore::chat::Purpose::Resume { .. }
+    )
+}
+
+/// Keeps the offers `keep` holds for, given each with the turn it was made on.
+fn keep_offers(
+    offers: &mut Vec<nscore::chat::Offer>,
+    turns: &mut Vec<u32>,
+    keep: impl Fn(&nscore::chat::Offer, u32) -> bool,
+) {
+    let mut kept_offers = Vec::with_capacity(offers.len());
+    let mut kept_turns = Vec::with_capacity(turns.len());
+    for (offer, turn) in offers.drain(..).zip(turns.drain(..)) {
+        if keep(&offer, turn) {
+            kept_offers.push(offer);
+            kept_turns.push(turn);
+        }
+    }
+    *offers = kept_offers;
+    *turns = kept_turns;
+}
+
 pub fn fold(events: &[Event]) -> SessionState {
     let mut s = SessionState::default();
     // Record under construction for the turn in progress, plus the lookups
@@ -64,6 +95,8 @@ pub fn fold(events: &[Event]) -> SessionState {
     let mut call_label_of: HashMap<u64, String> = HashMap::new();
     let mut last_proposal: Option<String> = None;
     let mut staged_this_turn = false;
+    // The turn each of `s.offers` was made on, index for index.
+    let mut offer_turns: Vec<u32> = Vec::new();
     let push_line = |current: &mut Option<TurnRecord>, line: String| {
         if let Some(r) = current.as_mut() {
             r.did.push(line);
@@ -83,6 +116,9 @@ pub fn fold(events: &[Event]) -> SessionState {
                 trusts.clear();
                 staged_this_turn = false;
                 last_proposal = None;
+                keep_offers(&mut s.offers, &mut offer_turns, |o, t| {
+                    !next_message_only(o) || t >= e.turn
+                });
                 current = Some(TurnRecord {
                     turn: e.turn,
                     user: text.clone(),
@@ -167,6 +203,11 @@ pub fn fold(events: &[Event]) -> SessionState {
                     s.pending_turn = None;
                     s.confirmed_this_turn_of = Some(e.turn);
                 }
+                keep_offers(
+                    &mut s.offers,
+                    &mut offer_turns,
+                    |o, _| !matches!(o.purpose, nscore::chat::Purpose::Confirm { pending: p } if p == *pending),
+                );
                 push_line(&mut current, "confirmed".into());
             }
             EventKind::Corrected { text, .. } => {
@@ -228,6 +269,23 @@ pub fn fold(events: &[Event]) -> SessionState {
                 }
                 s.active_flow = on.clone();
             }
+            // What a reply offered (chat-elements plan). A flow's new details offer replaces its
+            // older one. No `did:` line: the reply is the record of what was asked.
+            EventKind::Offered { offers } => {
+                for offer in offers {
+                    if let nscore::chat::Purpose::Details { flow } = &offer.purpose {
+                        keep_offers(
+                            &mut s.offers,
+                            &mut offer_turns,
+                            |o, _| !matches!(&o.purpose, nscore::chat::Purpose::Details { flow: f } if f == flow),
+                        );
+                    }
+                    s.offers.push(offer.clone());
+                    offer_turns.push(e.turn);
+                }
+            }
+            // No `did:` line either: the `UserSaid` before an answer already says it in words.
+            EventKind::Answered { .. } => {}
             EventKind::Summarized { summary } => {
                 s.summary = Some(summary.clone());
                 s.summaries += 1;
@@ -721,5 +779,86 @@ mod tests {
                 "fallback: Reason: HTTP 429."
             ]
         );
+    }
+
+    fn offer(id: &str, purpose: nscore::chat::Purpose) -> nscore::chat::Offer {
+        nscore::chat::Offer {
+            element: nscore::chat::Element {
+                id: nscore::chat::ElementId(id.into()),
+                shape: nscore::chat::Shape::Choices { options: vec![] },
+            },
+            purpose,
+        }
+    }
+
+    fn ids(s: &SessionState) -> Vec<&str> {
+        s.offers.iter().map(|o| o.element.id.0.as_str()).collect()
+    }
+
+    /// Chat-elements plan: a confirm offer is live until the next message arrives, and not once
+    /// its action is confirmed; a details offer lasts until its flow offers details again.
+    #[test]
+    fn fold_keeps_the_offers_still_answerable() {
+        use nscore::chat::Purpose;
+        let details = |flow: &str| Purpose::Details { flow: flow.into() };
+        let mut log = EventLog::new(SessionId("s".into()));
+        log.append(1, Timestamp(1), EventKind::UserSaid { text: "hi".into() });
+        let pending = log
+            .append(
+                1,
+                Timestamp(1),
+                EventKind::PendingConfirmation {
+                    proposal_of: EventId(0),
+                    staged: None,
+                },
+            )
+            .id;
+        log.append(
+            1,
+            Timestamp(1),
+            EventKind::Offered {
+                offers: vec![
+                    offer("1-1", Purpose::Confirm { pending }),
+                    offer("1-2", details("returns")),
+                ],
+            },
+        );
+        assert_eq!(ids(&fold(log.events())), vec!["1-1", "1-2"]);
+
+        // The next message: the confirm offer was answerable on it alone.
+        log.append(
+            2,
+            Timestamp(2),
+            EventKind::UserSaid {
+                text: "and?".into(),
+            },
+        );
+        assert_eq!(ids(&fold(log.events())), vec!["1-2"]);
+
+        // A flow's new details offer replaces its old one; another flow's stays.
+        log.append(
+            2,
+            Timestamp(2),
+            EventKind::Offered {
+                offers: vec![
+                    offer("2-1", details("returns")),
+                    offer("2-2", details("pickup")),
+                ],
+            },
+        );
+        assert_eq!(ids(&fold(log.events())), vec!["2-1", "2-2"]);
+
+        // A confirmed action's offer goes at once, within its turn.
+        let mut log = EventLog::new(SessionId("s".into()));
+        log.append(1, Timestamp(1), EventKind::UserSaid { text: "hi".into() });
+        log.append(
+            1,
+            Timestamp(1),
+            EventKind::Offered {
+                offers: vec![offer("1-1", Purpose::Confirm { pending })],
+            },
+        );
+        log.append(1, Timestamp(1), EventKind::Confirmed { pending });
+        assert!(fold(log.events()).offers.is_empty());
     }
 }

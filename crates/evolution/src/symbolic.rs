@@ -3,7 +3,8 @@
 //! must not change any other baseline-clean recording.
 use crate::ledger::Evidence;
 use crate::mine::{Signature, SignatureKind};
-use nscore::{ActionSpec, AliasAction, Event, LearnedRules, NormalizeArg, SessionId};
+use crate::pass::PassConfig;
+use nscore::{ActionSpec, AliasAction, Event, EventKind, LearnedRules, NormalizeArg, SessionId};
 use nsengine::replay::{diff, normalize, replay_with, ReplayOptions};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -116,6 +117,24 @@ pub async fn verify_patch(
     known_specs: &[ActionSpec],
     regression_cap: usize,
 ) -> SymbolicVerdict {
+    let cfg = PassConfig {
+        regression_replay_cap: regression_cap,
+        ..PassConfig::default()
+    };
+    verify_patch_with(patch, evidence, sessions, base, known_specs, &cfg).await
+}
+
+/// `verify_patch` for one company: the regression cap, and the flow and labels a recording with
+/// chat elements is replayed under, come from `cfg`.
+pub(crate) async fn verify_patch_with(
+    patch: &Patch,
+    evidence: &[Evidence],
+    sessions: &[Recorded],
+    base: &LearnedRules,
+    known_specs: &[ActionSpec],
+    cfg: &PassConfig,
+) -> SymbolicVerdict {
+    let regression_cap = cfg.regression_replay_cap;
     let mut candidate = base.clone();
     patch.apply_to(&mut candidate);
     let mut v = SymbolicVerdict {
@@ -141,7 +160,8 @@ pub async fn verify_patch(
             v.not_flipped += 1;
             continue;
         };
-        match replay_with(sid.clone(), recorded, opts(&candidate, known_specs, true)).await {
+        let opts = |rules| opts(rules, known_specs, true, recorded, cfg);
+        match replay_with(sid.clone(), recorded, opts(&candidate)).await {
             Ok(r) => {
                 let lines = normalize(&r.events);
                 if lines.get(idx).map(|l| l == &want).unwrap_or(false) {
@@ -172,20 +192,19 @@ pub async fn verify_patch(
         .filter(|(s, _)| !evidence_sessions.contains(s.0.as_str()))
         .take(regression_cap)
     {
-        let baseline =
-            match replay_with(sid.clone(), recorded, opts(base, known_specs, false)).await {
-                Ok(r) => diff(recorded, &r.events).is_ok(),
-                Err(_) => false,
-            };
+        let opts = |rules| opts(rules, known_specs, false, recorded, cfg);
+        let baseline = match replay_with(sid.clone(), recorded, opts(base)).await {
+            Ok(r) => diff(recorded, &r.events).is_ok(),
+            Err(_) => false,
+        };
         if !baseline {
             v.skipped_baseline += 1;
             continue;
         }
-        let same =
-            match replay_with(sid.clone(), recorded, opts(&candidate, known_specs, false)).await {
-                Ok(r) => diff(recorded, &r.events).is_ok(),
-                Err(_) => false,
-            };
+        let same = match replay_with(sid.clone(), recorded, opts(&candidate)).await {
+            Ok(r) => diff(recorded, &r.events).is_ok(),
+            Err(_) => false,
+        };
         if !same {
             v.regressions += 1;
             v.detail.push_str(&format!("regression in {}; ", sid.0));
@@ -196,7 +215,22 @@ pub async fn verify_patch(
     v
 }
 
-fn opts(rules: &LearnedRules, specs: &[ActionSpec], synthetic_ok: bool) -> ReplayOptions {
+fn opts(
+    rules: &LearnedRules,
+    specs: &[ActionSpec],
+    synthetic_ok: bool,
+    recorded: &[Event],
+    cfg: &PassConfig,
+) -> ReplayOptions {
+    // A recording that offered or answered an element ran with chat elements on, under the
+    // company's flow and labels (chat-elements plan, CE-2c). One with none replays as it always
+    // has, with no flow: production recordings made before the switch stay baseline-clean.
+    let elements = recorded.iter().any(|e| {
+        matches!(
+            e.kind,
+            EventKind::Offered { .. } | EventKind::Answered { .. }
+        )
+    });
     ReplayOptions {
         learned: Arc::new(rules.clone()),
         extra_guards: vec![],
@@ -205,6 +239,8 @@ fn opts(rules: &LearnedRules, specs: &[ActionSpec], synthetic_ok: bool) -> Repla
         // The evolution pass replays production sessions, which run at most one flow and no
         // classifier (flow-switching plan, D4 and D5), so there is no decision to read back.
         flows: None,
+        flow: cfg.flow.clone().filter(|_| elements),
+        labels: cfg.labels.clone(),
     }
 }
 
@@ -248,12 +284,9 @@ mod tests {
             Box::new(|| Timestamp(1)),
         );
         for i in 0..turns.len() {
-            e.run_turn(Incoming {
-                session: sid.clone(),
-                text: format!("turn {i}"),
-            })
-            .await
-            .unwrap();
+            e.run_turn(Incoming::text(sid.clone(), format!("turn {i}")))
+                .await
+                .unwrap();
         }
         (sid, store.load(&SessionId(name.into())).await.unwrap())
     }
@@ -390,5 +423,189 @@ mod tests {
         .await;
         assert_eq!(v.flipped, 1);
         assert_eq!(v.regressions, 0);
+    }
+
+    /// An irreversible tool, so its proposal is staged behind Confirm and Cancel.
+    struct Wipe(ActionSpec);
+
+    #[async_trait::async_trait]
+    impl Tool for Wipe {
+        fn spec(&self) -> &ActionSpec {
+            &self.0
+        }
+        async fn call(
+            &self,
+            _a: &serde_json::Value,
+            _c: &ToolCtx,
+        ) -> Result<ToolOutput, ToolError> {
+            Ok(ToolOutput {
+                summary: "wiped".into(),
+                artifact: None,
+                trust: Trust::System,
+            })
+        }
+    }
+
+    fn wipe_spec() -> ActionSpec {
+        ActionSpec {
+            name: "wipe".into(),
+            description: "wipe the order".into(),
+            args_schema: serde_json::json!({"type": "object", "properties": {}}),
+            side_effect: SideEffect::Irreversible,
+            residual_policy: Default::default(),
+            dedupe_tag: None,
+        }
+    }
+
+    /// One flow whose two details have inputs and unlock `wipe`.
+    fn form_flow() -> nscore::flow::FlowDef {
+        serde_json::from_value(serde_json::json!({
+            "id": "returns", "version": 1, "description": "Returns.",
+            "roles": {"order": "order.number", "email": "customer.email"},
+            "required_roles": ["order", "email"],
+            "actions": [{
+                "name": "drop", "component": "wipe", "reads": [], "writes": [],
+                "write_scope": "conversation", "args": {},
+                "when": {"when": "roles_filled", "value": ["order", "email"]}
+            }],
+            "fast_path": [], "reply_template": null,
+            "inputs": {
+                "order": {"label": "Order number", "input": {"type": "text"}},
+                "email": {"label": "Email", "input": {"type": "email"}}
+            }
+        }))
+        .unwrap()
+    }
+
+    fn czech() -> nscore::chat::Labels {
+        nscore::chat::Labels {
+            confirm: "Potvrdit".into(),
+            cancel: "Zrušit".into(),
+            ..Default::default()
+        }
+    }
+
+    /// A company with elements on, its one flow and its own labels: turn 1 offers the form, turn 2
+    /// answers it and stages `wipe` behind the company's Confirm and Cancel; turn 3 confirms.
+    async fn record_with_elements(flow: &Arc<nscore::flow::FlowDef>) -> Recorded {
+        let store = Arc::new(InMemoryStore::new());
+        let sid = SessionId("elements".into());
+        let mut b = HarnessBuilder::new();
+        let respond = |answer: &str| Emission {
+            proposal: Proposal {
+                rationale: "".into(),
+                action: "respond_directly".into(),
+                args: serde_json::json!({}),
+            },
+            answer: Some(answer.into()),
+            say: None,
+        };
+        b.set_emitter(Box::new(ScriptedEmitter::answering(vec![
+            respond("Please fill in the form."),
+            Emission {
+                proposal: Proposal {
+                    rationale: "".into(),
+                    action: "wipe".into(),
+                    args: serde_json::json!({}),
+                },
+                answer: None,
+                say: None,
+            },
+        ])));
+        b.set_memory(store.clone());
+        b.set_channel(Box::new(Closed));
+        b.set_consolidator(Box::new(NoopConsolidator));
+        b.add_tool(Arc::new(EchoTool::new()));
+        b.add_tool(Arc::new(Wipe(wipe_spec())));
+        let cfg = EngineConfig {
+            flow: Some(flow.clone()),
+            chat_elements: true,
+            labels: czech(),
+            ..EngineConfig::default()
+        };
+        let e = Engine::with_clock(b.build().unwrap(), cfg, Box::new(|| Timestamp(1)));
+        e.run_turn(Incoming::text(sid.clone(), "send it back".into()))
+            .await
+            .unwrap();
+        e.run_turn(Incoming {
+            answer: Some(nscore::chat::Answer {
+                element: nscore::chat::ElementId("1-1".into()),
+                given: nscore::chat::Given::Form(
+                    [("order", "ZR-1001"), ("email", "jana@example.com")]
+                        .into_iter()
+                        .map(|(k, v)| (k.to_string(), v.to_string()))
+                        .collect(),
+                ),
+            }),
+            ..Incoming::text(sid.clone(), "(form)".into())
+        })
+        .await
+        .unwrap();
+        // The press reads as the company's own label.
+        e.run_turn(Incoming {
+            answer: Some(nscore::chat::Answer {
+                element: nscore::chat::ElementId("2-1".into()),
+                given: nscore::chat::Given::Choice("confirm".into()),
+            }),
+            ..Incoming::text(sid.clone(), "Potvrdit".into())
+        })
+        .await
+        .unwrap();
+        let events = store.load(&sid).await.unwrap();
+        assert!(events
+            .iter()
+            .any(|e| matches!(&e.kind, EventKind::ToolCalled { action, .. } if action == "wipe")));
+        let offered = events
+            .iter()
+            .filter(|e| matches!(e.kind, EventKind::Offered { .. }))
+            .count();
+        assert_eq!(offered, 2, "the form, then Potvrdit / Zrušit");
+        (sid, events)
+    }
+
+    /// Chat-elements plan, CE-2c: a recording made with elements on replays under the company's
+    /// flow and labels, so it is a regression witness rather than skipped as already diverging.
+    /// Without them it would be skipped, as each line below shows.
+    #[tokio::test]
+    async fn a_recording_with_elements_is_checked_under_its_companys_flow_and_labels() {
+        let flow = Arc::new(form_flow());
+        let recorded = record_with_elements(&flow).await;
+        let other = record("plain", vec![good()], vec![]).await;
+        let patch = Patch::AliasAction(AliasAction {
+            from: "eko".into(),
+            to: "echo".into(),
+        });
+        let mut specs = specs();
+        specs.push(wipe_spec());
+        let skipped = |cfg: PassConfig| {
+            let sessions = [recorded.clone(), other.clone()];
+            let specs = specs.clone();
+            let patch = patch.clone();
+            async move {
+                let v = verify_patch_with(
+                    &patch,
+                    &[],
+                    &sessions,
+                    &LearnedRules::default(),
+                    &specs,
+                    &cfg,
+                )
+                .await;
+                assert_eq!(v.regressions, 0, "{}", v.detail);
+                v.skipped_baseline
+            }
+        };
+        let company = PassConfig {
+            flow: Some(flow.clone()),
+            labels: czech(),
+            ..PassConfig::default()
+        };
+        assert_eq!(skipped(company).await, 0, "the company's flow and labels");
+        assert_eq!(skipped(PassConfig::default()).await, 1, "no flow");
+        let default_labels = PassConfig {
+            flow: Some(flow.clone()),
+            ..PassConfig::default()
+        };
+        assert_eq!(skipped(default_labels).await, 1, "the default labels");
     }
 }

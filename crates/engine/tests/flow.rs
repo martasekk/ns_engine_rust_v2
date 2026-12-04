@@ -136,12 +136,9 @@ async fn first_call(flow: Option<Arc<FlowDef>>, city_known: bool) -> (Vec<String
         ..EngineConfig::default()
     };
     let e = Engine::with_clock(b.build().unwrap(), cfg, Box::new(|| Timestamp(42)));
-    e.run_turn(Incoming {
-        session: SessionId("flow".into()),
-        text: "go".into(),
-    })
-    .await
-    .unwrap();
+    e.run_turn(Incoming::text(SessionId("flow".into()), "go".into()))
+        .await
+        .unwrap();
     let first = seen.lock().unwrap()[0].clone();
     first
 }
@@ -241,12 +238,9 @@ async fn remembering_the_named_key_unlocks_the_action_next_turn() {
     };
     let e = Engine::with_clock(b.build().unwrap(), cfg, Box::new(|| Timestamp(42)));
     for text in ["I live in Prague", "what can you do"] {
-        e.run_turn(Incoming {
-            session: SessionId("flow".into()),
-            text: text.into(),
-        })
-        .await
-        .unwrap();
+        e.run_turn(Incoming::text(SessionId("flow".into()), text.into()))
+            .await
+            .unwrap();
     }
     let calls = calls.lock().unwrap().clone();
     assert!(calls.len() >= 3, "{calls:?}");
@@ -338,10 +332,10 @@ async fn scripted_turn(
     };
     let e = Engine::with_clock(b.build().unwrap(), cfg, Box::new(|| Timestamp(42)));
     let sid = SessionId("flow".into());
-    e.run_turn(Incoming {
-        session: sid.clone(),
-        text: "I live in Prague, say hi".into(),
-    })
+    e.run_turn(Incoming::text(
+        sid.clone(),
+        "I live in Prague, say hi".into(),
+    ))
     .await
     .unwrap();
     let events = store.load(&sid).await.unwrap();

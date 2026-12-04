@@ -816,3 +816,246 @@ async fn the_shard_stays_up_while_any_way_in_is_open() {
     drop(http);
     assert!(hub.is_closed(), "the last way in closed is the shutdown");
 }
+
+// ------------------------------------------------- chat elements (CE-3)
+//
+// The same replies and the same expected lines as `ns-channel-tcp`'s
+// `tests/wire.rs`: the two crates keep one wire, and these bytes are it.
+
+use nscore::chat::{Answer, Choice, Element, ElementId, Field, Given, Input, Labels, Reply, Shape};
+
+fn choice(id: &str, label: &str) -> Choice {
+    Choice {
+        id: id.into(),
+        label: label.into(),
+    }
+}
+
+/// Continue / not now under a reply.
+fn choices_reply() -> Reply {
+    Reply {
+        text: "Shall I go on?".into(),
+        elements: vec![Element {
+            id: ElementId("2-1".into()),
+            shape: Shape::Choices {
+                options: vec![choice("continue", "Continue"), choice("not_now", "Not now")],
+            },
+        }],
+    }
+}
+
+/// A form with a text field and a choice field.
+fn form_reply() -> Reply {
+    Reply {
+        text: "What is it about?".into(),
+        elements: vec![Element {
+            id: ElementId("1-1".into()),
+            shape: Shape::Form {
+                fields: vec![
+                    Field {
+                        role: "order".into(),
+                        label: "Order number".into(),
+                        input: Input::Text,
+                    },
+                    Field {
+                        role: "reason".into(),
+                        label: "Reason".into(),
+                        input: Input::Choice {
+                            options: vec![choice("damaged", "Damaged")],
+                        },
+                    },
+                ],
+            },
+        }],
+    }
+}
+
+fn choices_line(session: &str) -> String {
+    format!(
+        r#"{{"session":"{session}","text":"Shall I go on?","elements":[{{"id":"2-1","kind":"choices","options":[{{"id":"continue","label":"Continue"}},{{"id":"not_now","label":"Not now"}}]}}]}}"#
+    )
+}
+
+fn form_line(session: &str) -> String {
+    format!(
+        r#"{{"session":"{session}","text":"What is it about?","elements":[{{"id":"1-1","kind":"form","fields":[{{"name":"order","label":"Order number","input":"text"}},{{"name":"reason","label":"Reason","input":"choice","options":[{{"id":"damaged","label":"Damaged"}}]}}]}}]}}"#
+    )
+}
+
+/// A press of Continue, and a form's values, as a client sends them.
+const PRESS: &str = r#"{"text":"Continue","answer":{"element":"2-1","choice":"continue"}}"#;
+const FILLED: &str =
+    r#"{"text":"Order number: ZR-1001","answer":{"element":"1-1","values":{"order":"ZR-1001"}}}"#;
+/// Answers that are not one: neither a choice nor values, both, a value
+/// that is not a string, a field the shape does not have.
+const MALFORMED: [&str; 4] = [
+    r#"{"text":"x","answer":{"element":"1-1"}}"#,
+    r#"{"text":"x","answer":{"element":"1-1","choice":"a","values":{"order":"1"}}}"#,
+    r#"{"text":"x","answer":{"element":"1-1","values":{"order":1}}}"#,
+    r#"{"text":"x","answer":{"element":"1-1","choice":"a","extra":true}}"#,
+];
+
+fn press_answer() -> Answer {
+    Answer {
+        element: ElementId("2-1".into()),
+        given: Given::Choice("continue".into()),
+    }
+}
+
+fn filled_answer() -> Answer {
+    Answer {
+        element: ElementId("1-1".into()),
+        given: Given::Form([("order".to_string(), "ZR-1001".to_string())].into()),
+    }
+}
+
+impl WebClient {
+    /// The next reply frame as the line it is, skipping pongs.
+    async fn raw_reply(&mut self) -> Option<String> {
+        loop {
+            let (opcode, payload) = self.frame().await?;
+            match opcode {
+                0x1 => return Some(String::from_utf8(payload).expect("utf-8")),
+                0x8 => return None,
+                _ => continue,
+            }
+        }
+    }
+}
+
+/// A reply with elements reaches every window on its session, in the shared
+/// shape; a reply without them is the line it always was.
+#[tokio::test]
+async fn a_reply_with_elements_reaches_two_web_windows_in_the_shared_shape() {
+    let (http, hub) = bound(Vec::new()).await;
+    let mut tab = WebClient::open(http.local_addr(), None).await;
+    let mut other = WebClient::open(http.local_addr(), None).await;
+    tab.hello(&token(ACME, "acme", "u1")).await;
+    other.hello(&token(ACME, "acme", "u1")).await;
+    tab.say("one").await;
+    other.say("two").await;
+    let acme = wait_for_tenant(&hub, "acme").await;
+    let session = tenant_recv(&acme).await.session;
+    tenant_recv(&acme).await;
+
+    for (reply, line) in [
+        (choices_reply(), choices_line(&session.0)),
+        (form_reply(), form_line(&session.0)),
+    ] {
+        acme.send_reply(&session, &reply, &Labels::default())
+            .await
+            .unwrap();
+        assert_eq!(tab.raw_reply().await, Some(line.clone()));
+        assert_eq!(other.raw_reply().await, Some(line));
+    }
+    acme.send(&session, "plain").await.unwrap();
+    assert_eq!(
+        tab.raw_reply().await.as_deref(),
+        Some(r#"{"session":"acme/web/u1","text":"plain"}"#)
+    );
+}
+
+#[tokio::test]
+async fn an_answer_frame_reaches_the_engine_with_its_answer() {
+    let (http, hub) = bound(Vec::new()).await;
+    let mut window = WebClient::open(http.local_addr(), None).await;
+    window.hello(&token(ACME, "acme", "u1")).await;
+    window.send(PRESS).await;
+    window.send(FILLED).await;
+    let acme = wait_for_tenant(&hub, "acme").await;
+    let pressed = tenant_recv(&acme).await;
+    assert_eq!(pressed.text, "Continue");
+    assert_eq!(pressed.answer, Some(press_answer()));
+    let filled = tenant_recv(&acme).await;
+    assert_eq!(filled.text, "Order number: ZR-1001");
+    assert_eq!(filled.answer, Some(filled_answer()));
+}
+
+/// A malformed answer is a malformed frame: ignored, and the window stays.
+#[tokio::test]
+async fn a_malformed_answer_is_ignored_and_the_window_stays() {
+    let (http, hub) = bound(Vec::new()).await;
+    let mut window = WebClient::open(http.local_addr(), None).await;
+    window.hello(&token(ACME, "acme", "u1")).await;
+    for frame in MALFORMED {
+        window.send(frame).await;
+    }
+    window.say("after").await;
+    let acme = wait_for_tenant(&hub, "acme").await;
+    let after = tenant_recv(&acme).await;
+    assert_eq!(after.text, "after");
+    assert_eq!(after.answer, None);
+    acme.send(&after.session, "still here").await.unwrap();
+    assert_eq!(window.reply().await.as_deref(), Some("still here"));
+}
+
+/// `POST /v1/messages`: an answer goes in, and the reply's elements come out.
+#[tokio::test]
+async fn a_posted_answer_gets_the_elements_in_its_response() {
+    let (http, hub) = bound(Vec::new()).await;
+    let auth = format!("authorization: Bearer {}\r\n", token(ACME, "acme", "u1"));
+    let engine = tokio::spawn({
+        let hub = hub.clone();
+        async move {
+            let acme = wait_for_tenant(&hub, "acme").await;
+            let incoming = tenant_recv(&acme).await;
+            acme.send_reply(&incoming.session, &form_reply(), &Labels::default())
+                .await
+                .unwrap();
+            incoming
+        }
+    });
+    let (status, body) = request(http.local_addr(), &post("/v1/messages", &auth, PRESS)).await;
+    assert_eq!(status, 200, "{body}");
+    let incoming = timeout(T, engine).await.expect("in time").expect("joined");
+    assert_eq!(incoming.answer, Some(press_answer()));
+    let got: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let want: serde_json::Value = serde_json::from_str(&form_line("acme/web/u1")).unwrap();
+    assert_eq!(got, want);
+
+    let (status, _) = request(
+        http.local_addr(),
+        &post("/v1/messages", &auth, MALFORMED[0]),
+    )
+    .await;
+    assert_eq!(status, 400, "a malformed answer is a malformed body");
+}
+
+/// A platform that draws no elements gets the text fallback, in the
+/// company's own words (until CE-5 draws them on WhatsApp).
+#[tokio::test]
+async fn a_platform_reply_is_the_text_fallback_in_the_companys_words() {
+    let (endpoint, transport) = whatsapp();
+    let (http, hub) = bound(vec![endpoint]).await;
+    let body = delivery("wamid.form", "1700000000", "I want to send it back");
+    let (status, _) = request(
+        http.local_addr(),
+        &post("/hooks/whatsapp", &signature(WA_SECRET, &body), &body),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let acme = wait_for_tenant(&hub, "acme").await;
+    let incoming = tenant_recv(&acme).await;
+    let czech = Labels {
+        please_send: "Pošlete prosím".into(),
+        ..Labels::default()
+    };
+    acme.send_reply(&incoming.session, &form_reply(), &czech)
+        .await
+        .unwrap();
+    let sent = timeout(T, async {
+        loop {
+            let sent = transport.sent();
+            if !sent.is_empty() {
+                return sent;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("a reply out in time");
+    assert_eq!(
+        sent[0].1["text"]["body"],
+        "What is it about?\nPošlete prosím: Order number, Reason"
+    );
+}

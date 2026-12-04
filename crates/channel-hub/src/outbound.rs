@@ -6,13 +6,15 @@
 //! a rule to remember.
 //!
 //! A *sink* is deliberately less than a connection. It is a bounded queue of
-//! reply text and nothing else, so a browser's WebSocket, a desktop app's
-//! TCP socket and the task that posts a reply back to WhatsApp are the same
-//! thing here. The ingress that attached it decides what the text becomes on
-//! its own wire.
+//! replies and nothing else, so a browser's WebSocket, a desktop app's TCP
+//! socket and the task that posts a reply back to WhatsApp are the same thing
+//! here. The ingress that attached it decides what a reply becomes on its own
+//! wire: its text and the elements it can draw, or the text fallback in the
+//! company's own words for one that draws none (chat-elements plan).
 
 use std::sync::Arc;
 
+use nscore::chat::{Labels, Reply};
 use nscore::SessionId;
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
@@ -24,9 +26,28 @@ use crate::hub::Hub;
 /// that has gone.
 pub const OUTBOUND_DEPTH: usize = 64;
 
+/// One reply on its way to the windows of its session: the reply, and the
+/// company's own words for drawing it as text (`Reply::fallback_text`), which
+/// an ingress that draws no elements needs and the reply does not carry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Outgoing {
+    pub reply: Reply,
+    pub labels: Labels,
+}
+
+impl Outgoing {
+    /// A reply of text alone, in the default words.
+    pub fn text(text: impl Into<String>) -> Self {
+        Self {
+            reply: Reply::text(text.into()),
+            labels: Labels::default(),
+        }
+    }
+}
+
 pub(crate) struct Sink {
     pub(crate) id: u64,
-    pub(crate) tx: mpsc::Sender<String>,
+    pub(crate) tx: mpsc::Sender<Arc<Outgoing>>,
 }
 
 /// One window's claim on a session, released when it is dropped.
@@ -76,7 +97,7 @@ impl Hub {
     /// Joining, not taking over: the sinks already there keep their
     /// receivers, and so their windows. The caller drains the receiver and
     /// holds the [`SinkHandle`] for exactly as long as it can write.
-    pub fn attach(&self, session: &SessionId) -> (SinkHandle, mpsc::Receiver<String>) {
+    pub fn attach(&self, session: &SessionId) -> (SinkHandle, mpsc::Receiver<Arc<Outgoing>>) {
         let (tx, rx) = mpsc::channel(OUTBOUND_DEPTH);
         let id = self.next_sink_id();
         self.sinks()
@@ -96,10 +117,10 @@ impl Hub {
 
 /// One reply to every window holding its session, whichever company asked
 /// for it and whichever way in each window came.
-pub(crate) fn deliver(hub: &Hub, session: &SessionId, text: &str) {
+pub(crate) fn deliver(hub: &Hub, session: &SessionId, out: Arc<Outgoing>) {
     // Cloned out from under the lock: the lock is a std one, and what
     // follows is per window.
-    let holders: Vec<mpsc::Sender<String>> = hub
+    let holders: Vec<mpsc::Sender<Arc<Outgoing>>> = hub
         .sinks()
         .get(session)
         .map(|v| v.iter().map(|s| s.tx.clone()).collect())
@@ -115,7 +136,7 @@ pub(crate) fn deliver(hub: &Hub, session: &SessionId, text: &str) {
     // reading loses this reply and delays neither `send` nor the other
     // windows on its session.
     for tx in holders {
-        if let Err(e) = tx.try_send(text.to_string()) {
+        if let Err(e) = tx.try_send(out.clone()) {
             let why = match e {
                 TrySendError::Full(_) => "has stopped reading",
                 TrySendError::Closed(_) => "has gone",
@@ -152,8 +173,11 @@ mod tests {
         assert!(panicked.join().is_err(), "the thread panicked holding it");
         assert!(hub.sinks.is_poisoned(), "the lock is poisoned");
 
-        deliver(&hub, &session, "after the panic");
-        assert_eq!(rx.try_recv().ok().as_deref(), Some("after the panic"));
+        deliver(&hub, &session, Arc::new(Outgoing::text("after the panic")));
+        assert_eq!(
+            rx.try_recv().ok().map(|o| o.reply.text.clone()).as_deref(),
+            Some("after the panic")
+        );
     }
 
     /// Two windows on one session both hear the reply, and the one that
@@ -167,14 +191,23 @@ mod tests {
         let (second, mut b) = hub.attach(&session);
         assert_eq!(first.holders(), 2, "both windows hold it");
 
-        deliver(&hub, &session, "to both");
-        assert_eq!(a.try_recv().ok().as_deref(), Some("to both"));
-        assert_eq!(b.try_recv().ok().as_deref(), Some("to both"));
+        deliver(&hub, &session, Arc::new(Outgoing::text("to both")));
+        assert_eq!(
+            a.try_recv().ok().map(|o| o.reply.text.clone()).as_deref(),
+            Some("to both")
+        );
+        assert_eq!(
+            b.try_recv().ok().map(|o| o.reply.text.clone()).as_deref(),
+            Some("to both")
+        );
 
         drop(first);
         assert_eq!(second.holders(), 1, "the other window still holds it");
-        deliver(&hub, &session, "to the one left");
-        assert_eq!(b.try_recv().ok().as_deref(), Some("to the one left"));
+        deliver(&hub, &session, Arc::new(Outgoing::text("to the one left")));
+        assert_eq!(
+            b.try_recv().ok().map(|o| o.reply.text.clone()).as_deref(),
+            Some("to the one left")
+        );
 
         drop(second);
         assert!(

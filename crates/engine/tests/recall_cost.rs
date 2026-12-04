@@ -237,12 +237,9 @@ async fn used(store: &SqliteStore) -> usize {
 }
 
 async fn ask(e: &Engine, session: &str) {
-    e.run_turn(Incoming {
-        session: SessionId(session.into()),
-        text: QUESTION.into(),
-    })
-    .await
-    .unwrap();
+    e.run_turn(Incoming::text(SessionId(session.into()), QUESTION.into()))
+        .await
+        .unwrap();
 }
 
 // ---------------------------------------------------------------------------
