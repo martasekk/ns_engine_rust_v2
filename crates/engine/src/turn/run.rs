@@ -993,6 +993,17 @@ impl Engine {
         let mut elements = Vec::new();
         if self.cfg.chat_elements {
             let after = fold(log.events());
+            // The element the customer saw last: the offers of the latest `Offered` before this
+            // reply. A page greys every element once a later one is shown.
+            let last_shown: Vec<nscore::chat::Offer> = log
+                .events()
+                .iter()
+                .rev()
+                .find_map(|e| match &e.kind {
+                    EventKind::Offered { offers } => Some(offers.clone()),
+                    _ => None,
+                })
+                .unwrap_or_default();
             let offer = match after
                 .pending_confirmation
                 .filter(|_| after.pending_turn == Some(turn))
@@ -1000,7 +1011,13 @@ impl Engine {
                 Some(pending) => Some(elements::confirm_offer(turn, pending, &self.cfg.labels)),
                 None => match nudged.as_deref() {
                     Some(flow) => Some(elements::resume_offer(turn, flow, &self.cfg.labels)),
-                    None => self.details_due(&after, turn, decided.as_deref(), flow_offer.as_ref()),
+                    None => self.details_due(
+                        &after,
+                        &last_shown,
+                        turn,
+                        decided.as_deref(),
+                        flow_offer.as_ref(),
+                    ),
                 },
             };
             if let Some(offer) = offer {
@@ -1454,14 +1471,18 @@ impl Engine {
     }
 
     /// The details offer due under this reply (CE-2c): the flow on misses details that have an
-    /// input, and its latest details offer did not ask for exactly those. Shown when the flow starts
-    /// waiting and whenever what it waits for changes, never again for the same set.
+    /// input, and its latest details offer did not ask for exactly those, or did but is no longer
+    /// the element shown last. Shown when the flow starts waiting, whenever what it waits for
+    /// changes, and again after any other element was shown since (CE-4's live check: a page greys
+    /// a form once a later reply carries buttons, so without this a waiting flow was left with no
+    /// form to fill); never twice in a row for the same set.
     ///
     /// shortcut: an offer for the same roles is never repeated, even after those roles were filled
     /// and forgotten again (a handoff's `forget`); upgrade when a live log shows a flow asking twice.
     fn details_due(
         &self,
         after: &SessionState,
+        last_shown: &[nscore::chat::Offer],
         turn: u32,
         decided: Option<&str>,
         offer: Option<&nscore::flow::FlowOffer>,
@@ -1475,6 +1496,7 @@ impl Engine {
         let repeated = after.offers.iter().any(|o| {
             matches!(&o.purpose, nscore::chat::Purpose::Details { flow: f } if f == &flow.id)
                 && roles(o) == asked
+                && last_shown.iter().any(|l| l.element.id == o.element.id)
         });
         (!repeated).then_some(fresh)
     }

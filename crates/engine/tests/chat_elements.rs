@@ -1330,6 +1330,65 @@ async fn one_detail_given_in_text_offers_the_form_again_with_one_field() {
     assert!(chat.fact("customer.email").await.is_none());
 }
 
+/// CE-4's live check, finding 1: a page greys a form once a later reply carries any element, so
+/// a waiting flow's form is shown again, under a new id, once another element was shown since it,
+/// even though the details it asks for did not change. The old form is replaced: answering it is
+/// text.
+#[tokio::test]
+async fn the_form_is_shown_again_after_another_element_was_shown_since() {
+    let chat = Form::new(form_flow("returns"));
+    let (first, _) = chat
+        .turn(
+            Incoming::text(
+                chat.sid.clone(),
+                "I'm Jana and I want to send something back".into(),
+            ),
+            &[(
+                "remember_fact",
+                serde_json::json!({"key": "customer.name", "value": "Jana"}),
+            )],
+        )
+        .await;
+    let form = |id: &str| {
+        form_of(
+            id,
+            &[
+                ("order", "Order number", chat::Input::Text),
+                ("email", "Email", chat::Input::Email),
+            ],
+        )
+    };
+    assert_eq!(first.elements, vec![form("1-1")]);
+    assert!(chat.fact("customer.name").await.is_some());
+
+    let (staged, _) = chat
+        .turn(
+            Incoming::text(chat.sid.clone(), "please forget everything".into()),
+            &[("forget_all", serde_json::json!({}))],
+        )
+        .await;
+    assert_eq!(staged.elements.len(), 1, "{:?}", staged.elements);
+    assert_eq!(staged.elements[0].id, ElementId("2-1".into()));
+    assert!(matches!(staged.elements[0].shape, Shape::Choices { .. }));
+
+    let (cancelled, _) = chat
+        .turn(press(&chat.sid, "2-1", "cancel", "Cancel"), &[])
+        .await;
+    assert_eq!(cancelled.elements, vec![form("3-1")]);
+    // Shown once more; the next turn with nothing new shows nothing.
+    let quiet = chat.typed("hmm").await;
+    assert!(quiet.elements.is_empty(), "{:?}", quiet.elements);
+
+    chat.turn(chat.filled("1-1", &[("order", "ZR-1001")]), &[])
+        .await;
+    let events = chat.events().await;
+    assert!(!events
+        .iter()
+        .any(|e| e.turn == 5 && matches!(e.kind, EventKind::Answered { .. })));
+    assert!(chat.fact("order.number").await.is_none());
+    chat.replays().await;
+}
+
 #[tokio::test]
 async fn an_invalid_value_is_not_stored_and_the_note_says_so() {
     let chat = Form::new(form_flow("returns"));

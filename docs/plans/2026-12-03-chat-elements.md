@@ -314,7 +314,7 @@ decided 4 Dec.
 | C-D5 | Which details get a form field | **Only roles with an input defined** (opt-in per detail). Option (b): every required role as a text field by default, labelled from its role name |
 | C-D6 | Forms on WhatsApp | **Today's one-question-at-a-time**, with a choice-type detail as buttons or a list. WhatsApp Flows need a verified business and a flow published at Meta per form (so per flow version): not in this plan |
 | C-D7 | Product cards | **Later (CE-6), with its own approval**: the catalogue tools return prose only, so cards need structured tool output, a public type change |
-| C-D8 | How often a form is shown | **When the flow starts waiting, and when what it waits for changes**; between those it stays answerable but is not shown again |
+| C-D8 | How often a form is shown | **When the flow starts waiting, and when what it waits for changes**; between those it stays answerable but is not shown again. Amended 4 Dec (owner: "Fix 1: hidden form"): also shown again once another element was shown since it, since a page greys an older form then |
 | C-D9 | Channels declaring what they draw | **Not now**: the engine offers the same everywhere and each channel draws down. Add a recorded per-message capability only if the live checks need it |
 | C-D10 | Turning it on | **Per company `[chat] elements`, off by default**, on in the test chat; production only after CE-4's live check, knowing a rollback past CE-2 cannot read those sessions |
 | C-D11 | The confirm pair on a text-only channel (4 Dec, found in CE-2a: "1. Confirm" invited a "1" that must not confirm) | **Unnumbered, "Confirm / Cancel"; a typed word goes to the model as a typed "yes" does.** Owner, 4 Dec: "Unnumbered, model reads". Option (b), numbered with a typed "1" confirming, was not taken |
@@ -489,8 +489,8 @@ WhatsApp's fallback (`cta_url` per product, or text). Not before DS-8's real-ind
 - [x] CE-2c (engine, the evolution pass and the switch; 4 Dec). Sample flows keep no `inputs`: the owner
   chose to add them through the editor in CE-4
 - [x] CE-3 (hub, web chat, socket; 4 Dec)
-- [x] CE-4 (test chat, editor, Bot tab; live check 4 Dec). Four findings wait for the owner (Log, 4 Dec); the
-  production switch stays off until then
+- [x] CE-4 (test chat, editor, Bot tab; live check 4 Dec). Four findings (Log, 4 Dec): 1 fixed 4 Dec (C-D8
+  amended); 2 to 4 wait for the owner, and the production switch stays off until then
 - [ ] CE-5 (WhatsApp). CE-0 not needed (C-D2 (a)); CE-6 later, with its own approval
 
 ## Log
@@ -808,3 +808,22 @@ WhatsApp's fallback (`cta_url` per product, or text). Not before DS-8's real-ind
     offer answerable across the pause and the resume, and the page greys a form that is still live.
   - The Bot tab's "Buttons and forms" section draws with the switch and the six labels and their help; the roles
     form after the option-field width change shows `wrong_item` whole. No console errors.
+- **4 Dec, finding 1 fixed: a waiting flow's form is shown again after another element** (owner: "Fix 1: hidden
+  form", the engine option). `details_due` (`turn/run.rs`) now counts a flow's latest `Details` offer as already
+  shown only while it is the element shown last (in the latest `Offered` of the log); once any other element was
+  shown since (Confirm / Cancel, Continue / Not now, another flow's form), the same form comes again under a new id,
+  and the old one is replaced (answering it is text). Still never twice in a row for the same set. C-D8 amended.
+  Still a pure function of the log, so replay reproduces it; a test-chat session recorded before this change that
+  went through another element and back would diverge on `Offered` on replay. Production's switch was off, so no
+  production log has one.
+  - Test (`chat_elements.rs`, 1): form 1-1, then a staged `forget_all` offers Confirm / Cancel, Cancel shows the
+    form again as 3-1, a quiet turn after shows nothing, an answer to 1-1 is text, and the session replays with no
+    divergence. The existing "nothing changed, nothing offered again" test passes unchanged.
+  - Live check (as conversation A, a new admin run on this build, luna and Jev): return request, "Where do I find my
+    order number?" (`order_status`, 0.78), Continue (the swapped `order_status` nudge, finding 2, unchanged), Not
+    now: the reply now carries the `returns` form again as 4-1, live on the page; filled, it stored all three details
+    ("answered 4-1 email, order_number, reason"). Screenshots `target/ce4-live/fix1-4.png`, `fix1-5.png`.
+  - `node scripts/verify.mjs`: the first run failed one test outside this change,
+    `recall_eval::tests::a_working_encoder_gives_a_clean_hybrid_arm` (`OverBudget` on a time budget while two other
+    cargo builds loaded the machine, as on 4 Dec in CE-3); a full `cargo test --workspace` straight after passed it
+    (1685 passed, 0 failed, 8 ignored) and the second verify run passed every step in 42s.
