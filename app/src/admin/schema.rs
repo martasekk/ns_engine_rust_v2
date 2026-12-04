@@ -39,8 +39,52 @@ pub(crate) enum Kind {
     ModuleRefs,
 }
 
+/// Which file a field writes.
+///
+/// Not the loader's notion of process-owned (`tenant::PROCESS_OWNED`, seven
+/// keys a company file may never set): most `Process` fields here are the
+/// value in `config.toml` that every company inherits unless its own file
+/// says otherwise. The allowlist is keyed by (owner, path), so the same path
+/// can be both: `llm.provider` as the company's own choice and as the
+/// default under it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Owner {
+    /// `config.toml`.
+    Process,
+    /// The chosen company's `tenants/<id>.toml`. With no `tenants/` at all
+    /// the process runs one company from `config.toml`, and these write
+    /// there.
+    Company,
+}
+
+/// The shell's tab a section is drawn on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Tab {
+    Flows,
+    Bot,
+    Connectors,
+    Advanced,
+}
+
+/// When a section is drawn at all: some values only matter with companies
+/// (the defaults they inherit), some only without (the process's database,
+/// which every company added from the page replaces with its own).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Shown {
+    Always,
+    /// Only while `tenants/` holds a company.
+    Companies,
+    /// Only while it holds none.
+    NoCompany,
+}
+
 #[derive(Debug, Clone, serde::Serialize)]
 pub(crate) struct Field {
+    /// Which file this writes; with `path`, the allowlist's key.
+    pub(crate) owner: Owner,
     /// The dotted path this writes, e.g. `llm.emitter.model`.
     pub(crate) path: &'static str,
     pub(crate) label: &'static str,
@@ -54,14 +98,22 @@ pub(crate) struct Field {
     pub(crate) default: &'static str,
 }
 
+/// One block of a tab. A field's tab is its section's; every field of a
+/// section has one owner, so one Save writes one file.
 #[derive(Debug, Clone, serde::Serialize)]
 pub(crate) struct Section {
+    pub(crate) tab: Tab,
+    pub(crate) shown: Shown,
     pub(crate) title: &'static str,
     pub(crate) note: &'static str,
     pub(crate) fields: &'static [Field],
 }
 
+const P: Owner = Owner::Process;
+const C: Owner = Owner::Company;
+
 const fn field(
+    owner: Owner,
     path: &'static str,
     label: &'static str,
     kind: Kind,
@@ -69,6 +121,7 @@ const fn field(
     default: &'static str,
 ) -> Field {
     Field {
+        owner,
         path,
         label,
         kind,
@@ -79,6 +132,7 @@ const fn field(
 }
 
 const fn choice(
+    owner: Owner,
     path: &'static str,
     label: &'static str,
     choices: &'static [&'static str],
@@ -86,6 +140,7 @@ const fn choice(
     default: &'static str,
 ) -> Field {
     Field {
+        owner,
         path,
         label,
         kind: Kind::Choice,
@@ -95,109 +150,182 @@ const fn choice(
     }
 }
 
-/// `config.toml`: what the process owns. Everything here is the same for
-/// every company it hosts, which is why none of it is in an overlay.
-pub(crate) const PROCESS: &[Section] = &[
+const MODEL_HELP: &str = "The model that chooses the actions and writes the reply, so the choice \
+     that decides how good the agent is. A turn that acts and then answers costs two calls to it \
+     unless `llm.act_and_answer` is on, which it is not by default.";
+
+/// The model as `config.toml` holds it: the process's own with no company,
+/// the default every company inherits with some.
+const PROCESS_MODEL: &[Field] = &[
+    field(
+        P,
+        "llm.provider",
+        "Provider",
+        Kind::Text,
+        "A preset name: openrouter, ollama, lmstudio, groq, openai, mistral, \
+         llamacpp. It supplies the endpoint, the key's variable name, a default \
+         model and the provider's rate limit.",
+        "openrouter",
+    ),
+    field(
+        P,
+        "llm.base_url",
+        "Endpoint",
+        Kind::Text,
+        "Spelled out, when the provider is not one of the presets. Anything \
+         speaking OpenAI-style /v1/chat/completions with function tools works.",
+        "the preset's",
+    ),
+    field(
+        P,
+        "llm.api_key_env",
+        "API key variable",
+        Kind::EnvName,
+        "The name of the variable holding the provider key, not the key.",
+        "the preset's",
+    ),
+    field(
+        P,
+        "llm.emitter.model",
+        "Model",
+        Kind::Text,
+        MODEL_HELP,
+        "the provider's default",
+    ),
+];
+
+const ENV_OVERRIDE: &str = "The key itself is never here: a field names a variable and the Keys \
+     tab gives it its value. NS_PROVIDER and NS_MODEL, when set in the environment ns-app starts \
+     with, override the provider and the model for every company.";
+
+/// Every field the page may write, by tab. The order is the order drawn.
+pub(crate) const SECTIONS: &[Section] = &[
+    // ---- Bot ----
     Section {
+        tab: Tab::Bot,
+        shown: Shown::Companies,
         title: "Model",
-        note: "Which provider and models this deployment drives. The key itself is never \
-               here — the config names a variable, and the Vault is where that variable \
-               gets its value.",
+        note: "Left empty, this company runs on the provider, key and model under Advanced, \
+               which every company inherits. Filling any of it in gives it its own, \
+               including its own quota if the key is its alone. The key itself is never \
+               here: a field names a variable and the Keys tab gives it its value. \
+               NS_PROVIDER and NS_MODEL, when set in the environment ns-app starts with, \
+               override the provider and the model for every company.",
         fields: &[
             field(
+                C,
                 "llm.provider",
                 "Provider",
                 Kind::Text,
-                "A preset name: openrouter, ollama, lmstudio, groq, openai, mistral, \
-                 llamacpp. It supplies the endpoint, the key's variable name, a default \
-                 model and the provider's rate limit.",
-                "openrouter",
+                "A preset name (openrouter, ollama, lmstudio, groq, openai, mistral, \
+                 llamacpp). Naming one here points this company's calls somewhere else \
+                 entirely, key included.",
+                "the process's",
             ),
             field(
+                C,
                 "llm.base_url",
                 "Endpoint",
                 Kind::Text,
-                "Spelled out, when the provider is not one of the presets. Anything \
-                 speaking OpenAI-style /v1/chat/completions with function tools works.",
-                "the preset's",
+                "Spelled out, when the provider is not one of the presets.",
+                "the process's",
             ),
             field(
+                C,
                 "llm.api_key_env",
                 "API key variable",
                 Kind::EnvName,
-                "The name of the variable holding the provider key — not the key.",
-                "the preset's",
+                "The name of the variable holding this company's provider key, not the \
+                 key. A variable another company also names is a shared quota and a \
+                 shared throttle, and the Keys tab says which.",
+                "the process's",
             ),
             field(
+                C,
                 "llm.emitter.model",
                 "Model",
                 Kind::Text,
-                "The model that chooses the actions and writes the reply. There were two \
-                 of these — one to act and one to narrate what happened — and they are \
-                 one call now, so this is the choice that decides how good the agent is.",
-                "the provider's default",
+                MODEL_HELP,
+                "the process's",
             ),
         ],
     },
     Section {
-        title: "Persona and memory",
-        note: "The base persona, and how much of a conversation is kept verbatim. A \
-               company can override the persona in its own settings.",
+        tab: Tab::Bot,
+        shown: Shown::NoCompany,
+        title: "Model",
+        note: ENV_OVERRIDE,
+        fields: PROCESS_MODEL,
+    },
+    Section {
+        tab: Tab::Bot,
+        shown: Shown::Always,
+        title: "Persona",
+        note: "What the agent is, in its own words; every turn carries it. Either a shared \
+               persona from the library, named rather than copied so a correction reaches \
+               every company using it, or text of its own.",
         fields: &[
             field(
+                C,
+                "library.persona",
+                "Shared persona",
+                Kind::PersonaRef,
+                "One of personas/. If the same file also writes its own text, the own text \
+                 wins and the shared one sits unused.",
+                "none",
+            ),
+            field(
+                C,
                 "persona.text",
-                "Persona",
+                "Its own persona",
                 Kind::Paragraph,
-                "What the agent is, in its own words. Every turn carries it.",
-                "empty",
-            ),
-            field(
-                "store.path",
-                "Database",
-                Kind::Text,
-                "The event log, which is the only history the engine has. A company with \
-                 its own store path uses that instead.",
-                "ns.sqlite",
-            ),
-            field(
-                "memory.window_turns",
-                "Turns kept verbatim",
-                Kind::Number,
-                "How many recent turns ride on every call word for word. Older ones are \
-                 folded into a rolling summary.",
-                "6",
+                "This agent, in its own words.",
+                "the process persona",
             ),
         ],
     },
     Section {
+        tab: Tab::Bot,
+        shown: Shown::Always,
+        title: "Modules",
+        note: "Shared files of tools in modules/. They add to whatever the company defines \
+               for itself: this company also has X, rather than only X.",
+        fields: &[field(
+            C,
+            "library.modules",
+            "Shared modules",
+            Kind::ModuleRefs,
+            "Editing one below changes it for every company that names it, and says which.",
+            "none",
+        )],
+    },
+    // ---- Connectors ----
+    Section {
+        tab: Tab::Connectors,
+        shown: Shown::Always,
         title: "The socket",
-        note: "One JSON object per line: what a desktop app or a script connects to.",
+        note: "One JSON object per line: what a desktop app or a script connects to. The \
+               process's, shared by every company: there is one socket.",
         fields: &[
             field(
+                P,
                 "serve.listen",
                 "Listen on",
                 Kind::Text,
                 "host:port. Loopback unless you also allow remote.",
                 "127.0.0.1:7375",
             ),
-            choice(
-                "serve.auth",
-                "How a client proves who it is",
-                &["shared", "jwt"],
-                "`shared` is one token for everyone and proves nothing, so it is refused \
-                 off loopback and cannot serve more than one company. `jwt` is a signed \
-                 token per person, verified against each company's own keys.",
-                "shared",
-            ),
             field(
+                P,
                 "serve.token_env",
                 "Shared token variable",
                 Kind::EnvName,
-                "Only read under `shared`. The variable holding the one token every \
-                 client presents.",
+                "The variable holding the one token every client presents. Read only \
+                 under `shared` (Advanced).",
                 "NS_SERVE_TOKEN",
             ),
             field(
+                P,
                 "serve.max_connections",
                 "Connections at once",
                 Kind::Number,
@@ -205,6 +333,7 @@ pub(crate) const PROCESS: &[Section] = &[
                 "8",
             ),
             field(
+                P,
                 "serve.allow_remote",
                 "Allow a non-loopback address",
                 Kind::Flag,
@@ -215,11 +344,15 @@ pub(crate) const PROCESS: &[Section] = &[
         ],
     },
     Section {
-        title: "The HTTP endpoint",
-        note: "Web chat windows, one-shot requests, and every platform webhook. Leave the \
-               address empty and it is never opened.",
+        tab: Tab::Connectors,
+        shown: Shown::Always,
+        title: "Web chat",
+        note: "The HTTP endpoint: web chat windows, one-shot requests, and every platform \
+               webhook. The process's, shared by every company. Leave the address empty and \
+               it is never opened.",
         fields: &[
             field(
+                P,
                 "http.listen",
                 "Listen on",
                 Kind::Text,
@@ -227,6 +360,7 @@ pub(crate) const PROCESS: &[Section] = &[
                 "not opened",
             ),
             field(
+                P,
                 "http.origins",
                 "Browser origins allowed",
                 Kind::List,
@@ -235,6 +369,7 @@ pub(crate) const PROCESS: &[Section] = &[
                 "none",
             ),
             field(
+                P,
                 "http.reply_timeout_ms",
                 "Wait for a reply (ms)",
                 Kind::Number,
@@ -243,6 +378,7 @@ pub(crate) const PROCESS: &[Section] = &[
                 "120000",
             ),
             field(
+                P,
                 "http.max_connections",
                 "Connections at once",
                 Kind::Number,
@@ -250,183 +386,33 @@ pub(crate) const PROCESS: &[Section] = &[
                 "256",
             ),
             field(
+                P,
                 "http.allow_remote",
                 "Allow a non-loopback address",
                 Kind::Flag,
                 "Same rule as the socket, for the same reason.",
                 "off",
             ),
-            field(
-                "http.seen_path",
-                "Answered-messages file",
-                Kind::Text,
-                "Where platform message ids are remembered, so a webhook retry after a \
-                 restart is still a retry and not a second turn. Empty keeps them in \
-                 memory only.",
-                "ns-webhooks-seen.tsv",
-            ),
-            field(
-                "http.whatsapp_verify_token_env",
-                "WhatsApp verify token variable",
-                Kind::EnvName,
-                "The variable holding the token Meta echoes during its one-off \
-                 verification. One per process, because the endpoint is.",
-                "unset",
-            ),
-        ],
-    },
-];
-
-/// `tenants/<id>.toml`: what one company owns. The process-owned keys are
-/// deliberately absent — a company that could move the listen address could
-/// take another company's callers, and the loader refuses an overlay that
-/// sets one.
-pub(crate) const COMPANY: &[Section] = &[
-    Section {
-        title: "Their model",
-        note: "Left empty, this company runs on the process's provider, key and model. \
-               Filling any of it in gives them their own — including their own quota, if \
-               the key is theirs alone. The models catalogue stays the process's.",
-        fields: &[
-            field(
-                "llm.provider",
-                "Provider",
-                Kind::Text,
-                "A preset name, as on the Process tab. Naming one here points this \
-                 company's calls somewhere else entirely, key included.",
-                "the process's",
-            ),
-            field(
-                "llm.base_url",
-                "Endpoint",
-                Kind::Text,
-                "Spelled out, when the provider is not one of the presets.",
-                "the process's",
-            ),
-            field(
-                "llm.api_key_env",
-                "API key variable",
-                Kind::EnvName,
-                "The name of the variable holding this company's provider key — not the \
-                 key. A variable another company also names is a shared quota and a \
-                 shared throttle, and the Vault tab says which.",
-                "the process's",
-            ),
-            field(
-                "llm.emitter.model",
-                "Model",
-                Kind::Text,
-                "The model that chooses this company's actions and writes its replies. \
-                 One model does both, so this is the choice that decides how good their \
-                 agent is.",
-                "the process's",
-            ),
         ],
     },
     Section {
-        title: "From the library",
-        note: "Shared things, named rather than copied — so a correction to one persona \
-               reaches every company using it. Editing one of these on the Library tab \
-               changes it for all of them, and that tab says which.",
+        tab: Tab::Connectors,
+        shown: Shown::Always,
+        title: "WhatsApp: the account",
+        note: "Fill this in only for a company reachable on WhatsApp. The account is the \
+               company's; the endpoint deliveries arrive on is the process's (below).",
         fields: &[
             field(
-                "library.persona",
-                "Shared persona",
-                Kind::PersonaRef,
-                "One of personas/. A company that writes its own persona below gets that \
-                 instead, and the reference sits unused.",
-                "none",
-            ),
-            field(
-                "library.modules",
-                "Shared modules",
-                Kind::ModuleRefs,
-                "Each is a file of tools in modules/. They add to whatever this company \
-                 defines for itself — this company also has X, rather than only X.",
-                "none",
-            ),
-            field(
-                "library.flow",
-                "Flow",
-                Kind::Text,
-                "One of flows/ (edit them on the Flows page). Its newest version runs; the company is offered only the tools the flow names. Empty: no flow.",
-                "none",
-            ),
-            field(
-                "library.rest_flow",
-                "Rest flow",
-                Kind::Text,
-                "One of this company's own flows (its Flows tab): where the conversation sits when no other flow is on, and where a flow's edge to \"rest\" leads. Empty: the general bot. Used by the Flows tab's test chat; ns-app runs one flow, so it has nothing to rest between yet.",
-                "the general bot",
-            ),
-        ],
-    },
-    Section {
-        title: "Who they are",
-        note: "Anything left empty falls back to the process settings.",
-        fields: &[
-            field(
-                "persona.text",
-                "Persona",
-                Kind::Paragraph,
-                "This company's agent, in its own words.",
-                "the process persona",
-            ),
-            field(
-                "store.path",
-                "Database",
-                Kind::Text,
-                "Its own file. Two companies sharing one is refused at startup, naming \
-                 both: isolation here is a property of the filesystem.",
-                "ns-<id>.sqlite",
-            ),
-            field(
-                "engine.worker_slots",
-                "Turns at once",
-                Kind::Number,
-                "How many of this company's conversations may be mid-turn together. What \
-                 a slot overlaps is waiting, so more of them is close to free.",
-                "the process default",
-            ),
-        ],
-    },
-    Section {
-        title: "Their credentials",
-        note: "A company signs its own tokens. Two variables mean a rotation is in \
-               progress: the first is what tokens are signed with now, the second the key \
-               it replaced, still accepted until everything minted under it expires.",
-        fields: &[
-            field(
-                "auth.signing_key_envs",
-                "Signing key variables",
-                Kind::List,
-                "One per line, current first.",
-                "none",
-            ),
-            field(
-                "auth.iat_floor",
-                "Refuse tokens issued before (unix seconds)",
-                Kind::Number,
-                "This company's way of revoking everything minted up to a breach, without \
-                 a revocation list. 0 means no floor.",
-                "0",
-            ),
-        ],
-    },
-    Section {
-        title: "WhatsApp",
-        note: "Fill this in only for a company reachable on WhatsApp. The endpoint they \
-               all arrive on is the process's; the account is theirs.",
-        fields: &[
-            field(
+                C,
                 "whatsapp.phone_number_id",
                 "Business phone number id",
                 Kind::Text,
                 "Meta's id for the business number. The only thing in a delivery that \
-                 says which company it is for — and it is inside the signed payload.",
+                 says which company it is for, and it is inside the signed payload.",
                 "unset",
             ),
             field(
+                C,
                 "whatsapp.access_token_env",
                 "Access token variable",
                 Kind::EnvName,
@@ -434,6 +420,7 @@ pub(crate) const COMPANY: &[Section] = &[
                 "unset",
             ),
             field(
+                C,
                 "whatsapp.app_secret_env",
                 "App secret variable",
                 Kind::EnvName,
@@ -441,6 +428,7 @@ pub(crate) const COMPANY: &[Section] = &[
                 "unset",
             ),
             field(
+                C,
                 "whatsapp.session_salt_env",
                 "Session salt variable",
                 Kind::EnvName,
@@ -451,16 +439,517 @@ pub(crate) const COMPANY: &[Section] = &[
             ),
         ],
     },
+    Section {
+        tab: Tab::Connectors,
+        shown: Shown::Always,
+        title: "WhatsApp: the endpoint",
+        note: "The process's, shared by every company: deliveries for all of them arrive on \
+               the one HTTP endpoint.",
+        fields: &[
+            field(
+                P,
+                "http.seen_path",
+                "Answered-messages file",
+                Kind::Text,
+                "Where platform message ids are remembered, so a webhook retry after a \
+                 restart is still a retry and not a second turn. Empty keeps them in \
+                 memory only.",
+                "ns-webhooks-seen.tsv",
+            ),
+            field(
+                P,
+                "http.whatsapp_verify_token_env",
+                "Verify token variable",
+                Kind::EnvName,
+                "The variable holding the token Meta echoes during its one-off \
+                 verification. One per process, because the endpoint is.",
+                "unset",
+            ),
+        ],
+    },
+    // `[datastore]` and `[router]` are the company's: neither is process-owned (`tenant::PROCESS_OWNED`),
+    // and a company's `[datastore]` is laid over config.toml's key by key (`tenant::resolve_datastore`).
+    Section {
+        tab: Tab::Connectors,
+        shown: Shown::Always,
+        title: "Product data",
+        note: "The searchable catalogue: an index service, filled from the shop by the importer. \
+               Saved as one section and checked the way startup checks it, so a half-filled \
+               one is refused with startup's own message. Grades under \
+               [datastore.source.conditions] are edited in the file.",
+        fields: &[
+            field(
+                C,
+                "datastore.url",
+                "Index service address",
+                Kind::Text,
+                "http(s)://host:port. Empty: no catalogue, and the whole section is removed.",
+                "unset",
+            ),
+            field(
+                C,
+                "datastore.key_env",
+                "Search key variable",
+                Kind::EnvName,
+                "The key the chatbot searches with.",
+                "NS_DATASTORE_KEY",
+            ),
+            field(
+                C,
+                "datastore.import_key_env",
+                "Import key variable",
+                Kind::EnvName,
+                "The key the importer writes with; read by the importer only. Not the search key.",
+                "NS_DATASTORE_IMPORT_KEY",
+            ),
+            field(
+                C,
+                "datastore.index_prefix",
+                "Index prefix",
+                Kind::Text,
+                "What every index name of this company starts with. Two companies on one \
+                 prefix are refused at startup.",
+                "the company id",
+            ),
+            field(
+                C,
+                "datastore.info",
+                "Information index",
+                Kind::Flag,
+                "Also search the shop's information pages (search_info).",
+                "on",
+            ),
+            field(
+                C,
+                "datastore.keep_sold_days",
+                "Keep sold items (days)",
+                Kind::Number,
+                "How long a sold piece stays findable as sold.",
+                "7",
+            ),
+            field(
+                C,
+                "datastore.quick_every",
+                "Quick sync every",
+                Kind::Text,
+                "A duration such as 90s, 5m or 2h.",
+                "1m",
+            ),
+            field(
+                C,
+                "datastore.compare_every",
+                "Compare with the shop every",
+                Kind::Text,
+                "A duration such as 90s, 5m or 2h.",
+                "30m",
+            ),
+            field(
+                C,
+                "datastore.full_sync_at",
+                "Full sync at",
+                Kind::Text,
+                "A time of day, HH:MM.",
+                "01:00",
+            ),
+            choice(
+                C,
+                "datastore.source.kind",
+                "Shop",
+                &["prestashop"],
+                "The shop the importer reads.",
+                "required",
+            ),
+            field(
+                C,
+                "datastore.source.url",
+                "Shop address",
+                Kind::Text,
+                "The shop's web service address.",
+                "required",
+            ),
+            field(
+                C,
+                "datastore.source.key_env",
+                "Shop key variable",
+                Kind::EnvName,
+                "The shop's web service key.",
+                "required",
+            ),
+            field(
+                C,
+                "datastore.source.currency",
+                "Currency",
+                Kind::Text,
+                "Three letters, e.g. CZK.",
+                "required",
+            ),
+            field(
+                C,
+                "datastore.source.page_url",
+                "Product page address",
+                Kind::Text,
+                "How a product's page address is built from the shop's.",
+                "required",
+            ),
+            field(
+                C,
+                "datastore.source.order_lines",
+                "Read order lines",
+                Kind::Flag,
+                "Also read sold quantities from the shop's orders.",
+                "off",
+            ),
+            field(
+                C,
+                "datastore.source.stock_list_every",
+                "Stock list every",
+                Kind::Text,
+                "A duration such as 90s, 5m or 2h.",
+                "the importer's",
+            ),
+            choice(
+                C,
+                "datastore.live_stock.kind",
+                "Live stock check: shop",
+                &["prestashop"],
+                "Where stock is checked at answer time. Empty: the shop above, with its key.",
+                "the shop above",
+            ),
+            field(
+                C,
+                "datastore.live_stock.url",
+                "Live stock check: address",
+                Kind::Text,
+                "Needed when a live stock shop is chosen.",
+                "the shop above",
+            ),
+            field(
+                C,
+                "datastore.live_stock.key_env",
+                "Live stock check: key variable",
+                Kind::EnvName,
+                "Needed when a live stock shop is chosen.",
+                "the shop above",
+            ),
+            field(
+                C,
+                "router.enabled",
+                "Route turns by tier",
+                Kind::Flag,
+                "On: a turn read as chat is not offered search_products, get_product and \
+                 search_info. Off: the catalogue tools are offered on every turn.",
+                "on",
+            ),
+        ],
+    },
+    // `[pointer]` is the company's: each company's tools are built from its own config.
+    Section {
+        tab: Tab::Connectors,
+        shown: Shown::Always,
+        title: "Pointer",
+        note: "The pointer agent on another machine, offered as tools. NS_POINTER_ADDR, when \
+               set in the environment ns-app starts with, wins over the address here.",
+        fields: &[
+            field(
+                C,
+                "pointer.addr",
+                "Agent address",
+                Kind::Text,
+                "host:port of the agent. Empty: no pointer, and the whole section is removed.",
+                "unset",
+            ),
+            field(
+                C,
+                "pointer.token_env",
+                "Token variable",
+                Kind::EnvName,
+                "The variable holding the agent's token. Startup refuses an address with no token.",
+                "NS_POINTER_TOKEN",
+            ),
+            field(
+                C,
+                "pointer.messages",
+                "Read the agent's compose box",
+                Kind::Flag,
+                "So the person at that machine can talk back mid-task.",
+                "on",
+            ),
+        ],
+    },
+    // ---- Advanced ----
+    Section {
+        tab: Tab::Advanced,
+        shown: Shown::Companies,
+        title: "The model every company inherits",
+        note: "config.toml's model. A company whose Bot tab leaves its model empty runs on \
+               this. NS_PROVIDER and NS_MODEL, when set in the environment ns-app starts \
+               with, override it for every company.",
+        fields: PROCESS_MODEL,
+    },
+    Section {
+        tab: Tab::Advanced,
+        shown: Shown::Companies,
+        title: "The persona every company inherits",
+        note: "config.toml's persona. A company whose Bot tab names no persona of its own \
+               runs on this.",
+        fields: &[field(
+            P,
+            "persona.text",
+            "Persona",
+            Kind::Paragraph,
+            "What the agent is, in its own words.",
+            "empty",
+        )],
+    },
+    Section {
+        tab: Tab::Advanced,
+        shown: Shown::Always,
+        title: "Serving",
+        note: "config.toml. How callers prove who they are is the process's, for every \
+               company; the other two are defaults a company file may override by hand.",
+        fields: &[
+            choice(
+                P,
+                "serve.auth",
+                "How a client proves who it is",
+                &["shared", "jwt"],
+                "`shared` is one token for everyone and proves nothing, so it is refused \
+                 off loopback and `ns-app serve` refuses more than one company under it. \
+                 `jwt` is a signed token per person, verified against each company's own \
+                 signing keys.",
+                "shared",
+            ),
+            field(
+                P,
+                "engine.serve_worker_slots",
+                "Turns at once, per company",
+                Kind::Number,
+                "Under `ns-app serve`, how many of one company's conversations may be \
+                 mid-turn together. What a slot overlaps is waiting, so more of them is \
+                 close to free.",
+                "4",
+            ),
+            field(
+                P,
+                "memory.window_turns",
+                "Turns kept verbatim",
+                Kind::Number,
+                "How many recent turns ride on every call word for word. Older ones are \
+                 folded into a rolling summary.",
+                "6",
+            ),
+        ],
+    },
+    Section {
+        tab: Tab::Advanced,
+        shown: Shown::NoCompany,
+        title: "Database",
+        note: "config.toml. Every company added from this page gets its own file instead.",
+        fields: &[field(
+            P,
+            "store.path",
+            "Database",
+            Kind::Text,
+            "The event log, which is the only history the engine has.",
+            "ns.sqlite",
+        )],
+    },
+    Section {
+        tab: Tab::Advanced,
+        shown: Shown::Companies,
+        title: "This company",
+        note: "Its own file in tenants/.",
+        fields: &[
+            field(
+                C,
+                "store.path",
+                "Database",
+                Kind::Text,
+                "Its own file; Add company writes ns-<id>.sqlite. Left empty it is the \
+                 process's database, and two companies on one file are refused at startup, \
+                 naming both.",
+                "the process's",
+            ),
+            field(
+                C,
+                "engine.serve_worker_slots",
+                "Turns at once",
+                Kind::Number,
+                "How many of this company's conversations may be mid-turn together under \
+                 `ns-app serve`.",
+                "the process's",
+            ),
+        ],
+    },
+    Section {
+        tab: Tab::Advanced,
+        shown: Shown::Always,
+        title: "Credentials",
+        note: "Read only under `jwt`. A company signs its own tokens. Two variables mean a \
+               rotation is in progress: the first is what tokens are signed with now, the \
+               second the key it replaced, still accepted until everything minted under it \
+               expires.",
+        fields: &[
+            field(
+                C,
+                "auth.signing_key_envs",
+                "Signing key variables",
+                Kind::List,
+                "One per line, current first.",
+                "none",
+            ),
+            field(
+                C,
+                "auth.iat_floor",
+                "Refuse tokens issued before (unix seconds)",
+                Kind::Number,
+                "This company's way of revoking everything minted up to a breach, without \
+                 a revocation list. 0 means no floor.",
+                "0",
+            ),
+        ],
+    },
+    Section {
+        tab: Tab::Advanced,
+        shown: Shown::Always,
+        title: "Shared flow",
+        note: "The older way to run one flow from the shared flows/. A company's own flows \
+               (the Flows tab) replace it, and startup refuses a company that has both. \
+               With no company it is the only way the process runs a flow.",
+        fields: &[field(
+            C,
+            "library.flow",
+            "Flow",
+            Kind::Text,
+            "One of flows/. Its newest version runs; the agent is offered only the tools \
+             the flow names. Empty: no flow.",
+            "none",
+        )],
+    },
+    // `[recall]` is read per company (`factory.rs`, the engine's `recall_hybrid`); `[models]` is the
+    // one local model service this machine runs, process-owned (`tenant::PROCESS_OWNED`).
+    Section {
+        tab: Tab::Advanced,
+        shown: Shown::Always,
+        title: "Recall",
+        note: "How the bot finds what was said before. The hybrid path is read only on Task \
+               and Deep turns.",
+        fields: &[
+            field(
+                C,
+                "recall.hybrid",
+                "Hybrid recall",
+                Kind::Flag,
+                "Embeddings and a reranker beside the word search. Inert without an encoder: \
+                 the local model service (below) or the provider.",
+                "off",
+            ),
+            choice(
+                C,
+                "recall.encoder",
+                "Encoder",
+                &["local", "remote"],
+                "local: the model service on this machine. remote: the [llm] provider, which \
+                 then receives every stored fact, message and reply to embed.",
+                "local",
+            ),
+            field(
+                C,
+                "recall.embed_model",
+                "Embedding model",
+                Kind::Text,
+                "Recorded beside every stored vector; changing it invalidates the index.",
+                "bge-m3",
+            ),
+            field(
+                C,
+                "recall.rerank_model",
+                "Rerank model",
+                Kind::Text,
+                "The provider's reranker id. Required with the remote encoder.",
+                "unset",
+            ),
+            field(
+                C,
+                "recall.coarse_k",
+                "Candidates per arm",
+                Kind::Number,
+                "Before rank fusion. More is not better here: measured, past ten it misses more.",
+                "10",
+            ),
+            field(
+                C,
+                "recall.rerank_budget_ms",
+                "Time budget (ms)",
+                Kind::Number,
+                "After this the hybrid path gives up and the word search's list is used.",
+                "800",
+            ),
+        ],
+    },
+    Section {
+        tab: Tab::Advanced,
+        shown: Shown::Always,
+        title: "Local model service",
+        note: "config.toml's: the one model service this machine runs, for every company.",
+        fields: &[
+            field(
+                P,
+                "models.enabled",
+                "Use the local model service",
+                Kind::Flag,
+                "The scorer and the local encoder. Off: neither is built.",
+                "off",
+            ),
+            field(
+                P,
+                "models.base_url",
+                "Address",
+                Kind::Text,
+                "Where it listens.",
+                "http://127.0.0.1:7374",
+            ),
+            field(
+                P,
+                "models.timeout_ms",
+                "Timeout (ms)",
+                Kind::Number,
+                "Per call.",
+                "2000",
+            ),
+        ],
+    },
+    // ---- Flows ----
+    Section {
+        tab: Tab::Flows,
+        shown: Shown::Always,
+        title: "Rest flow",
+        note: "Test chat only: ns-app runs one flow, so it has nothing to rest between yet.",
+        fields: &[field(
+            C,
+            "library.rest_flow",
+            "Rest flow",
+            Kind::Text,
+            "One of this company's own flows: where the conversation sits when no other \
+             flow is on, and where a flow's edge to \"rest\" leads. Empty: the general bot.",
+            "the general bot",
+        )],
+    },
 ];
 
-/// The field at this path, or nothing — which is the server's allowlist as
-/// well as its lookup: a path no section drew a control for is a caller
-/// writing keys of its own choosing, and is refused.
-pub(crate) fn field_of(sections: &[Section], path: &str) -> Option<&'static Field> {
-    sections
+/// The field this owner may write at this path, or nothing: the server's
+/// allowlist as well as its lookup. A path no section drew a control for is
+/// a caller writing keys of its own choosing, and is refused.
+pub(crate) fn field_of(owner: Owner, path: &str) -> Option<&'static Field> {
+    SECTIONS
         .iter()
         .flat_map(|s| s.fields.iter())
-        .find(|f| f.path == path)
+        .find(|f| f.owner == owner && f.path == path)
+}
+
+/// Every field, in drawing order.
+pub(crate) fn fields() -> impl Iterator<Item = &'static Field> {
+    SECTIONS.iter().flat_map(|s| s.fields.iter())
 }
 
 /// Every variable this configuration names, and what it is for.
@@ -522,6 +1011,28 @@ pub(crate) fn variables_named(
         "http.whatsapp_verify_token_env",
         None,
     );
+    // With no company the process is the one company, and its WhatsApp account is in config.toml.
+    if let Some(whatsapp) = &base.whatsapp {
+        for (name, what, path) in [
+            (
+                &whatsapp.access_token_env,
+                "the WhatsApp access token",
+                "whatsapp.access_token_env",
+            ),
+            (
+                &whatsapp.app_secret_env,
+                "the WhatsApp app secret",
+                "whatsapp.app_secret_env",
+            ),
+            (
+                &whatsapp.session_salt_env,
+                "the WhatsApp session salt",
+                "whatsapp.session_salt_env",
+            ),
+        ] {
+            note(Some(name), what, path, None);
+        }
+    }
     if let Some(pointer) = &base.pointer {
         note(
             Some(&pointer.token_env),
@@ -530,8 +1041,28 @@ pub(crate) fn variables_named(
             None,
         );
     }
+    // Resolved by the caller the way the runtime resolves it (`AppConfig.datastore` is not read by
+    // serde): config.toml's own only while there is no company, each company's merged with it.
+    if let Some(datastore) = &base.datastore {
+        for (name, what, path) in datastore_keys(datastore) {
+            note(Some(&name), what, path, None);
+        }
+    }
 
     for (id, company) in companies {
+        if let Some(pointer) = &company.pointer {
+            note(
+                Some(&pointer.token_env),
+                &format!("{id}'s pointer agent token"),
+                "pointer.token_env",
+                Some(id),
+            );
+        }
+        if let Some(datastore) = &company.datastore {
+            for (name, what, path) in datastore_keys(datastore) {
+                note(Some(&name), &format!("{id}'s {what}"), path, Some(id));
+            }
+        }
         for (index, env) in company.auth.signing_key_envs.iter().enumerate() {
             let which = if index == 0 { "current" } else { "previous" };
             note(
@@ -566,6 +1097,54 @@ pub(crate) fn variables_named(
         }
     }
     named
+}
+
+/// The key variables a resolved `[datastore]` reads, with what each is for and the path naming it.
+/// The shop's key is named by its source; a live stock check with its own shop names its own.
+fn datastore_keys(
+    datastore: &nsdatastore::DatastoreConfig,
+) -> Vec<(String, &'static str, &'static str)> {
+    let mut keys = vec![
+        (
+            datastore.key_env.as_str().to_string(),
+            "product search key",
+            "datastore.key_env",
+        ),
+        (
+            datastore.import_key_env.as_str().to_string(),
+            "product import key (the importer's)",
+            "datastore.import_key_env",
+        ),
+    ];
+    if let Ok(shop) = datastore.source.key_env() {
+        keys.push((
+            shop.as_str().to_string(),
+            "shop key",
+            "datastore.source.key_env",
+        ));
+    }
+    if let Some(live) = &datastore.live_stock {
+        keys.push((
+            live.key_env.as_str().to_string(),
+            "live stock check key",
+            "datastore.live_stock.key_env",
+        ));
+    }
+    keys
+}
+
+/// The variables the admin's own test chat reads, which no config names: the Keys tab lists them
+/// anyway, so the one key the test chat needs is not a name to know by heart (U-D4).
+///
+/// Kept out of [`variables_named`], which is what the config names: a config on a local provider
+/// names no key, and that stays true.
+pub(crate) fn test_chat_variables() -> Vec<Reference> {
+    vec![Reference {
+        name: super::try_chat::JEV_KEY_ENV.to_string(),
+        used_for: "test chat classifier (Jev)".to_string(),
+        company: None,
+        path: super::secrets::TEST_CHAT_PATH.to_string(),
+    }]
 }
 
 /// Which key a company's own `[llm]` reaches for, and nothing more.
@@ -686,13 +1265,13 @@ mod tests {
 
     #[test]
     fn only_a_listed_path_may_be_written() {
-        assert!(field_of(PROCESS, "llm.provider").is_some());
-        assert!(field_of(COMPANY, "whatsapp.phone_number_id").is_some());
+        assert!(field_of(Owner::Process, "llm.provider").is_some());
+        assert!(field_of(Owner::Company, "whatsapp.phone_number_id").is_some());
         // Not on the page, so not writable through it — including the keys
         // a company must never set for itself.
-        assert!(field_of(COMPANY, "serve.listen").is_none());
-        assert!(field_of(COMPANY, "http.listen").is_none());
-        assert!(field_of(PROCESS, "anything.else").is_none());
+        assert!(field_of(Owner::Company, "serve.listen").is_none());
+        assert!(field_of(Owner::Company, "http.listen").is_none());
+        assert!(field_of(Owner::Process, "anything.else").is_none());
     }
 
     /// The process-owned keys are refused in an overlay by the loader
@@ -700,25 +1279,104 @@ mod tests {
     /// would present a control whose every save is refused.
     #[test]
     fn no_company_field_is_one_the_loader_would_refuse() {
-        for section in COMPANY {
+        for field in fields().filter(|f| f.owner == Owner::Company) {
+            let head = field.path.split('.').next().expect("a path has a head");
+            assert_ne!(head, "http", "{}", field.path);
+            assert_ne!(head, "models", "{}", field.path);
+            assert!(
+                !field.path.starts_with("serve."),
+                "{} is process-owned",
+                field.path
+            );
+            assert_ne!(field.path, "engine.shard_worker_slots", "process-owned");
+        }
+    }
+
+    /// UI-4. Each new field writes the file its owner allows, as the loader treats it: the
+    /// datastore, router, pointer and recall are a company's (none is process-owned), the local
+    /// model service is the process's.
+    #[test]
+    fn the_ui4_fields_have_the_loader_s_owner() {
+        for path in [
+            "datastore.url",
+            "datastore.source.url",
+            "datastore.live_stock.key_env",
+            "router.enabled",
+            "pointer.addr",
+            "pointer.token_env",
+            "recall.hybrid",
+            "recall.encoder",
+        ] {
+            assert!(field_of(Owner::Company, path).is_some(), "{path}");
+            assert!(field_of(Owner::Process, path).is_none(), "{path}");
+        }
+        for path in ["models.enabled", "models.base_url", "models.timeout_ms"] {
+            assert!(field_of(Owner::Process, path).is_some(), "{path}");
+            assert!(field_of(Owner::Company, path).is_none(), "{path}");
+        }
+    }
+
+    /// UI-2. One Save writes one file: every field of a section has the
+    /// section's one owner, so a section never needs two writes that could
+    /// half succeed.
+    #[test]
+    fn every_section_writes_one_file() {
+        for section in SECTIONS {
+            let first = section.fields.first().expect("a section has a field").owner;
             for field in section.fields {
-                let head = field.path.split('.').next().expect("a path has a head");
-                assert_ne!(head, "http", "{}", field.path);
-                assert_ne!(head, "models", "{}", field.path);
-                assert!(
-                    !field.path.starts_with("serve."),
-                    "{} is process-owned",
-                    field.path
-                );
-                assert_ne!(field.path, "engine.shard_worker_slots", "process-owned");
+                assert_eq!(field.owner, first, "{} in {}", field.path, section.title);
             }
         }
     }
 
+    /// U-D3. What left the page is not writable through it either.
+    #[test]
+    fn the_fields_the_page_dropped_are_not_writable() {
+        for owner in [Owner::Process, Owner::Company] {
+            assert!(field_of(owner, "engine.worker_slots").is_none());
+            assert!(field_of(owner, "groups").is_none());
+        }
+        // rest_flow moved to the Flows tab and kept its entry.
+        assert!(field_of(Owner::Company, "library.rest_flow").is_some());
+    }
+
     #[test]
     fn a_choice_field_offers_the_values_the_config_accepts() {
-        let auth = field_of(PROCESS, "serve.auth").expect("the field");
+        let auth = field_of(Owner::Process, "serve.auth").expect("the field");
         assert_eq!(auth.choices, &["shared", "jwt"]);
+    }
+
+    /// With no company, config.toml's WhatsApp account is the one in use, and its keys are named.
+    #[test]
+    fn the_process_s_own_whatsapp_keys_are_named() {
+        let base = AppConfig::parse(
+            "[llm]\nprovider = \"ollama\"\n\
+             [whatsapp]\nphone_number_id = \"1\"\naccess_token_env = \"WA_TOKEN\"\n\
+             app_secret_env = \"WA_SECRET\"\nsession_salt_env = \"WA_SALT\"\n",
+        )
+        .expect("parses");
+        let named = variables_named(&base, &[]);
+        for (name, path) in [
+            ("WA_TOKEN", "whatsapp.access_token_env"),
+            ("WA_SECRET", "whatsapp.app_secret_env"),
+            ("WA_SALT", "whatsapp.session_salt_env"),
+        ] {
+            let found = named
+                .iter()
+                .find(|r| r.name == name)
+                .unwrap_or_else(|| panic!("{name} is named: {named:?}"));
+            assert_eq!(found.path, path);
+            assert_eq!(found.company, None, "the process's own");
+        }
+    }
+
+    /// U-D4: the test chat's classifier key, listed though no config names it.
+    #[test]
+    fn the_test_chat_names_its_classifier_key() {
+        let listed = test_chat_variables();
+        assert!(listed.iter().any(|r| r.name == "OPENROUTER_API_KEY"
+            && r.used_for == "test chat classifier (Jev)"
+            && r.company.is_none()));
     }
 
     #[test]

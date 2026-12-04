@@ -1,6 +1,6 @@
 # Chat elements: buttons, choice lists, forms and cards in the conversation (3 Dec 2026)
 
-State: **approved 3 Dec 2026 (C-D1 to C-D10 as proposed, the new public items and the test changes; owner: "yes" to "Approve the chat-elements plan as recommended?")**. CE-1, CE-2a, CE-2b and CE-2c built 4 Dec on `claude/competent-keller-3fbade` (verify: all green but cargo-deny's advisories, as on main). One Fable review (approve with changes: all nine required changes
+State: **approved 3 Dec 2026 (C-D1 to C-D10 as proposed, the new public items and the test changes; owner: "yes" to "Approve the chat-elements plan as recommended?")**. CE-1, CE-2a, CE-2b and CE-2c built 4 Dec on `claude/competent-keller-3fbade` (main merged in 4 Dec; verify all green). One Fable review (approve with changes: all nine required changes
 and most suggestions are in this text, see Log). Step ids `CE-<n>`, decisions `C-D<n>`. Rules:
 `CLAUDE.md`, `docs/rust-guardrails.md`.
 Related: `archive/2026-12-02-flow-closing.md` (the nudge fix: the paused-flow offer is decided in code, as a
@@ -488,8 +488,8 @@ WhatsApp's fallback (`cta_url` per product, or text). Not before DS-8's real-ind
 - [x] CE-2c (engine, the evolution pass and the switch; 4 Dec). Sample flows keep no `inputs` until the owner
   decides how (see Log)
 - [ ] CE-3 (hub, web chat, socket)
-- [ ] CE-4 (test chat and editor). `one-app-ui` is merged into main (3 Dec, `51fa635`); this branch was cut at
-  `312ae8a` and needs main merged in first
+- [ ] CE-4 (test chat and editor). main (with `one-app-ui` and the advisory fixes) is merged into this branch
+  (4 Dec), so it can start
 - [ ] CE-5 (WhatsApp). CE-0 not needed (C-D2 (a)); CE-6 later, with its own approval
 
 ## Log
@@ -664,3 +664,6 @@ WhatsApp's fallback (`cta_url` per product, or text). Not before DS-8's real-ind
     valid one is stored as `customer.email`.
   - `node scripts/verify.mjs`: fmt, check-deps, lint-debt (13 of 13), clippy and tests (1648 passed, 0 failed, 8
     ignored) ok; **failed at cargo-deny** on the same 9 advisories.
+- **4 Dec, main merged into the branch** (owner: "Yes, merge main"): `one-app-ui` and the 9 advisory fixes
+  (`162077a`), no conflicts. `node scripts/verify.mjs`: all steps passed (fmt, check-deps, lint-debt 13 of 13, node
+  checks of `flows.js` and `settings.js`, clippy, tests 1670 passed, 0 failed, 8 ignored, cargo-deny ok).
