@@ -9,13 +9,10 @@
 //! details (CE-2c) come next.
 
 use crate::state::SessionState;
-use nscore::chat::{Answer, Choice, Element, ElementId, Given, Labels, Offer, Purpose, Shape};
+use nscore::chat::{
+    Answer, Choice, Element, ElementId, Given, Labels, Offer, Purpose, Shape, CANCEL, CONFIRM,
+};
 use nscore::{Event, EventId, EventKind, Proposal};
-
-/// The option id of the confirm button.
-pub(super) const CONFIRM: &str = "confirm";
-/// The option id of the cancel button.
-pub(super) const CANCEL: &str = "cancel";
 
 /// The confirm / cancel pair for the staged action `pending`, offered on the turn that staged it.
 /// Its labels are the company's, and the log keeps them with the offer, so an answer is read back

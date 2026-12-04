@@ -391,6 +391,38 @@ fn choices_fall_back_to_numbered_lines_and_forms_to_a_please_send_line() {
     );
 }
 
+/// The owner's choice (4 Dec 2026): the confirm pair is one unnumbered line, so a text channel
+/// never invites the bare "1" that must not confirm; any other choice is numbered.
+#[test]
+fn the_confirm_pair_falls_back_unnumbered_and_other_choices_numbered() {
+    let confirm = Reply {
+        text: "'wipe' is irreversible. Confirm to proceed.".into(),
+        elements: vec![choices(
+            "2-1",
+            &[("confirm", "Potvrdit"), ("cancel", "Zrušit")],
+        )],
+    };
+    assert!(!confirm.elements[0].shape.numbered());
+    assert_eq!(
+        confirm.fallback_text(&czech()),
+        "'wipe' is irreversible. Confirm to proceed.\nPotvrdit / Zrušit"
+    );
+    // Only the exact pair, in the engine's order: anything else is an ordinary choice.
+    for options in [
+        vec![("cancel", "Cancel"), ("confirm", "Confirm")],
+        vec![("confirm", "Confirm")],
+        vec![
+            ("confirm", "Confirm"),
+            ("cancel", "Cancel"),
+            ("later", "Later"),
+        ],
+        vec![("continue", "Continue"), ("not_now", "Not now")],
+    ] {
+        assert!(choices("3-1", &options).shape.numbered(), "{options:?}");
+    }
+    assert!(!form("4-1").shape.numbered());
+}
+
 // ------------------------------------------------------------------ the port
 
 /// A channel that implements only `send`, as every channel but the hub's does.

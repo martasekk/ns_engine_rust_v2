@@ -213,6 +213,8 @@ id), and the flow note lists a choice role's options ("reason: one of damaged, w
   purpose is not `Confirm` is read as that option, recorded with `typed: Some(<the raw text>)`. This is how the
   terminal and an over-long WhatsApp list are answered. A bare "1" never confirms an irreversible action (a web user
   sees buttons without numbers); a typed "yes" already does that, through the model. Any other text is just text.
+  So the confirm pair is never numbered on a text channel either (C-D11): `fallback_text` shows it as one line,
+  "Confirm / Cancel", and `Shape::numbered` is the one rule both the fallback and the typed-number path read.
 - **Replay.** `doubles_from` pairs each `Answered` with the `UserSaid` before it into `Doubles::answers`. A pressed
   answer is replayed as an `Incoming` with that answer; a typed one as the raw text with no answer, so the replay
   runs the typed path again. `ReplayOptions` gains the single `flow` and the `labels` the recording ran with, and
@@ -257,7 +259,7 @@ id), and the flow note lists a choice role's options ("reason: one of damaged, w
 | Web chat (`/chat`), `POST /v1/messages`, socket (`channel-tcp`) | the wire carries `elements`; the web page draws buttons (a list look past 3) | the web page draws an HTML form with typed fields | `{"text", "answer"}` |
 | Flow editor's test chat | as the web chat | as the web chat | the same, through `/api/try/turn` |
 | WhatsApp | ≤3 options, labels ≤20: reply buttons; ≤10, labels ≤24: a list; else numbered text | its first field if that is a choice, as buttons or a list; otherwise not drawn (C-D6), and the model asks one at a time, as today | `button_reply` / `list_reply` → `Answer` |
-| Terminal (`channel-cli`) | numbered text (`fallback_text`) | the "please send" line | typed numbers |
+| Terminal (`channel-cli`) | numbered text (`fallback_text`); the confirm pair unnumbered, "Confirm / Cancel" (C-D11) | the "please send" line | typed numbers; for the confirm pair, a typed word the model reads |
 
 - **Wire** (channel-http and channel-tcp, one shared shape): out gains `"elements": [...]`, left out when empty, so
   every existing client and wire test reads the same bytes. An element on the wire: `{"id", "kind": "choices" |
@@ -300,7 +302,8 @@ the first shop is Czech. They come from the company config (C-D4): `[chat.labels
 
 ## Decisions (owner)
 
-Approved 3 Dec 2026: every row as proposed, so C-D2 (a) (CE-0 is not run), C-D4 (a) and C-D5 (a).
+Approved 3 Dec 2026: every row as proposed, so C-D2 (a) (CE-0 is not run), C-D4 (a) and C-D5 (a). C-D11 added and
+decided 4 Dec.
 
 | # | Question | Proposed |
 |---|---|---|
@@ -314,6 +317,7 @@ Approved 3 Dec 2026: every row as proposed, so C-D2 (a) (CE-0 is not run), C-D4 
 | C-D8 | How often a form is shown | **When the flow starts waiting, and when what it waits for changes**; between those it stays answerable but is not shown again |
 | C-D9 | Channels declaring what they draw | **Not now**: the engine offers the same everywhere and each channel draws down. Add a recorded per-message capability only if the live checks need it |
 | C-D10 | Turning it on | **Per company `[chat] elements`, off by default**, on in the test chat; production only after CE-4's live check, knowing a rollback past CE-2 cannot read those sessions |
+| C-D11 | The confirm pair on a text-only channel (4 Dec, found in CE-2a: "1. Confirm" invited a "1" that must not confirm) | **Unnumbered, "Confirm / Cancel"; a typed word goes to the model as a typed "yes" does.** Owner, 4 Dec: "Unnumbered, model reads". Option (b), numbered with a typed "1" confirming, was not taken |
 
 ## New public items (approval needed before code)
 
@@ -564,3 +568,12 @@ WhatsApp's fallback (`cta_url` per product, or text). Not before DS-8's real-ind
     be replayed exactly; that was so before this plan, and the replay test uses one that does not.
   - `node scripts/verify.mjs`: fmt, check-deps, lint-debt (13 of 13), clippy and tests (1625 passed, 0 failed, 8
     ignored) ok; **failed at cargo-deny** on the same 9 advisories.
+- 2026-12-04. **C-D11 decided** by the owner, "Unnumbered, model reads": on a text-only channel the confirm pair is
+  one unnumbered line ("Potvrdit / Zrušit"), so the terminal never invites the bare "1" that does not confirm, and a
+  typed "confirm" or "yes" goes to the model as before. Built: `nscore::chat::{CONFIRM, CANCEL}` (moved from the
+  engine) and `Shape::numbered()`, false only for options exactly `[confirm, cancel]` and for forms; CE-2b's typed
+  numbers read the same method. Known edge: a flow choice whose options are exactly that pair is shown unnumbered too
+  (it is still answerable by press, and by a typed label through the model). Tests: the pair's fallback in Czech,
+  the cases that stay numbered, and the engine's offer falling back unnumbered.
+  `node scripts/verify.mjs`: fmt, check-deps, lint-debt (13 of 13), clippy and tests (1626 passed, 0 failed, 8
+  ignored) ok; **failed at cargo-deny** on the same 9 advisories.

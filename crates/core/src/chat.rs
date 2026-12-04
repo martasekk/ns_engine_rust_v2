@@ -29,18 +29,28 @@ impl Reply {
     }
 
     /// The reply for a channel that draws nothing but text: the text, then each element as
-    /// numbered lines ("1. Continue") or as one line naming the details asked for ("Please send:
-    /// Order number, Email"). The one place that wording lives. With no elements it is the text,
+    /// numbered lines ("1. Continue"), the confirm pair as one unnumbered line ("Confirm / Cancel",
+    /// see [`Shape::numbered`]), or one line naming the details asked for ("Please send: Order
+    /// number, Email"). The one place that wording lives. With no elements it is the text,
     /// unchanged.
     pub fn fallback_text(&self, labels: &Labels) -> String {
         let mut out = self.text.clone();
         for element in &self.elements {
             match &element.shape {
-                Shape::Choices { options } => {
+                Shape::Choices { options } if element.shape.numbered() => {
                     for (n, choice) in options.iter().enumerate() {
                         out.push('\n');
                         out.push_str(&format!("{}. {}", n + 1, choice.label));
                     }
+                }
+                Shape::Choices { options } => {
+                    let words = options
+                        .iter()
+                        .map(|c| c.label.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" / ");
+                    out.push('\n');
+                    out.push_str(&words);
                 }
                 Shape::Form { fields } => {
                     if fields.is_empty() {
@@ -79,6 +89,28 @@ pub enum Shape {
     Choices { options: Vec<Choice> },
     /// Typed fields, one per detail of a flow.
     Form { fields: Vec<Field> },
+}
+
+/// The option id of the engine's confirm button on a staged action.
+pub const CONFIRM: &str = "confirm";
+/// The option id of the engine's cancel button on a staged action.
+pub const CANCEL: &str = "cancel";
+
+impl Shape {
+    /// Whether a channel that draws only text shows this as numbered lines, and so whether a
+    /// typed number may answer it. Every choice is, except the engine's confirm pair (options
+    /// exactly [`CONFIRM`], [`CANCEL`], in that order): a bare number never confirms an
+    /// irreversible action, so the pair is shown unnumbered, and a typed "confirm" or "yes" goes to
+    /// the model as it did before elements (owner, 4 Dec 2026). A form is never numbered.
+    pub fn numbered(&self) -> bool {
+        match self {
+            Shape::Choices { options } => {
+                let ids: Vec<&str> = options.iter().map(|c| c.id.as_str()).collect();
+                ids != [CONFIRM, CANCEL]
+            }
+            Shape::Form { .. } => false,
+        }
+    }
 }
 
 /// One option of a choice. The id matches `[A-Za-z0-9_.-]{1,64}` ([`valid_choice_id`]).

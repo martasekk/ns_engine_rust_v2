@@ -228,6 +228,16 @@ async fn a_staged_action_offers_confirm_and_cancel_in_the_companys_words() {
         }]
     );
 
+    // A channel that draws only text shows the pair unnumbered (owner, 4 Dec 2026), so it never
+    // invites the bare "1" that does not confirm.
+    assert!(
+        reply
+            .fallback_text(&czech())
+            .ends_with("\nPotvrdit / Zrušit"),
+        "{}",
+        reply.fallback_text(&czech())
+    );
+
     let events = store.load(&sid).await.unwrap();
     let pending = events
         .iter()
