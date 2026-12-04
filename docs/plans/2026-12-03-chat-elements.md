@@ -597,3 +597,13 @@ WhatsApp's fallback (`cta_url` per product, or text). Not before DS-8's real-ind
     "1 please" and "yes" are text the classifier reads; a press one turn late is text; elements off offers nothing.
   - `node scripts/verify.mjs`: fmt, check-deps, lint-debt (13 of 13), clippy and tests (1635 passed, 0 failed, 8
     ignored) ok; **failed at cargo-deny** on the same 9 advisories.
+  - Follow-up the same day: the replay tests of Continue, Continue while travel waits, Not now and the typed numbers
+    now add a turn 4 that asks the classifier before replaying, so a decided press cannot take a recorded answer out
+    of turn (`RecordedClassifier` reads only decisions with probabilities, or `kept_on_error`; a press has neither).
+    All pass.
+  - **Carried into CE-2c:** `typed_choice` must apply the same liveness rule `accept` will use for a details offer
+    (its flow still waits), or a stale details choice could take a "2", or sit beside a resume offer and make "1"
+    text. And when CE-2c reads `[chat] elements` in `factory.rs`, the shortcut comment's hub clause goes: after
+    C-D11 and typed numbers the hub's text fallback works, and the evolution pass is the one blocker.
+    `node scripts/verify.mjs` again: lint-debt, clippy and tests (1635 passed, 0 failed, 8 ignored) ok; cargo-deny
+    fails on the same 9 advisories.

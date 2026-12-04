@@ -734,6 +734,16 @@ impl Paused {
         *self.jev.calls.lock().unwrap()
     }
 
+    /// One more turn that asks the classifier, then a replay of the whole conversation: a decided
+    /// press must not take a recorded answer out of turn from a later turn that really asked.
+    async fn asks_again_and_replays(&self) {
+        let before = self.jev_calls();
+        self.typed("and what is the weather like?", Some("general"))
+            .await;
+        assert_eq!(self.jev_calls(), before + 1);
+        self.replays().await;
+    }
+
     async fn replays(&self) {
         let recorded = self.events().await;
         let replayed = replay_with(
@@ -818,7 +828,7 @@ async fn continue_puts_the_paused_flow_back_without_asking_the_classifier() {
         &turn3[1].kind,
         EventKind::Answered { typed: None, .. }
     ));
-    chat.replays().await;
+    chat.asks_again_and_replays().await;
 }
 
 /// Continue while another flow waits leaves that one as the classifier's return would: interrupted,
@@ -845,7 +855,7 @@ async fn continue_while_another_flow_waits_swaps_the_pause() {
         })
     );
     assert_eq!(reply.elements, vec![resume_pair("3-1")]);
-    chat.replays().await;
+    chat.asks_again_and_replays().await;
 }
 
 #[tokio::test]
@@ -868,7 +878,7 @@ async fn not_now_keeps_what_is_on_asks_nothing_and_offers_nothing_again() {
     assert!(
         matches!(&of_turn(&events, 3)[0].kind, EventKind::UserSaid { text } if text == "Not now")
     );
-    chat.replays().await;
+    chat.asks_again_and_replays().await;
 }
 
 /// A typed option number answers the one numbered choice live, and the raw text is kept for replay.
@@ -896,7 +906,7 @@ async fn a_typed_number_answers_the_live_choice() {
             }
             other => panic!("{typed:?}: expected Answered, got {other:?}"),
         }
-        chat.replays().await;
+        chat.asks_again_and_replays().await;
     }
 }
 
