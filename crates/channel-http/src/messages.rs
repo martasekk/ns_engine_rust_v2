@@ -19,7 +19,6 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use nscore::Incoming;
 use nsidentity::Hello;
 
 use crate::http::{Request, Response};
@@ -62,16 +61,26 @@ pub(crate) async fn one_message(
         // The shard is shutting down. Retryable, and said so.
         return Response::refused(503);
     };
-    let incoming = Incoming::text(session.clone(), body.text);
+    // An answer that names neither or both of a choice and values is a
+    // malformed body, as on the socket.
+    let Some(incoming) = crate::wire::incoming(session.clone(), body.text, body.answer) else {
+        return Response::refused(400);
+    };
     if !serve.hub.hand_over(&tx, incoming).await {
         return Response::refused(503);
     }
 
     match tokio::time::timeout(serve.cfg.reply_timeout, replies.recv()).await {
-        Ok(Some(text)) => Response::json(
-            200,
-            &serde_json::json!({ "session": session.0, "text": text }),
-        ),
+        Ok(Some(out)) => {
+            match serde_json::to_value(crate::wire::Reply::new(&session.0, &out.reply)) {
+                Ok(body) => Response::json(200, &body),
+                // Strings and maps of strings always serialize; said anyway rather than assumed.
+                Err(e) => {
+                    eprintln!("http: {peer}: a reply did not serialize ({e})");
+                    Response::refused(500)
+                }
+            }
+        }
         // The sink was released without a reply, which can only be the hub
         // going down under us.
         Ok(None) => Response::refused(503),

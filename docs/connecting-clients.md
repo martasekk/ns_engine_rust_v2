@@ -134,6 +134,37 @@ displacing the first.
 A refused hello is closed with nothing explained — a caller that failed it
 learns only that it failed. The log line says which refusal it was.
 
+### Buttons, lists and forms (a company with `[chat] elements = true`)
+
+A reply may carry `elements` under its text: a choice to press, or a form
+of typed fields. The field is left out when a reply has none, so a client
+that ignores it reads exactly what it always did, and the text alone still
+says everything (a text-only channel shows a choice as numbered lines, and
+a typed "2" answers it).
+
+```jsonc
+// from the server: a choice (buttons up to three, a list past that, as the client likes)
+{"session": "acme/web/u1", "text": "Shall I go on?",
+ "elements": [{"id": "2-1", "kind": "choices",
+               "options": [{"id": "continue", "label": "Continue"}, {"id": "not_now", "label": "Not now"}]}]}
+// from the server: a form; input is text, email, date (YYYY-MM-DD), number or choice
+{"session": "acme/web/u1", "text": "What is it about?",
+ "elements": [{"id": "1-1", "kind": "form",
+               "fields": [{"name": "order", "label": "Order number", "input": "text"},
+                          {"name": "reason", "label": "Reason", "input": "choice",
+                           "options": [{"id": "damaged", "label": "Damaged"}]}]}]}
+// from the client: a press, and a form, each with the text the customer would read
+{"text": "Continue", "answer": {"element": "2-1", "choice": "continue"}}
+{"text": "Order number: ZR-1001", "answer": {"element": "1-1", "values": {"order": "ZR-1001"}}}
+```
+
+An answer names exactly one of `choice` and `values` (strings only); any
+other shape is a malformed frame, ignored like one. The server checks every
+answer against what it offered and is still open: one it will not take (too
+late, an option it did not offer, a field it did not ask for) is read as the
+`text` beside it. Draw every label with `textContent` or `value`, never as
+HTML: labels come from the company's flow files.
+
 ## 2. A desktop app, or anything with a socket
 
 ```
@@ -163,7 +194,7 @@ send.onclick = () => ws.send(JSON.stringify({ text: input.value }));
 ```
 
 A complete page, with the reconnect and the close codes handled, is
-`crates/channel-http/examples/web-chat.html` — about a hundred lines, meant
+`crates/channel-http/examples/web-chat.html` — about two hundred lines, elements included, meant
 to be read and thrown away rather than served from here.
 
 **Where the token comes from.** The company's own back end mints it: an
@@ -215,6 +246,10 @@ It is the same conversation as the window's, not a second kind: a reply also
 reaches any chat window holding that session. A turn that outlasts
 `[http] reply_timeout_ms` answers `504` with the session id — the turn is
 still running, and its answer is in the log and on any window that is open.
+
+The body takes an `answer` beside `text`, and the response carries `elements`,
+exactly as on the socket (section 1); an `answer` of any other shape is a
+`400`.
 
 ## 5. A platform, over webhooks
 

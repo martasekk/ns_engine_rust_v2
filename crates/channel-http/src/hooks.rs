@@ -124,9 +124,13 @@ async fn send_replies(
     endpoint: Arc<PlatformEndpoint>,
     session: SessionId,
     reply_to: ReplyTo,
-    mut replies: tokio::sync::mpsc::Receiver<String>,
+    mut replies: tokio::sync::mpsc::Receiver<Arc<nschannel_hub::Outgoing>>,
 ) {
-    while let Some(text) = replies.recv().await {
+    while let Some(out) = replies.recv().await {
+        // Text only until the platform draws elements (chat-elements plan,
+        // CE-5): the reply with its choices as numbered lines and a form as
+        // the company's own "please send" line.
+        let text = out.reply.fallback_text(&out.labels);
         let mut attempt = 1;
         loop {
             match endpoint

@@ -41,8 +41,9 @@
 //! crate knows only that something turned a hello, a bearer token or a
 //! signature into an identity.
 //!
-//! **A UI.** `examples/web-chat.html` is a page that speaks `/chat` in about
-//! a hundred lines, to be read and thrown away, not served from here.
+//! **A UI.** `examples/web-chat.html` is a page that speaks `/chat`, buttons
+//! and forms included, in about two hundred lines, to be read and thrown away,
+//! not served from here.
 //!
 //! # Map
 //!

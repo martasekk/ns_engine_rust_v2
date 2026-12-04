@@ -1,11 +1,20 @@
 <!doctype html>
 <!--
-  A custom web chat window, complete, in about a hundred lines.
+  A custom web chat window, complete, in about two hundred lines.
 
   Open it beside a running `ns-app serve` with `[http] listen` set, paste a
   token the company's back end minted, and talk. It is meant to be read and
   then thrown away: what is worth copying is the protocol, which is three
-  JSON objects and a reconnect.
+  JSON objects and a reconnect, and the elements a reply may carry.
+
+  Elements (a company with `[chat] elements = true`): a reply may carry
+  `elements`, each a choice (`kind: "choices"`, its `options`) or a form
+  (`kind: "form"`, its `fields`). A press sends `{text, answer: {element,
+  choice}}`, a form `{text, answer: {element, values}}`; the text is what the
+  customer would read, the answer what the engine checks. Every label is
+  drawn with `textContent` or `value`, never as HTML: labels come from the
+  company's flows. The server decides what is still answerable, so an older
+  element is only greyed out here once a later reply carries one.
 
   The token is minted by your back end, never in the page: an HS256 JWT
   signed with that company's key, `iss` the tenant id, `sub` an opaque
@@ -41,6 +50,18 @@
                   border: 1px solid var(--line); background: transparent; color: inherit; }
   #text { flex: 1; }
   button { cursor: pointer; }
+  button:disabled, input:disabled, select:disabled { cursor: default; opacity: .5; }
+  .choices { display: flex; flex-wrap: wrap; gap: 6px; align-self: flex-start; }
+  .choices.list { flex-direction: column; align-items: stretch; min-width: min(36ch, 86%); }
+  .choices.list button { text-align: left; }
+  .fields { flex-direction: column; align-self: flex-start; gap: 8px; padding: 10px 12px;
+            border: 1px solid var(--line); border-radius: 12px; min-width: min(40ch, 86%); }
+  .fields label { display: flex; flex-direction: column; gap: 3px; font-size: 13px; }
+  .fields label span { opacity: .75; }
+  .fields input, .fields select { font-size: 15px; }
+  .fields button { align-self: flex-end; }
+  select { font: inherit; padding: 9px 12px; border-radius: 9px; border: 1px solid var(--line);
+           background: var(--bg); color: inherit; }
 </style>
 </head>
 <body>
@@ -91,6 +112,99 @@ function say(what, kind) {
   log.scrollTop = log.scrollHeight;
 }
 
+// The elements under the latest reply that carried any. A later reply with
+// elements greys these out; the server would read an answer to them as text.
+let live = [];
+
+function spent(box) {
+  box.querySelectorAll("button, input, select").forEach((c) => { c.disabled = true; });
+}
+
+function draw(elements) {
+  if (!Array.isArray(elements) || elements.length === 0) return;
+  live.forEach(spent);
+  live = [];
+  for (const element of elements) {
+    const box = element.kind === "form" ? drawForm(element) : drawChoices(element);
+    if (!box) continue;
+    log.append(box);
+    live.push(box);
+  }
+  log.scrollTop = log.scrollHeight;
+}
+
+// Sends an answer with its readable text, and greys out what it answered.
+function answer(what, given, box) {
+  if (!socket || socket.readyState !== WebSocket.OPEN) return;
+  socket.send(JSON.stringify({ text: what, answer: given }));
+  say(what, "mine");
+  spent(box);
+}
+
+// Buttons up to three options, a list past that.
+function drawChoices(element) {
+  if (!Array.isArray(element.options)) return null;
+  const box = document.createElement("div");
+  box.className = "choices" + (element.options.length > 3 ? " list" : "");
+  for (const option of element.options) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = option.label;
+    button.onclick = () => answer(option.label, { element: element.id, choice: option.id }, box);
+    box.append(button);
+  }
+  return box;
+}
+
+// The input types a field may ask for, and nothing else: a type the page
+// does not know is a text field, never whatever string the wire carried.
+const INPUT_TYPES = { text: "text", email: "email", date: "date", number: "number" };
+
+function drawForm(element) {
+  if (!Array.isArray(element.fields)) return null;
+  const form = document.createElement("form");
+  form.className = "fields";
+  const controls = [];
+  for (const field of element.fields) {
+    const label = document.createElement("label");
+    const name = document.createElement("span");
+    name.textContent = field.label;
+    let control;
+    if (field.input === "choice" && Array.isArray(field.options)) {
+      control = document.createElement("select");
+      control.append(new Option("", ""));
+      for (const option of field.options) control.append(new Option(option.label, option.id));
+    } else {
+      control = document.createElement("input");
+      control.type = INPUT_TYPES[field.input] || "text";
+      if (control.type === "number") control.step = "any";
+    }
+    label.append(name, control);
+    form.append(label);
+    controls.push({ field, control });
+  }
+  const send = document.createElement("button");
+  send.type = "submit";
+  send.textContent = "send";
+  form.append(send);
+  form.onsubmit = (event) => {
+    event.preventDefault();
+    // Only what was filled in; the engine asks again for the rest.
+    const values = {};
+    const said = [];
+    for (const { field, control } of controls) {
+      const value = control.value.trim();
+      if (!value) continue;
+      values[field.name] = value;
+      const shown = control.tagName === "SELECT" ? control.selectedOptions[0].textContent : value;
+      said.push(field.label + ": " + shown);
+    }
+    if (said.length === 0) return;
+    answer(said.join(", "), { element: element.id, values }, form);
+  };
+  return form;
+}
+
 function ready(open) {
   text.disabled = !open;
   composer.querySelector("button").disabled = !open;
@@ -111,6 +225,7 @@ function connect() {
   socket.onmessage = (event) => {
     const reply = JSON.parse(event.data);
     say(reply.text, "theirs");
+    draw(reply.elements);
   };
 
   socket.onclose = (event) => {

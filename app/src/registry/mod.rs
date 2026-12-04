@@ -985,4 +985,102 @@ mod tests {
         assert!(report.contains("requests=42"), "{report}");
         assert!(report.contains("tenant beta: turns=1"), "{report}");
     }
+
+    /// A company engine that answers its first message with a reply carrying
+    /// an element, in the company's own words, then stays up.
+    struct ElementsRun {
+        channel: Arc<dyn Channel>,
+        reply: nscore::chat::Reply,
+        labels: nscore::chat::Labels,
+    }
+
+    impl RunTenant for ElementsRun {
+        fn run(self, _shard: ShardSlots) -> BoxFuture<'static, Result<(), EngineError>> {
+            Box::pin(async move {
+                if let Ok(incoming) = self.channel.recv().await {
+                    let _ = self
+                        .channel
+                        .send_reply(&incoming.session, &self.reply, &self.labels)
+                        .await;
+                }
+                std::future::pending().await
+            })
+        }
+    }
+
+    /// Chat-elements plan, CE-3: through the registry, with its counting
+    /// wrapper in place and the real hub behind it, a company's reply reaches
+    /// the window whole: its elements and the company's labels, not the text
+    /// fallback.
+    #[tokio::test]
+    async fn a_companys_reply_reaches_the_window_with_its_elements() {
+        use nscore::chat::{Choice, Element, ElementId, Labels, Reply, Shape};
+        let hub = nschannel_hub::Hub::new();
+        let _open = hub.ingress();
+        let session = SessionId("acme/web/u1".into());
+        let (_window, mut replies) = hub.attach(&session);
+        let reply = Reply {
+            text: "Mám pokračovat?".into(),
+            elements: vec![Element {
+                id: ElementId("2-1".into()),
+                shape: Shape::Choices {
+                    options: vec![
+                        Choice {
+                            id: "confirm".into(),
+                            label: "Potvrdit".into(),
+                        },
+                        Choice {
+                            id: "cancel".into(),
+                            label: "Zrušit".into(),
+                        },
+                    ],
+                },
+            }],
+        };
+        let labels = Labels {
+            confirm: "Potvrdit".into(),
+            cancel: "Zrušit".into(),
+            please_send: "Pošlete prosím".into(),
+            ..Labels::default()
+        };
+        let build: BuildTenant<ElementsRun> = Arc::new({
+            let (reply, labels) = (reply.clone(), labels.clone());
+            move |_tenant, channel| {
+                let (reply, labels) = (reply.clone(), labels.clone());
+                Box::pin(async move {
+                    Ok(ElementsRun {
+                        channel,
+                        reply,
+                        labels,
+                    })
+                })
+            }
+        });
+        let registry = Arc::new(TenantRegistry::new(
+            build,
+            hub.clone(),
+            ShardSlots::new(4),
+            RegistryLimits::default(),
+        ));
+        let tx = hub
+            .sender_for("acme")
+            .expect("an open hub has a queue for it");
+        assert!(
+            hub.hand_over(&tx, Incoming::text(session.clone(), "hi".into()))
+                .await
+        );
+        registry.resolve("acme").await.expect("acme builds");
+
+        let out = tokio::time::timeout(Duration::from_secs(5), replies.recv())
+            .await
+            .expect("a reply in time")
+            .expect("the window is held");
+        assert_eq!(out.reply, reply, "the elements, not the text fallback");
+        assert_eq!(out.labels, labels);
+        assert_eq!(
+            registry.stats_for("acme").replies(),
+            1,
+            "counted on the way"
+        );
+    }
 }

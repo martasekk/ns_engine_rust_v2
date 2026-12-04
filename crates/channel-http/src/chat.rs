@@ -3,7 +3,8 @@
 //!
 //! This is `ns-channel-tcp`'s connection with a different envelope, and
 //! deliberately not a different protocol: the same hello, the same
-//! `{"text":…}` in, the same `{"session":…,"text":…}` out. A desktop app can
+//! `{"text":…}` in (with an `answer` when it answers an element), the same
+//! `{"session":…,"text":…}` out (with `elements` when the reply has some). A desktop app can
 //! speak either; a browser can only speak this one. Anything either of them
 //! learns about the other's shape is therefore worth nothing, which is the
 //! point — one client, two transports, one wire.
@@ -15,7 +16,7 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use nscore::Incoming;
+use nschannel_hub::Outgoing;
 use nsidentity::Hello;
 use tokio::io::BufReader;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
@@ -31,7 +32,7 @@ const PING_EVERY: std::time::Duration = std::time::Duration::from_secs(25);
 
 /// What the writing task sends, whoever asked for it.
 enum Out {
-    Reply(String),
+    Reply(Arc<Outgoing>),
     /// A keepalive this task sends itself.
     Ping,
     /// The answer to a peer's ping, carrying its payload back.
@@ -165,16 +166,23 @@ pub(crate) async fn serve(
                 break;
             }
         };
-        let text = match serde_json::from_str::<crate::wire::Text>(text.trim()) {
-            Ok(t) => t.text,
+        // Ignored rather than fatal, exactly as on the socket: a client that
+        // sends one bad frame keeps its conversation.
+        let incoming = match serde_json::from_str::<crate::wire::Text>(text.trim()) {
+            Ok(t) => match crate::wire::incoming(session.clone(), t.text, t.answer) {
+                Some(incoming) => incoming,
+                None => {
+                    eprintln!(
+                        "http: {peer}: ignoring a frame whose answer names neither or both of a                          choice and values"
+                    );
+                    continue;
+                }
+            },
             Err(e) => {
-                // Ignored rather than fatal, exactly as on the socket: a
-                // client that sends one bad frame keeps its conversation.
                 eprintln!("http: {peer}: ignoring a malformed frame ({e})");
                 continue;
             }
         };
-        let incoming = Incoming::text(session.clone(), text);
         // Looked up per message, so this waits on the queue that company has
         // at this moment and holds up nobody else's.
         let Some(tx) = serve.hub.sender_for(&tenant) else {
@@ -195,7 +203,7 @@ pub(crate) async fn serve(
 async fn write_out(
     mut w: OwnedWriteHalf,
     session: nscore::SessionId,
-    mut replies: mpsc::Receiver<String>,
+    mut replies: mpsc::Receiver<Arc<Outgoing>>,
     mut control: mpsc::Receiver<Out>,
 ) {
     // A chat window is idle between turns, and an idle connection is what a
@@ -210,7 +218,7 @@ async fn write_out(
     loop {
         let out = tokio::select! {
             reply = replies.recv() => match reply {
-                Some(text) => Out::Reply(text),
+                Some(out) => Out::Reply(out),
                 // The sink was released: this window is over.
                 None => return,
             },
@@ -221,14 +229,10 @@ async fn write_out(
             },
         };
         let wrote = match out {
-            Out::Reply(text) => {
-                let line = serde_json::to_string(&crate::wire::Reply {
-                    session: &session.0,
-                    text: &text,
-                })
-                .expect("two strings serialize");
-                ws::write_text(&mut w, &line).await
-            }
+            Out::Reply(out) => match crate::wire::Reply::new(&session.0, &out.reply).line() {
+                Some(line) => ws::write_text(&mut w, &line).await,
+                None => Ok(()),
+            },
             Out::Ping => ws::write_frame(&mut w, 0x9, b"").await,
             Out::Pong(payload) => ws::write_frame(&mut w, 0xa, &payload).await,
             Out::Close(code) => {

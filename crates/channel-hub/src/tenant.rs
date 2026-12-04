@@ -7,7 +7,7 @@ use nscore::{Channel, ChannelError, Incoming, SessionId};
 use tokio::sync::{mpsc, Mutex};
 
 use crate::hub::Hub;
-use crate::outbound::deliver;
+use crate::outbound::{deliver, Outgoing};
 
 /// The engine's side of one company: its own inbound queue, and the one sink
 /// map every reply goes back through — sessions are unique across companies
@@ -56,7 +56,23 @@ impl Channel for TenantChannel {
     }
 
     async fn send(&self, session: &SessionId, text: &str) -> Result<(), ChannelError> {
-        deliver(&self.hub, session, text);
+        deliver(&self.hub, session, Arc::new(Outgoing::text(text)));
+        Ok(())
+    }
+
+    /// The reply whole, with the company's words for drawing it as text: each
+    /// window's ingress draws the elements it can (chat-elements plan).
+    async fn send_reply(
+        &self,
+        session: &SessionId,
+        reply: &nscore::chat::Reply,
+        labels: &nscore::chat::Labels,
+    ) -> Result<(), ChannelError> {
+        let out = Outgoing {
+            reply: reply.clone(),
+            labels: labels.clone(),
+        };
+        deliver(&self.hub, session, Arc::new(out));
         Ok(())
     }
 }

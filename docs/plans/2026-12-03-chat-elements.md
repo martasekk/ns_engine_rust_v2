@@ -1,6 +1,6 @@
 # Chat elements: buttons, choice lists, forms and cards in the conversation (3 Dec 2026)
 
-State: **approved 3 Dec 2026 (C-D1 to C-D10 as proposed, the new public items and the test changes; owner: "yes" to "Approve the chat-elements plan as recommended?")**. CE-1, CE-2a, CE-2b and CE-2c built 4 Dec on `claude/competent-keller-3fbade` (main merged in 4 Dec; verify all green). One Fable review (approve with changes: all nine required changes
+State: **approved 3 Dec 2026 (C-D1 to C-D10 as proposed, the new public items and the test changes; owner: "yes" to "Approve the chat-elements plan as recommended?")**. CE-1 to CE-3 built 4 Dec on `claude/competent-keller-3fbade` (main merged in 4 Dec; verify all green). One Fable review (approve with changes: all nine required changes
 and most suggestions are in this text, see Log). Step ids `CE-<n>`, decisions `C-D<n>`. Rules:
 `CLAUDE.md`, `docs/rust-guardrails.md`.
 Related: `archive/2026-12-02-flow-closing.md` (the nudge fix: the paused-flow offer is decided in code, as a
@@ -142,8 +142,8 @@ message limits, and whether `list_reply.description` is present when empty.
   tests it through the registry.
 - `Engine::run_turn_full(Incoming) -> Result<Reply, EngineError>`; `run_turn` stays, returning `reply.text`, so its
   125 callers do not change. `dispatch.rs` calls the new one and `send_reply`. `Said` stays text.
-- **The hub** carries `Arc<Reply>` in its sinks instead of `String`; `deliver` takes a `Reply`. Each ingress turns it
-  into its own wire.
+- **The hub** carries `Arc<Outgoing>` in its sinks instead of `String` (`Outgoing { reply, labels }`, owner 4 Dec, see
+  Log); `deliver` takes one. Each ingress turns it into its own wire.
 
 ### A switch, because of old binaries
 
@@ -331,7 +331,8 @@ decided 4 Dec.
 - `FlowDef::inputs`, `nscore::flow::DetailInput`, new `FlowError` variants, `FlowDef::warnings()`.
 - `Engine::run_turn_full`; `SessionState::offers`; `ReplayOptions::{flow, labels}`; `Doubles::answers`; the
   engine's config gains `chat_elements: bool` and `labels: Labels`.
-- `channel-hub`: sinks and `deliver` carry `Arc<Reply>`; `attach` returns a receiver of them.
+- `channel-hub`: sinks and `deliver` carry `Arc<Outgoing>`, a new public struct `{ reply: Reply, labels: Labels }`
+  (owner 4 Dec, in place of `Arc<Reply>`); `attach` returns a receiver of them.
 - `channel-http`: `Platform::reply_with` (default method); `Arrival::answer`; the wire fields `elements` (out) and
   `answer` (in), shared with `channel-tcp`.
 - Config: `[chat] elements` (C-D10) and `[chat.labels]` (C-D4).
@@ -487,7 +488,7 @@ WhatsApp's fallback (`cta_url` per product, or text). Not before DS-8's real-ind
 - [x] CE-2b, continue and not now (4 Dec)
 - [x] CE-2c (engine, the evolution pass and the switch; 4 Dec). Sample flows keep no `inputs`: the owner
   chose to add them through the editor in CE-4
-- [ ] CE-3 (hub, web chat, socket)
+- [x] CE-3 (hub, web chat, socket; 4 Dec)
 - [ ] CE-4 (test chat and editor; `returns` gets its `inputs` through the editor before the live check). main (with `one-app-ui` and the advisory fixes) is merged into this branch
   (4 Dec), so it can start
 - [ ] CE-5 (WhatsApp). CE-0 not needed (C-D2 (a)); CE-6 later, with its own approval
@@ -671,3 +672,39 @@ WhatsApp's fallback (`cta_url` per product, or text). Not before DS-8's real-ind
   test `every_sample_flow_round_trips_and_has_no_inputs` stays as it is. `returns` gets order number, email and
   reason through the flow editor in CE-4, before its live check; CE-3 checks the web chat page against a flow with
   inputs written for that check.
+- **4 Dec, CE-3 (hub, web chat, socket, HTTP routes).** Asked and decided first: the hub's sinks were planned to carry
+  `Arc<Reply>`, but the WhatsApp reply path still sends text until CE-5 and that text needs the company's labels
+  ("Please send" under a form; CE-5's lists need "Choose"). Owner, asked "How should labels reach it?": **"New Outgoing
+  type (Recommended)"**. So `nschannel_hub::Outgoing { reply, labels }` (public, with `Outgoing::text`) is what a sink
+  carries; `TenantChannel` overrides `send_reply` and delivers the reply whole with the labels it was given, and `send`
+  delivers `Outgoing::text`. The three hub tests read `.reply.text`, same strings.
+  - **Wire** (`channel-http/src/wire.rs` and `channel-tcp/src/wire.rs`, one shape kept as two `pub(crate)` copies, as
+    the crates already did for `Text` and `Reply`): out gains `elements`, left out when empty, each `{"id", "kind":
+    "choices" | "form", "options" | "fields": [{"name", "label", "input", "options"?}]}`, never the purpose; in gains
+    `answer`, `{"element", "choice"}` or `{"element", "values"}` (strings only, unknown keys refused). An answer with
+    neither or both, or of any other shape, makes the frame malformed: ignored on the socket and the WebSocket, a `400`
+    on `POST /v1/messages`. The two `expect("two strings serialize")` are gone: a reply that does not serialize is
+    logged and dropped. `messages.rs` answers with the same shape (bytes unchanged without elements); `hooks.rs` sends
+    `fallback_text` in the company's words. `Platform::reply_with` and `Arrival::answer` stay with CE-5.
+  - **Page** (`crates/channel-http/examples/web-chat.html`): buttons up to 3 options, a list past that, a form with
+    typed inputs from a fixed list (`text`, `email`, `date`, `number`; a select for a choice; anything else is
+    text), every label through `textContent` or `value`; an older element greys out once a later reply carries one, or
+    once answered; a press sends its label as `text`, a form "Label: value, …" and only the filled fields.
+    `docs/connecting-clients.md` documents the wire (section 1, and the `POST` body).
+  - Tests: `channel-http/tests/wire.rs` 5 more (a reply with choices and one with a form reach two web windows as the
+    shared bytes, a plain reply unchanged; a press and a form arrive as `Incoming` with the answer; 4 malformed answers
+    ignored and the window stays; a posted answer gets the elements in its response and a malformed one is a 400; a
+    WhatsApp reply is the fallback with Czech "Pošlete prosím"); `channel-tcp/tests/wire.rs` 3 more (the same bytes on
+    two connections, the answer line, the malformed lines); `registry/mod.rs` 1 (the real hub as the source,
+    `CountedChannel` in place: a company's reply with Czech labels reaches the window whole, counted once).
+  - Browser check (headless Chrome over CDP, 900 and 380 px): the page against a wire double (a node script serving the
+    page and speaking `/chat` with canned replies), not a running shard, so no model was called; the server side of the
+    same bytes is what the Rust tests above check. A three-field form (text, email, a select of four) with a label
+    `<b>Something else</b>` shown as text; filling two fields sent `{"text":"Order number: ZR-1001, Reason: Wrong
+    item","answer":{"element":"1-1","values":{"order":"ZR-1001","reason":"wrong_item"}}}`; the four-option list,
+    then the confirm pair as buttons, each greyed out once answered; no console errors. The end-to-end check with a
+    real flow and model is CE-4's live check.
+  - `node scripts/verify.mjs`: the first run failed one test outside this step,
+    `recall_eval::tests::facts_without_a_vector_are_counted` (an extra `OverBudget` fallback, a time budget, while
+    another cargo build loaded the machine); it passed alone and in the second run, which passed every step (fmt,
+    check-deps, lint-debt 13 of 13, node checks, clippy, tests 1679 passed, 0 failed, 8 ignored, cargo-deny).
