@@ -296,9 +296,9 @@ the first shop is Czech. They come from the company config (C-D4): `[chat.labels
   not happened.
 - **The test chat** turns elements on for itself, returns the reply's `elements` beside `reply`, draws them as the
   web chat does, posts presses and form values as `answer`, and its step list shows `answered` and `offered` lines.
-- **Before the editor exists** (CE-2), the sample flows in `app/src/admin/sample_flows/` get `inputs` written by hand
-  (`returns`: order number as text, email as email, reason as a choice), so the elements can be seen in the test
-  chat as soon as CE-4's page part lands.
+- **The sample flows stay without `inputs`** (owner, 4 Dec: "Leave to CE-4 editor", replacing the hand-written
+  inputs planned here for CE-2). `returns` gets its inputs (order number as text, email as email, reason as a choice)
+  through the flow editor in CE-4, which is also its first real use; the CE-1 test that the samples carry none stays.
 
 ## Decisions (owner)
 
@@ -415,7 +415,7 @@ carries an element, `textContent` only).
   two windows on one session; an `answer` frame reaches the engine as an `Incoming` with the answer; a malformed
   `answer` is ignored like a malformed frame; **through the registry** (`CountedChannel` in place), a company's reply
   reaches the window with its elements. The page checked in a browser (headless Chrome, as one-app-ui's passes),
-  against the sample flows.
+  against a flow with inputs written for the check (the sample flows carry none until CE-4's editor).
 
 ### CE-4. The test chat and the flow editor (app), after `one-app-ui` is merged
 Files: `app/src/admin/try_chat.rs` (elements on, `run_turn_full`, `elements` in the response, `answer` in the
@@ -485,10 +485,10 @@ WhatsApp's fallback (`cta_url` per product, or text). Not before DS-8's real-ind
 - [x] CE-1, the types and the port (4 Dec; no behaviour: nothing offers an element yet)
 - [x] CE-2a, confirm and cancel (4 Dec)
 - [x] CE-2b, continue and not now (4 Dec)
-- [x] CE-2c (engine, the evolution pass and the switch; 4 Dec). Sample flows keep no `inputs` until the owner
-  decides how (see Log)
+- [x] CE-2c (engine, the evolution pass and the switch; 4 Dec). Sample flows keep no `inputs`: the owner
+  chose to add them through the editor in CE-4
 - [ ] CE-3 (hub, web chat, socket)
-- [ ] CE-4 (test chat and editor). main (with `one-app-ui` and the advisory fixes) is merged into this branch
+- [ ] CE-4 (test chat and editor; `returns` gets its `inputs` through the editor before the live check). main (with `one-app-ui` and the advisory fixes) is merged into this branch
   (4 Dec), so it can start
 - [ ] CE-5 (WhatsApp). CE-0 not needed (C-D2 (a)); CE-6 later, with its own approval
 
@@ -667,3 +667,7 @@ WhatsApp's fallback (`cta_url` per product, or text). Not before DS-8's real-ind
 - **4 Dec, main merged into the branch** (owner: "Yes, merge main"): `one-app-ui` and the 9 advisory fixes
   (`162077a`), no conflicts. `node scripts/verify.mjs`: all steps passed (fmt, check-deps, lint-debt 13 of 13, node
   checks of `flows.js` and `settings.js`, clippy, tests 1670 passed, 0 failed, 8 ignored, cargo-deny ok).
+- **4 Dec, owner's decision on the sample flows** ("Leave to CE-4 editor"): they stay without `inputs`, and the CE-1
+  test `every_sample_flow_round_trips_and_has_no_inputs` stays as it is. `returns` gets order number, email and
+  reason through the flow editor in CE-4, before its live check; CE-3 checks the web chat page against a flow with
+  inputs written for that check.
