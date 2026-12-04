@@ -309,16 +309,27 @@ impl Engine {
         // take from the customer. A choice's label becomes its id, derived from the words it was
         // read from; anything the input refuses is malformed, for the model to ask again.
         let mut value = value;
-        if let Some((label, input)) = self.detail_input(cx.flow, &key) {
+        let mut key = key;
+        if let Some((slot, label, input)) = self.detail_input(cx.flow, &key) {
+            // A spelling variant of the slot is the slot, before the check, so an unchecked
+            // value cannot reach it under another spelling.
+            key = slot.to_string();
             match input.check(&value) {
                 Ok(checked) => {
-                    if matches!(input, nscore::chat::Input::Choice { .. }) && checked != value {
+                    if let nscore::chat::Input::Choice { options } = input {
+                        // The id is derived from the words of its label: where the customer said
+                        // them this turn, else from whatever grounded the model's value.
+                        let said = options
+                            .iter()
+                            .find(|c| c.id == checked)
+                            .and_then(|c| said_span(cx.log.events(), cx.turn, &c.label));
                         for (k, tv) in classified_args.iter_mut() {
                             if k == "value" {
+                                let from = said.clone().unwrap_or_else(|| tv.prov.clone());
                                 tv.value = serde_json::json!(checked);
                                 tv.prov = nscore::Provenance::Transform {
                                     func: CHOICE_TRANSFORM.into(),
-                                    inputs: vec![tv.prov.clone()],
+                                    inputs: vec![from],
                                 };
                             }
                         }
@@ -625,6 +636,31 @@ impl Engine {
 /// The provenance function of a choice's id, derived from the words of its label.
 const CHOICE_TRANSFORM: &str = "choice";
 
+/// Where `label` stands in what the customer said on `turn`, ignoring case, as a `UserInput` span.
+fn said_span(events: &[nscore::Event], turn: u32, label: &str) -> Option<nscore::Provenance> {
+    let text = events.iter().rev().find_map(|e| match &e.kind {
+        EventKind::UserSaid { text } if e.turn == turn => Some(text.as_str()),
+        _ => None,
+    })?;
+    let same = |a: char, b: char| a.to_lowercase().eq(b.to_lowercase());
+    text.char_indices().find_map(|(start, _)| {
+        let mut rest = text[start..].char_indices();
+        let mut end = start;
+        for want in label.chars() {
+            let (at, got) = rest.next()?;
+            if !same(got, want) {
+                return None;
+            }
+            end = start + at + got.len_utf8();
+        }
+        (end > start).then(|| nscore::Provenance::UserInput {
+            turn,
+            start: u32::try_from(start).unwrap_or(u32::MAX),
+            end: u32::try_from(end).unwrap_or(u32::MAX),
+        })
+    })
+}
+
 /// One fact write before it is merged with the store (`Engine::fact_version`).
 struct Written<'a> {
     scope: &'a str,
@@ -645,13 +681,17 @@ impl Engine {
         &self,
         flow: Option<&'f nscore::flow::FlowDef>,
         key: &str,
-    ) -> Option<(&'f str, &'f nscore::chat::Input)> {
+    ) -> Option<(&'f str, &'f str, &'f nscore::chat::Input)> {
         if !self.cfg.chat_elements {
             return None;
         }
         let flow = flow?;
-        let (role, _) = flow.roles.iter().find(|(_, slot)| slot.as_str() == key)?;
-        flow.inputs.get(role).map(|d| (d.label.as_str(), &d.input))
+        let (role, slot) = flow.roles.iter().find(|(_, slot)| {
+            slot.as_str() == key || nscore::squash(slot) == nscore::squash(key)
+        })?;
+        flow.inputs
+            .get(role)
+            .map(|d| (slot.as_str(), d.label.as_str(), &d.input))
     }
 
     /// The fact a write of `new` (its key, value, provenance, trust and scope, at `new.valid_from`)

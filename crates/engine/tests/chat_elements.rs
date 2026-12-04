@@ -1533,3 +1533,70 @@ async fn a_form_answered_after_a_side_question_resumes_its_flow() {
     assert_eq!(remembered(&events, 3), ["order.number", "customer.email"]);
     chat.asks_again_and_replays().await;
 }
+
+/// The note asks the model for the id; stored as the id, it is still grounded in the label's words
+/// the customer typed, so `remember_residual = never` takes it at full confidence.
+#[tokio::test]
+async fn the_models_choice_id_is_grounded_in_the_label_the_customer_typed() {
+    let chat = Form::new(choice_flow());
+    chat.typed("I want to send something back").await;
+    chat.turn(
+        Incoming::text(chat.sid.clone(), "They sent the WRONG item".into()),
+        &[(
+            "remember_fact",
+            serde_json::json!({"key": "return.reason", "value": "wrong_item"}),
+        )],
+    )
+    .await;
+    let fact = chat.fact("return.reason").await.unwrap();
+    assert_eq!(fact.value, serde_json::json!("wrong_item"));
+    assert_eq!(fact.confidence, 1.0);
+    assert_eq!(
+        fact.prov,
+        Provenance::Transform {
+            func: "choice".into(),
+            inputs: vec![Provenance::UserInput {
+                turn: 2,
+                start: 14,
+                end: 24
+            }]
+        }
+    );
+}
+
+/// A spelling variant of a detail's key is that detail: checked, and stored under its slot.
+#[tokio::test]
+async fn a_spelling_variant_of_a_detail_key_is_checked_and_stored_under_the_slot() {
+    let chat = Form::new(form_flow("returns"));
+    chat.typed("I want to send something back").await;
+    chat.turn(
+        Incoming::text(chat.sid.clone(), "my mail is jana at example".into()),
+        &[(
+            "remember_fact",
+            serde_json::json!({"key": "customer_email", "value": "jana at example"}),
+        )],
+    )
+    .await;
+    assert!(chat.fact("customer_email").await.is_none());
+    assert!(chat.fact("customer.email").await.is_none());
+    assert!(of_turn(&chat.events().await, 2).iter().any(|e| matches!(
+        &e.kind,
+        EventKind::Rejected {
+            reason: RejectReason::Malformed { .. },
+            ..
+        }
+    )));
+
+    chat.turn(
+        Incoming::text(chat.sid.clone(), "it is jana@example.com".into()),
+        &[(
+            "remember_fact",
+            serde_json::json!({"key": "customer_email", "value": "jana@example.com"}),
+        )],
+    )
+    .await;
+    assert_eq!(
+        chat.fact("customer.email").await.unwrap().value,
+        serde_json::json!("jana@example.com")
+    );
+}

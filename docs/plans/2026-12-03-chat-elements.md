@@ -654,3 +654,13 @@ WhatsApp's fallback (`cta_url` per product, or text). Not before DS-8's real-ind
     compares text only (as before). The test chat still runs with elements off until CE-4.
   - `node scripts/verify.mjs`: fmt, check-deps, lint-debt (13 of 13), clippy and tests (1646 passed, 0 failed, 8
     ignored) ok; **failed at cargo-deny** on the same 9 advisories.
+- **4 Dec, CE-2c review fix.** The note asks the model to store a choice's id, but an id is rarely the customer's
+  words, so under `remember_residual = never` it would have been refused as ungrounded. A choice the model stores is
+  now grounded in its label where the customer typed it this turn (case ignored), as the `choice` transform of that
+  span. And a spelling variant of a detail's key (`customer_email` for `customer.email`) is that detail before the
+  check, stored under the slot, so an unchecked value cannot reach it under another spelling.
+  - Tests (`chat_elements.rs`, 2 more, 31 in all): the model's id with "They sent the WRONG item" is stored at
+    confidence 1.0 from the span of "WRONG item"; `customer_email` with an invalid value is malformed, and with a
+    valid one is stored as `customer.email`.
+  - `node scripts/verify.mjs`: fmt, check-deps, lint-debt (13 of 13), clippy and tests (1648 passed, 0 failed, 8
+    ignored) ok; **failed at cargo-deny** on the same 9 advisories.
