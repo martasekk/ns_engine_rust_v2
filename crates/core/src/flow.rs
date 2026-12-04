@@ -119,6 +119,18 @@ pub struct FlowDef {
     /// A flow kept on disk but not run: [`FlowSet::new`] leaves it out. Left out of the JSON when false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub disabled: bool,
+    /// What kind of value a role takes, by role (chat-elements plan): a role listed here can be
+    /// asked for in a form field or as a choice. Not in v1 files, and left out of the JSON when
+    /// empty, so a v1 file round-trips unchanged.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub inputs: BTreeMap<String, DetailInput>,
+}
+
+/// How one detail of a flow is asked for: the label the customer sees and what it accepts.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct DetailInput {
+    pub label: String,
+    pub input: crate::chat::Input,
 }
 
 /// The option that is no flow: the company's general bot. No flow may take this id.
@@ -233,6 +245,45 @@ pub enum FlowError {
     /// Two flows of one set with the same id.
     #[error("two flows are named {0}")]
     DuplicateFlowId(String),
+    /// `inputs` names a role the flow does not define.
+    #[error("inputs names {0}, which is not a role of the flow")]
+    InputForUnknownRole(String),
+    /// A choice with nothing to choose.
+    #[error("the choice for {role} has no options")]
+    NoChoices { role: String },
+    /// A choice with more options than a WhatsApp list holds.
+    #[error("the choice for {role} has {count} options; at most 10")]
+    TooManyChoices { role: String, count: usize },
+    /// Two options of one choice with the same id.
+    #[error("the choice for {role} has two options with the id {id}")]
+    DuplicateChoice { role: String, id: String },
+    /// An option id that is not 1 to 64 of `A-Z a-z 0-9 _ . -`.
+    #[error(
+        "the choice for {role} has the option id {id:?}: use 1 to 64 letters, digits, '_', '.' or '-'"
+    )]
+    BadChoiceId { role: String, id: String },
+    /// Warning: a choice of 3 options or fewer with a label too long for a WhatsApp button.
+    #[error(
+        "on WhatsApp the choice for {role} is sent as a list, not buttons: the label of option {id} is \
+         over 20 characters"
+    )]
+    ChoiceNotButtons { role: String, id: String },
+    /// Warning: a choice with a label too long for a WhatsApp list row.
+    #[error(
+        "on WhatsApp the choice for {role} is sent as numbered text: the label of option {id} is over \
+         24 characters"
+    )]
+    ChoiceAsText { role: String, id: String },
+    /// Warning: an edge tests a choice role for a value that is none of its option ids, so a
+    /// pressed option never matches it.
+    #[error(
+        "action {action} has an edge on {role} being {value}, which is not one of its options"
+    )]
+    RoleIsNotAnOption {
+        action: String,
+        role: String,
+        value: String,
+    },
 }
 
 /// A company's flows, by id. At most one is on at a time; with none on, the bot is the company's
@@ -665,6 +716,7 @@ impl FlowDef {
             }
         }
         found.extend(self.conflicting_writers());
+        found.extend(self.input_errors());
         let mut unique: Vec<FlowError> = Vec::new();
         for error in found {
             if !unique.contains(&error) {
@@ -672,6 +724,101 @@ impl FlowDef {
             }
         }
         unique
+    }
+
+    /// What is wrong with `inputs`: a role the flow lacks, and a choice with no options, more than
+    /// [`crate::chat::MAX_CHOICES`], or duplicate or ill-formed ids.
+    fn input_errors(&self) -> Vec<FlowError> {
+        use crate::chat::{valid_choice_id, Input, MAX_CHOICES};
+        let mut found = Vec::new();
+        for (role, detail) in &self.inputs {
+            if !self.roles.contains_key(role) {
+                found.push(FlowError::InputForUnknownRole(role.clone()));
+            }
+            let Input::Choice { options } = &detail.input else {
+                continue;
+            };
+            if options.is_empty() {
+                found.push(FlowError::NoChoices { role: role.clone() });
+            }
+            if options.len() > MAX_CHOICES {
+                found.push(FlowError::TooManyChoices {
+                    role: role.clone(),
+                    count: options.len(),
+                });
+            }
+            let mut seen = BTreeSet::new();
+            for option in options {
+                if !valid_choice_id(&option.id) {
+                    found.push(FlowError::BadChoiceId {
+                        role: role.clone(),
+                        id: option.id.clone(),
+                    });
+                }
+                if !seen.insert(option.id.as_str()) {
+                    found.push(FlowError::DuplicateChoice {
+                        role: role.clone(),
+                        id: option.id.clone(),
+                    });
+                }
+            }
+        }
+        found
+    }
+
+    /// What is worth telling the owner about this flow, none of which stops it running: where
+    /// WhatsApp draws a choice as a list instead of buttons, or as numbered text, because a label
+    /// is long; and an edge's `role_is` on a choice role naming a value that is none of its option
+    /// ids, so a pressed option never matches it.
+    pub fn warnings(&self) -> Vec<FlowError> {
+        use crate::chat::Input;
+        const BUTTON_TITLE: usize = 20;
+        const ROW_TITLE: usize = 24;
+        const MAX_BUTTONS: usize = 3;
+        let mut found = Vec::new();
+        for (role, detail) in &self.inputs {
+            let Input::Choice { options } = &detail.input else {
+                continue;
+            };
+            for option in options {
+                let len = option.label.chars().count();
+                if len > ROW_TITLE {
+                    found.push(FlowError::ChoiceAsText {
+                        role: role.clone(),
+                        id: option.id.clone(),
+                    });
+                } else if len > BUTTON_TITLE && options.len() <= MAX_BUTTONS {
+                    found.push(FlowError::ChoiceNotButtons {
+                        role: role.clone(),
+                        id: option.id.clone(),
+                    });
+                }
+            }
+        }
+        for action in &self.actions {
+            for edge in &action.then {
+                let Some(Guard::RoleIs { role, any_of }) = &edge.when else {
+                    continue;
+                };
+                let Some(DetailInput {
+                    input: Input::Choice { options },
+                    ..
+                }) = self.inputs.get(role)
+                else {
+                    continue;
+                };
+                for value in any_of {
+                    if !options.iter().any(|o| &o.id == value) {
+                        found.push(FlowError::RoleIsNotAnOption {
+                            action: action.name.clone(),
+                            role: role.clone(),
+                            value: value.clone(),
+                        });
+                    }
+                }
+            }
+        }
+        found
     }
 
     /// Pushes `UnknownRole` when `role` is not a role of the flow.

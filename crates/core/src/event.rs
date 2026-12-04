@@ -153,6 +153,20 @@ pub enum EventKind {
         /// Empty when nothing was asked or no answer came.
         probabilities: std::collections::BTreeMap<String, crate::router::Permille>,
     },
+    /// The elements a reply carried and what each is for (chat-elements plan), appended just
+    /// before its `Replied`. Behaviour: replay compares it. Written only while a company has
+    /// `[chat] elements` on; a binary older than this kind cannot open a log that holds one.
+    Offered {
+        offers: Vec<crate::chat::Offer>,
+    },
+    /// An answer to an offered element as the engine resolved it, right after its `UserSaid`
+    /// (which holds the readable form the engine composed). `typed` is the raw text when the
+    /// customer typed an option's number instead of pressing it.
+    Answered {
+        answer: crate::chat::Answer,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        typed: Option<String>,
+    },
 }
 
 /// One evaluator's verdict on one turn, in the only vocabulary the log keeps.

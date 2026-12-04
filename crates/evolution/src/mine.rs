@@ -449,6 +449,23 @@ pub fn render_turn(events: &[Event], turn: u32) -> String {
             EventKind::Summarized { summary } => {
                 format!("Summarized: through turn {}", summary.through_turn)
             }
+            // Chat-elements plan: what the reply offered is part of what the turn did; the
+            // answer's words are already in the `UserSaid` before it, so only its shape is kept.
+            EventKind::Offered { offers } => {
+                let purposes: Vec<&str> = offers
+                    .iter()
+                    .map(|o| match o.purpose {
+                        nscore::chat::Purpose::Confirm { .. } => "confirm",
+                        nscore::chat::Purpose::Resume { .. } => "resume",
+                        nscore::chat::Purpose::Details { .. } => "details",
+                    })
+                    .collect();
+                format!("Offered: {}", purposes.join(", "))
+            }
+            EventKind::Answered { typed, .. } => match typed {
+                Some(_) => "Answered: typed".into(),
+                None => "Answered: pressed".into(),
+            },
         })
         .collect::<Vec<_>>()
         .join("\n")

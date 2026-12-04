@@ -101,7 +101,43 @@ fn normalize_kind(kind: &EventKind) -> String {
             format!("Settled {p}")
         }
         EventKind::Replied { text } => format!("Replied {text}"),
+        // Chat-elements plan: what was offered and answered is behaviour. Labels are left out
+        // (they are configuration); ids, purposes and the option or field ids are compared.
+        EventKind::Offered { offers } => {
+            let parts: Vec<String> = offers.iter().map(offer_line).collect();
+            format!("Offered {}", parts.join("; "))
+        }
+        EventKind::Answered { answer, .. } => {
+            let given = match &answer.given {
+                nscore::chat::Given::Choice(id) => id.clone(),
+                nscore::chat::Given::Form(values) => {
+                    values.keys().cloned().collect::<Vec<_>>().join(",")
+                }
+            };
+            format!("Answered {} {given}", answer.element.0)
+        }
     }
+}
+
+/// `<element id> <purpose> <shape kind> <option or field ids>`, for `normalize`.
+fn offer_line(offer: &nscore::chat::Offer) -> String {
+    use nscore::chat::{Purpose, Shape};
+    let purpose = match &offer.purpose {
+        Purpose::Confirm { pending } => format!("confirm:{}", pending.0),
+        Purpose::Resume { flow } => format!("resume:{flow}"),
+        Purpose::Details { flow } => format!("details:{flow}"),
+    };
+    let (kind, ids) = match &offer.element.shape {
+        Shape::Choices { options } => (
+            "choices",
+            options.iter().map(|o| o.id.as_str()).collect::<Vec<_>>(),
+        ),
+        Shape::Form { fields } => (
+            "form",
+            fields.iter().map(|f| f.role.as_str()).collect::<Vec<_>>(),
+        ),
+    };
+    format!("{} {purpose} {kind} {}", offer.element.id.0, ids.join(","))
 }
 
 /// What a replay runs with, beyond the recording itself (spec M5 §4.1).
@@ -120,6 +156,11 @@ pub struct ReplayOptions {
     /// recorded `FlowDecided` answers are read back in order instead of asking a classifier; without
     /// them, a recording that switched flows cannot be rebuilt and diverges.
     pub flows: Option<Arc<nscore::flow::FlowSet>>,
+    /// The company's single flow the recording ran with (production runs one flow and no set),
+    /// so a replay offers the same details the recording did (chat-elements plan).
+    pub flow: Option<Arc<nscore::flow::FlowDef>>,
+    /// The engine's labels the recording ran with: an offer's options carry them.
+    pub labels: nscore::chat::Labels,
 }
 
 impl Default for ReplayOptions {
@@ -130,6 +171,8 @@ impl Default for ReplayOptions {
             known_specs: vec![],
             synthetic_ok_for_new_calls: false,
             flows: None,
+            flow: None,
+            labels: nscore::chat::Labels::default(),
         }
     }
 }
@@ -199,8 +242,26 @@ pub struct Replayed {
 /// Scripted doubles reconstructed from a recording.
 pub struct Doubles {
     pub user_inputs: Vec<String>,
+    /// Beside each of `user_inputs`: the pressed answer it carried, if any (chat-elements plan).
+    /// A typed answer (an option's number) has none, and its input is the raw text it was typed
+    /// as, so a replay takes the typed path again.
+    pub answers: Vec<Option<nscore::chat::Answer>>,
     pub emissions: Vec<Emission>,
     pub tools: Vec<Arc<dyn Tool>>,
+}
+
+impl Doubles {
+    /// The recorded messages as a replay feeds them: each input with the pressed answer beside it.
+    pub fn incomings(&self, session: &SessionId) -> Vec<Incoming> {
+        self.user_inputs
+            .iter()
+            .enumerate()
+            .map(|(n, text)| Incoming {
+                answer: self.answers.get(n).cloned().flatten(),
+                ..Incoming::text(session.clone(), text.clone())
+            })
+            .collect()
+    }
 }
 
 /// Engine-synthetic actions never need tool doubles.
@@ -284,6 +345,7 @@ impl Channel for ReplayChannel {
 /// recorded actions without a known spec get a permissive dummy spec.
 pub fn doubles_from(recorded: &[Event], known_specs: &[ActionSpec], synthetic_ok: bool) -> Doubles {
     let mut user_inputs: Vec<String> = Vec::new();
+    let mut answers: Vec<Option<nscore::chat::Answer>> = Vec::new();
     let mut proposals: Vec<Proposal> = Vec::new();
     let mut call_actions: HashMap<u64, String> = HashMap::new(); // call event id -> action
     let mut outcomes: HashMap<String, VecDeque<ToolOutcome>> = HashMap::new();
@@ -291,7 +353,23 @@ pub fn doubles_from(recorded: &[Event], known_specs: &[ActionSpec], synthetic_ok
     let mut generated_replies: VecDeque<String> = VecDeque::new();
     for e in recorded {
         match &e.kind {
-            EventKind::UserSaid { text } => user_inputs.push(text.clone()),
+            EventKind::UserSaid { text } => {
+                user_inputs.push(text.clone());
+                answers.push(None);
+            }
+            // Right after its `UserSaid`, which holds the readable form the engine composed.
+            EventKind::Answered { answer, typed } => match typed {
+                Some(raw) => {
+                    if let Some(last) = user_inputs.last_mut() {
+                        *last = raw.clone();
+                    }
+                }
+                None => {
+                    if let Some(last) = answers.last_mut() {
+                        *last = Some(answer.clone());
+                    }
+                }
+            },
             EventKind::Proposed { proposal } => proposals.push(proposal.clone()),
             EventKind::ToolCalled { action, .. } => {
                 call_actions.insert(e.id.0, action.clone());
@@ -358,6 +436,7 @@ pub fn doubles_from(recorded: &[Event], known_specs: &[ActionSpec], synthetic_ok
         .collect();
     Doubles {
         user_inputs,
+        answers,
         emissions,
         tools,
     }
@@ -378,6 +457,7 @@ pub async fn replay_with(
 
     // 2. Assemble a fresh harness over the doubles.
     let d = doubles_from(recorded, &opts.known_specs, opts.synthetic_ok_for_new_calls);
+    let incomings = d.incomings(&session);
     let store = Arc::new(InMemoryStore::new());
     let mut b = HarnessBuilder::new();
     b.set_emitter(Box::new(ScriptedEmitter::answering(d.emissions)));
@@ -407,14 +487,24 @@ pub async fn replay_with(
                 .map(|c| Arc::new(c) as Arc<dyn nscore::TurnClassifier>)
         }),
         flows: opts.flows,
+        flow: opts.flow,
+        // Chat-elements plan: a recording that offered or answered an element ran with elements
+        // on, and one that did neither gives the same log either way.
+        chat_elements: recorded.iter().any(|e| {
+            matches!(
+                e.kind,
+                EventKind::Offered { .. } | EventKind::Answered { .. }
+            )
+        }),
+        labels: opts.labels,
         ..EngineConfig::default()
     };
     let engine = Engine::with_clock(parts, cfg, Box::new(|| Timestamp(0)));
 
     // 3. Re-feed the user inputs.
-    for text in d.user_inputs {
+    for incoming in incomings {
         engine
-            .run_turn(Incoming::text(session.clone(), text))
+            .run_turn(incoming)
             .await
             .map_err(|e| ReplayError::Engine(e.to_string()))?;
     }
@@ -504,6 +594,149 @@ mod tests {
             .unwrap();
         let events = store.load(&sid).await.unwrap();
         (sid, events)
+    }
+
+    fn event(id: u64, kind: EventKind) -> Event {
+        Event {
+            id: nscore::EventId(id),
+            parent: None,
+            prev_hash: [0; 32],
+            turn: 1,
+            at: Timestamp(0),
+            kind,
+        }
+    }
+
+    fn pressed() -> nscore::chat::Answer {
+        nscore::chat::Answer {
+            element: nscore::chat::ElementId("1-1".into()),
+            given: nscore::chat::Given::Choice("continue".into()),
+        }
+    }
+
+    /// Chat-elements plan: a pressed answer is replayed as the message with that answer beside it;
+    /// a typed one as the raw text it was typed as, with no answer, so the typed path runs again.
+    /// A message with no `Answered` after it carries none, which is every log before CE-2.
+    #[test]
+    fn doubles_pair_each_answer_with_the_message_before_it() {
+        let recorded = vec![
+            event(
+                1,
+                EventKind::UserSaid {
+                    text: "hello".into(),
+                },
+            ),
+            event(
+                2,
+                EventKind::UserSaid {
+                    text: "Continue".into(),
+                },
+            ),
+            event(
+                3,
+                EventKind::Answered {
+                    answer: pressed(),
+                    typed: None,
+                },
+            ),
+            event(
+                4,
+                EventKind::UserSaid {
+                    text: "Continue".into(),
+                },
+            ),
+            event(
+                5,
+                EventKind::Answered {
+                    answer: pressed(),
+                    typed: Some("1".into()),
+                },
+            ),
+        ];
+        let d = doubles_from(&recorded, &[], false);
+        assert_eq!(d.user_inputs, vec!["hello", "Continue", "1"]);
+        assert_eq!(d.answers, vec![None, Some(pressed()), None]);
+        let sid = SessionId("s".into());
+        let incomings = d.incomings(&sid);
+        assert_eq!(incomings[0], Incoming::text(sid.clone(), "hello".into()));
+        assert_eq!(incomings[1].answer, Some(pressed()));
+        assert_eq!(incomings[1].text, "Continue");
+        assert_eq!(incomings[2], Incoming::text(sid, "1".into()));
+    }
+
+    /// The two new kinds print as the plan writes them down: ids, purpose and option or field ids,
+    /// with no labels (configuration, not behaviour).
+    #[test]
+    fn normalize_prints_offers_and_answers_without_labels() {
+        use nscore::chat::{
+            Choice, Element, ElementId, Field, Given, Input, Offer, Purpose, Shape,
+        };
+        let offered = EventKind::Offered {
+            offers: vec![
+                Offer {
+                    element: Element {
+                        id: ElementId("2-1".into()),
+                        shape: Shape::Choices {
+                            options: vec![
+                                Choice {
+                                    id: "continue".into(),
+                                    label: "Pokračovat".into(),
+                                },
+                                Choice {
+                                    id: "not_now".into(),
+                                    label: "Teď ne".into(),
+                                },
+                            ],
+                        },
+                    },
+                    purpose: Purpose::Resume {
+                        flow: "returns".into(),
+                    },
+                },
+                Offer {
+                    element: Element {
+                        id: ElementId("2-2".into()),
+                        shape: Shape::Form {
+                            fields: vec![Field {
+                                role: "order_id".into(),
+                                label: "Order number".into(),
+                                input: Input::Text,
+                            }],
+                        },
+                    },
+                    purpose: Purpose::Details {
+                        flow: "returns".into(),
+                    },
+                },
+            ],
+        };
+        let form = nscore::chat::Answer {
+            element: ElementId("2-2".into()),
+            given: Given::Form(
+                [
+                    ("order_id".to_string(), "ZR-1".to_string()),
+                    ("email".to_string(), "a@b.cz".to_string()),
+                ]
+                .into(),
+            ),
+        };
+        let lines = normalize(&[
+            event(1, offered),
+            event(
+                2,
+                EventKind::Answered {
+                    answer: form,
+                    typed: None,
+                },
+            ),
+        ]);
+        assert_eq!(
+            lines,
+            vec![
+                "Offered 2-1 resume:returns choices continue,not_now; 2-2 details:returns form order_id",
+                "Answered 2-2 email,order_id",
+            ]
+        );
     }
 
     #[tokio::test]

@@ -205,6 +205,11 @@ fn opts(rules: &LearnedRules, specs: &[ActionSpec], synthetic_ok: bool) -> Repla
         // The evolution pass replays production sessions, which run at most one flow and no
         // classifier (flow-switching plan, D4 and D5), so there is no decision to read back.
         flows: None,
+        // shortcut: replays run with no single flow and the default labels, which is exact while
+        // no company has `[chat] elements` on (nothing is offered, C-D10); CE-2c passes the
+        // company's flow and labels here, before any company's switch can be turned on.
+        flow: None,
+        labels: nscore::chat::Labels::default(),
     }
 }
 

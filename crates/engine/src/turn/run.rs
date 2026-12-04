@@ -18,7 +18,22 @@ use crate::state::fold;
 use nscore::{EventKind, EventLog, Incoming, RejectReason, ReplyPolicy};
 
 impl Engine {
+    /// One turn, answered in text: [`Engine::run_turn_full`]'s reply without its elements.
     pub async fn run_turn(&self, incoming: Incoming) -> Result<String, EngineError> {
+        Ok(self.run_turn_full(incoming).await?.text)
+    }
+
+    /// The engine's labels on elements, for whoever sends the reply (chat-elements plan).
+    pub(crate) fn labels(&self) -> &nscore::chat::Labels {
+        &self.cfg.labels
+    }
+
+    /// One turn: its reply text and the elements the engine offers under it (chat-elements plan).
+    /// Nothing offers an element yet (CE-2), so the elements are always empty.
+    pub async fn run_turn_full(
+        &self,
+        incoming: Incoming,
+    ) -> Result<nscore::chat::Reply, EngineError> {
         // Before anything is loaded or called: a capped run stops between
         // turns, with the message it could not afford left unanswered
         // rather than half answered.
@@ -833,7 +848,7 @@ impl Engine {
             .memory
             .append(&sid, &log.events()[n_loaded..])
             .await?;
-        Ok(text)
+        Ok(nscore::chat::Reply::text(text))
     }
 
     /// FS-5: which of several flows is on for this turn. Asks the classifier about the message (or,

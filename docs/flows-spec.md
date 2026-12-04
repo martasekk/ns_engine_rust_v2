@@ -73,6 +73,16 @@ one chunk at a time (log: `docs/haiku-trial-log.md`).
     were doing): it leads to the rest node like `general`, recorded `ended`, and pauses nothing. `closing` is a
     reserved flow id too;
   - `kept_waiting` now means only a confirmation the flow asked for, answered on the next turn.
+- **Inputs** (since 4 Dec 2026, `docs/plans/2026-12-03-chat-elements.md`, CE-1). A flow may carry `inputs`, what
+  kind of value a detail takes, by role; left out of the file when empty, so v1 files round-trip unchanged:
+  `"inputs": {"email": {"label": "Email", "input": {"type": "email"}}, "reason": {"label": "Reason", "input":
+  {"type": "choice", "options": [{"id": "damaged", "label": "Damaged"}]}}}`. The input types are `text`, `email`,
+  `date` (`YYYY-MM-DD`), `number` and `choice`; `nscore::chat::Input::check` says what each accepts. `validate`
+  refuses an input on a role the flow does not declare, and a choice with no options, more than 10, or duplicate or
+  ill-formed ids (1 to 64 of `A-Z a-z 0-9 _ . -`). `FlowDef::warnings` says where WhatsApp would fall back to
+  numbered text (a label over 20 characters with 3 options or fewer, over 24 with 4 to 10) and where a `role_is`
+  edge names a value a choice does not offer. Read from CE-2 on, while the company's `[chat] elements` is on: a role
+  with an input is asked for in a form field, or as buttons or a list when it is the one missing choice.
 - **Editor.** v1's `admin_ui.html` (working-tree copy, which has the `[hidden]` fix) becomes
   `app/src/admin/flows.html`, served at `GET /flows` by `ns-app admin`, with v1's six endpoints under
   `/api/flows…` and v2's per-run token. The settings page gets a "Flows" link that carries the token.

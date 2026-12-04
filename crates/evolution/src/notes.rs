@@ -278,9 +278,11 @@ impl ProbeRunner for LiveProbe {
         recorded: &[Event],
         rules: Arc<LearnedRules>,
     ) -> Result<Vec<TurnOutcome>, String> {
-        let d = doubles_from(recorded, &self.known_specs, true);
-        let store = Arc::new(InMemoryStore::new());
         let sid = SessionId("probe".into());
+        let d = doubles_from(recorded, &self.known_specs, true);
+        // Each input with the pressed answer it carried (chat-elements plan), as a replay feeds it.
+        let incomings = d.incomings(&sid);
+        let store = Arc::new(InMemoryStore::new());
         let mut b = HarnessBuilder::new();
         b.set_emitter((self.emitter)());
         // The reply text is irrelevant to classification.
@@ -298,11 +300,8 @@ impl ProbeRunner for LiveProbe {
             ..EngineConfig::default()
         };
         let engine = Engine::with_clock(parts, cfg, Box::new(|| Timestamp(0)));
-        for text in d.user_inputs {
-            engine
-                .run_turn(Incoming::text(sid.clone(), text))
-                .await
-                .map_err(|e| e.to_string())?;
+        for incoming in incomings {
+            engine.run_turn(incoming).await.map_err(|e| e.to_string())?;
         }
         let events = store.load(&sid).await.map_err(|e| e.to_string())?;
         Ok(classify_turns(&events))

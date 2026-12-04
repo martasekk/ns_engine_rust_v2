@@ -656,6 +656,10 @@ pub(crate) async fn build_engine(
         flows: None,
         flow_classifier: None,
         flow_min_confidence: nsengine::turn::EngineConfig::default().flow_min_confidence,
+        // Chat-elements plan: the company's `[chat]`. Nothing offers an element before CE-2, so
+        // the switch changes nothing yet.
+        chat_elements: cfg.chat.elements,
+        labels: cfg.chat.labels.clone(),
     };
     let engine = Arc::new(Engine::new(parts, engine_cfg));
     println!("ns-harness — {}", emitter_target.describe());

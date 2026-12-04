@@ -329,6 +329,17 @@ pub trait Channel: Send + Sync {
     async fn recv(&self) -> Result<Incoming, ChannelError>;
     /// Callable WITHOUT a pending incoming turn (future proactive messages).
     async fn send(&self, session: &SessionId, text: &str) -> Result<(), ChannelError>;
+    /// A turn's reply, with its elements (chat-elements plan). A channel that draws elements
+    /// overrides this, and so does one that wraps another channel, to pass the elements on. The
+    /// default sends [`Reply::fallback_text`](crate::chat::Reply::fallback_text) through `send`.
+    async fn send_reply(
+        &self,
+        session: &SessionId,
+        reply: &crate::chat::Reply,
+        labels: &crate::chat::Labels,
+    ) -> Result<(), ChannelError> {
+        self.send(session, &reply.fallback_text(labels)).await
+    }
 }
 
 #[derive(Debug, thiserror::Error)]

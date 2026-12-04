@@ -92,6 +92,22 @@ impl Channel for CountedChannel {
         }
         sent
     }
+
+    /// Passed through, so the wrapped channel draws the reply's elements (chat-elements plan);
+    /// counted as `send` is.
+    async fn send_reply(
+        &self,
+        session: &SessionId,
+        reply: &nscore::chat::Reply,
+        labels: &nscore::chat::Labels,
+    ) -> Result<(), ChannelError> {
+        let sent = self.inner.send_reply(session, reply, labels).await;
+        if sent.is_ok() {
+            self.stats.replies.fetch_add(1, Ordering::SeqCst);
+            self.activity.touch();
+        }
+        sent
+    }
 }
 
 /// When this company last said or heard anything.
@@ -123,5 +139,58 @@ mod tests {
         assert_eq!(stats.in_flight(), 1);
         stats.replies.fetch_add(1, Ordering::SeqCst);
         assert_eq!(stats.in_flight(), 0);
+    }
+
+    /// An inner channel that draws elements: it records each reply whole.
+    struct Drawing(Mutex<Vec<nscore::chat::Reply>>);
+
+    #[async_trait]
+    impl Channel for Drawing {
+        async fn recv(&self) -> Result<Incoming, ChannelError> {
+            Err(ChannelError::Closed)
+        }
+        async fn send(&self, _s: &SessionId, _t: &str) -> Result<(), ChannelError> {
+            panic!("a reply must reach a drawing channel through send_reply")
+        }
+        async fn send_reply(
+            &self,
+            _s: &SessionId,
+            reply: &nscore::chat::Reply,
+            _l: &nscore::chat::Labels,
+        ) -> Result<(), ChannelError> {
+            self.0.lock().unwrap().push(reply.clone());
+            Ok(())
+        }
+    }
+
+    /// Chat-elements plan: the registry's wrapper passes a reply on whole, so the company's
+    /// channel can draw its elements, and counts it as a reply.
+    #[tokio::test]
+    async fn send_reply_passes_the_elements_through_and_is_counted() {
+        use nscore::chat::{Choice, Element, ElementId, Labels, Reply, Shape};
+        let inner = Arc::new(Drawing(Mutex::new(Vec::new())));
+        let stats = Arc::new(TenantStats::default());
+        let ch = CountedChannel {
+            inner: inner.clone(),
+            stats: stats.clone(),
+            activity: Arc::new(Activity::new()),
+        };
+        let reply = Reply {
+            text: "Shall I delete everything I know about you?".into(),
+            elements: vec![Element {
+                id: ElementId("2-1".into()),
+                shape: Shape::Choices {
+                    options: vec![Choice {
+                        id: "confirm".into(),
+                        label: "Confirm".into(),
+                    }],
+                },
+            }],
+        };
+        ch.send_reply(&SessionId("s".into()), &reply, &Labels::default())
+            .await
+            .unwrap();
+        assert_eq!(*inner.0.lock().unwrap(), vec![reply]);
+        assert_eq!(stats.replies(), 1);
     }
 }

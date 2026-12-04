@@ -161,6 +161,29 @@ async fn happy_path_tool_then_reply() {
     assert!(EventLog::from_events(sid, events).verify_chain().is_ok());
 }
 
+/// Chat-elements plan, CE-1: `run_turn` is `run_turn_full`'s text, and nothing offers an
+/// element yet, so a turn's reply has none and its log has no `Offered`.
+#[tokio::test]
+async fn run_turn_and_run_turn_full_give_the_same_text_and_no_elements() {
+    let short = Arc::new(InMemoryStore::new());
+    let full = Arc::new(InMemoryStore::new());
+    let sid = SessionId("s1".into());
+    let text = engine_with(vec![echo_proposal("hi")], vec![], short.clone())
+        .run_turn(Incoming::text(sid.clone(), "say hi".into()))
+        .await
+        .unwrap();
+    let reply = engine_with(vec![echo_proposal("hi")], vec![], full.clone())
+        .run_turn_full(Incoming::text(sid.clone(), "say hi".into()))
+        .await
+        .unwrap();
+    assert_eq!(reply.text, text);
+    assert!(reply.elements.is_empty());
+    assert_eq!(
+        short.load(&sid).await.unwrap(),
+        full.load(&sid).await.unwrap()
+    );
+}
+
 #[tokio::test]
 async fn guard_denial_is_logged_and_turn_still_replies() {
     let store = Arc::new(InMemoryStore::new());
@@ -268,6 +291,8 @@ fn kind_name(k: &EventKind) -> &'static str {
         EventKind::ModelCall { .. } => "ModelCall",
         EventKind::Graded { .. } => "Graded",
         EventKind::FlowDecided { .. } => "FlowDecided",
+        EventKind::Offered { .. } => "Offered",
+        EventKind::Answered { .. } => "Answered",
     }
 }
 

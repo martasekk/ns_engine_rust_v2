@@ -228,6 +228,10 @@ pub fn fold(events: &[Event]) -> SessionState {
                 }
                 s.active_flow = on.clone();
             }
+            // What a reply offered and what was answered (chat-elements plan): no `did:` line,
+            // since the `UserSaid` beside an answer already says it in words. Nothing writes
+            // these before CE-2, which folds the live offers from them.
+            EventKind::Offered { .. } | EventKind::Answered { .. } => {}
             EventKind::Summarized { summary } => {
                 s.summary = Some(summary.clone());
                 s.summaries += 1;

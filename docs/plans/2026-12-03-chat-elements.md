@@ -1,7 +1,7 @@
 # Chat elements: buttons, choice lists, forms and cards in the conversation (3 Dec 2026)
 
-State: **approved 3 Dec 2026 (C-D1 to C-D10 as proposed, the new public items and the test changes; owner: "yes" to "Approve the chat-elements plan as recommended?")**. Nothing built yet. One Fable review (approve with changes: all nine required changes
-and most suggestions are in this text, see Log). Nothing built. Step ids `CE-<n>`, decisions `C-D<n>`. Rules:
+State: **approved 3 Dec 2026 (C-D1 to C-D10 as proposed, the new public items and the test changes; owner: "yes" to "Approve the chat-elements plan as recommended?")**. CE-1 built 4 Dec on `claude/competent-keller-3fbade` (verify: all green but cargo-deny's advisories, as on main). One Fable review (approve with changes: all nine required changes
+and most suggestions are in this text, see Log). Step ids `CE-<n>`, decisions `C-D<n>`. Rules:
 `CLAUDE.md`, `docs/rust-guardrails.md`.
 Related: `archive/2026-12-02-flow-closing.md` (the nudge fix: the paused-flow offer is decided in code, as a
 yes-or-no question), `2026-11-26-classifier-router.md` (D3: a pending confirmation asks Jev nothing),
@@ -478,7 +478,12 @@ WhatsApp's fallback (`cta_url` per product, or text). Not before DS-8's real-ind
 
 - [x] Fable review (3 Dec, approve with changes, taken in)
 - [x] Owner's decisions C-D1 to C-D10, the new public items and the test changes (3 Dec, as proposed)
-- [ ] CE-1 to CE-5 (CE-0 not needed: C-D2 (a); CE-6 later, with its own approval)
+- [x] CE-1, the types and the port (4 Dec; no behaviour: nothing offers an element yet)
+- [ ] CE-2a, CE-2b, CE-2c (engine)
+- [ ] CE-3 (hub, web chat, socket)
+- [ ] CE-4 (test chat and editor). `one-app-ui` is merged into main (3 Dec, `51fa635`); this branch was cut at
+  `312ae8a` and needs main merged in first
+- [ ] CE-5 (WhatsApp). CE-0 not needed (C-D2 (a)); CE-6 later, with its own approval
 
 ## Log
 
@@ -509,3 +514,25 @@ WhatsApp's fallback (`cta_url` per product, or text). Not before DS-8's real-ind
 - 2026-12-03. **Approved** by the owner: "yes" to "Approve the chat-elements plan as recommended?". C-D1 to C-D10
   take the proposed answer, and the new public items and the listed test changes are approved. CE-0 drops out
   (C-D2 (a)). Next: CE-1.
+- 2026-12-03 to 12-04. **CE-1 built.** `117d70e`: the 136 `Incoming` literals become `Incoming::text` (no assertion
+  changes). Then: `nscore::chat` (every type in "New public items", `Input::check`, `Labels::check`,
+  `fallback_text`), `Incoming::answer`, `Channel::send_reply` (default: the fallback text), `EventKind::{Offered,
+  Answered}`, `FlowDef::inputs` with `validate` errors and `warnings()`; `run_turn_full` (always no elements) and
+  `dispatch` sending through `send_reply`; `EngineConfig::{chat_elements, labels}`, set from the company's
+  `[chat]` in `factory.rs` (it changes nothing until CE-2); `normalize`, `doubles_from` (`Doubles::answers`,
+  `incomings`), `ReplayOptions::{flow, labels}`, the `fold`/`mine` arms, the notes probe feeding answers; both
+  wrappers (`CountedChannel`, `WithDesktop`) pass `send_reply` through; `[chat]` with labels checked as they are
+  read, so a base file, an overlay and a settings save all refuse a label over 20 characters; `docs/flows-spec.md`
+  documents `inputs`. The two `kind_name` helpers gained two arms, as approved.
+  - **One deferral:** the evolution pass still replays with no single flow and the default labels
+    (`symbolic.rs`, a `shortcut:` comment). Exact while nothing is offered; passing the company's needs a
+    company-aware `verify_patch`, so it moves to CE-2c, where its test already is, before any switch can be on.
+  - Tests added: the core files `tests/chat.rs` and `tests/flow_inputs.rs` (round trips, documented JSON, every
+    `check` rule, labels, fallback text in English and Czech, the default `send_reply`, every sample flow
+    round-tripping with no inputs, `validate` and `warnings`); `run_turn` and `run_turn_full` give the same text,
+    no elements and the same log; `doubles_from` pairs pressed and typed answers; `normalize`'s two new lines; both
+    wrappers pass a reply on whole (the badge gets the fallback, the counter counts it); `[chat]` defaults and label
+    checks at load. Old logs: every existing replay test still passes unchanged.
+  - `node scripts/verify.mjs`: fmt, check-deps, lint-debt (13 of 13), clippy and tests (1613 passed, 0 failed, 8
+    ignored) ok; **failed at cargo-deny** on 9 RUSTSEC advisories (rustls, tokio, libsqlite3-sys, url), the same
+    failure as on main. Not fixed here (outside this plan).

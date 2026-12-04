@@ -327,13 +327,23 @@ impl Default for Fact {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Incoming {
     pub session: SessionId,
+    /// Always something readable: the label a channel showed for a press, or what was typed.
+    /// Read as the message whenever the answer cannot be.
     pub text: String,
+    /// A press or a form the channel drew from an element (chat-elements plan). Validated against
+    /// what the engine offered, never trusted; left out of the JSON when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<crate::chat::Answer>,
 }
 
 impl Incoming {
-    /// A plain text message: what every channel sends today.
+    /// A plain text message, with no answer.
     pub fn text(session: SessionId, text: String) -> Self {
-        Self { session, text }
+        Self {
+            session,
+            text,
+            answer: None,
+        }
     }
 }
 
