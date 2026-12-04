@@ -826,11 +826,15 @@ function buildRolesForm(form) {
     const tr = el('tr', {});
     tr.appendChild(el('td', {}, el('input', { type: 'text', value: r,
       onchange: e => { const v = flow.roles[r]; delete flow.roles[r];
-        flow.roles[e.target.value.trim()] = v; dirty(); } })));
+        const to = e.target.value.trim();
+        flow.roles[to] = v;
+        // The role's input moves with it: validate refuses an input for a role the flow lacks.
+        if (flow.inputs && flow.inputs[r]) { flow.inputs[to] = flow.inputs[r]; delete flow.inputs[r]; }
+        dirty(); } })));
     tr.appendChild(el('td', {}, el('input', { type: 'text', value: s,
       onchange: e => { flow.roles[r] = e.target.value.trim(); dirty(); } })));
     tr.appendChild(el('td', {}, el('b', { class: 'chip', style: 'cursor:pointer;border:none',
-      onclick: () => { delete flow.roles[r]; dirty(); } }, '✕')));
+      onclick: () => { delete flow.roles[r]; setInput(r, null); } }, '✕')));
     rt.appendChild(tr);
   }
   form.appendChild(frow('role → slot', rt, el('div', { class: 'adders' },
@@ -839,6 +843,72 @@ function buildRolesForm(form) {
       const s = prompt('slot (the fact key it is remembered under):', r); if (!s) return;
       flow.roles[r.trim()] = s.trim(); dirty();
     } }, '+ role'))));
+  if (Object.keys(flow.roles).length) buildInputsForm(form);
+}
+
+// What the chat's form asks for each detail (chat-elements plan, CE-4). A role with no input is
+// asked for in conversation, as before. `inputs` is left out of the file when no role has one, as
+// the server writes it, so an untouched flow stays byte for byte what it was.
+const INPUT_KINDS = ['text', 'email', 'date', 'number', 'choice'];
+function setInput(role, detail) {
+  const inputs = Object.assign({}, flow.inputs || {});
+  if (detail) inputs[role] = detail; else delete inputs[role];
+  if (Object.keys(inputs).length) flow.inputs = inputs; else delete flow.inputs;
+  dirty();
+}
+function buildInputsForm(form) {
+  const box = el('div', { class: 'inputs' });
+  for (const r of Object.keys(flow.roles)) {
+    const detail = (flow.inputs || {})[r];
+    const kind = detail ? detail.input.type : '';
+    const row = el('div', { class: 'input-row' });
+    row.appendChild(el('span', { class: 'role' }, r));
+    row.appendChild(el('select', { onchange: e => {
+      const to = e.target.value;
+      if (!to) { setInput(r, null); return; }
+      const input = to === 'choice'
+        ? { type: 'choice', options: detail && detail.input.options ? detail.input.options : [] }
+        : { type: to };
+      setInput(r, { label: detail ? detail.label : r, input });
+    } },
+      el('option', { value: '', selected: !kind }, 'asked in conversation'),
+      ...INPUT_KINDS.map(k => el('option', { value: k, selected: kind === k }, k))));
+    if (detail) {
+      row.appendChild(el('input', { type: 'text', value: detail.label, placeholder: 'label',
+        title: 'the field\'s label in the chat',
+        onchange: e => setInput(r, Object.assign({}, detail, { label: e.target.value.trim() })) }));
+    }
+    box.appendChild(row);
+    if (kind === 'choice') box.appendChild(choiceEditor(r, detail));
+  }
+  form.appendChild(frow('in the chat (buttons and forms)', box));
+  form.appendChild(el('div', { class: 'hint' },
+    'A detail with an input gets a field in the chat\'s form; a choice with one detail missing is ' +
+    'buttons, or a list past 3. Option ids are stored as the value (letters, digits, _ . -). Saving ' +
+    'says where WhatsApp has to show a choice as a list or as numbered text.'));
+}
+function choiceEditor(role, detail) {
+  const options = detail.input.options || [];
+  const put = list => setInput(role, { label: detail.label, input: { type: 'choice', options: list } });
+  const box = el('div', { class: 'options' });
+  options.forEach((o, i) => {
+    const change = (key, value) => put(options.map((x, j) => j === i ? Object.assign({}, x, { [key]: value }) : x));
+    box.appendChild(el('div', { class: 'option-row' },
+      el('input', { type: 'text', value: o.id, placeholder: 'id', class: 'opt-id',
+        onchange: e => change('id', e.target.value.trim()) }),
+      el('input', { type: 'text', value: o.label, placeholder: 'label', class: 'opt-label',
+        onchange: e => change('label', e.target.value.trim()) }),
+      el('b', { class: 'chip', style: 'cursor:pointer;border:none',
+        onclick: () => put(options.filter((_, j) => j !== i)) }, '✕')));
+  });
+  box.appendChild(el('div', { class: 'adders' }, el('button', { onclick: () => {
+    const label = prompt(`an option for ${role} (what the button says):`); if (!label) return;
+    const id = prompt('its id (stored as the value; letters, digits, _ . -):',
+      label.trim().toLowerCase().replace(/[^a-z0-9_.-]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 64));
+    if (!id) return;
+    put(options.concat([{ id: id.trim(), label: label.trim() }]));
+  } }, '+ option')));
+  return box;
 }
 
 function buildRequiredForm(form) {
@@ -2489,12 +2559,102 @@ async function sendChat(ev) {
   ev.preventDefault();
   const text = $('chatin').value.trim();
   if (!text || chatBusy || !flow) return;
-  chatBusy = true; $('chatsend').disabled = true;
   $('chatin').value = '';
+  await postTurn(text);
+}
+
+// The elements under the latest reply that carried any, drawn as the web chat draws them
+// (`examples/web-chat.html`): every label through textContent or value, never as markup. A later
+// reply with elements greys these out; the server reads an answer to them as text.
+let liveElements = [];
+const ELEMENT_INPUTS = { text: 'text', email: 'email', date: 'date', number: 'number' };
+function spentElement(box) {
+  box.querySelectorAll('button, input, select').forEach(c => { c.disabled = true; });
+}
+function drawElements(elements) {
+  if (!Array.isArray(elements) || !elements.length) return;
+  liveElements.forEach(spentElement);
+  liveElements = [];
+  for (const element of elements) {
+    const box = element.kind === 'form' ? drawFormElement(element) : drawChoicesElement(element);
+    if (!box) continue;
+    $('log').appendChild(box);
+    liveElements.push(box);
+  }
+}
+function answerElement(text, answer, box) {
+  if (chatBusy || !flow) return;
+  spentElement(box);
+  postTurn(text, answer);
+}
+// Buttons up to three options, a list past that.
+function drawChoicesElement(element) {
+  if (!Array.isArray(element.options)) return null;
+  const box = document.createElement('div');
+  box.className = 'el-choices' + (element.options.length > 3 ? ' list' : '');
+  for (const option of element.options) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.textContent = option.label;
+    b.onclick = () => answerElement(option.label, { element: element.id, choice: option.id }, box);
+    box.appendChild(b);
+  }
+  return box;
+}
+function drawFormElement(element) {
+  if (!Array.isArray(element.fields)) return null;
+  const form = document.createElement('form');
+  form.className = 'el-form';
+  const controls = [];
+  for (const field of element.fields) {
+    const label = document.createElement('label');
+    const name = document.createElement('span');
+    name.textContent = field.label;
+    let control;
+    if (field.input === 'choice' && Array.isArray(field.options)) {
+      control = document.createElement('select');
+      control.appendChild(new Option('', ''));
+      for (const o of field.options) control.appendChild(new Option(o.label, o.id));
+    } else {
+      control = document.createElement('input');
+      control.type = ELEMENT_INPUTS[field.input] || 'text';
+      if (control.type === 'number') control.step = 'any';
+    }
+    label.appendChild(name); label.appendChild(control);
+    form.appendChild(label);
+    controls.push({ field, control });
+  }
+  const send = document.createElement('button');
+  send.type = 'submit';
+  send.textContent = 'send';
+  form.appendChild(send);
+  form.onsubmit = ev => {
+    ev.preventDefault();
+    // Only what was filled in; the engine asks again for the rest.
+    const values = {};
+    const said = [];
+    for (const { field, control } of controls) {
+      const value = control.value.trim();
+      if (!value) continue;
+      values[field.name] = value;
+      const shown = control.tagName === 'SELECT' ? control.selectedOptions[0].textContent : value;
+      said.push(field.label + ': ' + shown);
+    }
+    if (!said.length) return;
+    answerElement(said.join(', '), { element: element.id, values }, form);
+  };
+  return form;
+}
+
+// One turn: typed text, or the readable form of a press or a form with its `answer`.
+async function postTurn(text, answer) {
+  chatBusy = true; $('chatsend').disabled = true;
   chatLine('user', text);
   const wait = chatLine('sys', 'the model is answering…');
+  const req = { chat: chatId, flow, text };
+  if (answer) req.answer = answer;
   const { status, body } = await api('/api/try/turn',
-    { method: 'POST', body: JSON.stringify({ chat: chatId, flow, text }) });
+    { method: 'POST', body: JSON.stringify(req) });
   wait.remove();
   chatBusy = false; $('chatsend').disabled = false;
   if (status !== 200) {
@@ -2503,6 +2663,7 @@ async function sendChat(ev) {
   }
   $('chatmodel').textContent = body.model;
   chatLine('bot', body.reply);
+  drawElements(body.elements);
   $('log').appendChild(turnDetails(body));
   $('log').scrollTop = $('log').scrollHeight;
   mapTurns.push({ text, out: body }); mapTurnIx = mapTurns.length - 1;
@@ -2514,6 +2675,7 @@ async function sendChat(ev) {
 async function resetChat() {
   await api('/api/try/reset', { method: 'POST', body: JSON.stringify({ chat: chatId }) });
   $('log').innerHTML = '';
+  liveElements = [];
   mapTurns = []; mapTurnIx = -1;
   chatLine('sys', 'new chat: nothing remembered, the sample shop restocked');
   refreshTryState();

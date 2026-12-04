@@ -1,6 +1,6 @@
 # Chat elements: buttons, choice lists, forms and cards in the conversation (3 Dec 2026)
 
-State: **approved 3 Dec 2026 (C-D1 to C-D10 as proposed, the new public items and the test changes; owner: "yes" to "Approve the chat-elements plan as recommended?")**. CE-1 to CE-3 built 4 Dec on `claude/competent-keller-3fbade` (main merged in 4 Dec; verify all green). One Fable review (approve with changes: all nine required changes
+State: **approved 3 Dec 2026 (C-D1 to C-D10 as proposed, the new public items and the test changes; owner: "yes" to "Approve the chat-elements plan as recommended?")**. CE-1 to CE-4 built 4 Dec on `claude/competent-keller-3fbade` (main merged in 4 Dec; verify all green). One Fable review (approve with changes: all nine required changes
 and most suggestions are in this text, see Log). Step ids `CE-<n>`, decisions `C-D<n>`. Rules:
 `CLAUDE.md`, `docs/rust-guardrails.md`.
 Related: `archive/2026-12-02-flow-closing.md` (the nudge fix: the paused-flow offer is decided in code, as a
@@ -489,8 +489,8 @@ WhatsApp's fallback (`cta_url` per product, or text). Not before DS-8's real-ind
 - [x] CE-2c (engine, the evolution pass and the switch; 4 Dec). Sample flows keep no `inputs`: the owner
   chose to add them through the editor in CE-4
 - [x] CE-3 (hub, web chat, socket; 4 Dec)
-- [ ] CE-4 (test chat and editor; `returns` gets its `inputs` through the editor before the live check). main (with `one-app-ui` and the advisory fixes) is merged into this branch
-  (4 Dec), so it can start
+- [x] CE-4 (test chat, editor, Bot tab; live check 4 Dec). Four findings wait for the owner (Log, 4 Dec); the
+  production switch stays off until then
 - [ ] CE-5 (WhatsApp). CE-0 not needed (C-D2 (a)); CE-6 later, with its own approval
 
 ## Log
@@ -726,3 +726,67 @@ WhatsApp's fallback (`cta_url` per product, or text). Not before DS-8's real-ind
   a minute and one came back as a tool call written out as text (`{"name": "remember_fact", "arguments": …}`), shown
   to the user as is. That is the free model's output, not this step's code; it did not recur on luna. Docs only, no
   code changed, so `verify` was not rerun.
+- **4 Dec, CE-4 (test chat and flow editor).** Owner: "Start CE-4".
+  - **Test chat** (`app/src/admin/try_chat.rs`): elements on for the test chat whatever `[chat] elements` says, with
+    the company's `[chat.labels]`; `run_turn_full`; the response gains `elements` (always an array) in the web chat's
+    wire shape beside `reply`, which stays the text; the request takes `answer` under the wire's rules (unknown keys
+    refused, exactly one of `choice` and `values`), a malformed one a `400`. The step list gains `offered` ("1-1
+    details returns: form email, order_number, reason") and `answered` ("1-1 email, order_number, reason"), and a
+    decision whose why is `answered` reads "answered: <what the customer said>". The wire shape is a third private
+    copy (`elements_json`, with a `shortcut:` comment): channel-http and channel-tcp keep theirs crate-private, and
+    sharing one would be a public type.
+  - **Editor** (`ui/flows.js`, `app.css`): the roles form gains "in the chat (buttons and forms)": per role an input
+    type (asked in conversation, text, email, date, number, choice), its label, and for a choice its options (id and
+    label, "+ option"). `inputs` is left out of the document when no role has one, so an untouched flow is unchanged;
+    a role renamed or deleted takes its input with it. The test chat draws elements as `web-chat.html` does
+    (`textContent`/`value` only, a list past 3, typed fields from a fixed list, older elements greyed once a later
+    reply carries one or once answered) and posts presses and forms as `answer` through the same turn call.
+  - **Bot tab** (`schema.rs`): a "Buttons and forms" section, company-owned: `chat.elements` (its help says the
+    C-D10 rollback limit) and the six labels; a label over 20 characters is refused by the existing load gate.
+  - **Outside the listed files, needed for the plan's save tests:** `admin/flows.rs` (`inputs` added to
+    `KNOWN_KEYS`, else every save with inputs warned "will be dropped on save"; `check_flow` now adds
+    `FlowDef::warnings()`, which no caller showed) and a test in `admin/mod.rs` (where the settings tests live).
+  - Tests (5): `/api/try/turn` returns a form for a waiting flow with inputs and takes its answer (both details
+    filled, `offered` and `answered` steps); four malformed answers are `400`s; a flow with `inputs` round-trips
+    through a save with the WhatsApp warning shown and no "dropped" warning; an input for an undeclared role and a
+    choice with no options are `422`s with the validator's message, nothing written; the Bot tab saves
+    `chat.elements` and a Czech label, and refuses a 21-character label leaving the file as it was.
+  - **Live check** (`target/ce4-live`, not committed; screenshots `roles-0/1.png`, `a1`-`a5`, `b1`-`b9`): `ns-app
+    admin` from this branch, company `acme` with the four samples seeded and `triage` at rest, emitter
+    `openai/gpt-5.6-luna` on OpenRouter, Jev on the same key; headless Chrome over CDP at 1400 px.
+    - `returns` got its inputs **through the editor** (order number text, email email, reason a choice of Damaged,
+      Wrong item, Arrived late, Something else) and saved as v2: no "dropped" warning, `inputs` in `2.json`.
+    - **Form path (conversation B), all as designed:** the return request switched to `returns` and showed the
+      three-field form; a side question ("Do I need to keep the original packaging?") stayed on `returns` and the
+      form stayed live; the form sent with `jana.novakova@example` (the browser accepts it, `Input::check` does not)
+      stored order number and reason, not the email, and the reply asked for a valid email under a new one-field
+      form; the fixed email filled it, `request_return` was staged with Confirm / Cancel, Confirm ran it and the
+      edge handed off to `arrange_pickup`. `forget_all` with Cancel ("No stored information has been deleted"), then
+      again with Confirm ("forgot 3 facts"). No console errors.
+    - **Continue / Not now (conversation A), mechanically right, reads badly.** "Where do I find my order number?"
+      went to `order_status` (Jev 0.82), pausing `returns` with Continue / Not now; Continue resumed `returns`, and
+      since `order_status` was waiting too it became the pause, so the same reply offered Continue / Not now for
+      `order_status` and the model wrote "Would you like to continue checking your order status?". Not now kept
+      `returns` on, but the model, reading only "Not now", answered "When you're ready to continue with the return,
+      just let me know."
+  - **Found, for the owner (none fixed here; each is an engine or design change outside CE-4):**
+    1. *A waiting flow's form can be left with nothing live on the page.* The page greys an element once a later
+       reply carries any element; the server keeps a `Details` offer answerable and, by C-D8, does not show it
+       again while its missing roles are unchanged. In conversation A, after the two Continue / Not now pairs,
+       `returns` waited for the same three details with its only form greyed out, and the next reply asked for the
+       email in text only. Options: show the `Details` offer again when another element was shown since it
+       (engine, a change to C-D8), or let the page keep a form live after a choice element (the page cannot tell
+       purposes; it would also keep stale forms live).
+    2. *Continue while another flow waits swaps the pause and nudges at once*, so one press yields a second
+       Continue / Not now for the other flow and a reply about it, not about the flow the customer chose. Option:
+       no resume offer on the turn a Continue answered.
+    3. *A press says only its label.* "Not now" and "Confirm" reach the model as bare words: it misread which flow
+       "Not now" referred to, and after Confirm on `forget_all` it answered in Czech to an English conversation.
+       Option: the readable form of a press names what it answers (e.g. "Not now (order status)"), or the turn's
+       note says what was pressed.
+    4. *Text and form, as the Risks foresaw*: on a form turn the model asks for one detail ("What email address
+       did you use for the order?") under a three-field form. Readable, not wrong; a note line on form turns
+       ("a form for X, Y, Z is shown") would align them.
+    `[chat] elements` stays off in production (C-D10) until the owner decides on these.
+  - `node scripts/verify.mjs`: all steps passed in 71s (fmt, check-deps, lint-debt 13 of 13, node checks of
+    `flows.js` and `settings.js`, clippy, tests 1684 passed, 0 failed, 8 ignored, cargo-deny ok).

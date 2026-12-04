@@ -7,13 +7,18 @@
 //!
 //! The flow is the one the page sends with each request, saved or not, so an edit can be tried before
 //! it is saved.
+//!
+//! Elements are on here whatever the company's `[chat] elements` says (chat-elements plan, C-D10):
+//! a reply's buttons and forms come back as `elements`, in the web chat's wire shape, and the page
+//! answers one with `answer`, as the web chat does. The labels are the company's.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::Arc;
 
 use nschannel_http::http::{Request, Response};
 use nscomponents_std::sample_shop::{SampleShop, SAMPLE_TOOL_NAMES};
+use nscore::chat::{Answer, Element, ElementId, Given, Input, Labels, Purpose, Shape};
 use nscore::flow::{FlowDef, FlowSet, Guard, PAUSE_TURNS};
 use nscore::TurnClassifier;
 use nscore::{
@@ -403,6 +408,7 @@ fn engine_for(
     set: &FlowSet,
     model: Model,
     classifier: Option<Arc<dyn TurnClassifier>>,
+    labels: Labels,
 ) -> Result<Engine, TryError> {
     let mut b = HarnessBuilder::new();
     b.set_emitter(model.emitter);
@@ -421,6 +427,9 @@ fn engine_for(
         // here, in the test chat, until hosted Jev is cleared for customer text (plan, D4).
         flows: Some(Arc::new(set.clone())),
         flow_classifier: classifier,
+        // On for the test chat itself, whatever the company's switch (C-D10).
+        chat_elements: true,
+        labels,
         ..EngineConfig::default()
     };
     Ok(Engine::new(parts, cfg))
@@ -438,8 +447,37 @@ fn short(value: &serde_json::Value) -> String {
 /// One line per thing the engine did in `turn`, in order, for the page's trace.
 fn steps(events: &[nscore::Event], turn: u32) -> Vec<serde_json::Value> {
     let mut out = Vec::new();
+    // What the customer said this turn: for an answered element, the readable form the engine
+    // composed (the option's label, or the form's "Label: value" pairs).
+    let said = events
+        .iter()
+        .filter(|e| e.turn == turn)
+        .find_map(|e| match &e.kind {
+            EventKind::UserSaid { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .unwrap_or("");
     for event in events.iter().filter(|e| e.turn == turn) {
         let (kind, text) = match &event.kind {
+            EventKind::Offered { offers } => (
+                "offered",
+                offers
+                    .iter()
+                    .map(|o| offer_text(&o.element, &o.purpose))
+                    .collect::<Vec<_>>()
+                    .join(" · "),
+            ),
+            EventKind::Answered { answer, typed } => {
+                let given = match &answer.given {
+                    Given::Choice(id) => id.clone(),
+                    Given::Form(values) => values.keys().cloned().collect::<Vec<_>>().join(", "),
+                };
+                let typed = typed
+                    .as_deref()
+                    .map(|t| format!(" (typed {t:?})"))
+                    .unwrap_or_default();
+                ("answered", format!("{} {given}{typed}", answer.element.0))
+            }
             EventKind::UserSaid { .. } | EventKind::Replied { .. } => continue,
             EventKind::Proposed { proposal } => (
                 "proposed",
@@ -495,6 +533,12 @@ fn steps(events: &[nscore::Event], turn: u32) -> Vec<serde_json::Value> {
                     .and_then(|v| v.as_str().map(str::to_string))
                     .unwrap_or_default()
                     .replace('_', " ");
+                // The editor names what was answered (chat-elements plan, `FlowWhy::Answered`).
+                let why = if why == "answered" && !said.is_empty() {
+                    format!("answered: {said}")
+                } else {
+                    why
+                };
                 let on = on.as_deref().unwrap_or("no flow (general)");
                 let text = if answer.is_empty() {
                     format!("{on}: {why}")
@@ -521,6 +565,109 @@ fn steps(events: &[nscore::Event], turn: u32) -> Vec<serde_json::Value> {
     out
 }
 
+/// An offer as the step list shows it: the element, what it is for, its shape and its option or
+/// field ids, as `normalize` prints it, labels left out.
+fn offer_text(element: &Element, purpose: &Purpose) -> String {
+    let purpose = match purpose {
+        Purpose::Confirm { .. } => "confirm".to_string(),
+        Purpose::Resume { flow } => format!("resume {flow}"),
+        Purpose::Details { flow } => format!("details {flow}"),
+    };
+    let (kind, ids) = match &element.shape {
+        Shape::Choices { options } => (
+            "choices",
+            options.iter().map(|o| o.id.as_str()).collect::<Vec<_>>(),
+        ),
+        Shape::Form { fields } => ("form", fields.iter().map(|f| f.role.as_str()).collect()),
+    };
+    format!("{} {purpose}: {kind} {}", element.id.0, ids.join(", "))
+}
+
+/// A reply's elements as the page draws them: the web chat's wire shape (`ns-channel-http`'s
+/// `wire.rs`), `{"id", "kind", "options" | "fields": [{"name", "label", "input", "options"?}]}`.
+/// What an element is *for* is left out, as on the wire.
+// shortcut: a third copy of the wire shape (channel-http and channel-tcp keep one each, both
+// crate-private); share one when a public wire type is approved.
+fn elements_json(elements: &[Element]) -> serde_json::Value {
+    let options = |options: &[nscore::chat::Choice]| {
+        options
+            .iter()
+            .map(|o| serde_json::json!({ "id": o.id, "label": o.label }))
+            .collect::<Vec<_>>()
+    };
+    serde_json::Value::Array(
+        elements
+            .iter()
+            .map(|element| match &element.shape {
+                Shape::Choices { options: list } => serde_json::json!({
+                    "id": element.id.0,
+                    "kind": "choices",
+                    "options": options(list),
+                }),
+                Shape::Form { fields } => serde_json::json!({
+                    "id": element.id.0,
+                    "kind": "form",
+                    "fields": fields
+                        .iter()
+                        .map(|f| {
+                            let (input, list) = match &f.input {
+                                Input::Text => ("text", None),
+                                Input::Email => ("email", None),
+                                Input::Date => ("date", None),
+                                Input::Number => ("number", None),
+                                Input::Choice { options: list } => ("choice", Some(options(list))),
+                            };
+                            let mut field = serde_json::json!({
+                                "name": f.role,
+                                "label": f.label,
+                                "input": input,
+                            });
+                            if let Some(list) = list {
+                                field["options"] = serde_json::json!(list);
+                            }
+                            field
+                        })
+                        .collect::<Vec<_>>(),
+                }),
+            })
+            .collect(),
+    )
+}
+
+/// An answer as the page sends it, with the web chat's rules: `{"element", "choice"}` for a press,
+/// `{"element", "values"}` for a form, nothing else.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TryAnswer {
+    element: String,
+    #[serde(default)]
+    choice: Option<String>,
+    #[serde(default)]
+    values: Option<BTreeMap<String, String>>,
+}
+
+/// The request's `answer`, if it has one; a malformed one is refused, as `POST /v1/messages` does.
+fn answer_of(body: &serde_json::Value) -> Result<Option<Answer>, TryError> {
+    let Some(raw) = body.get("answer").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let bad = || {
+        TryError::BadRequest(
+            "`answer` must be {\"element\", \"choice\"} or {\"element\", \"values\"}".into(),
+        )
+    };
+    let wire: TryAnswer = serde_json::from_value(raw.clone()).map_err(|_| bad())?;
+    let given = match (wire.choice, wire.values) {
+        (Some(choice), None) => Given::Choice(choice),
+        (None, Some(values)) => Given::Form(values),
+        _ => return Err(bad()),
+    };
+    Ok(Some(Answer {
+        element: ElementId(wire.element),
+        given,
+    }))
+}
+
 async fn turn(
     admin: &super::Admin,
     company: Option<&str>,
@@ -537,8 +684,10 @@ async fn turn(
         .filter(|t| !t.is_empty())
         .ok_or_else(|| TryError::BadRequest("`text` is empty".into()))?
         .to_string();
+    let answer = answer_of(&body)?;
     let config = model_config(&admin.root, company)?;
     let rest = company.and_then(|_| config.library.rest_flow.clone());
+    let labels = config.chat.labels.clone();
     let set = flows_for(company.map(|c| (c, flow_root)), &flow, rest)?;
     let model = (admin.chats.model)(config)?;
     let describe = model.describe.clone();
@@ -550,9 +699,12 @@ async fn turn(
     let scope = scope_of(&session);
     let on_before = flow_on(chat.store.as_ref(), &session).await?;
     let before = run_state(chat.store.as_ref(), &scope, &set, on_before.as_deref()).await?;
-    let engine = engine_for(&chat, &set, model, classifier)?;
+    let engine = engine_for(&chat, &set, model, classifier, labels)?;
     let reply = engine
-        .run_turn(Incoming::text(session.clone(), text))
+        .run_turn_full(Incoming {
+            answer,
+            ..Incoming::text(session.clone(), text)
+        })
         .await
         .map_err(|e| TryError::Engine(e.to_string()))?;
     let events = chat
@@ -605,7 +757,8 @@ async fn turn(
             })
         });
     Ok(serde_json::json!({
-        "reply": reply,
+        "reply": reply.text,
+        "elements": elements_json(&reply.elements),
         "turn": turn,
         "model": describe,
         "flows": set.ids().collect::<Vec<_>>(),
@@ -1049,6 +1202,126 @@ mod tests {
         )
         .await;
         assert_eq!(response.status, 400);
+    }
+
+    /// The order flow with a form for both its details (chat-elements plan, CE-4).
+    fn order_flow_with_inputs() -> serde_json::Value {
+        let mut flow = order_flow();
+        flow["inputs"] = serde_json::json!({
+            "email": { "label": "Email", "input": { "type": "email" } },
+            "order_number": { "label": "Order number", "input": { "type": "text" } },
+        });
+        flow
+    }
+
+    /// CE-4. A waiting flow with inputs comes back with its form in the wire shape, whatever the
+    /// company's switch; the form's answer fills both details with no model extraction, and the
+    /// step list names the offer and the answer.
+    #[tokio::test]
+    async fn the_test_chat_returns_a_form_and_takes_its_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let admin = admin(dir.path(), scripted(vec![]));
+        let flow = order_flow_with_inputs();
+        let first = post(
+            &admin,
+            "/api/try/turn",
+            serde_json::json!({ "chat": "f", "flow": flow, "text": "Where is my order?" }),
+        )
+        .await;
+        assert_eq!(
+            first.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&first.body)
+        );
+        let out = json_of(&first);
+        assert!(out["reply"].is_string(), "{out}");
+        let elements = out["elements"].as_array().unwrap();
+        assert_eq!(elements.len(), 1, "{out}");
+        let form = &elements[0];
+        assert_eq!(form["kind"], "form");
+        let names: Vec<&str> = form["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["email", "order_number"]);
+        assert_eq!(form["fields"][0]["input"], "email");
+        assert_eq!(form["fields"][0]["label"], "Email");
+        assert!(form.get("purpose").is_none(), "{form}");
+        let steps = out["steps"].as_array().unwrap();
+        assert!(
+            steps.iter().any(|s| s["kind"] == "offered"
+                && s["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("details order_status: form email, order_number")),
+            "{steps:?}"
+        );
+
+        let element = form["id"].as_str().unwrap();
+        let second = post(
+            &admin,
+            "/api/try/turn",
+            serde_json::json!({
+                "chat": "f",
+                "flow": flow,
+                "text": "Email: jana.novakova@example.com, Order number: ZR-1001",
+                "answer": {
+                    "element": element,
+                    "values": { "email": "jana.novakova@example.com", "order_number": "ZR-1001" },
+                },
+            }),
+        )
+        .await;
+        assert_eq!(
+            second.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&second.body)
+        );
+        let out = json_of(&second);
+        assert_eq!(out["after"]["missing"], serde_json::json!([]), "{out}");
+        assert_eq!(out["elements"], serde_json::json!([]));
+        let value = |role: &str| {
+            out["after"]["slots"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|s| s["role"] == role)
+                .unwrap()["value"]
+                .clone()
+        };
+        assert_eq!(value("email"), "jana.novakova@example.com");
+        assert_eq!(value("order_number"), "ZR-1001");
+        let steps = out["steps"].as_array().unwrap();
+        assert!(
+            steps.iter().any(|s| s["kind"] == "answered"
+                && s["text"] == format!("{element} email, order_number")),
+            "{steps:?}"
+        );
+    }
+
+    /// CE-4. An answer of any other shape is a 400, as on `POST /v1/messages`; nothing runs.
+    #[tokio::test]
+    async fn a_malformed_answer_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let admin = admin(dir.path(), scripted(vec![]));
+        for answer in [
+            serde_json::json!({ "element": "1-1" }),
+            serde_json::json!({ "element": "1-1", "choice": "a", "values": {} }),
+            serde_json::json!({ "element": "1-1", "choice": "a", "purpose": "confirm" }),
+            serde_json::json!("1-1"),
+        ] {
+            let response = post(
+                &admin,
+                "/api/try/turn",
+                serde_json::json!({ "chat": "m", "flow": order_flow_with_inputs(), "text": "x", "answer": answer }),
+            )
+            .await;
+            assert_eq!(response.status, 400, "{answer}");
+        }
     }
 
     #[tokio::test]

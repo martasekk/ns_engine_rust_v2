@@ -350,6 +350,7 @@ const KNOWN_KEYS: &[&str] = &[
     "follow_up_ms",
     "description",
     "disabled",
+    "inputs",
 ];
 
 pub(super) fn check_flow(body: &serde_json::Value) -> Report {
@@ -419,6 +420,11 @@ pub(super) fn check_flow(body: &serde_json::Value) -> Report {
                 "fast_path[{i}] names template `{t}`, which is not in templates"
             ));
         }
+    }
+
+    // Where WhatsApp draws a choice down, and edges no option can match (chat-elements plan).
+    for w in flow.warnings() {
+        warnings.push(w.to_string());
     }
 
     // Advisory only: what v2 keeps but does not act on yet.
@@ -702,6 +708,65 @@ mod tests {
         let errors = json_of(&r)["errors"].to_string();
         assert!(errors.contains("ghost"), "{errors}");
         assert!(!dir.path().join("flows").join("trip").exists());
+    }
+
+    /// A flow with a form for two details and a choice of three (chat-elements plan, CE-4).
+    fn with_inputs(version: u32) -> serde_json::Value {
+        json!({
+            "id": "returns", "version": version,
+            "roles": { "order": "order.number", "reason": "return.reason" },
+            "required_roles": ["order", "reason"],
+            "actions": [], "fast_path": [], "reply_template": null,
+            "inputs": {
+                "order": { "label": "Order number", "input": { "type": "text" } },
+                "reason": { "label": "Reason", "input": { "type": "choice", "options": [
+                    { "id": "damaged", "label": "Damaged" },
+                    { "id": "wrong_item", "label": "Wrong item" },
+                    { "id": "late", "label": "It arrived much later than promised" },
+                ] } },
+            },
+        })
+    }
+
+    /// CE-4. A flow saved with `inputs` reads back with them, with no "will be dropped" warning,
+    /// and the validator's warning about a long label is shown at save.
+    #[tokio::test]
+    async fn a_flow_with_inputs_round_trips_through_a_save() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let a = admin(dir.path());
+        let sent = with_inputs(1);
+        let r = call(&a, "POST", "/api/flows/returns", &sent.to_string()).await;
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+        let warnings = json_of(&r)["warnings"].to_string();
+        assert!(!warnings.contains("will be dropped"), "{warnings}");
+        assert!(
+            warnings.contains("on WhatsApp the choice for reason is sent as numbered text"),
+            "{warnings}"
+        );
+        let r = call(&a, "GET", "/api/flows/returns", "").await;
+        assert_eq!(json_of(&r)["inputs"], sent["inputs"]);
+    }
+
+    /// CE-4. An `inputs` entry the validator refuses is a 422 with its message, and nothing is
+    /// written.
+    #[tokio::test]
+    async fn an_invalid_inputs_entry_is_refused_with_the_validators_message() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let a = admin(dir.path());
+        let mut ghost = with_inputs(1);
+        ghost["inputs"]["ghost"] = json!({ "label": "Ghost", "input": { "type": "text" } });
+        let mut empty = with_inputs(1);
+        empty["inputs"]["reason"]["input"]["options"] = json!([]);
+        for (flow, message) in [
+            (ghost, "inputs names ghost, which is not a role of the flow"),
+            (empty, "the choice for reason has no options"),
+        ] {
+            let r = call(&a, "POST", "/api/flows/returns", &flow.to_string()).await;
+            assert_eq!(r.status, 422);
+            let errors = json_of(&r)["errors"].to_string();
+            assert!(errors.contains(message), "{errors}");
+        }
+        assert!(!dir.path().join("flows").join("returns").exists());
     }
 
     #[tokio::test]
