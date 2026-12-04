@@ -471,3 +471,17 @@ fn the_default_send_reply_sends_the_fallback_text() {
         ]
     );
 }
+
+/// CE-2b: the flow decision a continue or not now press records, as the log and the editor read it.
+#[test]
+fn flow_why_answered_is_serialized_answered() {
+    use nscore::flow::FlowWhy;
+    assert_eq!(
+        serde_json::to_value(FlowWhy::Answered).unwrap(),
+        serde_json::json!("answered")
+    );
+    assert_eq!(
+        serde_json::from_value::<FlowWhy>(serde_json::json!("answered")).unwrap(),
+        FlowWhy::Answered
+    );
+}

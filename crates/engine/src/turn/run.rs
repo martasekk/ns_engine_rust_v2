@@ -59,13 +59,17 @@ impl Engine {
         // Chat-elements plan: an answer to an element counts only against what the log says was
         // offered and is still live; anything else is the text the channel sent with it. Off, every
         // answer is text, so nothing here writes an event an older binary cannot read (C-D10).
-        let accepted = if self.cfg.chat_elements {
-            incoming
-                .answer
-                .as_ref()
-                .and_then(|a| elements::accept(&before, log.events(), turn, a))
-        } else {
-            None
+        // A message that is only an option's number answers the one numbered choice live, and
+        // keeps the raw text as `typed`, so a replay feeds that text and takes this path again.
+        let (accepted, typed) = match (&incoming.answer, self.cfg.chat_elements) {
+            (_, false) => (None, None),
+            (Some(a), true) => (elements::accept(&before, log.events(), turn, a), None),
+            (None, true) => match elements::typed_choice(&before, &incoming.text)
+                .and_then(|a| elements::accept(&before, log.events(), turn, &a))
+            {
+                Some(a) => (Some(a), Some(incoming.text.clone())),
+                None => (None, None),
+            },
         };
         // What the turn reads as the message: an accepted answer's own label, composed from the
         // engine's offer rather than taken from the client.
@@ -85,26 +89,39 @@ impl Engine {
                 now(),
                 EventKind::Answered {
                     answer: a.answer.clone(),
-                    typed: None,
+                    typed,
                 },
             );
         }
         // A Confirm press runs the staged action on the first iteration, without asking the
         // emitter; a Cancel press leaves nothing to confirm this turn, so a model that proposes
         // `confirm_pending` anyway is refused as illegal.
-        let (mut pressed_confirm, cancelled) = match accepted.map(|a| a.meaning) {
+        let meaning = accepted.map(|a| a.meaning);
+        let (mut pressed_confirm, cancelled) = match &meaning {
             Some(elements::Meaning::Confirm {
                 pending,
                 proposal_of,
                 proposal,
-            }) => (Some((pending, proposal_of, proposal)), false),
+            }) => (Some((*pending, *proposal_of, proposal.clone())), false),
             Some(elements::Meaning::Cancel) => (None, true),
-            None => (None, false),
+            Some(elements::Meaning::Resume { .. } | elements::Meaning::NotNow) | None => {
+                (None, false)
+            }
         };
 
         // M7 Phase 3: what kind of turn this is, decided once and before any
         // model call, from the message and this turn's own history only.
-        let routed = self.route_turn(&user_text, log.events(), turn);
+        // Chat-elements plan: an accepted answer is a turn about doing something, whatever its
+        // label says. A confirm or cancel needs nothing here: its confirmation is still pending,
+        // which every router already reads.
+        let routed = self.route_turn(
+            &user_text,
+            log.events(),
+            turn,
+            meaning
+                .as_ref()
+                .is_some_and(elements::Meaning::decides_the_flow),
+        );
         let mut tier = routed.tier;
         // M10 T2.1: which registered tools ride this turn, chosen once here
         // and held across every iteration. `None` is the full set.
@@ -235,7 +252,14 @@ impl Engine {
         // Owned and mutable, because an edge of the flow on can hand the turn to another flow right after
         // a tool returns (handoffs plan, FH-2).
         let mut decided = self
-            .decide_flow(&mut log, &scope, &user_text, turn, &usage)
+            .decide_flow(
+                &mut log,
+                &scope,
+                &user_text,
+                turn,
+                &usage,
+                meaning.as_ref().filter(|m| m.decides_the_flow()),
+            )
             .await;
         let mut flow_offer = self.flow_view(&scope, decided.as_deref()).await;
         // What a paused flow needed as the turn began, so the nudge can tell the turn that completes it.
@@ -251,7 +275,14 @@ impl Engine {
                 paused_at_start.as_ref(),
             )
             .await;
-        let mut flow_note = self.flow_note(flow_offer.as_ref(), decided.as_deref(), nudge);
+        // The paused flow the latest note offers back, if it does: the continue / not now pair goes
+        // under the reply on exactly the turns the note asks the question.
+        let mut nudged = nudge.as_ref().map(|(flow, _)| flow.clone());
+        let mut flow_note = self.flow_note(
+            flow_offer.as_ref(),
+            decided.as_deref(),
+            nudge.map(|(_, line)| line),
+        );
 
         // What this turn accumulates as it goes: the refusals the emitter is
         // shown, the actions it may no longer propose, the calls that really
@@ -771,7 +802,12 @@ impl Engine {
                                         paused_at_start.as_ref(),
                                     )
                                     .await;
-                                flow_note = self.flow_note(Some(&fresh), decided.as_deref(), nudge);
+                                nudged = nudge.as_ref().map(|(flow, _)| flow.clone());
+                                flow_note = self.flow_note(
+                                    Some(&fresh),
+                                    decided.as_deref(),
+                                    nudge.map(|(_, line)| line),
+                                );
                                 flow_offer = Some(fresh);
                             }
                             continue;
@@ -800,7 +836,12 @@ impl Engine {
                                     paused_at_start.as_ref(),
                                 )
                                 .await;
-                            let note = self.flow_note(Some(&fresh), decided.as_deref(), nudge);
+                            nudged = nudge.as_ref().map(|(flow, _)| flow.clone());
+                            let note = self.flow_note(
+                                Some(&fresh),
+                                decided.as_deref(),
+                                nudge.map(|(_, line)| line),
+                            );
                             if flow_offer.as_ref() != Some(&fresh) || note != flow_note {
                                 flow_note = note;
                                 flow_offer = Some(fresh);
@@ -900,16 +941,23 @@ impl Engine {
             }
         };
 
-        // 4b. the element under the reply (chat-elements plan): confirm / cancel when the turn
-        // settled on staging an action. Recorded just before `Replied`, so a replay compares it.
+        // 4b. the element under the reply (chat-elements plan), one at most, by priority:
+        // confirm / cancel when the turn settled on staging an action, else continue / not now
+        // when the note offered a paused flow back. Recorded just before `Replied`, so a replay
+        // compares it.
         let mut elements = Vec::new();
         if self.cfg.chat_elements {
             let after = fold(log.events());
-            if let Some(pending) = after
+            let offer = match after
                 .pending_confirmation
                 .filter(|_| after.pending_turn == Some(turn))
             {
-                let offer = elements::confirm_offer(turn, pending, &self.cfg.labels);
+                Some(pending) => Some(elements::confirm_offer(turn, pending, &self.cfg.labels)),
+                None => nudged
+                    .as_deref()
+                    .map(|flow| elements::resume_offer(turn, flow, &self.cfg.labels)),
+            };
+            if let Some(offer) = offer {
                 elements.push(offer.element.clone());
                 log.append(
                     turn,
@@ -941,6 +989,7 @@ impl Engine {
         text: &str,
         turn: u32,
         usage: &std::sync::Arc<nscore::UsageSink>,
+        answered: Option<&elements::Meaning>,
     ) -> Option<String> {
         use nscore::flow::{FlowDecision, FlowWhy};
         let set = self.cfg.flows.as_ref().filter(|s| s.len() > 1)?;
@@ -959,22 +1008,35 @@ impl Engine {
             .pending_confirmation
             .filter(|_| state.pending_turn.map(|pt| pt + 1 == turn).unwrap_or(false))
             .is_some();
-        let (decision, probabilities) = match &self.cfg.flow_classifier {
-            None => (
+        let (decision, probabilities) = match (&self.cfg.flow_classifier, answered) {
+            // Chat-elements plan (C-D2): a continue or not now press settles it in code, and the
+            // classifier is not asked.
+            (_, Some(elements::Meaning::Resume { flow })) => {
+                let waiting = self.waiting_on(on.as_deref(), scope).await;
+                (
+                    elements::resume(set, on.as_deref(), flow, waiting),
+                    std::collections::BTreeMap::new(),
+                )
+            }
+            (_, Some(elements::Meaning::NotNow)) => (
+                elements::not_now(set, on.as_deref()),
+                std::collections::BTreeMap::new(),
+            ),
+            (None, _) => (
                 FlowDecision {
                     on: on.clone(),
                     why: FlowWhy::NoClassifier,
                 },
                 std::collections::BTreeMap::new(),
             ),
-            Some(_) if pending => (
+            (Some(_), _) if pending => (
                 FlowDecision {
                     on: on.clone(),
                     why: FlowWhy::KeptWaiting,
                 },
                 std::collections::BTreeMap::new(),
             ),
-            Some(classifier) => {
+            (Some(classifier), _) => {
                 let waiting = self.waiting_on(on.as_deref(), scope).await;
                 let options = flow_options(set);
                 let conversation = turns_before(&state.history);
@@ -1177,14 +1239,14 @@ impl Engine {
         turn: u32,
         decided: Option<&str>,
         at_start: Option<&PausedNeeds>,
-    ) -> Option<String> {
+    ) -> Option<(String, String)> {
         let now = self.paused_needs(events, scope, turn, decided).await?;
         let completed_now = now.missing.is_empty()
             && at_start.is_some_and(|s| s.flow == now.flow && !s.missing.is_empty());
         if now.since != turn && !completed_now {
             return None;
         }
-        Some(if now.missing.is_empty() {
+        let line = if now.missing.is_empty() {
             format!(
                 "The customer was in the middle of {}, which now has what it needs. After answering, \
                  ask whether they want to go ahead with it now, as one short yes-or-no question.",
@@ -1198,7 +1260,8 @@ impl Engine {
                 now.flow,
                 now.missing.join(", ")
             )
-        })
+        };
+        Some((now.flow, line))
     }
 
     /// The flow that is on: the one this turn's decision names, else the set's only flow, else

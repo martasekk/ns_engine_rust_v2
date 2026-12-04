@@ -331,6 +331,9 @@ pub enum FlowWhy {
     /// An edge of the flow on fired after its action's tool returned (handoffs plan). Nothing was
     /// asked.
     HandedOff,
+    /// The customer answered an element the engine offered (chat-elements plan: continue or not
+    /// now on a paused flow); nothing was asked.
+    Answered,
 }
 
 impl FlowSet {

@@ -13,7 +13,18 @@ impl Engine {
         user_text: &str,
         events: &[nscore::Event],
         turn: u32,
+        answered: bool,
     ) -> crate::router::Route {
+        // Chat-elements plan: an accepted answer to an element the engine offered is a turn about
+        // doing something, so it is `Task` with every tool, as a pending confirmation is. Decided
+        // here, not by telling the router a confirmation is pending when none is.
+        if answered {
+            return crate::router::Route {
+                tier: nscore::Tier::Task,
+                cues: vec!["answered an element".to_string()],
+                tools: None,
+            };
+        }
         let Some(router) = &self.cfg.router else {
             return crate::router::Route {
                 tier: nscore::Tier::Task,

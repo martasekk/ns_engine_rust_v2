@@ -1,6 +1,6 @@
 # Chat elements: buttons, choice lists, forms and cards in the conversation (3 Dec 2026)
 
-State: **approved 3 Dec 2026 (C-D1 to C-D10 as proposed, the new public items and the test changes; owner: "yes" to "Approve the chat-elements plan as recommended?")**. CE-1 and CE-2a built 4 Dec on `claude/competent-keller-3fbade` (verify: all green but cargo-deny's advisories, as on main). One Fable review (approve with changes: all nine required changes
+State: **approved 3 Dec 2026 (C-D1 to C-D10 as proposed, the new public items and the test changes; owner: "yes" to "Approve the chat-elements plan as recommended?")**. CE-1, CE-2a and CE-2b built 4 Dec on `claude/competent-keller-3fbade` (verify: all green but cargo-deny's advisories, as on main). One Fable review (approve with changes: all nine required changes
 and most suggestions are in this text, see Log). Step ids `CE-<n>`, decisions `C-D<n>`. Rules:
 `CLAUDE.md`, `docs/rust-guardrails.md`.
 Related: `archive/2026-12-02-flow-closing.md` (the nudge fix: the paused-flow offer is decided in code, as a
@@ -484,7 +484,8 @@ WhatsApp's fallback (`cta_url` per product, or text). Not before DS-8's real-ind
 - [x] Owner's decisions C-D1 to C-D10, the new public items and the test changes (3 Dec, as proposed)
 - [x] CE-1, the types and the port (4 Dec; no behaviour: nothing offers an element yet)
 - [x] CE-2a, confirm and cancel (4 Dec)
-- [ ] CE-2b, CE-2c (engine)
+- [x] CE-2b, continue and not now (4 Dec)
+- [ ] CE-2c (engine)
 - [ ] CE-3 (hub, web chat, socket)
 - [ ] CE-4 (test chat and editor). `one-app-ui` is merged into main (3 Dec, `51fa635`); this branch was cut at
   `312ae8a` and needs main merged in first
@@ -577,3 +578,22 @@ WhatsApp's fallback (`cta_url` per product, or text). Not before DS-8's real-ind
   the cases that stay numbered, and the engine's offer falling back unnumbered.
   `node scripts/verify.mjs`: fmt, check-deps, lint-debt (13 of 13), clippy and tests (1626 passed, 0 failed, 8
   ignored) ok; **failed at cargo-deny** on the same 9 advisories.
+- 2026-12-04. **CE-2b built: continue and not now.** The turn whose note offers a paused flow back (the nudge,
+  which now hands back the flow it names) carries `Offered` with continue / not now (`Purpose::Resume`), unless the
+  turn staged an action: one element per reply, confirm first. A press is accepted only while the pause it was made
+  for is still the one held, on the next message only (CE-2a's fold rule). `decide_flow` takes the accepted answer
+  and asks no classifier: Continue records `FlowDecided { on: paused, why: answered }`, or `interrupted` when the flow
+  on still waits and is not the rest flow (it becomes the new pause, and that turn offers it back); a store that
+  cannot say whether it waits pauses nothing. Not now keeps what is on, `answered`, and the pause runs out. New
+  `FlowWhy::Answered` (serialized `answered`). **Typed numbers:** a whole message "2" or "2." answers the one
+  numbered choice live (`Shape::numbered`, so never the confirm pair, C-D11), recorded `Answered { typed: Some(raw) }`
+  with the option's label as `UserSaid`; anything else is text. **Routing:** an accepted continue or not now is `Task`
+  in `route_turn` itself, without asking the router (a confirm or cancel still routes through the router, which sees
+  the confirmation pending). The editor's label for `answered` waits for CE-4. `docs/flows-spec.md` says it under Pause.
+  - Tests (`chat_elements.rs`, 8 more, and a core serde test): the pause turn offers the pair (numbered in the text
+    fallback); Continue resumes with no classifier call, clears the pause, skips the router, replays; Continue while
+    travel waits records `interrupted`, pauses travel since turn 3 and offers it back, one element; Not now keeps
+    none on, no call, no second offer, replays; typed "1" and " 2. " answer (raw kept, replays); "3", "0",
+    "1 please" and "yes" are text the classifier reads; a press one turn late is text; elements off offers nothing.
+  - `node scripts/verify.mjs`: fmt, check-deps, lint-debt (13 of 13), clippy and tests (1635 passed, 0 failed, 8
+    ignored) ok; **failed at cargo-deny** on the same 9 advisories.

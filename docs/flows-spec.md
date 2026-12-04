@@ -73,6 +73,10 @@ one chunk at a time (log: `docs/haiku-trial-log.md`).
     were doing): it leads to the rest node like `general`, recorded `ended`, and pauses nothing. `closing` is a
     reserved flow id too;
   - `kept_waiting` now means only a confirmation the flow asked for, answered on the next turn.
+  - with `[chat] elements` on (`docs/plans/2026-12-03-chat-elements.md`, CE-2b), the turn that asks whether to go
+    back also carries continue / not now buttons. A press, or the option's number typed on its own, is decided in
+    code with nothing asked, recorded `answered`: continue puts the paused flow back on (a flow on that still waits
+    is `interrupted` instead and becomes the new pause); not now leaves what is on, and the pause runs out.
 - **Inputs** (since 4 Dec 2026, `docs/plans/2026-12-03-chat-elements.md`, CE-1). A flow may carry `inputs`, what
   kind of value a detail takes, by role; left out of the file when empty, so v1 files round-trip unchanged:
   `"inputs": {"email": {"label": "Email", "input": {"type": "email"}}, "reason": {"label": "Reason", "input":

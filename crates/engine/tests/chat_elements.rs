@@ -591,3 +591,357 @@ async fn a_press_asks_the_flow_classifier_nothing() {
     )));
     assert!(ran_wipe(&events));
 }
+
+// ------------------------------------------------------------------ CE-2b: continue and not now
+
+/// A classifier double that hands out queued answers and counts its calls.
+#[derive(Default)]
+struct Jev {
+    answers: Mutex<std::collections::VecDeque<router::Classification>>,
+    calls: Mutex<u32>,
+}
+
+#[async_trait::async_trait]
+impl TurnClassifier for Jev {
+    async fn classify(
+        &self,
+        _req: &ClassifyRequest<'_>,
+    ) -> Result<router::Classification, ClassifyError> {
+        *self.calls.lock().unwrap() += 1;
+        self.answers
+            .lock()
+            .unwrap()
+            .pop_front()
+            .ok_or(ClassifyError::Unavailable("nothing queued".into()))
+    }
+}
+
+fn says(top: &str) -> router::Classification {
+    router::Classification::new(
+        [("general", 50), ("weather", 50), ("travel", 50)]
+            .into_iter()
+            .map(|(k, v)| {
+                (
+                    k.to_string(),
+                    Permille::new(if k == top { 900 } else { v }).unwrap(),
+                )
+            })
+            .collect(),
+    )
+    .unwrap()
+}
+
+/// What the router was asked to route, by message.
+#[derive(Default)]
+struct Routed(Mutex<Vec<String>>);
+
+impl Router for Routed {
+    fn route(&self, input: &RouteInput<'_>) -> Route {
+        self.0.lock().unwrap().push(input.user_text.to_string());
+        Route {
+            tier: Tier::Chat,
+            cues: vec![],
+            tools: None,
+        }
+    }
+}
+
+/// weather and travel, each waiting for the city until it is known.
+fn weather_and_travel() -> Arc<FlowSet> {
+    Arc::new(FlowSet::new(vec![city_flow("weather"), city_flow("travel")]).unwrap())
+}
+
+/// One conversation over a set of two flows, with an engine built per turn.
+struct Paused {
+    store: Arc<InMemoryStore>,
+    jev: Arc<Jev>,
+    router: Arc<Routed>,
+    flows: Arc<FlowSet>,
+    sid: SessionId,
+    elements: bool,
+}
+
+impl Paused {
+    fn new(elements: bool) -> Self {
+        Self {
+            store: Arc::new(InMemoryStore::new()),
+            jev: Arc::default(),
+            router: Arc::default(),
+            flows: weather_and_travel(),
+            sid: SessionId("paused".into()),
+            elements,
+        }
+    }
+
+    /// Weather on and waiting for the city (turn 1), then a side question Jev reads as `second`
+    /// (turn 2), which interrupts it.
+    async fn interrupted_by(elements: bool, second: &str) -> (Self, chat::Reply) {
+        let chat = Self::new(elements);
+        chat.typed("what is the weather like?", Some("weather"))
+            .await;
+        let reply = chat.typed("and what about trips?", Some(second)).await;
+        (chat, reply)
+    }
+
+    async fn turn(&self, incoming: Incoming, jev: Option<&str>) -> chat::Reply {
+        if let Some(top) = jev {
+            self.jev.answers.lock().unwrap().push_back(says(top));
+        }
+        let cfg = EngineConfig {
+            flows: Some(self.flows.clone()),
+            flow_classifier: Some(self.jev.clone() as Arc<dyn TurnClassifier>),
+            router: Some(self.router.clone() as Arc<dyn Router>),
+            chat_elements: self.elements,
+            ..EngineConfig::default()
+        };
+        engine(cfg, vec![], &self.store)
+            .run_turn_full(incoming)
+            .await
+            .unwrap()
+    }
+
+    async fn typed(&self, text: &str, jev: Option<&str>) -> chat::Reply {
+        self.turn(Incoming::text(self.sid.clone(), text.into()), jev)
+            .await
+    }
+
+    async fn pressed(&self, element: &str, choice: &str, text: &str) -> chat::Reply {
+        self.turn(press(&self.sid, element, choice, text), None)
+            .await
+    }
+
+    async fn events(&self) -> Vec<Event> {
+        self.store.load(&self.sid).await.unwrap()
+    }
+
+    async fn decision(&self, turn: u32) -> (Option<String>, FlowWhy) {
+        self.events()
+            .await
+            .into_iter()
+            .filter(|e| e.turn == turn)
+            .find_map(|e| match e.kind {
+                EventKind::FlowDecided { on, why, .. } => Some((on, why)),
+                _ => None,
+            })
+            .unwrap()
+    }
+
+    async fn paused(&self) -> Option<nscore::flow::Pause> {
+        nsengine::state::fold(&self.events().await).paused
+    }
+
+    fn jev_calls(&self) -> u32 {
+        *self.jev.calls.lock().unwrap()
+    }
+
+    async fn replays(&self) {
+        let recorded = self.events().await;
+        let replayed = replay_with(
+            self.sid.clone(),
+            &recorded,
+            ReplayOptions {
+                flows: Some(self.flows.clone()),
+                ..ReplayOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            diff(&recorded, &replayed.events).is_ok(),
+            "{:?}",
+            diff(&recorded, &replayed.events)
+        );
+    }
+}
+
+fn resume_pair(id: &str) -> Element {
+    Element {
+        id: ElementId(id.into()),
+        shape: Shape::Choices {
+            options: vec![
+                Choice {
+                    id: "continue".into(),
+                    label: "Continue".into(),
+                },
+                Choice {
+                    id: "not_now".into(),
+                    label: "Not now".into(),
+                },
+            ],
+        },
+    }
+}
+
+#[tokio::test]
+async fn the_turn_that_pauses_a_flow_offers_continue_and_not_now() {
+    let (chat, reply) = Paused::interrupted_by(true, "general").await;
+    assert_eq!(chat.decision(2).await, (None, FlowWhy::Interrupted));
+    assert_eq!(reply.elements, vec![resume_pair("2-1")]);
+    // A numbered choice on a text channel, so a typed "1" can answer it.
+    assert!(reply
+        .fallback_text(&Labels::default())
+        .ends_with("\n1. Continue\n2. Not now"));
+    let events = chat.events().await;
+    assert!(events.iter().any(|e| matches!(
+        &e.kind,
+        EventKind::Offered { offers } if offers[0].purpose == Purpose::Resume { flow: "weather".into() }
+    )));
+}
+
+#[tokio::test]
+async fn continue_puts_the_paused_flow_back_without_asking_the_classifier() {
+    let (chat, _) = Paused::interrupted_by(true, "general").await;
+    assert_eq!(chat.jev_calls(), 2);
+    let routed_before = chat.router.0.lock().unwrap().len();
+    let reply = chat.pressed("2-1", "continue", "Continue").await;
+
+    assert_eq!(
+        chat.jev_calls(),
+        2,
+        "the classifier was asked about a press"
+    );
+    assert_eq!(
+        chat.decision(3).await,
+        (Some("weather".into()), FlowWhy::Answered)
+    );
+    assert_eq!(chat.paused().await, None, "the pause is over");
+    assert!(
+        reply.elements.is_empty(),
+        "nothing is offered back any more"
+    );
+    // Routed `Task` in the engine: the router was not asked to read the label.
+    assert_eq!(chat.router.0.lock().unwrap().len(), routed_before);
+    let events = chat.events().await;
+    let turn3 = of_turn(&events, 3);
+    assert!(matches!(&turn3[0].kind, EventKind::UserSaid { text } if text == "Continue"));
+    assert!(matches!(
+        &turn3[1].kind,
+        EventKind::Answered { typed: None, .. }
+    ));
+    chat.replays().await;
+}
+
+/// Continue while another flow waits leaves that one as the classifier's return would: interrupted,
+/// and paused in its turn, so the reply offers it back. One element, never two.
+#[tokio::test]
+async fn continue_while_another_flow_waits_swaps_the_pause() {
+    let (chat, _) = Paused::interrupted_by(true, "travel").await;
+    assert_eq!(
+        chat.decision(2).await,
+        (Some("travel".into()), FlowWhy::Interrupted)
+    );
+    let reply = chat.pressed("2-1", "continue", "Continue").await;
+
+    assert_eq!(chat.jev_calls(), 2);
+    assert_eq!(
+        chat.decision(3).await,
+        (Some("weather".into()), FlowWhy::Interrupted)
+    );
+    assert_eq!(
+        chat.paused().await,
+        Some(nscore::flow::Pause {
+            flow: "travel".into(),
+            since: 3
+        })
+    );
+    assert_eq!(reply.elements, vec![resume_pair("3-1")]);
+    chat.replays().await;
+}
+
+#[tokio::test]
+async fn not_now_keeps_what_is_on_asks_nothing_and_offers_nothing_again() {
+    let (chat, _) = Paused::interrupted_by(true, "general").await;
+    let reply = chat.pressed("2-1", "not_now", "Not now").await;
+
+    assert_eq!(chat.jev_calls(), 2);
+    assert_eq!(chat.decision(3).await, (None, FlowWhy::Answered));
+    assert_eq!(
+        chat.paused().await,
+        Some(nscore::flow::Pause {
+            flow: "weather".into(),
+            since: 2
+        }),
+        "the pause runs out as it would have"
+    );
+    assert!(reply.elements.is_empty(), "the nudge does not come again");
+    let events = chat.events().await;
+    assert!(
+        matches!(&of_turn(&events, 3)[0].kind, EventKind::UserSaid { text } if text == "Not now")
+    );
+    chat.replays().await;
+}
+
+/// A typed option number answers the one numbered choice live, and the raw text is kept for replay.
+#[tokio::test]
+async fn a_typed_number_answers_the_live_choice() {
+    for (typed, choice, on, label) in [
+        ("1", "continue", Some("weather"), "Continue"),
+        (" 2. ", "not_now", None, "Not now"),
+    ] {
+        let (chat, _) = Paused::interrupted_by(true, "general").await;
+        chat.typed(typed, None).await;
+        assert_eq!(chat.jev_calls(), 2, "{typed:?}");
+        assert_eq!(
+            chat.decision(3).await,
+            (on.map(String::from), FlowWhy::Answered),
+            "{typed:?}"
+        );
+        let events = chat.events().await;
+        let turn3 = of_turn(&events, 3);
+        assert!(matches!(&turn3[0].kind, EventKind::UserSaid { text } if text == label));
+        match &turn3[1].kind {
+            EventKind::Answered { answer, typed: raw } => {
+                assert_eq!(answer.given, Given::Choice(choice.into()));
+                assert_eq!(raw.as_deref(), Some(typed));
+            }
+            other => panic!("{typed:?}: expected Answered, got {other:?}"),
+        }
+        chat.replays().await;
+    }
+}
+
+/// Only a whole message that is a number in range counts; anything else is text for the classifier.
+#[tokio::test]
+async fn other_typed_text_after_the_offer_is_text() {
+    for typed in ["3", "0", "1 please", "yes"] {
+        let (chat, _) = Paused::interrupted_by(true, "general").await;
+        chat.typed(typed, Some("general")).await;
+        assert_eq!(chat.jev_calls(), 3, "{typed:?}: the classifier reads text");
+        let events = chat.events().await;
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e.kind, EventKind::Answered { .. })),
+            "{typed:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_continue_press_one_turn_late_is_text() {
+    let (chat, _) = Paused::interrupted_by(true, "general").await;
+    chat.typed("never mind", Some("general")).await;
+    chat.turn(
+        press(&chat.sid, "2-1", "continue", "Continue"),
+        Some("general"),
+    )
+    .await;
+    assert_eq!(chat.jev_calls(), 4, "turn 4 was read as text");
+    assert!(!chat
+        .events()
+        .await
+        .iter()
+        .any(|e| matches!(e.kind, EventKind::Answered { .. })));
+}
+
+#[tokio::test]
+async fn with_elements_off_a_pause_offers_nothing_and_a_typed_one_is_text() {
+    let (chat, reply) = Paused::interrupted_by(false, "general").await;
+    assert!(reply.elements.is_empty());
+    chat.typed("1", Some("general")).await;
+    assert_eq!(chat.jev_calls(), 3);
+    assert!(!chat.events().await.iter().any(|e| matches!(
+        e.kind,
+        EventKind::Offered { .. } | EventKind::Answered { .. }
+    )));
+}
