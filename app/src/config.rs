@@ -1798,6 +1798,10 @@ impl EvolutionSection {
             pinned_prefixes: memory.pinned_prefixes.clone(),
             embed_backfill_batch: self.embed_backfill_batch,
             embed_backfill_batches: self.embed_backfill_batches,
+            // `build_pass` sets the company's flow and `[chat]` labels, which live outside
+            // `[evolution]`.
+            flow: None,
+            labels: nscore::chat::Labels::default(),
         }
     }
     /// Driver B interval; None when disabled or set to 0.

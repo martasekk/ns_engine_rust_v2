@@ -7,7 +7,7 @@ use crate::files::{load_rules, save_rules_atomic, FileError};
 use crate::ledger::{Evidence, Ledger, LedgerEntry, Verdict};
 use crate::mine::{mine, render_turn, Signature, SignatureKind};
 use crate::notes::{verify_note, Corpus, NoteProposer, ProbeRunner};
-use crate::symbolic::{propose_patches, verify_patch, Recorded};
+use crate::symbolic::{propose_patches, verify_patch_with, Recorded};
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use nscore::{
@@ -90,6 +90,11 @@ pub struct PassConfig {
     /// names for the risk "the embeddings backfill runs in a turn".
     pub embed_backfill_batch: usize,
     pub embed_backfill_batches: usize,
+    /// Chat-elements plan: the company's one flow and its `[chat]` labels, which a recording that
+    /// offered or answered an element was made under, so the regression check replays it under
+    /// them. A recording with no element replays as before, with no flow.
+    pub flow: Option<Arc<nscore::flow::FlowDef>>,
+    pub labels: nscore::chat::Labels,
 }
 
 impl Default for PassConfig {
@@ -111,6 +116,8 @@ impl Default for PassConfig {
             pinned_prefixes: vec!["user.".into()],
             embed_backfill_batch: 64,
             embed_backfill_batches: 16,
+            flow: None,
+            labels: nscore::chat::Labels::default(),
         }
     }
 }
@@ -908,13 +915,13 @@ impl EvolutionPass {
             if ledger.settled(&hash) {
                 continue;
             }
-            let v = verify_patch(
+            let v = verify_patch_with(
                 &patch,
                 &evidence,
                 &sessions,
                 &working,
                 &self.known_specs,
-                self.cfg.regression_replay_cap,
+                &self.cfg,
             )
             .await;
             let verdict = if v.accepted {

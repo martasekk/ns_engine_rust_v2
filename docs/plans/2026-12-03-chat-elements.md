@@ -1,6 +1,6 @@
 # Chat elements: buttons, choice lists, forms and cards in the conversation (3 Dec 2026)
 
-State: **approved 3 Dec 2026 (C-D1 to C-D10 as proposed, the new public items and the test changes; owner: "yes" to "Approve the chat-elements plan as recommended?")**. CE-1, CE-2a and CE-2b built 4 Dec on `claude/competent-keller-3fbade` (verify: all green but cargo-deny's advisories, as on main). One Fable review (approve with changes: all nine required changes
+State: **approved 3 Dec 2026 (C-D1 to C-D10 as proposed, the new public items and the test changes; owner: "yes" to "Approve the chat-elements plan as recommended?")**. CE-1, CE-2a, CE-2b and CE-2c built 4 Dec on `claude/competent-keller-3fbade` (verify: all green but cargo-deny's advisories, as on main). One Fable review (approve with changes: all nine required changes
 and most suggestions are in this text, see Log). Step ids `CE-<n>`, decisions `C-D<n>`. Rules:
 `CLAUDE.md`, `docs/rust-guardrails.md`.
 Related: `archive/2026-12-02-flow-closing.md` (the nudge fix: the paused-flow offer is decided in code, as a
@@ -485,7 +485,8 @@ WhatsApp's fallback (`cta_url` per product, or text). Not before DS-8's real-ind
 - [x] CE-1, the types and the port (4 Dec; no behaviour: nothing offers an element yet)
 - [x] CE-2a, confirm and cancel (4 Dec)
 - [x] CE-2b, continue and not now (4 Dec)
-- [ ] CE-2c (engine)
+- [x] CE-2c (engine, the evolution pass and the switch; 4 Dec). Sample flows keep no `inputs` until the owner
+  decides how (see Log)
 - [ ] CE-3 (hub, web chat, socket)
 - [ ] CE-4 (test chat and editor). `one-app-ui` is merged into main (3 Dec, `51fa635`); this branch was cut at
   `312ae8a` and needs main merged in first
@@ -637,3 +638,19 @@ WhatsApp's fallback (`cta_url` per product, or text). Not before DS-8's real-ind
   - `node scripts/verify.mjs`: fmt, check-deps, lint-debt (13 of 13), clippy and tests (1645 passed, 0 failed, 8
     ignored) ok; **failed at cargo-deny** on the same 9 advisories (main fixed them on 4 Dec in `162077a`; this
     branch has not merged main yet).
+- **4 Dec, CE-2c part 2 (the evolution pass and the switch).** `PassConfig` gains `flow` and `labels`, which
+  `build_pass` sets from the company's resolved flow and `[chat]` labels (`pass_config` leaves them empty, since
+  they live outside `[evolution]`). The symbolic lane calls a crate-private `verify_patch_with(..., &PassConfig)`;
+  `verify_patch` keeps its signature and delegates, so no existing test changed. A recording that offered or
+  answered an element replays under the company's flow and labels; one with none replays as before, with no flow,
+  so production recordings made before the switch stay baseline-clean. `factory.rs` now reads `[chat] elements`
+  (still off by default, C-D10); the shortcut comment is gone.
+  - Test (`symbolic.rs`): a company recording with one flow and Czech labels (form, then `wipe` staged behind
+    Potvrdit / Zrušit, then a Potvrdit press) is a regression witness under the company's flow and labels, and
+    skipped as diverging with no flow, or with the default labels (the press reads as "Confirm").
+  - Limits: the pass replays every session under the one flow of the config it was built from. Per company that is
+    exact (the registry builds one pass per company); `ns-app evolve` is one tenant. Only the symbolic lane
+    replays; the notes lane's live probes still run with elements off, so a probe of a session with elements
+    compares text only (as before). The test chat still runs with elements off until CE-4.
+  - `node scripts/verify.mjs`: fmt, check-deps, lint-debt (13 of 13), clippy and tests (1646 passed, 0 failed, 8
+    ignored) ok; **failed at cargo-deny** on the same 9 advisories.
