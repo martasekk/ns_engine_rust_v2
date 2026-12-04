@@ -708,3 +708,21 @@ WhatsApp's fallback (`cta_url` per product, or text). Not before DS-8's real-ind
     `recall_eval::tests::facts_without_a_vector_are_counted` (an extra `OverBudget` fallback, a time budget, while
     another cargo build loaded the machine); it passed alone and in the second run, which passed every step (fmt,
     check-deps, lint-debt 13 of 13, node checks, clippy, tests 1679 passed, 0 failed, 8 ignored, cargo-deny).
+- **4 Dec, CE-3 live check against a real shard** (owner: "Run it now"). `ns-app serve` (debug build of this branch)
+  with one company `acme`, `[chat] elements = true`, a JWT for subject `ce3b`, and a `returns` flow written for the
+  check under `target/ce3-live` (not committed: order number as text, email as email, reason as a choice of four; all
+  three required). Emitter and summarizer `openai/gpt-5.6-luna` on OpenRouter, reasoning low. The page
+  (`web-chat.html`, served as a file) in headless Chrome over CDP, 900 px, five turns:
+  1. "Hi, I want to return something I bought." → "What is your order number?" with a form of all three fields.
+  2. Text instead of answering, "The order number is ZR-1001." → the first form greys out; the reply asks for the
+     email and carries a new form with only Email and Reason (the order number was taken from the text).
+  3. Email and Reason filled and sent → the form greys out, the page shows "Email: jana@example.com, Reason: Wrong
+     item"; the reply names all three values.
+  4. "Please forget everything you know about me." → the irreversible-action notice with Confirm and Cancel as buttons.
+  5. Cancel pressed → both buttons grey out, "Canceled. Nothing has been forgotten."
+  No console errors. Not checked: the stored facts in the company's database, the 380 px width, the socket and
+  `POST /v1/messages` paths (the Rust tests cover those). A first attempt read the model from `[llm] model`, which
+  `serve` ignores (it takes `[llm.emitter]` and `[llm.summarizer]`), so it ran on `openrouter/free`: replies took over
+  a minute and one came back as a tool call written out as text (`{"name": "remember_fact", "arguments": …}`), shown
+  to the user as is. That is the free model's output, not this step's code; it did not recur on luna. Docs only, no
+  code changed, so `verify` was not rerun.
