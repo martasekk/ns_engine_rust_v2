@@ -790,3 +790,21 @@ WhatsApp's fallback (`cta_url` per product, or text). Not before DS-8's real-ind
     `[chat] elements` stays off in production (C-D10) until the owner decides on these.
   - `node scripts/verify.mjs`: all steps passed in 71s (fmt, check-deps, lint-debt 13 of 13, node checks of
     `flows.js` and `settings.js`, clippy, tests 1684 passed, 0 failed, 8 ignored, cargo-deny ok).
+- **4 Dec, CE-4 live check, second pass** (same setup, a new admin run; screenshots `bot-tab.png`, `roles-2.png`,
+  `c3`, `c4`, `d3`, `d4`). The first pass had not run the plan's "second conversation with Not now" on a flow's own
+  resume offer, and finding 1 rested on the design rather than on what was seen.
+  - **Not now (conversation C):** return request, then "Where do I find my order number?" (`order_status`, Jev
+    0.75), Continue / Not now for `returns`; Not now: the step reads "order_status: answered: Not now" with no Jev
+    probabilities, `order_status` stays on, and the model read it right ("No problem. We can continue whenever
+    you're ready."). So finding 3's misread is when the label points at a flow other than the one the text just
+    asked about. No second offer for `returns`. But the next message, a general question, went to `triage`
+    (general 1.00), interrupting `order_status`, which was waiting for its own details: its Continue / Not now came
+    under a reply that asked "Would you like to continue with your return?", so buttons for one flow under text
+    about another (adds to finding 2: a side question that Jev sends to a flow with required details leaves that
+    flow waiting, and its pause cascades).
+  - **Finding 1 checked (conversation D):** after return request, side question and Continue (the swap and the
+    `order_status` nudge, as in A), the greyed `returns` form was re-enabled from the console and sent: the steps
+    show "answered 1-1 email, order_number, reason" and all three remembered. So the server does keep the `Details`
+    offer answerable across the pause and the resume, and the page greys a form that is still live.
+  - The Bot tab's "Buttons and forms" section draws with the switch and the six labels and their help; the roles
+    form after the option-field width change shows `wrong_item` whole. No console errors.
