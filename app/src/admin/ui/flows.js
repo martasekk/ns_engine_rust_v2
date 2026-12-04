@@ -2067,16 +2067,16 @@ function drawLaneEdges() {
 new ResizeObserver(() => requestAnimationFrame(drawLaneEdges)).observe($('lanes'));
 
 // ================= company map =================
-// Every flow of the company as one bot (flow-editor plan, section 8): what a message goes through (the
-// switch), which mode answers (the general bot or one flow), the tools each mode unlocks, and the details
-// they keep in memory, where flows that name the same fact key share it. With the test chat open, each
-// turn lights up the path it took; the stepper shows earlier turns of this chat again.
+// Every flow of the company as one bot (flow-editor plan, section 8), drawn as a state machine: the
+// flows are states, Jev decides between them, a flow's handoffs are its own transitions, and the
+// details they keep are shared in memory where flows name the same fact key. With the test chat open,
+// each turn shows the path it took; the stepper shows earlier turns of this chat again.
 let companyDefs = new Map();   // id -> the latest saved version of each company flow
 let companyOff = [];           // ids of flows switched off
 let companySetup = null;       // {tools, min_confidence, classifier} from /api/try/setup
 let mapTurns = [];             // [{text, out}] — this chat's turns, as /api/try/turn answered them
 let mapTurnIx = -1;
-let mapEdges = [];             // [from, to, cls] as last drawn
+let mapEdges = [];             // [{from, to, cls, label, width}] as last drawn
 
 async function loadCompany(listBody) {
   const want = new Map(listBody.flows.map(f => [f.id, f.latest_version]));
@@ -2144,6 +2144,11 @@ function chipsOf(f, values) {
   return row;
 }
 
+// The company's flows as one state machine (owner, 4 Dec): every flow is a state inside one block, the
+// bot. With a turn shown, an arrow brings the message to the state it arrived in; from there it goes to
+// Jev, and Jev's answer fans back out to the states it scored, the width of each arrow its probability
+// and the one it picked solid. A flow's own handoffs are the gray arrows between states. Tools a state
+// unlocks are listed in it; the details it keeps are its chips, and the memory band below shares them.
 function drawCompanyMap() {
   const inner = $('cmapin');
   if (!inner || $('cmap').hidden) return;
@@ -2174,6 +2179,8 @@ function drawCompanyMap() {
   const restFlow = restId && running.some(f => f.id === restId) ? restId : null;
   const restKey = restFlow ? 'm:' + restFlow : 'm:general';
   const keyOf = id => id == null ? restKey : 'm:' + id;
+  // Jev's options as states: "general" is no flow (the rest node), "closing" its own small state.
+  const optionKey = k => k === 'general' ? restKey : k === 'closing' ? 'm:closing' : 'm:' + k;
 
   // Handoffs: every action's edges. They act only when two or more flows run, from a running flow
   // to a running one; the others are drawn dashed.
@@ -2185,17 +2192,6 @@ function drawCompanyMap() {
     const inert = single || isOff(f) || !known || (target && isOff(target)) || toKey === 'm:' + f.id;
     handoffs.push({ f, a, e, toKey, known, inert });
   });
-  // Which edges fired this turn: each handed_off decision, from the flow on before it.
-  const fired = new Set();
-  if (out && out.decisions) {
-    let prev = keyOf(out.before.on ?? null);
-    for (const d of out.decisions) {
-      const next = keyOf(d.on ?? null);
-      if (d.why === 'handed_off') for (const h of handoffs)
-        if ('m:' + h.f.id === prev && h.toKey === next && called.has(h.a.component)) fired.add(h);
-      prev = next;
-    }
-  }
 
   // The bar: which turn is shown, or how to get one.
   const bar = document.createElement('div'); bar.className = 'cmapbar';
@@ -2204,75 +2200,94 @@ function drawCompanyMap() {
     const next = el('button', { title: 'the turn after', onclick: () => { mapTurnIx = Math.min(mapTurns.length - 1, mapTurnIx + 1); drawCompanyMap(); } }, '›');
     prev.disabled = mapTurnIx <= 0; next.disabled = mapTurnIx >= mapTurns.length - 1;
     const label = document.createElement('span');
-    label.innerHTML = '';
     label.append('turn ', el('b', {}, String(mapTurnIx + 1)), ' of ' + mapTurns.length + ' of this test chat');
     bar.append(prev, label, next);
   } else if (!flows.length) {
     bar.textContent = 'No flows yet. Add one with "+ flow", or open the test chat and press "load sample flows".';
   } else {
-    bar.textContent = 'Open the test chat and send a message: each turn lights up the path it took.';
+    bar.textContent = 'Open the test chat and send a message: each turn shows where the message arrived, what Jev made of it, and where the chat went.';
   }
+  bar.appendChild(el('span', { class: 'smlegend' },
+    el('i', { class: 'lg now' }), 'the message', el('i', { class: 'lg jev' }), 'Jev, width = probability',
+    el('i', { class: 'lg hand' }), 'a flow\'s own handoff'));
   inner.appendChild(bar);
 
   const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
   svg.id = 'cmapsvg';
   inner.appendChild(svg);
-  const grid = document.createElement('div'); grid.className = 'cgrid';
-  inner.appendChild(grid);
 
-  // Inputs.
-  const inputs = lane('Inputs');
-  inputs.appendChild(mapBox('in:chat', 'Chat message',
-    [[turn ? 'now' : '', turn ? '"' + turn.text + '"' : 'web chat, WhatsApp, terminal']], out ? 'on' : ''));
-  inputs.appendChild(mapBox('in:rem', 'Reminder',
-    [['warn', 'not built'], ['', 'flows keep follow_up_ms, but nothing wakes a conversation yet']], 'planned'));
-  grid.appendChild(inputs);
+  // Where this turn's message came in: the state the chat was in when it arrived. With a turn shown,
+  // the message sits just above that state (placed once the states have their places); without one,
+  // above the bot, on its way to Jev.
+  const before = out ? keyOf(out.before.on ?? null) : null;
+  const after = out ? keyOf(onAfter) : null;
+  const now = document.createElement('div'); now.className = 'smnow'; now.dataset.key = 'now';
+  if (turn) {
+    now.append(el('b', {}, `turn ${out.turn}`), ' "' + turn.text + '"');
+    now.classList.add('placed');
+    now.dataset.at = before;
+    inner.appendChild(now);
+  } else {
+    now.textContent = 'a message';
+    now.classList.add('idle');
+    const top = document.createElement('div'); top.className = 'smtop';
+    top.appendChild(now);
+    inner.appendChild(top);
+  }
 
-  // The switch.
-  const sw = lane('Switch');
-  const swLines = [
-    ['', single ? 'one running flow: it is always on, and Jev is not asked'
-      : !setup.known ? 'could not read the test chat setup'
-      : setup.classifier ? 'Jev picks the mode for each message' : 'no classifier: set OPENROUTER_API_KEY'],
-    ['', 'switches at ≥ ' + (setup.known ? (setup.min_confidence / 1000).toFixed(2) : '?')],
-    ['warn', 'in the test chat only: ns-app runs at most one flow (D4, D5)'],
-  ];
-  if (out) swLines.unshift(['now', out.flow ? whyText(out.flow) : 'nothing to decide']);
-  sw.appendChild(mapBox('sw', 'Jev switch', swLines, out ? 'on' : ''));
-  grid.appendChild(sw);
+  const row = document.createElement('div'); row.className = 'smrow';
+  inner.appendChild(row);
+  const block = document.createElement('div'); block.className = 'smblock';
+  block.appendChild(el('div', { class: 'smname' }, (COMPANY || 'the bot') + ' bot'));
+  const states = document.createElement('div'); states.className = 'smstates';
+  block.appendChild(states);
+  row.appendChild(block);
 
-  // Modes: the general bot, then every flow.
-  const modes = lane('Bot modes');
   const flowTools = new Set(running.flatMap(f => f.actions.map(a => a.component)));
   const generalTools = setup.tools.filter(tn => !flowTools.has(tn));
-  const gen = mapBox('m:general', 'General bot' + (restFlow ? '' : ' · rest node'), [
-    single ? ['warn', 'not reached: with one running flow, that flow is always on']
-      : restFlow ? ['warn', `not reached: ${restFlow} is the rest node, and it offers the general bot's tools`] : ['', ''],
-    ['', 'answers when no flow is on'],
-    ['', running.length ? 'tells the customer it can help with: ' + running.map(f => f.id).join(', ') : 'no flows: it answers everything'],
-  ], single || restFlow ? 'off' : out && keyOf(onAfter) === 'm:general' ? 'on' : '');
-  if (pct('general')) gen.querySelector('b').append(el('span', { class: 'prob' }, pct('general')));
-  modes.appendChild(gen);
-  for (const f of flows) {
+  const stateClass = key => out ? [key === after ? 'on' : '', key === before && key !== after ? 'was' : ''].join(' ') : '';
+  const addProb = (box, id) => { if (pct(id)) box.querySelector('b').append(el('span', { class: 'prob' }, pct(id))); };
+  const unlocks = (tools, lines) => {
+    if (!tools.length) return;
+    lines.push(['', 'unlocks: ' + tools.join(', ')]);
+    const missing = tools.filter(tn => setup.known && !setup.tools.includes(tn));
+    if (missing.length) lines.push(['warn', 'not in the sample shop: ' + missing.join(', ')]);
+    const ran = tools.filter(tn => called.has(tn));
+    if (ran.length) lines.push(['val', 'ran this turn: ' + ran.join(', ')]);
+  };
+
+  // The general bot is a state only when it is the rest node; with a rest flow, "general" is that flow.
+  if (!single && !restFlow) {
+    const lines = [['', 'answers when no flow is on'],
+      ['', running.length ? 'tells the customer it can help with: ' + running.map(f => f.id).join(', ') : 'no flows: it answers everything']];
+    unlocks(generalTools, lines);
+    const gen = mapBox('m:general', 'general bot · rest node', lines, 'rest ' + stateClass('m:general'));
+    addProb(gen, 'general');
+    states.appendChild(gen);
+  }
+  const ordered = [...flows].sort((a, b) => (b.id === restFlow) - (a.id === restFlow));
+  for (const f of ordered) {
     const desc = (f.description || '').trim();
-    const lines = [['', desc ? (desc.length > 110 ? desc.slice(0, 107) + '…' : desc) : 'no description: Jev and the general bot see only its name']];
+    const lines = [['', desc ? (desc.length > 90 ? desc.slice(0, 87) + '…' : desc) : 'no description: Jev sees only its name']];
     if (isOff(f)) lines.unshift(['warn', 'switched off']);
     if (out && out.paused && out.paused.flow === f.id) lines.unshift(['now', pauseText(out.paused)]);
-    if (f.id === restFlow) lines.push(['', 'rest node: on whenever no other flow is, with the general bot\'s tools']);
-    else if (restId === f.id) lines.push(['warn', 'named as the rest node, but it does not run']);
+    if (restId === f.id && f.id !== restFlow) lines.push(['warn', 'named as the rest node, but it does not run']);
+    const tools = [...new Set(f.actions.map(a => a.component))];
+    if (f.id === restFlow) tools.push(...generalTools.filter(tn => !tools.includes(tn)));
+    unlocks(tools, lines);
     for (const h of handoffs.filter(h => h.f === f)) {
-      const text = `→ ${h.e.to}: after ${h.a.name} ${h.e.on === 'refused' ? 'refuses' : 'is done'}`
+      lines.push([!h.known ? 'warn' : '', `→ ${h.e.to}: after ${h.a.name} ${h.e.on === 'refused' ? 'refuses' : 'is done'}`
         + (h.e.when ? ', if ' + edgeWhenText(h.e.when) : '')
         + (h.e.forget && h.e.forget.length ? ', forgets ' + h.e.forget.join(', ') : '')
-        + (!h.known ? ' (no such flow)' : '');
-      lines.push([fired.has(h) ? 'now' : !h.known ? 'warn' : '', text]);
+        + (!h.known ? ' (no such flow)' : '')]);
     }
-    const box = mapBox('m:' + f.id, f.id + (flow && f.id === flow.id ? ' · open' : '') + (f.id === restFlow ? ' · rest node' : ''), lines,
-      (isOff(f) ? 'off' : '') + (out && keyOf(onAfter) === 'm:' + f.id ? ' on' : ''));
-    if (pct(f.id)) box.querySelector('b').append(el('span', { class: 'prob' }, pct(f.id)));
+    const title = f.id + (f.id === restFlow ? ' · rest node' : '') + (flow && f.id === flow.id ? ' · open' : '');
+    const box = mapBox('m:' + f.id, title, lines,
+      [isOff(f) ? 'off' : '', f.id === restFlow ? 'rest' : '', stateClass('m:' + f.id)].join(' ').trim());
+    addProb(box, f.id);
     if (Object.keys(f.roles).length) box.appendChild(chipsOf(f, values));
     box.style.cursor = 'pointer';
-    box.title = 'open this flow in the lane map';
+    box.title = (desc ? desc + '\n\n' : '') + 'click: open this flow in the lane map';
     box.onclick = () => {
       if (flow && flow.id === f.id) { setMapMode('lanes'); return; }
       if (!okToDiscard()) return;
@@ -2280,34 +2295,36 @@ function drawCompanyMap() {
     };
     box.onmouseenter = () => highlight('m:' + f.id);
     box.onmouseleave = () => highlight(null);
-    modes.appendChild(box);
+    states.appendChild(box);
   }
-  grid.appendChild(modes);
+  if (!single && running.length) {
+    const closing = mapBox('m:closing', 'closing', [['', 'the customer is done: back to the rest node, nothing paused']],
+      'small ' + (out && out.flow && out.flow.why === 'ended' ? 'on' : ''));
+    addProb(closing, 'closing');
+    states.appendChild(closing);
+  }
+  if (!flows.length) states.appendChild(mapBox('m:none', 'no flows', [['', 'the general bot answers everything']], 'planned'));
 
-  // Tools: each one a flow names, and the test chat's tools no flow names (the general bot's).
-  const tools = lane('Tools');
-  const byTool = new Map();
-  for (const f of flows) for (const a of f.actions) {
-    if (!byTool.has(a.component)) byTool.set(a.component, []);
-    byTool.get(a.component).push({ f, a });
-  }
-  for (const tn of generalTools) if (!byTool.has(tn)) byTool.set(tn, []);
-  for (const [tn, uses] of [...byTool].sort((a, b) => a[0].localeCompare(b[0]))) {
-    const by = [...new Set(uses.filter(u => runs(u.f)).map(u => u.f.id))];
-    if (generalTools.includes(tn) && !single) by.push(restFlow ? restFlow + ', resting' : 'the general bot');
-    const offNames = [...new Set(uses.filter(u => !runs(u.f)).map(u => u.f.id))];
-    const lines = [['', by.length ? 'offered by ' + by.join(', ') : 'offered by no running mode']];
-    if (offNames.length) lines.push(['', 'named by switched-off ' + offNames.join(', ')]);
-    if (setup.known && !setup.tools.includes(tn)) lines.push(['warn', 'not in the sample shop']);
-    if (out) lines.push(called.has(tn) ? ['val', 'ran this turn'] : offered.has(tn) ? ['', 'unlocked after this turn'] : ['', '']);
-    const box = mapBox('t:' + tn, tn, lines, called.has(tn) ? 'ran' : '');
-    box.title = uses.map(u => `${u.f.id}: ${u.a.name}, ${gateText(u.a.when)}`).join('\n') || 'no flow names it';
-    tools.appendChild(box);
-  }
-  if (!byTool.size) tools.appendChild(mapBox('t:none', 'none', [['', 'no flow names a tool, and the test chat registers none of its own']], 'planned'));
-  grid.appendChild(tools);
+  // Jev, outside the bot: every message goes to it, and its answer comes back in.
+  const side = document.createElement('div'); side.className = 'smside';
+  const jev = document.createElement('div'); jev.className = 'smjev' + (out && out.flow && Object.keys(probs).length ? ' on' : '') + (single ? ' idle' : '');
+  jev.dataset.key = 'jev';
+  const jin = document.createElement('div');
+  jin.append(el('b', {}, 'Jev'), el('small', {}, setup.known ? 'needs ≥ ' + (setup.min_confidence / 1000).toFixed(2) : 'needs ?'));
+  jev.appendChild(jin);
+  side.appendChild(jev);
+  const jlines = [];
+  if (out && out.flow) jlines.push(['now', (Object.keys(probs).length ? '' : 'not asked this turn: ') + whyText(out.flow)]);
+  else if (out) jlines.push(['', 'nothing to decide this turn']);
+  jlines.push(['', single ? 'one running flow: it is always on, and Jev is not asked'
+    : !setup.known ? 'could not read the test chat setup'
+    : setup.classifier ? 'reads each message and scores every flow, the general bot and closing'
+    : 'no classifier: set OPENROUTER_API_KEY']);
+  jlines.push(['warn', 'test chat only: ns-app runs at most one flow (D4, D5)']);
+  for (const [cls, text] of jlines) side.appendChild(el('small', { class: cls }, text));
+  row.appendChild(side);
 
-  // Memory and storage, under the columns.
+  // Memory and storage, under the bot.
   const band = document.createElement('div'); band.className = 'cband';
   const keys = new Map();
   for (const f of flows) for (const [role, slot] of Object.entries(f.roles)) {
@@ -2344,68 +2361,116 @@ function drawCompanyMap() {
   ]));
   inner.appendChild(band);
 
-  // Edges, drawn once the boxes have their places.
-  const hotTo = out ? keyOf(onAfter) : null;
-  const edges = [['in:chat', 'sw', out ? 'hot' : ''], ['in:rem', 'sw', 'dash']];
-  edges.push(['sw', 'm:general', single ? 'dash' : hotTo === 'm:general' ? 'hot' : out ? 'faint' : '']);
-  for (const f of flows) edges.push(['sw', 'm:' + f.id,
-    [isOff(f) ? 'dash' : '', hotTo === 'm:' + f.id ? 'hot' : out ? 'faint' : ''].join(' ').trim()]);
-  for (const f of flows) for (const tn of new Set(f.actions.map(a => a.component))) {
-    const ran = out && hotTo === 'm:' + f.id && called.has(tn);
-    edges.push(['m:' + f.id, 't:' + tn, [isOff(f) ? 'dash' : '', ran ? 'ran' : out ? 'faint' : ''].join(' ').trim()]);
-  }
-  // The general bot's tools go with the rest node: the general bot, or the rest flow beside its own.
-  for (const tn of generalTools) {
-    const ran = out && hotTo === restKey && called.has(tn);
-    edges.push([restKey, 't:' + tn, single ? 'dash' : ran ? 'ran' : out ? 'faint' : '']);
-  }
-  // Handoff arrows between modes, one per pair: lit if one of them fired, dashed if none can act.
+  // Arrows, drawn once the boxes have their places: {from, to, cls, label, width}.
+  const edges = [];
+  // A flow's own handoffs, one arrow per pair, dashed when none of them can act.
   const pairs = new Map();
   for (const h of handoffs) {
     if (h.toKey === 'm:' + h.f.id) continue;
     const k = 'm:' + h.f.id + '\n' + h.toKey;
-    const p = pairs.get(k) || { from: 'm:' + h.f.id, to: h.toKey, hot: false, inert: true };
-    p.hot ||= fired.has(h); p.inert &&= h.inert;
+    const p = pairs.get(k) || { from: 'm:' + h.f.id, to: h.toKey, inert: true };
+    p.inert &&= h.inert;
     pairs.set(k, p);
   }
-  for (const p of pairs.values())
-    edges.push([p.from, p.to, ['hand', p.inert ? 'dash' : '', p.hot ? 'hot' : out ? 'faint' : ''].join(' ').trim()]);
+  for (const p of pairs.values()) edges.push({ from: p.from, to: p.to, cls: 'hand' + (p.inert ? ' dash' : '') + (out ? ' faint' : '') });
+  if (!single && running.length) edges.push({ from: 'm:closing', to: restKey, cls: 'hand dash' + (out ? ' faint' : '') });
+  if (out) {
+    edges.push({ from: 'now', to: before, cls: 'now' });
+    let prev = before;
+    (out.decisions || []).forEach((d, i) => {
+      const scored = Object.entries(d.probabilities || {});
+      const next = d.why === 'ended' ? 'm:closing' : keyOf(d.on ?? null);
+      if (i === 0 && scored.length) {
+        // Jev was asked: the message goes to it, and its answer fans back out.
+        edges.push({ from: prev, to: 'jev', cls: 'now' });
+        for (const [k, p] of scored) {
+          const key = optionKey(k);
+          const won = key === next;
+          if (!won && p === 0) continue;
+          edges.push({ from: 'jev', to: key, cls: won ? 'jev win' : 'jev', width: 1 + 5 * p / 1000,
+            label: (p / 1000).toFixed(2) + (won ? ' · ' + (d.resumed ? 'resumed' : d.why.replace(/_/g, ' ')) : '') });
+        }
+        if (d.why === 'ended') edges.push({ from: 'm:closing', to: restKey, cls: 'now' });
+      } else if (next !== prev) {
+        edges.push({ from: prev, to: next, cls: 'now', label: d.resumed ? 'resumed' : d.why.replace(/_/g, ' ') });
+      }
+      prev = d.why === 'ended' ? restKey : next;
+    });
+  } else if (!single && running.length) {
+    // No turn yet: every message goes to Jev, which can pick any state.
+    edges.push({ from: 'now', to: 'jev', cls: 'now faint' });
+    for (const key of [...states.querySelectorAll('.lbox')].map(b => b.dataset.key))
+      edges.push({ from: 'jev', to: key, cls: 'jev faint' });
+  }
   mapEdges = edges;
   requestAnimationFrame(drawCompanyEdges);
+}
+
+// A point on a cubic curve, for an arrow's label.
+function bezierAt(p, t) {
+  const u = 1 - t;
+  return [0, 1].map(i => u * u * u * p[0][i] + 3 * u * u * t * p[1][i] + 3 * u * t * t * p[2][i] + t * t * t * p[3][i]);
 }
 
 function drawCompanyEdges() {
   const svg = $('cmapsvg'); const inner = $('cmapin');
   if (!svg || !inner || $('cmap').hidden) return;
-  svg.innerHTML = '<defs><marker id="cmaparrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7"'
-    + ' orient="auto-start-reverse"><path d="M0,0 L8,4 L0,8 z"/></marker></defs>';
+  svg.innerHTML = '<defs><marker id="cmaparrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6"'
+    + ' markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0,0 L8,4 L0,8 z"/></marker></defs>';
   const base = inner.getBoundingClientRect();
-  for (const [from, to, cls] of mapEdges) {
-    const A = inner.querySelector(`.lbox[data-key="${CSS.escape(from)}"]`);
-    const B = inner.querySelector(`.lbox[data-key="${CSS.escape(to)}"]`);
+  const box = key => inner.querySelector(`[data-key="${CSS.escape(key)}"]`);
+  // The message, just above the state it arrived in.
+  const now = inner.querySelector('.smnow.placed');
+  const at = now && box(now.dataset.at);
+  if (at) {
+    const q = at.getBoundingClientRect();
+    now.style.left = (q.left - base.left + 10) + 'px';
+    now.style.top = (q.top - base.top - 50) + 'px';
+    now.style.maxWidth = Math.max(160, q.width - 20) + 'px';
+  }
+  const labels = [];
+  for (const e of mapEdges) {
+    const A = box(e.from), B = box(e.to);
     if (!A || !B) continue;
     const a = A.getBoundingClientRect(), b = B.getBoundingClientRect();
-    if (cls.split(' ').includes('hand')) {
-      // Modes stack in one column: a handoff down the column curves on the left, one back up on the right.
-      const down = b.top >= a.top;
-      const ax = (down ? a.left : a.right) - base.left, bx = (down ? b.left : b.right) - base.left;
-      const ay = a.top + a.height * .7 - base.top, by = b.top + b.height * .7 - base.top;
-      const dx = (down ? -1 : 1) * Math.min(40, 14 + Math.abs(by - ay) / 6);
-      const p = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-      p.setAttribute('d', `M${ax},${ay} C${ax + dx},${ay} ${bx + dx},${by} ${bx},${by}`);
-      p.setAttribute('class', cls);
-      p.setAttribute('marker-end', 'url(#cmaparrow)');
-      p.dataset.from = from; p.dataset.to = to;
-      svg.appendChild(p);
-      continue;
+    const r = q => ({ l: q.left - base.left, r: q.right - base.left, t: q.top - base.top, b: q.bottom - base.top,
+      x: q.left + q.width / 2 - base.left, y: q.top + q.height / 2 - base.top });
+    const P = r(a), Q = r(b);
+    let pts;
+    if (e.from === e.to) {
+      // The same state again: a loop off its right side.
+      pts = [[P.r, P.t + 18], [P.r + 46, P.t - 10], [P.r + 46, P.t + 46], [P.r, P.t + 30]];
+    } else if (e.from === 'now') {
+      pts = [[P.x, P.b], [P.x, P.b + 30], [Q.x, Q.t - 40], [Q.x, Q.t]];
+    } else if (Q.l >= P.r - 4) {
+      const d = Math.max(30, (Q.l - P.r) / 2);
+      pts = [[P.r, P.y], [P.r + d, P.y], [Q.l - d, Q.y], [Q.l, Q.y]];
+    } else if (P.l >= Q.r - 4) {
+      // Leftwards (Jev's answers): into the state's top right, so the arrow does not cut the states.
+      const tx = Math.min(Q.r - 24, Q.x + Q.r - Q.l);
+      pts = [[P.l, P.y], [P.l - 60, P.y], [tx, Q.t - 50], [tx, Q.t]];
+    } else if (Q.t >= P.b) {
+      pts = [[P.x, P.b], [P.x, P.b + 30], [Q.x, Q.t - 30], [Q.x, Q.t]];
+    } else {
+      pts = [[P.x, P.t], [P.x, P.t - 30], [Q.x, Q.b + 30], [Q.x, Q.b]];
     }
-    const x1 = a.right - base.left, y1 = a.top + Math.min(a.height / 2, 24) - base.top;
-    const x2 = b.left - base.left, y2 = b.top + Math.min(b.height / 2, 24) - base.top;
     const p = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-    p.setAttribute('d', `M${x1},${y1} C${x1 + 26},${y1} ${x2 - 26},${y2} ${x2},${y2}`);
-    if (cls) p.setAttribute('class', cls);
-    p.dataset.from = from; p.dataset.to = to;
+    p.setAttribute('d', `M${pts[0]} C${pts[1]} ${pts[2]} ${pts[3]}`);
+    p.setAttribute('class', e.cls);
+    if (e.width) p.style.strokeWidth = e.width.toFixed(1);
+    p.setAttribute('marker-end', 'url(#cmaparrow)');
     svg.appendChild(p);
+    // Jev's numbers sit where its arrow lands, on the state they score; others along the arrow.
+    if (e.label) labels.push([e.from === 'jev' ? [pts[3][0] + 2, pts[3][1] - 4]
+      : bezierAt(pts, e.from === e.to ? .5 : .72), e.label, e.cls]);
+  }
+  // Labels last, over every line.
+  for (const [[x, y], text, cls] of labels) {
+    const t = document.createElementNS('http://www.w3.org/2000/svg', 'text');
+    t.setAttribute('x', x + 4); t.setAttribute('y', y - 4);
+    t.setAttribute('class', 'lbl ' + cls);
+    t.textContent = text;
+    svg.appendChild(t);
   }
 }
 new ResizeObserver(() => requestAnimationFrame(drawCompanyEdges)).observe($('cmap'));

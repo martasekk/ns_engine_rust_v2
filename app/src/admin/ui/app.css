@@ -324,22 +324,59 @@ body { background: var(--bg); color: var(--text); }
   @media (min-width: 1100px) {
     body:has(#right:not([hidden])) #cmap, body:has(#chat:not([hidden])) #cmap { right: 384px; }
   }
-  #cmapin { position: relative; min-width: 760px; padding: 4px 4px 12px; }
+  #cmapin { position: relative; min-width: 700px; padding: 4px 4px 12px; }
   #cmapsvg { position: absolute; left: 0; top: 0; width: 100%; height: 100%; overflow: visible;
     pointer-events: none; }
   #cmapsvg path { fill: none; stroke: var(--nodeline); stroke-width: 1.5; }
-  #cmapsvg path.hand { stroke: var(--warn); }
   #cmapsvg marker path { fill: context-stroke; stroke: none; }
+  #cmapsvg path.hand { stroke: var(--dim); stroke-width: 1; }
   #cmapsvg path.dash { stroke-dasharray: 5 4; }
-  #cmapsvg path.hot { stroke: var(--accent); stroke-width: 2.5; }
-  #cmapsvg path.ran { stroke: var(--ok); stroke-width: 2.5; }
+  #cmapsvg path.now { stroke: var(--ok); stroke-width: 2; }
+  #cmapsvg path.jev { stroke: var(--warn); opacity: .5; }
+  #cmapsvg path.jev.win { opacity: 1; }
   #cmapsvg path.faint { opacity: .18; }
+  #cmapsvg text.lbl { font-size: 11px; fill: var(--text); paint-order: stroke; stroke: var(--bg);
+    stroke-width: 4px; stroke-linejoin: round; }
+  #cmapsvg text.lbl.jev { fill: var(--warn); }
+  #cmapsvg text.lbl.now { fill: var(--ok); }
   .cmapbar { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--dim);
     margin: 0 0 12px; min-height: 28px; flex-wrap: wrap; }
   .cmapbar button { font-size: 12px; padding: 2px 8px; }
   .cmapbar b { font-weight: normal; color: var(--text); }
-  .cgrid { display: grid; gap: 0 48px; position: relative; align-items: start;
-    grid-template-columns: minmax(120px, .8fr) minmax(150px, .9fr) minmax(210px, 1.4fr) minmax(150px, 1fr); }
+  .smlegend { margin-left: auto; display: flex; align-items: center; gap: 6px; }
+  .smlegend .lg { display: inline-block; width: 18px; height: 0; border-top: 2px solid; margin-left: 8px; }
+  .smlegend .lg.now { border-color: var(--ok); }
+  .smlegend .lg.jev { border-color: var(--warn); border-top-width: 4px; }
+  .smlegend .lg.hand { border-color: var(--dim); border-top-width: 1px; }
+  /* The state machine: a message comes in on top, the bot is one block of states, Jev sits beside it. */
+  .smtop { display: flex; justify-content: center; margin-bottom: 44px; }
+  .smnow { font-size: 12px; color: var(--ok); border: 1px solid var(--ok); border-radius: 14px;
+    padding: 3px 12px; max-width: 70%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .smnow b { font-weight: 600; margin-right: 4px; }
+  .smnow.placed { position: absolute; z-index: 1; background: var(--bg); }
+  .smnow.idle { color: var(--dim); border-color: var(--nodeline); border-style: dashed; }
+  .smrow { display: grid; grid-template-columns: minmax(0, 1fr) 150px; gap: 56px; align-items: center; }
+  .smblock { border: 1px dashed var(--nodeline); border-radius: 18px; padding: 10px 18px 22px; position: relative; }
+  .cmapbar + svg + .smnow + .smrow .smname { margin-bottom: 56px; }
+  .smname { font-size: 11px; color: var(--dim); text-transform: uppercase; letter-spacing: .05em; margin-bottom: 10px; }
+  .smstates { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 56px 36px;
+    align-items: start; }
+  /* Positioned, so they paint over the arrows that pass behind them. */
+  .smstates .lbox, .smjev { position: relative; }
+  .smstates .lbox.rest { outline: 1px solid var(--nodeline); outline-offset: 3px; }
+  .smstates .lbox.small { align-self: end; }
+  .lbox.was { border-color: var(--ok); box-shadow: 0 0 0 1px var(--ok); }
+  .smside { display: flex; flex-direction: column; align-items: center; gap: 4px; text-align: center; }
+  .smside small { display: block; color: var(--dim); font-size: 11px; }
+  .smside small.now { color: var(--warn); }
+  .smside small.warn { color: var(--warn); opacity: .8; }
+  .smjev { width: 82px; height: 82px; margin: 20px 0 24px; transform: rotate(45deg); display: flex;
+    align-items: center; justify-content: center; background: var(--node); border: 1px solid var(--warn); }
+  .smjev > div { transform: rotate(-45deg); text-align: center; }
+  .smjev b { display: block; font-size: 14px; color: var(--warn); }
+  .smjev small { color: var(--dim); font-size: 11px; }
+  .smjev.on { box-shadow: 0 0 0 2px var(--warn); }
+  .smjev.idle { opacity: .45; border-style: dashed; }
   .lbox small.now { color: var(--ok); }
   .lbox.on { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
   .lbox.ran { border-color: var(--ok); box-shadow: 0 0 0 1px var(--ok); }
