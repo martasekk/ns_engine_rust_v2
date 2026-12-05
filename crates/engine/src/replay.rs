@@ -830,6 +830,91 @@ mod tests {
         assert_eq!(normalize(&r.events)[rejected_at + 1], "ToolReturned Ok");
     }
 
+    /// An irreversible tool with no dry run, so the confirmation question a
+    /// recording asked is the one its replay double asks too.
+    struct Wipe(ActionSpec);
+
+    impl Wipe {
+        fn new() -> Self {
+            Self(ActionSpec {
+                name: "wipe".into(),
+                description: "wipe the database".into(),
+                args_schema: serde_json::json!({"type": "object", "properties": {}}),
+                side_effect: SideEffect::Irreversible,
+                residual_policy: Default::default(),
+                dedupe_tag: None,
+            })
+        }
+    }
+
+    #[async_trait]
+    impl Tool for Wipe {
+        fn spec(&self) -> &ActionSpec {
+            &self.0
+        }
+        async fn call(
+            &self,
+            _a: &serde_json::Value,
+            _c: &ToolCtx,
+        ) -> Result<ToolOutput, ToolError> {
+            Ok(ToolOutput {
+                summary: "wiped".into(),
+                artifact: None,
+                trust: Trust::System,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_call_confirmed_after_staging_under_an_alias_replays_faithfully() {
+        let rules = Arc::new(LearnedRules {
+            alias_action: vec![nscore::AliasAction {
+                from: "wype".into(),
+                to: "wipe".into(),
+            }],
+            ..Default::default()
+        });
+        let store = Arc::new(InMemoryStore::new());
+        let sid = SessionId("confirm-alias".into());
+        let mut b = HarnessBuilder::new();
+        b.set_emitter(Box::new(ScriptedEmitter::new(vec![
+            Proposal {
+                rationale: "wipe".into(),
+                action: "wype".into(),
+                args: serde_json::json!({}),
+            },
+            Proposal {
+                rationale: "user confirmed".into(),
+                action: "confirm_pending".into(),
+                args: serde_json::json!({}),
+            },
+        ])));
+        b.set_memory(store.clone());
+        b.set_channel(Box::new(ClosedChannel));
+        b.set_consolidator(Box::new(NoopConsolidator));
+        b.add_tool(Arc::new(Wipe::new()));
+        let cfg = EngineConfig {
+            learned: Arc::new(arc_swap::ArcSwap::new(rules.clone())),
+            ..EngineConfig::default()
+        };
+        let e = Engine::with_clock(b.build().unwrap(), cfg, Box::new(|| Timestamp(1)));
+        for text in ["wipe it", "yes"] {
+            e.run_turn(Incoming::text(sid.clone(), text.into()))
+                .await
+                .unwrap();
+        }
+        let recorded = store.load(&sid).await.unwrap();
+        assert!(normalize(&recorded).contains(&"ToolCalled wipe".to_string()));
+
+        let opts = ReplayOptions {
+            learned: rules,
+            known_specs: vec![Wipe::new().spec().clone()],
+            ..Default::default()
+        };
+        let r = replay_with(sid, &recorded, opts).await.unwrap();
+        diff(&recorded, &r.events).unwrap();
+    }
+
     #[tokio::test]
     async fn without_synthetic_ok_a_new_call_errors() {
         let (_sid, events) = record_session(vec![]).await;

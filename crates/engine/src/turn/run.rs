@@ -748,7 +748,19 @@ impl Engine {
                                 _ => None,
                             });
                         match original {
-                            Some(orig) => {
+                            Some(mut orig) => {
+                                // The `Proposed` event keeps the raw model output, so
+                                // the repairs of f0 are applied again here: the call
+                                // that was staged ran under the rewritten name and
+                                // args, and "yes" must run that same call. Replay
+                                // re-feeds the raw proposal through the same rules, so
+                                // it reaches the same name. This turn's rules are the
+                                // ones used; if a driver dropped the alias since the
+                                // call was staged, `run_tool` refuses the raw name.
+                                if let Some(to) = rules.alias(&orig.action) {
+                                    orig.action = to.to_string();
+                                }
+                                rules.normalize(&orig.action, &mut orig.args);
                                 proposal = orig;
                                 confirmed_now = true;
                                 // fall through to g with the staged proposal

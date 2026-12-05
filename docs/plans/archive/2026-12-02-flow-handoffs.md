@@ -429,3 +429,10 @@ Files: `crates/components-std/src/sample_shop.rs`, `app/src/admin/sample_flows/`
   `node scripts/verify.mjs`: all steps passed in 61 s, 1,571 tests, 0 failed.
 - 2026-12-03. Merged into main with `company-map` and `flow-closing` (`9146717`); verify passed on main. Every step
   is done, so this plan moves to `archive/`.
+- 2026-12-05. The finding reported to the owner in the FH-1/FH-2 review (a confirmed call whose tool name a learned
+  alias fixed when it was staged reached the `expect` in `tools.rs`) is fixed on main, on the owner's "Yes, port it".
+  The fix was on `claude/cool-thompson-26d22a` (`42cfff0`, 2 Dec, never merged); merged via branch
+  `port-alias-confirm`. `run.rs` conflicted with main's later changes and was resolved by hand: main's file, plus the
+  fix's alias and normalize repairs on the staged proposal at "yes". The fix's new tests now build `Incoming` with
+  `Incoming::text` (main added the `answer` field). The aliased-confirm test fails with the `run.rs` repair taken out.
+  `node scripts/verify.mjs`: all steps passed in 81 s.
