@@ -18,7 +18,7 @@ crates/memory-sqlite  the event log and an FTS5 index over it
 crates/provenance     where a fact came from
 crates/evolution      the self-improvement pass: mine → propose → gate → apply
 crates/channel-cli    a REPL channel, generic over reader/writer
-crates/channel-hub    one queue per company, one set of windows per session
+crates/channel-hub    one queue per bot, one set of windows per session
 crates/channel-tcp    the socket: one JSON object per line
 crates/channel-http   web chat windows, one-shot requests, platform webhooks
 crates/identity       who a caller is, per channel, before anything downstream

@@ -12,7 +12,7 @@ pub struct AppConfig {
     pub http_components: Vec<nscomponents_std::http_tool::HttpToolConfig>,
     /// [library] — the shared persona and modules this company uses, each
     /// named rather than copied. Resolved against `personas/` and
-    /// `modules/` beside `tenants/` when the tenant set is loaded.
+    /// `modules/` beside `config.toml` when the bots are loaded.
     #[serde(default)]
     pub library: LibrarySection,
     /// [templates] table: id = "text with {placeholders}".
@@ -64,14 +64,14 @@ pub struct AppConfig {
     /// means the process serves the socket alone and exactly as before.
     #[serde(default)]
     pub http: HttpSection,
-    /// [whatsapp] — this company's WhatsApp business account, if it has one.
-    /// Per tenant and overlayable, because the account, the token and the
-    /// salt are the company's; the endpoint they all arrive on is the
-    /// process's and lives in `[http]`.
+    /// [whatsapp] — this company's WhatsApp business account, if it has one:
+    /// one set of secrets for every bot, each bot listing the numbers it
+    /// answers (`[[bots]] whatsapp_numbers`, S3). The endpoint they all
+    /// arrive on is the process's and lives in `[http]`.
     #[serde(default)]
     pub whatsapp: Option<WhatsAppSection>,
-    /// [chat] — buttons, choice lists and forms in replies (chat-elements plan). Per company and
-    /// overlayable: the switch and the words are the company's.
+    /// [chat] — buttons, choice lists and forms in replies (chat-elements plan). The switch and the
+    /// words are the company's.
     #[serde(default)]
     pub chat: ChatSection,
     /// The flow `[library] flow` names, loaded and validated by `tenant::resolve_library`. Never read
@@ -81,7 +81,7 @@ pub struct AppConfig {
     /// `[datastore]` — this company's searchable catalogue (public datastore
     /// plan, DS-7). Read by `nsdatastore::DatastoreConfig` and never by serde
     /// here, so the importer and the chatbot cannot read one section two ways
-    /// (Q12); filled in by `tenant::load_base` and `tenant::load_overlay`, like
+    /// (Q12); filled in by `tenant::load_bots` and `tenant::load_overlay`, like
     /// `resolved_flow`. `None` means no catalogue tools.
     #[serde(skip)]
     pub datastore: Option<nsdatastore::DatastoreConfig>,
@@ -727,8 +727,8 @@ where
     Ok(labels)
 }
 
-/// [auth] — the signing material `auth = "jwt"` verifies against. Per tenant
-/// and overlayable: each company signs with its own key.
+/// [auth] — the signing material `auth = "jwt"` verifies against: one key
+/// set for every web bot (S3), a token's `iss` naming the bot it reaches.
 ///
 /// The keys themselves are never in the file, for the reason no other
 /// credential here is: `signing_key_envs` names the variables they are read
@@ -1582,12 +1582,12 @@ pub struct EngineSection {
     /// nothing. Read through `slots_for(true)`, which refuses 0.
     #[serde(default = "default_serve_worker_slots")]
     pub serve_worker_slots: usize,
-    /// The ceiling on turns running at once across *every* tenant in the
-    /// process, handed to `ShardSlots`. Twenty companies at four slots each
+    /// The ceiling on turns running at once across *every* bot in the
+    /// process, handed to `ShardSlots`. Twenty bots at four slots each
     /// is eighty concurrent turns on one box, which is a memory and file
     /// handle number rather than a latency one — so the shard keeps its own
-    /// bound below the sum. Process-owned (`tenant::PROCESS_OWNED`): a
-    /// company sets how many turns *it* runs at once, never the shard's.
+    /// bound below the sum. Read from `config.toml` alone: a `[[bots]]`
+    /// entry cannot set it.
     #[serde(default = "default_shard_worker_slots")]
     pub shard_worker_slots: usize,
 }
@@ -1664,11 +1664,11 @@ pub struct PersonaSection {
 
 /// [library] — what this company uses out of the shared library, by name.
 ///
-/// Files, referenced rather than copied. Copying the text into each overlay
-/// would let two companies meant to share a persona drift apart silently,
+/// Files, referenced rather than copied. Copying the text into each bot
+/// would let two bots meant to share a persona drift apart silently,
 /// which is the thing "shared" exists to prevent; a database would give up
-/// the property that makes the tenant overlays reviewable, which is that
-/// they are files you can read and diff.
+/// the property that makes the config reviewable, which is that it is
+/// files you can read and diff.
 ///
 /// The names are spelled here rather than at the top level because
 /// `[persona]` is already a table: `persona = "support-brief"` beside

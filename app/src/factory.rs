@@ -4,9 +4,9 @@
 //! field of `EngineConfig` or a slot of `HarnessParts`, so the factory is
 //! not a design — it is the assembly that used to be inlined in `main`,
 //! lifted out unchanged so a second caller can run it. The only difference
-//! is the failure mode: where `main` could exit the process on a bad
-//! config, the factory returns a `StartupError`, because a shard hosting
-//! nineteen good tenants must not die of the twentieth's typo.
+//! is the failure mode: the factory returns a `StartupError` rather than
+//! exiting, and the caller decides (`serve` stops the start, naming the
+//! bot, while the port is still its own).
 
 use crate::config::{AppConfig, AuthMode, Role, RoleTarget, ServeSection};
 use crate::env_override;
@@ -110,9 +110,8 @@ impl StartupError {
         1
     }
 
-    /// Print and exit exactly as the inlined assembly did. For `main`,
-    /// which owns the process; a shard hosting many tenants logs the error
-    /// and keeps the others running instead.
+    /// Print and exit exactly as the inlined assembly did. For `main` and
+    /// `serve`'s startup, which own the process.
     pub(crate) fn exit(self) -> ! {
         eprintln!("{self}");
         std::process::exit(self.code())
@@ -416,9 +415,9 @@ pub(crate) async fn build_engine(
     mode: Mode,
     max_requests: Option<u32>,
 ) -> Result<BuiltTenant, StartupError> {
-    // The tenant's resolved config — the shared `config.toml` with this
-    // company's overlay already laid over it (plan T1.2). Everything below
-    // reads it exactly as it read the process-wide config before.
+    // The bot's resolved config — the shared `config.toml` with this bot's
+    // `[[bots]]` fields already laid over it (S3). Everything below reads it
+    // exactly as it read the process-wide config before.
     let cfg = &tenant.app;
     // Both were resolved in `main` before the subcommands, which is where
     // they are still reported from; re-resolving here is pure, and keeps
@@ -1163,8 +1162,8 @@ mod tests {
     #[test]
     fn two_tenants_claiming_one_whatsapp_number_are_refused_naming_both() {
         let root = tempfile::tempdir().expect("tempdir");
-        // The copy-pasted overlay, which is the likeliest way one company's
-        // customers ever reach another's engine.
+        // A copy-pasted `[[bots]]` entry, which is the likeliest way one
+        // bot's customers ever reach another's engine.
         let set = whatsapp_fixture(root.path(), "dup", &[("acme", "111"), ("globex", "111")]);
         let err = match shard_platforms(&set, &http_with_verify("NS_TEST_WA_VERIFY_DUP")) {
             Err(e) => e.to_string(),
@@ -1696,8 +1695,8 @@ mod tests {
             .await
             .expect("the tenant's engine");
             // The engine is built and holds the only handle there is; what is
-            // observable from here is that it opened this tenant's store and
-            // no other. The channel now returned alongside is a handle to the
+            // observable from here is that it opened the shared store. The
+            // channel now returned alongside is a handle to the
             // channel, not to the engine, so the count is still one.
             assert_eq!(Arc::strong_count(&built.engine), 1);
             assert!(store("base").exists(), "both bots share [store]");
@@ -1880,7 +1879,8 @@ mod tests {
         );
     }
 
-    /// The tools read the tenant's own indexes: its id is the prefix.
+    /// The tools read the indexes `[datastore] index_prefix` names (the
+    /// fixture sets it to the bot's id).
     #[tokio::test]
     async fn the_catalogue_tools_search_the_tenants_own_indexes() {
         let root = tempfile::tempdir().expect("tempdir");

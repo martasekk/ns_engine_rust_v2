@@ -13,8 +13,8 @@ of them and has no field with which to ask which was which.
 | `POST /v1/messages` | `curl`, a cron job, another back end | `[http] listen` | in the response |
 | `POST /hooks/<platform>` | WhatsApp, and platforms shaped like it | `[http] listen` | as a call to the platform's API |
 
-Everything below the transport is shared: one queue per company, one engine
-per company, one set of windows per session (`ns-channel-hub`). Adding a way
+Everything below the transport is shared: one queue per bot, one engine per
+bot, one store for all of them, one set of windows per session (`ns-channel-hub`). Adding a way
 in does not add an engine, a store, or a second copy of a conversation.
 
 ---

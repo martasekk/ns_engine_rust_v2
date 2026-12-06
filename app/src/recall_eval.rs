@@ -2707,7 +2707,17 @@ fn live_tenant(
 ) -> Result<crate::tenant::TenantConfig, LiveError> {
     crate::tenant::refuse_legacy_tenants(root).map_err(|e| LiveError::Tenant(e.to_string()))?;
     let set = crate::tenant::load_bots(text, root).map_err(|e| LiveError::Tenant(e.to_string()))?;
-    let mut tenant = crate::serve::one_tenant(set).map_err(LiveError::Tenant)?;
+    // `--live` has no `--bot` flag, so more than one bot is refused rather than the first taken.
+    if set.len() > 1 {
+        let ids: Vec<&str> = set.iter().map(|t| t.id.as_str()).collect();
+        return Err(LiveError::Tenant(format!(
+            "{} bots are configured ({}) - eval-recall --live runs one bot.",
+            set.len(),
+            ids.join(", ")
+        )));
+    }
+    let mut tenant =
+        crate::serve::pick_bot(set, None).map_err(|e| LiveError::Tenant(e.to_string()))?;
     if tenant.app.bots.is_empty() && tenant.id == crate::DEFAULT_TENANT {
         tenant.id = LIVE_TENANT.to_string();
     }

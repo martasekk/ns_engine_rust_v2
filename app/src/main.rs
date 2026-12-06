@@ -78,16 +78,6 @@ async fn main() {
         return;
     }
 
-    // A `tenants/` folder stops everything that runs the config (single-company plan, S3): serve,
-    // the terminal, `token` and `evolve`. Not `admin` above, whose company pages still edit it, and
-    // not the read-only one-shot subcommands. Refused below, before the bots are loaded.
-    let refuse_legacy_tenants = || {
-        if let Err(e) = tenant::refuse_legacy_tenants(std::path::Path::new(".")) {
-            eprintln!("{e}");
-            std::process::exit(1);
-        }
-    };
-
     // Every subcommand that answers out of a local log or a local config
     // and then stops. The live session below is what is left when none of
     // them was asked for.
@@ -101,6 +91,14 @@ async fn main() {
     // at the points that differ: the channel, the fact scope, the banner.
     let serve = args.get(1).map(String::as_str) == Some("serve");
 
+    // A `tenants/` folder stops everything that runs the config (single-company plan, S3): serve,
+    // the terminal, `token` and `evolve`. Not `admin` above, whose company pages still edit it, and
+    // not the read-only one-shot subcommands above.
+    if let Err(e) = tenant::refuse_legacy_tenants(std::path::Path::new(".")) {
+        eprintln!("{e}");
+        std::process::exit(1);
+    }
+
     // The bots `config.toml` configures (single-company plan, S3). With no
     // `[[bots]]` that is one bot called `local` built from `config.toml`
     // alone, which is this process exactly as it was; a bot that will not
@@ -109,7 +107,6 @@ async fn main() {
     // Read before the flags because `token` is a subcommand of the *set*
     // rather than of a session, and flag parsing would otherwise refuse its
     // arguments before the set had been looked at.
-    refuse_legacy_tenants();
     let set = tenant::load_bots(&cfg_text, std::path::Path::new(".")).unwrap_or_else(|e| {
         eprintln!("{e}");
         std::process::exit(1);
@@ -133,10 +130,10 @@ async fn main() {
         std::process::exit(cli::evolve(&bot, &flags, schema_profile).await);
     }
 
-    // `ns-app token <tenant>`: a credential for one of this working
-    // directory's companies, printed and nothing else. Here rather than in
-    // `run_oneshot` because it is the first subcommand that needs the tenant
-    // set — a company's signing key is its own, and the set is what holds it.
+    // `ns-app token <bot>`: a credential for one of this working
+    // directory's web bots, printed and nothing else. Here rather than in
+    // `run_oneshot` because it needs the bots: the set says which ids a
+    // token may name.
     if args.get(1).map(String::as_str) == Some("token") {
         match cli::mint_token(&set, &args[2..]) {
             // Alone on stdout, so `TOKEN=$(ns-app token acme)` is the whole

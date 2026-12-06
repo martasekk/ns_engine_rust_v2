@@ -897,7 +897,7 @@ key_env = "ACME_LIVE"
     }
 
     #[test]
-    fn load_reads_the_overlay_beside_the_config_when_there_is_one() {
+    fn load_reads_the_datastore_section_of_the_config_file() {
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("config.toml");
         std::fs::write(&config, BASE).unwrap();

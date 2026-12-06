@@ -1,5 +1,5 @@
-//! `ns-app serve`: how many companies this process runs, and the socket
-//! they arrive on.
+//! `ns-app serve`: the bots this process runs, and the socket they arrive
+//! on.
 //!
 //! One listener, every configured engine built at startup on one store, and
 //! the terminal's choice of one bot ([`pick_bot`]).
@@ -10,31 +10,9 @@ use nsengine::dispatch::{Dispatcher, TurnFailure};
 use nsengine::turn::EngineError;
 use std::sync::Arc;
 
-/// The one bot `eval-recall --live` runs, or the message to print and stop on.
-///
-/// More than one bot is refused: `--live` has no `--bot` flag, and its test
-/// `live_tenant_applies_the_tenant_overlay` pins the refusal. The terminal
-/// chooses with [`pick_bot`] instead. *None* cannot come out of
-/// `tenant::load_bots`, and is refused rather than indexed into.
-pub(crate) fn one_tenant(
-    mut set: Vec<tenant::TenantConfig>,
-) -> Result<tenant::TenantConfig, String> {
-    if set.is_empty() {
-        return Err("no bot is configured".to_string());
-    }
-    if set.len() > 1 {
-        let ids: Vec<&str> = set.iter().map(|t| t.id.as_str()).collect();
-        return Err(format!(
-            "{} bots are configured ({}) - eval-recall --live runs one bot.",
-            set.len(),
-            ids.join(", ")
-        ));
-    }
-    Ok(set.remove(0))
-}
-
-/// The one bot the terminal runs, out of the bots `config.toml` configures:
-/// the one `--bot` names, or the first when no `--bot` was given.
+/// The one bot the terminal, `evolve` and `eval-recall --live` run, out of the
+/// bots `config.toml` configures: the one `--bot` names, or the first when no
+/// `--bot` was given (`--live` takes no `--bot` and refuses two bots first).
 ///
 /// An unknown id is refused, listing the ids, rather than falling back to the
 /// first: the operator asked for a bot that is not there. *None* cannot come
@@ -78,9 +56,9 @@ pub(crate) async fn serve_shard(mut set: Vec<tenant::TenantConfig>, max_requests
         std::process::exit(1);
     }
     for tenant in &mut set {
-        // Serving is the multi-tenant shape even at one tenant, so the wire
-        // trace is per tenant (plan H10): NS_TRACE names a directory and
-        // each company writes its own file in it. Refused here, at startup,
+        // Serving is the many-bot shape even at one bot, so the wire
+        // trace is per bot (plan H10): NS_TRACE names a directory and
+        // each bot writes its own file in it. Refused here, at startup,
         // rather than on the first request.
         if let Err(e) = check_trace_dir(&tenant.id) {
             eprintln!("{e}");
@@ -92,11 +70,12 @@ pub(crate) async fn serve_shard(mut set: Vec<tenant::TenantConfig>, max_requests
             .llm
             .apply_overrides(env_override("NS_PROVIDER"), env_override("NS_MODEL"));
     }
-    // `[serve]` and the shard ceiling are process-owned
-    // (`tenant::PROCESS_OWNED`), so any member's copy is the process's.
+    // `[serve]` and the shard ceiling are read from the one `config.toml`
+    // every bot parses, and a `[[bots]]` entry cannot set them, so any
+    // member's copy is the process's.
     let process = &set[0];
-    // Plan B6: the ceiling on turns running at once across every tenant this
-    // process hosts - the shard's, not a company's. Read before the bind, so
+    // Plan B6: the ceiling on turns running at once across every bot this
+    // process runs - the shard's, not a bot's. Read before the bind, so
     // a typo is refused while the port is still free.
     let shard = nsengine::dispatch::ShardSlots::new(
         process
@@ -337,7 +316,7 @@ mod tests {
     /// Chat-elements plan, CE-3, on the serve path: through the channel
     /// `serve` opens for a company, with the real hub behind it, a reply
     /// reaches the window whole: its elements and the company's labels, not
-    /// the text fallback. (Was a registry test; the registry went in S1.)
+    /// the text fallback.
     #[tokio::test]
     async fn a_companys_reply_reaches_the_window_with_its_elements() {
         use nscore::chat::{Choice, Element, ElementId, Labels, Reply, Shape};
@@ -461,15 +440,15 @@ mod tests {
         assert!(err.contains("sales") && err.contains("returns"), "{err}");
     }
 
-    /// R2. The trace file is named for the tenant that was resolved, not for
-    /// the id the process would have used had there been no overlay: a
-    /// single `tenants/acme.toml` writes `acme.jsonl`. Labelling it before
-    /// the set was loaded put acme's prompts in `local.jsonl`.
+    /// R2. The trace file is named for the bot that was resolved, not for
+    /// the id the process would have used had there been no `[[bots]]`: a
+    /// single bot `acme` writes `acme.jsonl`. Labelling it before the set
+    /// was loaded put acme's prompts in `local.jsonl`.
     #[test]
     fn a_tenants_trace_is_named_for_the_tenant_not_the_default() {
         let root = tempfile::tempdir().expect("tempdir");
         let set = tenant::load_bots("[[bots]]\nid = \"acme\"\n", root.path()).expect("one overlay");
-        let tenant = one_tenant(set).expect("one tenant");
+        let tenant = pick_bot(set, None).expect("one tenant");
         assert_ne!(tenant.id, DEFAULT_TENANT, "the overlay names it");
 
         let dir = root.path().join("trace");

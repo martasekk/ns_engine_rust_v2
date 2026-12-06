@@ -14,9 +14,9 @@ one chunk at a time (log: `docs/haiku-trial-log.md`).
 - **Where flows live.** Files, like the rest of v2's library (`personas/`, `modules/`):
   `flows/<id>/<version>.json` under the config root. Every save is a new version file; a save must bump
   the version (v1's rule); deleting the highest version is the rollback; the last version cannot be deleted.
-- **Which flow a company runs.** `[library] flow = "<id>"` in the company overlay (or the base config),
-  resolved like `[library] persona`: the highest version of `flows/<id>/` is loaded and validated at
-  startup. A missing or invalid flow stops startup with the company named. Restart to pick up an edit, as
+- **Which flow a bot runs.** `[library] flow = "<id>"` in `config.toml`, or `flow = "<id>"` in the bot's
+  `[[bots]]` entry, resolved like `[library] persona`: the highest version of `flows/<id>/` is loaded and
+  validated at startup. A missing or invalid flow stops startup with the bot named. Restart to pick up an edit, as
   for personas.
 - **A company's own flows** (since 2 Dec 2026, `docs/plans/2026-12-02-flow-switching.md`, FS-1). A company
   may instead keep its flows in `tenants/<company>/flows/<id>/<version>.json`, edited from the Flows tab of

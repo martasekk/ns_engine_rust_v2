@@ -41,10 +41,10 @@ pub(crate) enum Kind {
 
 /// Which file a field writes.
 ///
-/// Not the loader's notion of process-owned (`tenant::PROCESS_OWNED`, seven
-/// keys a company file may never set): most `Process` fields here are the
-/// value in `config.toml` that every company inherits unless its own file
-/// says otherwise. The allowlist is keyed by (owner, path), so the same path
+/// Not the overlay loader's notion of process-owned (`tenant::PROCESS_OWNED`,
+/// seven keys a company file in `tenants/` may never set; these pages still
+/// write those files until S5): most `Process` fields here are the value in
+/// `config.toml` that every company file inherits unless it says otherwise. The allowlist is keyed by (owner, path), so the same path
 /// can be both: `llm.provider` as the company's own choice and as the
 /// default under it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -531,8 +531,9 @@ pub(crate) const SECTIONS: &[Section] = &[
             ),
         ],
     },
-    // `[datastore]` and `[router]` are the company's: neither is process-owned (`tenant::PROCESS_OWNED`),
-    // and a company's `[datastore]` is laid over config.toml's key by key (`tenant::resolve_datastore`).
+    // `[datastore]` and `[router]` may be set in a company file: neither is in `tenant::PROCESS_OWNED`,
+    // and its `[datastore]` is laid over config.toml's key by key (`tenant::datastore_of`). At runtime
+    // every bot reads config.toml's one `[datastore]` (S3).
     Section {
         tab: Tab::Connectors,
         shown: Shown::Always,
@@ -890,8 +891,9 @@ pub(crate) const SECTIONS: &[Section] = &[
             "none",
         )],
     },
-    // `[recall]` is read per company (`factory.rs`, the engine's `recall_hybrid`); `[models]` is the
-    // one local model service this machine runs, process-owned (`tenant::PROCESS_OWNED`).
+    // `[recall]` is read by each engine (`factory.rs`, the engine's `recall_hybrid`); `[models]` is the
+    // one local model service this machine runs, which a company file may not set
+    // (`tenant::PROCESS_OWNED`).
     Section {
         tab: Tab::Advanced,
         shown: Shown::Always,
@@ -1338,8 +1340,8 @@ mod tests {
         assert!(field_of(Owner::Process, "anything.else").is_none());
     }
 
-    /// The process-owned keys are refused in an overlay by the loader
-    /// (`tenant::PROCESS_OWNED`). The page must not offer them at all, or it
+    /// The process-owned keys are refused in a company file by the overlay
+    /// loader (`tenant::PROCESS_OWNED`), which these pages run until S5. The page must not offer them at all, or it
     /// would present a control whose every save is refused.
     #[test]
     fn no_company_field_is_one_the_loader_would_refuse() {

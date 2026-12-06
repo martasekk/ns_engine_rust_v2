@@ -27,14 +27,14 @@ pub(crate) fn budget_specs(profile: nscore::SchemaProfile) -> Vec<nscore::Action
     specs
 }
 
-/// `ns-app evolve [--dry-run] [--spend]` → Ok((dry_run, spend))
+/// `ns-app evolve [--bot ID] [--dry-run] [--spend]`, `--bot` already taken out → Ok((dry_run, spend))
 ///
 /// M12 T0.2: `--dry-run` alone now spends nothing — no judge, no note
 /// proposer, no probes — and `--spend` is the only way to buy those lanes
 /// back out of one. Without `--dry-run` the pass spends anyway, so
 /// `--spend` there is accepted and says nothing new.
 fn parse_evolve_args(args: &[String]) -> Result<(bool, bool), String> {
-    let usage = || format!("usage: ns-app evolve [--dry-run] [--spend] (got {args:?})");
+    let usage = || format!("usage: ns-app evolve [--bot ID] [--dry-run] [--spend] (got {args:?})");
     let (mut dry_run, mut spend) = (false, false);
     for arg in args {
         let flag = match arg.as_str() {
@@ -50,11 +50,33 @@ fn parse_evolve_args(args: &[String]) -> Result<(bool, bool), String> {
     Ok((dry_run, spend))
 }
 
+/// Why `--bot` could not be taken out of the flags.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum BotFlagError {
+    /// `--bot` was the last flag, with no id after it.
+    NoValue,
+    /// `--bot` was given more than once.
+    Twice,
+}
+
+impl std::fmt::Display for BotFlagError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoValue => f.write_str("--bot needs a bot id — usage: ns-app [--bot ID]"),
+            Self::Twice => f.write_str("--bot is given twice — usage: ns-app [--bot ID]"),
+        }
+    }
+}
+
+impl std::error::Error for BotFlagError {}
+
 /// `--bot <id>` taken out of the terminal's flags → Ok((bot, the other flags)).
 ///
 /// Stripped before [`parse_repl_args`], which then sees exactly the flags it
 /// always did. Given twice, or with no value, is refused.
-pub(crate) fn take_bot_flag(args: &[String]) -> Result<(Option<String>, Vec<String>), String> {
+pub(crate) fn take_bot_flag(
+    args: &[String],
+) -> Result<(Option<String>, Vec<String>), BotFlagError> {
     let mut bot = None;
     let mut rest = Vec::with_capacity(args.len());
     let mut it = args.iter();
@@ -64,10 +86,10 @@ pub(crate) fn take_bot_flag(args: &[String]) -> Result<(Option<String>, Vec<Stri
             continue;
         }
         let Some(value) = it.next() else {
-            return Err("--bot needs a bot id — usage: ns-app [--bot ID]".to_string());
+            return Err(BotFlagError::NoValue);
         };
         if bot.replace(value.clone()).is_some() {
-            return Err("--bot is given twice — usage: ns-app [--bot ID]".to_string());
+            return Err(BotFlagError::Twice);
         }
     }
     Ok((bot, rest))
@@ -487,7 +509,7 @@ pub(crate) fn mint_token(
     }
     let tenant = set.iter().find(|t| &t.id == id).ok_or_else(|| {
         // The configured ids, because the likeliest mistake here is a typo
-        // or a company whose overlay was never written.
+        // or a bot that is not listed in config.toml.
         let known: Vec<&str> = set.iter().map(|t| t.id.as_str()).collect();
         format!(
             "no tenant {id:?} is configured — this working directory serves: {}",
@@ -628,8 +650,11 @@ mod tests {
             take_bot_flag(&args(&["--session", "s1"])),
             Ok((None, args(&["--session", "s1"])))
         );
-        assert!(take_bot_flag(&args(&["--bot"])).is_err());
-        assert!(take_bot_flag(&args(&["--bot", "a", "--bot", "b"])).is_err());
+        assert_eq!(take_bot_flag(&args(&["--bot"])), Err(BotFlagError::NoValue));
+        assert_eq!(
+            take_bot_flag(&args(&["--bot", "a", "--bot", "b"])),
+            Err(BotFlagError::Twice)
+        );
     }
 
     /// S3: a bot with `web = false` has no key row in `serve`, so a token for

@@ -13,11 +13,12 @@
 use crate::config::{AppConfig, EvolutionSection};
 use std::path::Path;
 
-/// Where the company overlays are, relative to the working directory.
+/// Where the company overlays are, relative to the working directory. The runtime only looks
+/// for the folder, to refuse it ([`refuse_legacy_tenants`]).
 // shortcut: company overlays only ns-app admin still reads; the runtime refuses tenants/ since S3, S5 deletes them.
-// Kept for it: TENANT_DIR, PROCESS_OWNED, holds, load_one, load_overlay, company_config, company_flow_root,
-// resolve_own_flows, overlay, merge, writes_its_own_persona, names_a_library_persona, reads and
-// datastore_of.
+// Kept for the admin alone: PROCESS_OWNED, holds, load_one, load_overlay, company_config,
+// company_flow_root, resolve_own_flows, overlay, names_a_library_persona, and the overlay
+// argument of resolve_datastore and datastore_of.
 pub(crate) const TENANT_DIR: &str = "tenants";
 
 /// The shared library, beside `tenants/`. A persona is prose; a module is a
@@ -73,10 +74,14 @@ pub(crate) fn valid_library_name(name: &str) -> bool {
 /// across every tenant (plan B6): a company sets how many turns *it* runs at
 /// once, but raising the shard's would spend the others' concurrency.
 ///
-/// `[auth]` is deliberately absent: the keys that say who a caller is are
-/// the company's, and each signs with its own. The wire trace has no config
+/// `[auth]` is absent: an overlay may still set it, though `serve` has read
+/// one key set from `config.toml` since S3. The wire trace has no config
 /// key at all — it is `NS_TRACE`, read by the process — so there is nothing
 /// here to refuse for it.
+///
+/// Since S3 only the admin's overlay check applies this list: a `[[bots]]`
+/// entry cannot carry a shared section at all (`BotSection` denies unknown
+/// fields).
 const PROCESS_OWNED: [&str; 7] = [
     "http",
     "models",
