@@ -12,7 +12,7 @@ pub struct AppConfig {
     pub http_components: Vec<nscomponents_std::http_tool::HttpToolConfig>,
     /// [library] — the shared persona and modules this company uses, each
     /// named rather than copied. Resolved against `personas/` and
-    /// `modules/` beside `tenants/` when the tenant set is loaded.
+    /// `modules/` beside `config.toml` when the bots are loaded.
     #[serde(default)]
     pub library: LibrarySection,
     /// [templates] table: id = "text with {placeholders}".
@@ -64,14 +64,14 @@ pub struct AppConfig {
     /// means the process serves the socket alone and exactly as before.
     #[serde(default)]
     pub http: HttpSection,
-    /// [whatsapp] — this company's WhatsApp business account, if it has one.
-    /// Per tenant and overlayable, because the account, the token and the
-    /// salt are the company's; the endpoint they all arrive on is the
-    /// process's and lives in `[http]`.
+    /// [whatsapp] — this company's WhatsApp business account, if it has one:
+    /// one set of secrets for every bot, each bot listing the numbers it
+    /// answers (`[[bots]] whatsapp_numbers`, S3). The endpoint they all
+    /// arrive on is the process's and lives in `[http]`.
     #[serde(default)]
     pub whatsapp: Option<WhatsAppSection>,
-    /// [chat] — buttons, choice lists and forms in replies (chat-elements plan). Per company and
-    /// overlayable: the switch and the words are the company's.
+    /// [chat] — buttons, choice lists and forms in replies (chat-elements plan). The switch and the
+    /// words are the company's.
     #[serde(default)]
     pub chat: ChatSection,
     /// The flow `[library] flow` names, loaded and validated by `tenant::resolve_library`. Never read
@@ -81,10 +81,50 @@ pub struct AppConfig {
     /// `[datastore]` — this company's searchable catalogue (public datastore
     /// plan, DS-7). Read by `nsdatastore::DatastoreConfig` and never by serde
     /// here, so the importer and the chatbot cannot read one section two ways
-    /// (Q12); filled in by `tenant::load_base` and `tenant::load_overlay`, like
+    /// (Q12); filled in by `tenant::load_bots` and `tenant::load_overlay`, like
     /// `resolved_flow`. `None` means no catalogue tools.
     #[serde(skip)]
     pub datastore: Option<nsdatastore::DatastoreConfig>,
+    /// `[[bots]]` — the bots this one company runs, each a voice and a flow over the shared
+    /// sections (single-company plan, S3). Empty means one bot, `local`, built from this file
+    /// alone. Resolved by `tenant::load_bots`.
+    #[serde(default)]
+    pub bots: Vec<BotSection>,
+}
+
+/// One `[[bots]]` entry: what one bot sets for itself. A field left out takes this file's value
+/// (`[library]`, `[persona] text`); `modules`, when given, replaces `[library] modules`.
+///
+/// `deny_unknown_fields`, so a bot cannot carry a shared section (`[store]`, `[llm]`, `[auth]`, …)
+/// that would then be silently ignored.
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BotSection {
+    /// `[A-Za-z0-9_-]{1,64}`, unique ignoring ASCII case: it names the bot's learned and ledger
+    /// files.
+    pub id: String,
+    /// `personas/<name>.md`, in place of `[library] persona`.
+    #[serde(default)]
+    pub persona: Option<String>,
+    /// The bot's own persona text. Beats its `persona`.
+    #[serde(default)]
+    pub persona_text: Option<String>,
+    /// `flows/<name>/` in the shared library, in place of `[library] flow`.
+    #[serde(default)]
+    pub flow: Option<String>,
+    /// In place of `[library] rest_flow`; read only by the admin test chat.
+    #[serde(default)]
+    pub rest_flow: Option<String>,
+    /// Replaces `[library] modules` (`[]` means none).
+    #[serde(default)]
+    pub modules: Option<Vec<String>>,
+    /// The Meta `phone_number_id`s this bot answers, with the shared `[whatsapp]` secrets. A
+    /// number belongs to one bot.
+    #[serde(default)]
+    pub whatsapp_numbers: Vec<String>,
+    /// Whether a web or TCP token may name this bot. `false` for a bot reached only by WhatsApp.
+    #[serde(default = "default_true")]
+    pub web: bool,
 }
 
 /// The startup line for a catalogue behind the router: the chat tier carries
@@ -172,7 +212,9 @@ impl HttpSection {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 pub struct WhatsAppSection {
     /// Meta's id for the business number. What a delivery is routed to this
-    /// company by, and the only thing in the payload that says so.
+    /// company by, and the only thing in the payload that says so. Left out
+    /// when `[[bots]]` exists: each bot lists its own `whatsapp_numbers`.
+    #[serde(default)]
     pub phone_number_id: String,
     /// The env var holding the token replies are sent with.
     pub access_token_env: String,
@@ -685,8 +727,8 @@ where
     Ok(labels)
 }
 
-/// [auth] — the signing material `auth = "jwt"` verifies against. Per tenant
-/// and overlayable: each company signs with its own key.
+/// [auth] — the signing material `auth = "jwt"` verifies against: one key
+/// set for every web bot (S3), a token's `iss` naming the bot it reaches.
 ///
 /// The keys themselves are never in the file, for the reason no other
 /// credential here is: `signing_key_envs` names the variables they are read
@@ -1540,12 +1582,12 @@ pub struct EngineSection {
     /// nothing. Read through `slots_for(true)`, which refuses 0.
     #[serde(default = "default_serve_worker_slots")]
     pub serve_worker_slots: usize,
-    /// The ceiling on turns running at once across *every* tenant in the
-    /// process, handed to `ShardSlots`. Twenty companies at four slots each
+    /// The ceiling on turns running at once across *every* bot in the
+    /// process, handed to `ShardSlots`. Twenty bots at four slots each
     /// is eighty concurrent turns on one box, which is a memory and file
     /// handle number rather than a latency one — so the shard keeps its own
-    /// bound below the sum. Process-owned (`tenant::PROCESS_OWNED`): a
-    /// company sets how many turns *it* runs at once, never the shard's.
+    /// bound below the sum. Read from `config.toml` alone: a `[[bots]]`
+    /// entry cannot set it.
     #[serde(default = "default_shard_worker_slots")]
     pub shard_worker_slots: usize,
 }
@@ -1622,11 +1664,11 @@ pub struct PersonaSection {
 
 /// [library] — what this company uses out of the shared library, by name.
 ///
-/// Files, referenced rather than copied. Copying the text into each overlay
-/// would let two companies meant to share a persona drift apart silently,
+/// Files, referenced rather than copied. Copying the text into each bot
+/// would let two bots meant to share a persona drift apart silently,
 /// which is the thing "shared" exists to prevent; a database would give up
-/// the property that makes the tenant overlays reviewable, which is that
-/// they are files you can read and diff.
+/// the property that makes the config reviewable, which is that it is
+/// files you can read and diff.
 ///
 /// The names are spelled here rather than at the top level because
 /// `[persona]` is already a table: `persona = "support-brief"` beside
@@ -1706,6 +1748,16 @@ pub struct EvolutionSection {
     pub embed_backfill_batch: usize,
     #[serde(default = "default_embed_backfill_batches")]
     pub embed_backfill_batches: usize,
+    /// Single-company plan S3: the start of the session ids this bot's pass learns from
+    /// (`"sales/"`). Never read from the file: `tenant::load_bots` sets it when two or more bots
+    /// share the store, and leaves it `None` (every session) for one bot.
+    #[serde(skip)]
+    pub session_prefix: Option<String>,
+    /// Whether this bot's pass also runs the store-wide steps (fact fitness, consolidation,
+    /// digests, the embeddings backfill). Never read from the file: `tenant::load_bots` keeps it
+    /// on for the first bot only, so the work runs once per store.
+    #[serde(skip_deserializing, default = "default_true")]
+    pub store_wide: bool,
 }
 
 /// 0.6: a reply more than half of which is one lifted run is a copy, not
@@ -1753,6 +1805,8 @@ impl Default for EvolutionSection {
             reask_jaccard: default_reask_jaccard(),
             embed_backfill_batch: default_embed_backfill_batch(),
             embed_backfill_batches: default_embed_backfill_batches(),
+            session_prefix: None,
+            store_wide: true,
         }
     }
 }
@@ -1802,6 +1856,10 @@ impl EvolutionSection {
             // `[evolution]`.
             flow: None,
             labels: nscore::chat::Labels::default(),
+            // S3: which bot's sessions this pass learns from, and whether it is the one that
+            // runs the store-wide steps; both set by `tenant::load_bots`.
+            session_prefix: self.session_prefix.clone(),
+            store_wide: self.store_wide,
         }
     }
     /// Driver B interval; None when disabled or set to 0.
@@ -2360,9 +2418,8 @@ mod tests {
                 format!("{}\n", l.strip_prefix(' ').unwrap_or(l))
             })
             .collect();
-        let tenant = nsdatastore::TenantId::parse("repasovnik").expect("an id");
-        let ds = nsdatastore::DatastoreConfig::from_texts(&section, None, &tenant)
-            .expect("the example section checks");
+        let ds =
+            nsdatastore::DatastoreConfig::from_text(&section).expect("the example section checks");
         assert_eq!(ds.index_prefix.as_str(), "repasovnik");
         let nsdatastore::SourceConfig::PrestaShop(source) = &ds.source;
         assert_eq!(source.order_lines(), nsdatastore::OrderLines::On);

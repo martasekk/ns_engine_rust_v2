@@ -1,28 +1,24 @@
-//! One company's config: the base `config.toml` with that company's overlay
-//! laid over it.
+//! The bots one company runs: `config.toml`, with each `[[bots]]` entry's own fields laid over
+//! it (single-company plan, S3), and the shared library (`personas/`, `modules/`, `flows/`) the
+//! names in it point at.
 //!
-//! Multi-tenant plan T1.2. The shared file holds everything a hundred
-//! companies agree on; `tenants/<id>.toml` holds the handful of keys one of
-//! them does not. What may differ is what belongs to the company — its
-//! persona, its templates, its `[llm]` targets and credentials, its
-//! `[memory]`, its `[router]`, its HTTP tools, its worker slots and its store
-//! file. What may not is what belongs to the *process* hosting it: the listen
-//! address, the trace configuration and `[models]`. A tenant that could move
-//! the listener could take the shard's other nineteen tenants off the air.
+//! Refusal is by name, at load. Assembly is already a gate (`HarnessBuilder::build` refuses a
+//! missing slot, a duplicate slot and two tools claiming one name), and this keeps it one gate
+//! rather than two: a bad bot id, a missing persona, module or flow, and a catalogue section that
+//! does not check are all refused here, each naming the bot and the file, rather than silently
+//! defaulted.
 //!
-//! Refusal is by name, at load. Assembly is already a gate — `HarnessBuilder::
-//! build` refuses a missing slot, a duplicate slot and two tools claiming one
-//! name — and this keeps it one gate rather than two: a missing overlay, an
-//! unparseable one, a process-owned key and two tenants resolving to one
-//! store file are all refused here, each with the tenant and the file in the
-//! message, rather than silently defaulted.
+//! The company overlays (`tenants/<id>.toml`) are still read here, by `ns-app admin` alone.
 
-use crate::config::AppConfig;
-use std::path::{Path, PathBuf};
+use crate::config::{AppConfig, EvolutionSection};
+use std::path::Path;
 
-/// Where a shard looks for overlays, relative to the working directory. No
-/// such directory means no tenant set, which is the CLI: one tenant, the base
-/// config alone.
+/// Where the company overlays are, relative to the working directory. The runtime only looks
+/// for the folder, to refuse it ([`refuse_legacy_tenants`]).
+// shortcut: company overlays only ns-app admin still reads; the runtime refuses tenants/ since S3, S5 deletes them.
+// Kept for the admin alone: PROCESS_OWNED, holds, load_one, load_overlay, company_config,
+// company_flow_root, resolve_own_flows, overlay, names_a_library_persona, and the overlay
+// argument of resolve_datastore and datastore_of.
 pub(crate) const TENANT_DIR: &str = "tenants";
 
 /// The shared library, beside `tenants/`. A persona is prose; a module is a
@@ -78,10 +74,14 @@ pub(crate) fn valid_library_name(name: &str) -> bool {
 /// across every tenant (plan B6): a company sets how many turns *it* runs at
 /// once, but raising the shard's would spend the others' concurrency.
 ///
-/// `[auth]` is deliberately absent: the keys that say who a caller is are
-/// the company's, and each signs with its own. The wire trace has no config
+/// `[auth]` is absent: an overlay may still set it, though `serve` has read
+/// one key set from `config.toml` since S3. The wire trace has no config
 /// key at all — it is `NS_TRACE`, read by the process — so there is nothing
 /// here to refuse for it.
+///
+/// Since S3 only the admin's overlay check applies this list: a `[[bots]]`
+/// entry cannot carry a shared section at all (`BotSection` denies unknown
+/// fields).
 const PROCESS_OWNED: [&str; 7] = [
     "http",
     "models",
@@ -97,42 +97,10 @@ const PROCESS_OWNED: [&str; 7] = [
 pub(crate) struct TenantConfig {
     pub(crate) id: String,
     pub(crate) app: AppConfig,
-}
-
-impl TenantConfig {
-    /// The files this tenant must not share with another one, each as
-    /// `(the key that names it, what sharing it would mean, its value)`.
-    ///
-    /// The store is the company's conversations; the learned rules are what
-    /// its traffic taught the engine to say; the ledger is the record of
-    /// that learning. Two companies on one of them is one company's traffic
-    /// shaping another's replies, and nothing downstream would ever notice.
-    fn private_paths(&self) -> [(&'static str, &'static str, &str); 3] {
-        [
-            ("store path", "database", self.app.store.path.as_str()),
-            (
-                "evolution.learned_path",
-                "set of learned rules",
-                self.app.evolution.learned_path.as_str(),
-            ),
-            (
-                "evolution.ledger_path",
-                "evolution ledger",
-                self.app.evolution.ledger_path.as_str(),
-            ),
-        ]
-    }
-}
-
-/// A configured path, lexically normalised so `./ns.sqlite` and `ns.sqlite`
-/// are recognised as the one file. Lexical and not `canonicalize`, because
-/// the file does not exist yet at load. `Components` drops every `.` but a
-/// leading one, so that one goes here.
-fn normalise(path: &str) -> PathBuf {
-    Path::new(path)
-        .components()
-        .filter(|c| !matches!(c, std::path::Component::CurDir))
-        .collect()
+    /// The WhatsApp numbers this bot answers, with `app.whatsapp`'s secrets.
+    pub(crate) whatsapp_numbers: Vec<String>,
+    /// Whether the serve key table has a row for this bot, so a web or TCP token may name it.
+    pub(crate) web: bool,
 }
 
 /// A tenant set that refused itself, with the tenant and the file named.
@@ -140,8 +108,6 @@ fn normalise(path: &str) -> PathBuf {
 pub(crate) enum TenantError {
     /// The shared `config.toml` does not parse. No tenant is loadable.
     Base(String),
-    /// `tenants/` exists but cannot be read.
-    Dir { path: String, detail: String },
     /// A tenant was named and its overlay is not there. Never defaulted: a
     /// company whose file is missing would otherwise run on another
     /// company's persona and another company's store.
@@ -205,41 +171,22 @@ pub(crate) enum TenantError {
         a: String,
         b: String,
     },
-    /// Plan H9, widened by guard G1: two overlays resolve to one of the
-    /// files a tenant must have to itself — its store, its learned rules or
-    /// its ledger. Both tenants are named, because the copy-pasted one is
-    /// not knowable from here and the operator has to see the pair to find
-    /// it.
-    PathClash {
-        a: String,
-        b: String,
-        /// The key that names the file, so the operator knows which line.
-        key: &'static str,
-        /// What the two would be sharing, in words.
-        what: &'static str,
-        path: String,
-    },
     /// DS-7: the company's `[datastore]` section, read by
     /// `nsdatastore::DatastoreConfig`, does not check: an unknown `kind`, a
     /// missing `[datastore.source]`, a bad address or duration.
     Datastore { tenant: String, detail: String },
-    /// Review of DS-7, finding 1: two companies whose `[datastore]` name one
-    /// index prefix would search one catalogue, and live-check one shop with
-    /// its key. The usual cause is an `index_prefix` set in the base config,
-    /// which every overlay that leaves it out keeps. Both are named, as for
-    /// [`Self::PathClash`].
-    IndexPrefixClash {
-        a: String,
-        b: String,
-        prefix: String,
-    },
+    /// A `[[bots]]` entry that cannot be one: an id that is not a file name, or one that equals
+    /// another bot's ignoring case.
+    Bot { bot: String, detail: String },
+    /// A `tenants/` folder beside the config. Nothing reads it since S3, and ignoring it silently
+    /// would serve `local` where the operator expected their companies.
+    LegacyTenants { path: String },
 }
 
 impl std::fmt::Display for TenantError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Base(e) => write!(f, "config.toml: {e}"),
-            Self::Dir { path, detail } => write!(f, "{path}: {detail}"),
             Self::Missing { tenant, path } => write!(
                 f,
                 "tenant {tenant:?}: {path} is missing — a tenant is its overlay, \
@@ -287,79 +234,18 @@ impl std::fmt::Display for TenantError {
                 "tenant {tenant:?}: modules {a:?} and {b:?} both define the tool {tool:?} — \
                  one would silently win, so neither is loaded."
             ),
-            Self::PathClash {
-                a,
-                b,
-                key,
-                what,
-                path,
-            } => write!(
-                f,
-                "tenants {a:?} and {b:?} both resolve to the {key} {path:?} — \
-                 two companies would share one {what}."
-            ),
             Self::Datastore { tenant, detail } => write!(f, "tenant {tenant:?}: {detail}"),
-            Self::IndexPrefixClash { a, b, prefix } => write!(
+            Self::Bot { bot, detail } => write!(f, "bot {bot:?}: {detail}"),
+            Self::LegacyTenants { path } => write!(
                 f,
-                "tenants {a:?} and {b:?} both resolve to the datastore.index_prefix {prefix:?} — \
-                 two companies would share one catalogue. With a tenants/ folder, leave \
-                 index_prefix out of config.toml and set [datastore] in tenants/<id>.toml."
+                "{path}: tenants/ is no longer read: move each company into [[bots]] in \
+                 config.toml (docs/connecting-clients.md), then rename or remove tenants/"
             ),
         }
     }
 }
 
 impl std::error::Error for TenantError {}
-
-/// Every tenant this working directory serves.
-///
-/// No `tenants/` directory is the CLI and every one-shot subcommand: one
-/// tenant, named by `default_id`, built from the base config alone, with
-/// every default today's default. One `tenants/<id>.toml` per company
-/// otherwise, in id order, each refused by name if it will not load.
-pub(crate) fn load_set(
-    base_text: &str,
-    root: &Path,
-    default_id: &str,
-) -> Result<Vec<TenantConfig>, TenantError> {
-    let dir = root.join(TENANT_DIR);
-    if !dir.is_dir() {
-        // The library is resolved here too. A single-tenant deployment that
-        // names a shared persona is a deployment that means it, and skipping
-        // the reference because there happened to be no `tenants/` would be
-        // the silent failure H5 exists to stop — just without a company id
-        // to blame it on.
-        return Ok(vec![load_base(base_text, root, default_id)?]);
-    }
-    let mut ids = Vec::new();
-    let entries = std::fs::read_dir(&dir).map_err(|e| TenantError::Dir {
-        path: dir.display().to_string(),
-        detail: e.to_string(),
-    })?;
-    for entry in entries {
-        let entry = entry.map_err(|e| TenantError::Dir {
-            path: dir.display().to_string(),
-            detail: e.to_string(),
-        })?;
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("toml") {
-            continue;
-        }
-        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-            ids.push(stem.to_string());
-        }
-    }
-    // Directory order is the filesystem's; the tenant set is the operator's,
-    // so it is read in one order on every box.
-    ids.sort();
-    let mut set = Vec::new();
-    for id in &ids {
-        set.push(load_one(base_text, root, id)?);
-    }
-    check_private_paths(&set)?;
-    check_index_prefixes(&set)?;
-    Ok(set)
-}
 
 /// One tenant: the base config with `<dir>/<id>.toml` laid over it.
 pub(crate) fn load_one(
@@ -396,52 +282,299 @@ pub(crate) fn load_overlay(
         .display()
         .to_string();
     let mut app = overlay(base_text, overlay_text, id, &shown)?;
-    resolve_library(&mut app, base_text, overlay_text, root, id)?;
+    // Whichever level asked for the persona is the level whose own `[persona] text` gets to
+    // override it.
+    let asked = if names_a_library_persona(overlay_text) {
+        overlay_text
+    } else {
+        base_text
+    };
+    resolve_library(&mut app, writes_its_own_persona(asked), root, id)?;
     app.datastore = resolve_datastore(base_text, Some(overlay_text), id)?;
     Ok(TenantConfig {
         id: id.to_string(),
+        whatsapp_numbers: own_number(&app),
+        web: true,
         app,
     })
 }
 
-/// The base config on its own, as a set with no `tenants/` loads it.
-pub(crate) fn load_base(
-    base_text: &str,
-    root: &Path,
-    default_id: &str,
-) -> Result<TenantConfig, TenantError> {
-    let mut app = AppConfig::parse(base_text).map_err(TenantError::Base)?;
-    resolve_library(&mut app, base_text, base_text, root, default_id)?;
-    resolve_own_flows(&mut app, root, default_id)?;
-    app.datastore = resolve_datastore(base_text, None, default_id)?;
-    Ok(TenantConfig {
-        id: default_id.to_string(),
-        app,
-    })
+/// Every bot `config.toml` configures (single-company plan, S3), in the order it lists them.
+///
+/// No `[[bots]]`, or `bots = []`, is one bot `local` from the file alone, with today's
+/// `[evolution]` paths. Otherwise each `[[bots]]` entry is the file with that bot's own fields laid
+/// over it: a field left out takes the file's value, `modules` replaces `[library] modules`, and a
+/// bot that sets either persona field decides its persona, `persona_text` beating `persona`. Each
+/// listed bot gets its own learned and ledger files, `<stem>.<id>.<ext>` of `[evolution]`'s.
+///
+/// `tenants/` is not looked at: the callers that run the config call
+/// [`refuse_legacy_tenants`] first, and the admin, which still edits it, does not.
+pub(crate) fn load_bots(base_text: &str, root: &Path) -> Result<Vec<TenantConfig>, TenantError> {
+    let mut base = AppConfig::parse(base_text).map_err(TenantError::Base)?;
+    let bots = std::mem::take(&mut base.bots);
+    if bots.is_empty() {
+        let id = crate::DEFAULT_TENANT;
+        resolve_library(&mut base, writes_its_own_persona(base_text), root, id)?;
+        base.datastore = resolve_datastore(base_text, None, id)?;
+        let whatsapp_numbers = own_number(&base);
+        if base.whatsapp.is_some() && whatsapp_numbers.is_empty() {
+            return Err(unanswered_whatsapp());
+        }
+        return Ok(vec![TenantConfig {
+            id: id.to_string(),
+            whatsapp_numbers,
+            web: true,
+            app: base,
+        }]);
+    }
+    check_bot_numbers(&base, &bots)?;
+    for (i, bot) in bots.iter().enumerate() {
+        if !valid_library_name(&bot.id) {
+            return Err(TenantError::Bot {
+                bot: bot.id.clone(),
+                detail: "an id is letters, digits, dashes and underscores, 1 to 64 of them, \
+                         because it names the bot's learned and ledger files"
+                    .to_string(),
+            });
+        }
+        if let Some(first) = bots[..i]
+            .iter()
+            .find(|b| b.id.eq_ignore_ascii_case(&bot.id))
+        {
+            return Err(TenantError::Bot {
+                bot: bot.id.clone(),
+                detail: format!(
+                    "the bot {:?} has the same id ignoring case, and the two would share \
+                     learned and ledger files on a case-insensitive disk",
+                    first.id
+                ),
+            });
+        }
+    }
+    // One read of the shared catalogue: it is the same section for every bot.
+    let datastore = resolve_datastore(base_text, None, &bots[0].id)?;
+    let base_keeps_its_persona = writes_its_own_persona(base_text);
+    // S3 per-bot learning: with two or more bots each learns from its own sessions, which start
+    // with its id (`sales/web/...`). One bot keeps every session, because terminal sessions
+    // (`cli`) and shared-auth ids carry no bot id.
+    // shortcut: with two or more bots, terminal and shared-auth sessions are mined by no bot;
+    // S4 gives them a bot id.
+    let filter_by_bot = bots.len() > 1;
+    let mut set = Vec::with_capacity(bots.len());
+    for (i, bot) in bots.into_iter().enumerate() {
+        // `AppConfig` is not `Clone`, so each bot parses the file again.
+        // Its `bots` stays the full list, so a reader can tell a listed bot from the implicit one.
+        let mut app = AppConfig::parse(base_text).map_err(TenantError::Base)?;
+        // A blank `persona_text` is no text, as a blank `[persona] text` is.
+        let own_text = bot.persona_text.filter(|t| !t.trim().is_empty());
+        let keep_inline = if own_text.is_some() || bot.persona.is_some() {
+            if let Some(name) = bot.persona {
+                app.library.persona = Some(name);
+            }
+            match own_text {
+                Some(text) => {
+                    app.persona.text = text;
+                    true
+                }
+                None => false,
+            }
+        } else {
+            base_keeps_its_persona
+        };
+        if let Some(flow) = bot.flow {
+            app.library.flow = Some(flow);
+        }
+        if let Some(rest) = bot.rest_flow {
+            app.library.rest_flow = Some(rest);
+        }
+        if let Some(modules) = bot.modules {
+            app.library.modules = modules;
+        }
+        let (learned, ledger) = bot_paths(&app.evolution, &bot.id);
+        app.evolution.learned_path = learned;
+        app.evolution.ledger_path = ledger;
+        app.evolution.session_prefix = filter_by_bot.then(|| format!("{}/", bot.id));
+        // The store is shared, so its own upkeep (fact fitness, consolidation, digests, the
+        // embeddings backfill) runs in one bot's pass: the first.
+        app.evolution.store_wide = i == 0;
+        resolve_library(&mut app, keep_inline, root, &bot.id)?;
+        app.datastore = datastore.clone();
+        set.push(TenantConfig {
+            id: bot.id,
+            app,
+            whatsapp_numbers: bot
+                .whatsapp_numbers
+                .iter()
+                .map(|n| n.trim().to_string())
+                .collect(),
+            web: bot.web,
+        });
+    }
+    Ok(set)
+}
+
+/// The number of a config without `[[bots]]`: `[whatsapp] phone_number_id`, when it is set.
+fn own_number(app: &AppConfig) -> Vec<String> {
+    app.whatsapp
+        .as_ref()
+        .map(|w| w.phone_number_id.trim())
+        .filter(|n| !n.is_empty())
+        .map(|n| vec![n.to_string()])
+        .unwrap_or_default()
+}
+
+/// With `[[bots]]`, every number is listed under the bot that answers it: none on `[whatsapp]`,
+/// none without a `[whatsapp]` section to take the secrets from, and none claimed twice, since a
+/// delivery for it could reach only one of them.
+fn check_bot_numbers(
+    base: &AppConfig,
+    bots: &[crate::config::BotSection],
+) -> Result<(), TenantError> {
+    if base
+        .whatsapp
+        .as_ref()
+        .is_some_and(|w| !w.phone_number_id.trim().is_empty())
+    {
+        return Err(TenantError::Base(
+            "[whatsapp] phone_number_id is set beside [[bots]]: list each number under the bot \
+             that answers it, as whatsapp_numbers, and leave phone_number_id out"
+                .to_string(),
+        ));
+    }
+    let mut claimed: Vec<(&str, &str)> = Vec::new();
+    for bot in bots {
+        if !bot.whatsapp_numbers.is_empty() && base.whatsapp.is_none() {
+            return Err(TenantError::Bot {
+                bot: bot.id.clone(),
+                detail: "whatsapp_numbers needs a [whatsapp] section in config.toml, which holds \
+                         the account's secrets"
+                    .to_string(),
+            });
+        }
+        for number in &bot.whatsapp_numbers {
+            let number = number.trim();
+            if number.is_empty() {
+                return Err(TenantError::Bot {
+                    bot: bot.id.clone(),
+                    detail: "whatsapp_numbers holds a blank number".to_string(),
+                });
+            }
+            if let Some((_, first)) = claimed.iter().find(|(n, _)| *n == number) {
+                return Err(TenantError::Bot {
+                    bot: bot.id.clone(),
+                    detail: format!(
+                        "WhatsApp number {number} is also claimed by bot {first:?}: a delivery \
+                         for it could only be given to one of them"
+                    ),
+                });
+            }
+            claimed.push((number, &bot.id));
+        }
+    }
+    if base.whatsapp.is_some() && claimed.is_empty() {
+        return Err(unanswered_whatsapp());
+    }
+    Ok(())
+}
+
+/// A `[whatsapp]` section that no number uses: refused rather than opening
+/// no webhook in silence, as a missing `phone_number_id` was before S3.
+fn unanswered_whatsapp() -> TenantError {
+    TenantError::Base(
+        "[whatsapp] is set but no number is: give phone_number_id, or with [[bots]] list each \
+         number under its bot as whatsapp_numbers"
+            .to_string(),
+    )
+}
+
+/// A listed bot's learned and ledger files: `<stem>.<id>.<ext>` of `[evolution]`'s, so
+/// `learned.toml` is `learned.sales.toml`. Derived even for one listed bot, so adding a second
+/// does not move the first one's rules; ids are unique ignoring case and hold no `.`, so two bots
+/// cannot land on one file.
+fn bot_paths(e: &EvolutionSection, id: &str) -> (String, String) {
+    (
+        with_bot_id(&e.learned_path, id),
+        with_bot_id(&e.ledger_path, id),
+    )
+}
+
+/// `dir/name.ext` becomes `dir/name.<id>.ext`; a name with no extension gets `.<id>` appended.
+fn with_bot_id(path: &str, id: &str) -> String {
+    let name_start = path.rfind(['/', '\\']).map_or(0, |i| i + 1);
+    match path[name_start..].rfind('.') {
+        Some(dot) if dot > 0 => {
+            let at = name_start + dot;
+            format!("{}.{id}{}", &path[..at], &path[at..])
+        }
+        _ => format!("{path}.{id}"),
+    }
+}
+
+/// Refuses a `tenants/` folder beside the config. Called by everything that runs the config
+/// (serve, the terminal, `token`, `evolve`, `eval-recall --live`) and not by `ns-app admin`, whose
+/// company pages still edit it until S5.
+pub(crate) fn refuse_legacy_tenants(root: &Path) -> Result<(), TenantError> {
+    let dir = root.join(TENANT_DIR);
+    if dir.is_dir() {
+        return Err(TenantError::LegacyTenants {
+            path: dir.display().to_string(),
+        });
+    }
+    Ok(())
 }
 
 /// DS-7: the company's `[datastore]`, read by `crates/datastore`'s own code
-/// (plan Q12) from the base text and the overlay's, so the importer and the
-/// chatbot lay one over the other by the same rule. `None` when neither file
-/// has the section. The company id is the default index prefix, so it is
-/// checked as one, but only for a company that has the section.
+/// (plan Q12) from the base text and the overlay's, laid one over the other by
+/// [`datastore_of`]. `None` when neither file has the section.
 fn resolve_datastore(
     base_text: &str,
     overlay_text: Option<&str>,
     id: &str,
 ) -> Result<Option<nsdatastore::DatastoreConfig>, TenantError> {
-    let fail = |e: nsdatastore::DatastoreError| TenantError::Datastore {
-        tenant: id.to_string(),
-        detail: e.to_string(),
-    };
     let has_section =
         |text: &str| toml::from_str::<toml::Table>(text).is_ok_and(|t| t.contains_key("datastore"));
     if !has_section(base_text) && !overlay_text.is_some_and(has_section) {
         return Ok(None);
     }
-    let tenant = nsdatastore::TenantId::parse(id).map_err(fail)?;
-    nsdatastore::DatastoreConfig::from_texts_if_present(base_text, overlay_text, &tenant)
-        .map_err(fail)
+    datastore_of(base_text, overlay_text, id)
+}
+
+/// The `[datastore]` of the base text with the overlay's laid over it by
+/// [`merge`], read by `crates/datastore`'s own code. `None` when neither text
+/// has the section. `index_prefix` defaults to `local` for every company.
+/// A failure names the company `id`.
+pub(crate) fn datastore_of(
+    base: &str,
+    overlay: Option<&str>,
+    id: &str,
+) -> Result<Option<nsdatastore::DatastoreConfig>, TenantError> {
+    let fail = |detail: String| TenantError::Datastore {
+        tenant: id.to_string(),
+        detail,
+    };
+    let section_of = |text: &str, what: &str| -> Result<Option<toml::Value>, TenantError> {
+        let mut whole: toml::Table = toml::from_str(text)
+            .map_err(|e: toml::de::Error| fail(format!("{what}: {}", e.message())))?;
+        Ok(whole.remove("datastore"))
+    };
+    let mut merged = section_of(base, "config")?;
+    let over = match overlay {
+        Some(text) => section_of(text, "tenant overlay")?,
+        None => None,
+    };
+    if let Some(over) = over {
+        match &mut merged {
+            Some(slot) => merge(slot, over),
+            None => merged = Some(over),
+        }
+    }
+    let Some(section) = merged else {
+        return Ok(None);
+    };
+    let mut whole = toml::Table::new();
+    whole.insert("datastore".to_string(), section);
+    let text = toml::to_string(&whole).map_err(|e| fail(e.to_string()))?;
+    nsdatastore::DatastoreConfig::from_text_if_present(&text).map_err(|e| fail(e.to_string()))
 }
 
 /// Turns the names in `[library]` into the things they name.
@@ -458,10 +591,11 @@ fn resolve_datastore(
 /// tool the company already defines is left out rather than registered
 /// twice, because assembly refuses two tools claiming one name and the
 /// message would be about the harness rather than about the module.
+/// `keep_inline_persona` is whether the level that decides the persona wrote its own text, which
+/// then stays: the caller works it out, because only the caller knows which level that is.
 fn resolve_library(
     app: &mut AppConfig,
-    base_text: &str,
-    overlay_text: &str,
+    keep_inline_persona: bool,
     root: &Path,
     id: &str,
 ) -> Result<(), TenantError> {
@@ -481,14 +615,7 @@ fn resolve_library(
                 name: name.clone(),
                 path: path.display().to_string(),
             })?;
-        // Whichever level asked for the persona is the level whose own
-        // `[persona] text` gets to override it.
-        let asked = if names_a_library_persona(overlay_text) {
-            overlay_text
-        } else {
-            base_text
-        };
-        if !writes_its_own_persona(asked) {
+        if !keep_inline_persona {
             app.persona.text = prose.trim().to_string();
         }
     }
@@ -797,54 +924,6 @@ fn merge(base: &mut toml::Value, over: toml::Value) {
     }
 }
 
-/// Plan H9, widened by guard G1. Two tenants on one store file is two
-/// companies in one database; two on one `learned.toml` or one ledger is one
-/// company's traffic shaping the other's replies. Neither is anything
-/// downstream would ever notice, so all three are one check here.
-///
-/// Each kind gets its own table: a tenant naming its ledger after another
-/// tenant's store would be strange, but it is not the sharing this guards
-/// against and inventing a refusal for it would be a rule nobody asked for.
-fn check_private_paths(set: &[TenantConfig]) -> Result<(), TenantError> {
-    for slot in 0..3 {
-        let mut seen: std::collections::HashMap<PathBuf, &str> = std::collections::HashMap::new();
-        for t in set {
-            let (key, what, raw) = t.private_paths()[slot];
-            if let Some(first) = seen.insert(normalise(raw), &t.id) {
-                return Err(TenantError::PathClash {
-                    a: first.to_string(),
-                    b: t.id.clone(),
-                    key,
-                    what,
-                    path: raw.to_string(),
-                });
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Review of DS-7, finding 1: no two companies with a catalogue on one
-/// index prefix. The H9 check above, for the indexes a company must have to
-/// itself; a company with no `[datastore]` has none and is skipped.
-fn check_index_prefixes(set: &[TenantConfig]) -> Result<(), TenantError> {
-    let mut seen: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
-    for t in set {
-        let Some(ds) = &t.app.datastore else {
-            continue;
-        };
-        let prefix = ds.index_prefix.as_str();
-        if let Some(first) = seen.insert(prefix, &t.id) {
-            return Err(TenantError::IndexPrefixClash {
-                a: first.to_string(),
-                b: t.id.clone(),
-                prefix: prefix.to_string(),
-            });
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -869,6 +948,15 @@ mod tests {
                 .expect("overlay");
         }
         dir
+    }
+
+    /// `base` with one `[[bots]]` entry per `(id, the entry's other lines)`.
+    fn with_bots(base: &str, bots: &[(&str, &str)]) -> String {
+        let mut text = base.to_string();
+        for (id, rest) in bots {
+            text.push_str(&format!("\n[[bots]]\nid = \"{id}\"\n{rest}\n"));
+        }
+        text
     }
 
     /// Put a file in the shared library beside `tenants/`.
@@ -898,30 +986,24 @@ mod tests {
     /// not used.
     #[test]
     fn a_company_can_use_a_shared_persona_and_override_it() {
-        let root = tenants(&[
-            (
-                "acme",
-                "[store]\npath = \"ns-acme.sqlite\"\n\
-                 [evolution]\nlearned_path = \"acme-learned.toml\"\n\
-                 ledger_path = \"acme-ledger.jsonl\"\n\
-                 [library]\npersona = \"support-brief\"\n",
-            ),
-            (
-                "beta",
-                "[store]\npath = \"ns-beta.sqlite\"\n\
-                 [evolution]\nlearned_path = \"beta-learned.toml\"\n\
-                 ledger_path = \"beta-ledger.jsonl\"\n\
-                 [library]\npersona = \"support-brief\"\n\
-                 [persona]\ntext = \"beta says it its own way\"\n",
-            ),
-        ]);
+        let root = tempfile::tempdir().expect("tempdir");
+        let config = with_bots(
+            BASE,
+            &[
+                ("acme", "persona = \"support-brief\""),
+                (
+                    "beta",
+                    "persona = \"support-brief\"\npersona_text = \"beta says it its own way\"",
+                ),
+            ],
+        );
         library(
             root.path(),
             PERSONA_DIR,
             "support-brief",
             "Answer in two sentences.\n",
         );
-        let set = load_set(BASE, root.path(), "local").expect("the set loads");
+        let set = load_bots(&config, root.path()).expect("the set loads");
 
         let acme = set.iter().find(|t| t.id == "acme").expect("acme");
         assert_eq!(acme.app.persona.text, "Answer in two sentences.");
@@ -952,7 +1034,9 @@ mod tests {
         let root = tempfile::tempdir().expect("tempdir");
         crate::flowlib::put(root.path(), &a_flow(1, &[])).expect("v1");
         crate::flowlib::put(root.path(), &a_flow(2, &[])).expect("v2");
-        let set = load_base(&with_flow("trip"), root.path(), "local").expect("the base loads");
+        let set = load_bots(&with_flow("trip"), root.path())
+            .expect("the base loads")
+            .remove(0);
         let flow = set.app.resolved_flow.expect("the flow is resolved");
         assert_eq!(flow.version, 2, "the newest version runs");
     }
@@ -961,7 +1045,7 @@ mod tests {
     #[test]
     fn a_missing_flow_stops_the_company() {
         let root = tempfile::tempdir().expect("tempdir");
-        let err = load_base(&with_flow("nope"), root.path(), "local")
+        let err = load_bots(&with_flow("nope"), root.path())
             .err()
             .expect("a missing flow is refused");
         assert!(
@@ -975,7 +1059,7 @@ mod tests {
     fn an_invalid_flow_stops_the_company_with_its_errors() {
         let root = tempfile::tempdir().expect("tempdir");
         crate::flowlib::put(root.path(), &a_flow(1, &["ghost"])).expect("v1");
-        let err = load_base(&with_flow("trip"), root.path(), "local")
+        let err = load_bots(&with_flow("trip"), root.path())
             .err()
             .expect("an invalid flow is refused");
         match err {
@@ -990,7 +1074,9 @@ mod tests {
     #[test]
     fn no_flow_named_means_none() {
         let root = tempfile::tempdir().expect("tempdir");
-        let set = load_base(BASE, root.path(), "local").expect("the base loads");
+        let set = load_bots(BASE, root.path())
+            .expect("the base loads")
+            .remove(0);
         assert!(set.app.resolved_flow.is_none());
     }
 
@@ -1021,7 +1107,10 @@ mod tests {
         let acme = company_flow_root(root.path(), "acme");
         crate::flowlib::put(&acme, &named_flow("orders", 1)).expect("v1");
         crate::flowlib::put(&acme, &named_flow("orders", 2)).expect("v2");
-        let set = load_set(BASE, root.path(), "local").expect("the set loads");
+        let set = [
+            load_one(BASE, root.path(), "acme").expect("the set loads"),
+            load_one(BASE, root.path(), "beta").expect("the set loads"),
+        ];
         let flow_of = |id: &str| {
             set.iter()
                 .find(|t| t.id == id)
@@ -1042,7 +1131,7 @@ mod tests {
         let acme = company_flow_root(root.path(), "acme");
         crate::flowlib::put(&acme, &named_flow("orders", 1)).expect("orders");
         crate::flowlib::put(&acme, &named_flow("returns", 1)).expect("returns");
-        let err = load_set(BASE, root.path(), "local")
+        let err = load_one(BASE, root.path(), "acme")
             .err()
             .expect("two flows are refused");
         let text = err.to_string();
@@ -1061,7 +1150,7 @@ mod tests {
         let mut off = named_flow("returns", 1);
         off.disabled = true;
         crate::flowlib::put(&acme, &off).expect("returns, disabled");
-        let set = load_set(BASE, root.path(), "local").expect("one flow runs");
+        let set = [load_one(BASE, root.path(), "acme").expect("one flow runs")];
         let flow = set[0].app.resolved_flow.as_ref().expect("orders runs");
         assert_eq!(flow.id, "orders");
     }
@@ -1073,7 +1162,7 @@ mod tests {
         crate::flowlib::put(root.path(), &a_flow(1, &[])).expect("shared trip");
         let acme = company_flow_root(root.path(), "acme");
         crate::flowlib::put(&acme, &named_flow("orders", 1)).expect("own orders");
-        let err = load_set(BASE, root.path(), "local")
+        let err = load_one(BASE, root.path(), "acme")
             .err()
             .expect("both are refused");
         let text = err.to_string();
@@ -1106,16 +1195,17 @@ mod tests {
     /// it wrote and gains the ones it named.
     #[test]
     fn modules_from_the_library_and_the_overlay_are_one_set() {
-        let root = tenants(&[(
-            "acme",
+        let root = tempfile::tempdir().expect("tempdir");
+        let config = with_bots(
             &format!(
-                "[library]\nmodules = [\"orders\", \"stock\"]\n{}",
+                "{BASE}{}",
                 a_component("its_own", "written into the overlay")
             ),
-        )]);
+            &[("acme", "modules = [\"orders\", \"stock\"]")],
+        );
         library(root.path(), MODULE_DIR, "orders", &a_module("place_order"));
         library(root.path(), MODULE_DIR, "stock", &a_module("check_stock"));
-        let set = load_set(BASE, root.path(), "local").expect("the set loads");
+        let set = load_bots(&config, root.path()).expect("the set loads");
 
         let mut names: Vec<&str> = set[0]
             .app
@@ -1132,15 +1222,13 @@ mod tests {
     /// message would be about the harness rather than about the module.
     #[test]
     fn a_module_does_not_shadow_a_tool_the_company_already_has() {
-        let root = tenants(&[(
-            "acme",
-            &format!(
-                "[library]\nmodules = [\"orders\"]\n{}",
-                a_component("place_order", "the company's own")
-            ),
-        )]);
+        let root = tempfile::tempdir().expect("tempdir");
+        let config = with_bots(
+            &format!("{BASE}{}", a_component("place_order", "the company's own")),
+            &[("acme", "modules = [\"orders\"]")],
+        );
         library(root.path(), MODULE_DIR, "orders", &a_module("place_order"));
-        let set = load_set(BASE, root.path(), "local").expect("the set loads");
+        let set = load_bots(&config, root.path()).expect("the set loads");
 
         assert_eq!(set[0].app.http_components.len(), 1);
         assert_eq!(
@@ -1153,8 +1241,9 @@ mod tests {
     /// file it should have been — not started in the base's voice.
     #[test]
     fn a_missing_persona_is_refused_naming_the_file() {
-        let root = tenants(&[("acme", "[library]\npersona = \"not-written-yet\"\n")]);
-        let said = match load_set(BASE, root.path(), "local") {
+        let root = tempfile::tempdir().expect("tempdir");
+        let config = with_bots(BASE, &[("acme", "persona = \"not-written-yet\"")]);
+        let said = match load_bots(&config, root.path()) {
             Err(e) => e.to_string(),
             Ok(_) => panic!("a persona that is not there must be refused"),
         };
@@ -1168,15 +1257,16 @@ mod tests {
     /// components.
     #[test]
     fn a_missing_or_broken_module_is_refused_naming_the_file() {
-        let root = tenants(&[("acme", "[library]\nmodules = [\"orders\"]\n")]);
-        let absent = match load_set(BASE, root.path(), "local") {
+        let root = tempfile::tempdir().expect("tempdir");
+        let config = with_bots(BASE, &[("acme", "modules = [\"orders\"]")]);
+        let absent = match load_bots(&config, root.path()) {
             Err(e) => e.to_string(),
             Ok(_) => panic!("a module that is not there must be refused"),
         };
         assert!(absent.contains("orders.toml"), "{absent}");
 
         library(root.path(), MODULE_DIR, "orders", "this is not toml [[[");
-        let said = match load_set(BASE, root.path(), "local") {
+        let said = match load_bots(&config, root.path()) {
             Err(e) => e.to_string(),
             Ok(_) => panic!("a module that does not parse must be refused"),
         };
@@ -1194,11 +1284,12 @@ mod tests {
         std::fs::write(secret.path().join("private.md"), "the private notes").expect("file");
 
         for name in ["../../private", "..\\..\\private", "a/b", "a:b", ""] {
-            let root = tenants(&[(
-                "acme",
-                &format!("[library]\npersona = {}\n", toml_string(name)),
-            )]);
-            let said = match load_set(BASE, root.path(), "local") {
+            let root = tempfile::tempdir().expect("tempdir");
+            let config = with_bots(
+                BASE,
+                &[("acme", &format!("persona = {}", toml_string(name)))],
+            );
+            let said = match load_bots(&config, root.path()) {
                 Err(e) => e.to_string(),
                 Ok(set) => panic!(
                     "{name:?} was accepted; persona became {:?}",
@@ -1218,7 +1309,8 @@ mod tests {
     /// the first one's endpoint.
     #[test]
     fn two_modules_defining_one_tool_are_refused_naming_both() {
-        let root = tenants(&[("acme", "[library]\nmodules = [\"orders\", \"orders_v2\"]\n")]);
+        let root = tempfile::tempdir().expect("tempdir");
+        let config = with_bots(BASE, &[("acme", "modules = [\"orders\", \"orders_v2\"]")]);
         library(root.path(), MODULE_DIR, "orders", &a_module("place_order"));
         library(
             root.path(),
@@ -1227,7 +1319,7 @@ mod tests {
             &a_module("place_order"),
         );
 
-        let said = match load_set(BASE, root.path(), "local") {
+        let said = match load_bots(&config, root.path()) {
             Err(e) => e.to_string(),
             Ok(_) => panic!("two modules on one tool name must be refused"),
         };
@@ -1241,7 +1333,8 @@ mod tests {
     /// sold, and nothing says so.
     #[test]
     fn a_module_that_registers_nothing_is_refused() {
-        let root = tenants(&[("acme", "[library]\nmodules = [\"orders\"]\n")]);
+        let root = tempfile::tempdir().expect("tempdir");
+        let config = with_bots(BASE, &[("acme", "modules = [\"orders\"]")]);
         // The plural is a real typo and would otherwise parse as nothing.
         library(
             root.path(),
@@ -1249,7 +1342,7 @@ mod tests {
             "orders",
             "[[http_components]]\nname = \"place_order\"\n",
         );
-        let said = match load_set(BASE, root.path(), "local") {
+        let said = match load_bots(&config, root.path()) {
             Err(e) => e.to_string(),
             Ok(_) => panic!("a module registering nothing must be refused"),
         };
@@ -1265,11 +1358,11 @@ mod tests {
     fn a_deployment_with_no_tenants_directory_still_gets_its_library() {
         let root = tempfile::tempdir().expect("tempdir");
         library(root.path(), PERSONA_DIR, "house", "The house voice.\n");
-        let set = load_set("[library]\npersona = \"house\"\n", root.path(), "local")
-            .expect("the set loads");
+        let set =
+            load_bots("[library]\npersona = \"house\"\n", root.path()).expect("the set loads");
         assert_eq!(set[0].app.persona.text, "The house voice.");
 
-        let said = match load_set("[library]\npersona = \"absent\"\n", root.path(), "local") {
+        let said = match load_bots("[library]\npersona = \"absent\"\n", root.path()) {
             Err(e) => e.to_string(),
             Ok(_) => panic!("a persona that is not there must be refused"),
         };
@@ -1282,18 +1375,21 @@ mod tests {
     /// nothing gets the library's.
     #[test]
     fn an_inline_persona_beats_the_reference_at_the_level_that_made_it() {
-        let root = tenants(&[("acme", "[store]\npath = \"ns-acme.sqlite\"\n")]);
+        let root = tempfile::tempdir().expect("tempdir");
         library(root.path(), PERSONA_DIR, "house", "The library voice.\n");
 
-        let both = "[library]\npersona = \"house\"\n[persona]\ntext = \"the base's own\"\n";
-        let set = load_set(both, root.path(), "local").expect("loads");
+        let both = &with_bots(
+            "[library]\npersona = \"house\"\n[persona]\ntext = \"the base's own\"\n",
+            &[("acme", "")],
+        );
+        let set = load_bots(both, root.path()).expect("loads");
         assert_eq!(
             set[0].app.persona.text, "the base's own",
             "the base wrote both, so its own text stands"
         );
 
-        let reference_only = "[library]\npersona = \"house\"\n";
-        let set = load_set(reference_only, root.path(), "local").expect("loads");
+        let reference_only = &with_bots("[library]\npersona = \"house\"\n", &[("acme", "")]);
+        let set = load_bots(reference_only, root.path()).expect("loads");
         assert_eq!(set[0].app.persona.text, "The library voice.");
     }
 
@@ -1304,16 +1400,16 @@ mod tests {
     /// turn loop, and it does not exist yet.
     #[test]
     fn groups_are_stored_and_change_nothing_about_the_tools() {
-        let root = tenants(&[(
-            "acme",
+        let root = tempfile::tempdir().expect("tempdir");
+        let config = with_bots(
             &format!(
-                "[library]\nmodules = [\"orders\"]\n\
-                 [groups]\nagents = [\"orders\"]\nreadonly = []\n{}",
+                "{BASE}[groups]\nagents = [\"orders\"]\nreadonly = []\n{}",
                 a_component("its_own", "written into the overlay")
             ),
-        )]);
+            &[("acme", "modules = [\"orders\"]")],
+        );
         library(root.path(), MODULE_DIR, "orders", &a_module("place_order"));
-        let set = load_set(BASE, root.path(), "local").expect("the set loads");
+        let set = load_bots(&config, root.path()).expect("the set loads");
 
         assert_eq!(set[0].app.groups["agents"], vec!["orders"]);
         assert!(set[0].app.groups["readonly"].is_empty());
@@ -1333,7 +1429,7 @@ mod tests {
     #[test]
     fn no_tenants_directory_means_one_tenant_with_todays_defaults() {
         let root = tempfile::tempdir().expect("tempdir");
-        let set = load_set(BASE, root.path(), "local").expect("the base config alone");
+        let set = load_bots(BASE, root.path()).expect("the base config alone");
         assert_eq!(set.len(), 1);
         assert_eq!(set[0].id, "local");
         assert_eq!(set[0].app.persona.text, "the shared persona");
@@ -1360,7 +1456,7 @@ mod tests {
             "acme",
             "[persona]\ntext = \"acme's own persona\"\n[store]\npath = \"ns-acme.sqlite\"\n",
         )]);
-        let set = load_set(BASE, root.path(), "local").expect("one overlay");
+        let set = [load_one(BASE, root.path(), "acme").expect("one overlay")];
         assert_eq!(set.len(), 1);
         let t = &set[0];
         assert_eq!(t.id, "acme");
@@ -1394,7 +1490,7 @@ mod tests {
     #[test]
     fn a_malformed_tenant_overlay_is_refused_by_name() {
         let root = tenants(&[("acme", "[persona\ntext = \"unclosed table header\"")]);
-        let err = match load_set(BASE, root.path(), "local") {
+        let err = match load_one(BASE, root.path(), "acme") {
             Err(e) => e.to_string(),
             Ok(_) => panic!("unparseable TOML must be refused"),
         };
@@ -1402,95 +1498,13 @@ mod tests {
         assert!(err.contains("acme.toml"), "{err}");
 
         let root = tenants(&[("beta", "[memory]\nwindow_turns = \"seven\"\n")]);
-        let err = match load_set(BASE, root.path(), "local") {
+        let err = match load_one(BASE, root.path(), "beta") {
             Err(e) => e.to_string(),
             Ok(_) => panic!("a wrongly typed key must be refused"),
         };
         assert!(err.contains("beta"), "{err}");
         assert!(err.contains("beta.toml"), "{err}");
         assert!(err.contains("window_turns"), "{err}");
-    }
-
-    /// Plan H9. The copy-pasted overlay: two companies, one database, and
-    /// nothing downstream that would ever notice.
-    #[test]
-    fn two_overlays_sharing_a_store_path_are_refused_naming_both() {
-        let root = tenants(&[
-            ("acme", "[store]\npath = \"ns-acme.sqlite\"\n"),
-            ("beta", "[store]\npath = \"./ns-acme.sqlite\"\n"),
-        ]);
-        let err = match load_set(BASE, root.path(), "local") {
-            Err(e) => e.to_string(),
-            Ok(_) => panic!("two tenants on one store must be refused"),
-        };
-        // Both, because which one is the copy is not knowable from here.
-        assert!(err.contains("acme"), "{err}");
-        assert!(err.contains("beta"), "{err}");
-        assert!(err.contains("ns-acme.sqlite"), "{err}");
-
-        // And the pair that inherits the base path without saying so is the
-        // same clash, which is why the check is on the resolved value.
-        let root = tenants(&[
-            ("acme", "[persona]\ntext = \"a\"\n"),
-            ("beta", "[persona]\ntext = \"b\"\n"),
-        ]);
-        let err = match load_set(BASE, root.path(), "local") {
-            Err(e) => e.to_string(),
-            Ok(_) => panic!("two tenants inheriting one store must be refused"),
-        };
-        assert!(err.contains("acme") && err.contains("beta"), "{err}");
-    }
-
-    /// Guard G1. The learned rules are what one company's traffic taught the
-    /// engine to say; two companies on one file is one company shaping the
-    /// other's replies, and it is the same copy-paste that produces a shared
-    /// store.
-    #[test]
-    fn two_tenants_sharing_a_learned_path_are_refused_naming_both() {
-        let root = tenants(&[
-            (
-                "acme",
-                "[store]\npath = \"ns-acme.sqlite\"\n\
-                 [evolution]\nlearned_path = \"learned-acme.toml\"\nledger_path = \"l-acme.json\"\n",
-            ),
-            (
-                "beta",
-                "[store]\npath = \"ns-beta.sqlite\"\n\
-                 [evolution]\nlearned_path = \"./learned-acme.toml\"\nledger_path = \"l-beta.json\"\n",
-            ),
-        ]);
-        let err = match load_set(BASE, root.path(), "local") {
-            Err(e) => e.to_string(),
-            Ok(_) => panic!("two tenants on one learned.toml must be refused"),
-        };
-        assert!(err.contains("acme") && err.contains("beta"), "{err}");
-        assert!(err.contains("learned-acme.toml"), "{err}");
-        assert!(err.contains("learned_path"), "{err}");
-    }
-
-    /// Guard G1, the ledger: the record of what was learned and what it cost.
-    /// Shared, one company's regressions are charged to the other's budget.
-    #[test]
-    fn two_tenants_sharing_a_ledger_path_are_refused_naming_both() {
-        let root = tenants(&[
-            (
-                "acme",
-                "[store]\npath = \"ns-acme.sqlite\"\n\
-                 [evolution]\nlearned_path = \"learned-acme.toml\"\nledger_path = \"ledger.json\"\n",
-            ),
-            (
-                "beta",
-                "[store]\npath = \"ns-beta.sqlite\"\n\
-                 [evolution]\nlearned_path = \"learned-beta.toml\"\nledger_path = \"./ledger.json\"\n",
-            ),
-        ]);
-        let err = match load_set(BASE, root.path(), "local") {
-            Err(e) => e.to_string(),
-            Ok(_) => panic!("two tenants on one ledger must be refused"),
-        };
-        assert!(err.contains("acme") && err.contains("beta"), "{err}");
-        assert!(err.contains("ledger.json"), "{err}");
-        assert!(err.contains("ledger_path"), "{err}");
     }
 
     /// What the process owns, an overlay may not move: a tenant that could
@@ -1509,7 +1523,7 @@ mod tests {
             ),
         ] {
             let root = tenants(&[("acme", text)]);
-            let err = match load_set(BASE, root.path(), "local") {
+            let err = match load_one(BASE, root.path(), "acme") {
                 Err(e) => e.to_string(),
                 Ok(_) => panic!("{key} is not overlayable"),
             };
@@ -1526,7 +1540,7 @@ mod tests {
     #[test]
     fn an_overlay_naming_serve_token_env_is_refused() {
         let root = tenants(&[("acme", "[serve]\ntoken_env = \"ACME_TOKEN\"\n")]);
-        let err = match load_set(BASE, root.path(), "local") {
+        let err = match load_one(BASE, root.path(), "acme") {
             Err(e) => e.to_string(),
             Ok(_) => panic!("a tenant may not name the listener's token"),
         };
@@ -1538,7 +1552,7 @@ mod tests {
             "[store]\npath = \"ns-acme.sqlite\"\n\
              [auth]\nsigning_key_envs = [\"ACME_SIGNING_KEY\"]\niat_floor = 1700000000\n",
         )]);
-        let set = load_set(BASE, root.path(), "local").expect("[auth] is the company's");
+        let set = [load_one(BASE, root.path(), "acme").expect("[auth] is the company's")];
         assert_eq!(set[0].app.auth.signing_key_envs, ["ACME_SIGNING_KEY"]);
         assert_eq!(set[0].app.auth.iat_floor, 1_700_000_000);
     }
@@ -1552,7 +1566,7 @@ mod tests {
             "acme",
             "[engine]\nmax_iterations = 5\nmax_emit_retries = 3\nshard_worker_slots = 512\n",
         )]);
-        let err = match load_set(BASE, root.path(), "local") {
+        let err = match load_one(BASE, root.path(), "acme") {
             Err(e) => e.to_string(),
             Ok(_) => panic!("a tenant may not set the shard's ceiling"),
         };
@@ -1566,7 +1580,7 @@ mod tests {
              [engine]\nmax_iterations = 5\nmax_emit_retries = 3\n\
              worker_slots = 2\nserve_worker_slots = 7\n",
         )]);
-        let set = load_set(BASE, root.path(), "local").expect("its own slots are overlayable");
+        let set = [load_one(BASE, root.path(), "acme").expect("its own slots are overlayable")];
         assert_eq!(set[0].app.engine.slots_for(false).unwrap(), 2);
         assert_eq!(set[0].app.engine.slots_for(true).unwrap(), 7);
     }
@@ -1594,7 +1608,9 @@ mod tests {
     #[test]
     fn a_datastore_section_in_the_base_is_read_with_the_company_id_as_its_prefix() {
         let root = tempfile::tempdir().expect("tempdir");
-        let t = load_base(&format!("{BASE}{DATASTORE}"), root.path(), "local").expect("loads");
+        let t = load_bots(&format!("{BASE}{DATASTORE}"), root.path())
+            .expect("loads")
+            .remove(0);
         let ds = t.app.datastore.expect("the section is read");
         assert_eq!(ds.url, "http://127.0.0.1:7700");
         assert_eq!(ds.key_env.as_str(), "NS_DATASTORE_KEY");
@@ -1605,11 +1621,12 @@ mod tests {
 
     #[test]
     fn no_datastore_section_means_no_catalogue() {
-        let root = tenants(&[("acme", "[persona]\ntext = \"acme\"\n")]);
-        let set = load_set(BASE, root.path(), "local").expect("loads");
+        let root = tempfile::tempdir().expect("tempdir");
+        let config = with_bots(BASE, &[("acme", "persona_text = \"acme\"")]);
+        let set = load_bots(&config, root.path()).expect("loads");
         assert!(set[0].app.datastore.is_none());
         let bare = tempfile::tempdir().expect("tempdir");
-        let t = load_base(BASE, bare.path(), "local").expect("loads");
+        let t = load_bots(BASE, bare.path()).expect("loads").remove(0);
         assert!(t.app.datastore.is_none());
     }
 
@@ -1637,9 +1654,9 @@ mod tests {
         assert_eq!(acme.url, "http://127.0.0.1:7700");
         let nsdatastore::SourceConfig::PrestaShop(source) = &acme.source;
         assert_eq!(source.order_lines(), nsdatastore::OrderLines::On);
-        // A company with nothing to say about it gets the base's, on its own prefix.
+        // A company with nothing to say about it gets the base's, on the default prefix.
         let beta = set[1].app.datastore.as_ref().expect("beta's");
-        assert_eq!(beta.index_prefix.as_str(), "beta");
+        assert_eq!(beta.index_prefix.as_str(), "local");
         assert_eq!(beta.keep_sold_days, 7);
     }
 
@@ -1659,7 +1676,7 @@ mod tests {
                 .datastore
                 .as_ref()
                 .map(|d| d.index_prefix.as_str()),
-            Some("acme")
+            Some("local")
         );
         assert!(set[1].app.datastore.is_none());
     }
@@ -1667,67 +1684,387 @@ mod tests {
     #[test]
     fn the_parsed_live_stock_is_none_without_its_section() {
         let root = tempfile::tempdir().expect("tempdir");
-        let off = load_base(&format!("{BASE}{DATASTORE}"), root.path(), "local").expect("loads");
+        let off = load_bots(&format!("{BASE}{DATASTORE}"), root.path())
+            .expect("loads")
+            .remove(0);
         assert_eq!(off.app.datastore.expect("read").live_stock, None);
-        let on = load_base(
-            &format!("{BASE}{DATASTORE}{LIVE_STOCK}"),
-            root.path(),
-            "local",
-        )
-        .expect("loads");
+        let on = load_bots(&format!("{BASE}{DATASTORE}{LIVE_STOCK}"), root.path())
+            .expect("loads")
+            .remove(0);
         let live = on.app.datastore.expect("read").live_stock.expect("on");
         assert_eq!(live.kind, nsdatastore::SourceKind::PrestaShop);
         assert_eq!(live.url, "https://www.shop.example");
         assert_eq!(live.key_env.as_str(), "NS_PRESTASHOP_KEY");
     }
 
-    /// Review of DS-7, finding 1: a prefix set in the base is every
-    /// company's, so two companies would search one catalogue. Refused,
-    /// naming both and the prefix; the same two on their own prefixes load.
-    #[test]
-    fn two_companies_on_one_index_prefix_are_refused_naming_both() {
-        let own = |id: &str| {
-            format!(
-                "[store]\npath = \"{id}.sqlite\"\n\
-                 [evolution]\nlearned_path = \"{id}-learned.toml\"\n\
-                 ledger_path = \"{id}-ledger.jsonl\"\n"
-            )
-        };
-        let (acme, beta) = (own("acme"), own("beta"));
-        let root = tenants(&[("acme", acme.as_str()), ("beta", beta.as_str())]);
-        // The base names the prefix; neither overlay says anything about it.
-        let shared = DATASTORE.replace(
-            "[datastore]\n",
-            "[datastore]\n        index_prefix = \"repasovnik\"\n",
-        );
-        let err = load_set(&format!("{BASE}{shared}"), root.path(), "local")
-            .err()
-            .map(|e| e.to_string())
-            .expect("refused");
-        assert!(err.contains("\"acme\""), "{err}");
-        assert!(err.contains("\"beta\""), "{err}");
-        assert!(err.contains("\"repasovnik\""), "{err}");
-        assert!(err.contains("index_prefix"), "{err}");
-
-        // Each on its own prefix (the tenant id, by default): loads.
-        let set = load_set(&format!("{BASE}{DATASTORE}"), root.path(), "local").expect("loads");
-        let prefixes: Vec<&str> = set
-            .iter()
-            .filter_map(|t| t.app.datastore.as_ref())
-            .map(|d| d.index_prefix.as_str())
-            .collect();
-        assert_eq!(prefixes, ["acme", "beta"]);
-    }
-
     #[test]
     fn a_datastore_section_that_does_not_check_stops_the_company_by_name() {
         let bad = DATASTORE.replace("\"prestashop\"", "\"woocommerce\"");
-        let root = tenants(&[("acme", bad.as_str())]);
-        let err = load_set(BASE, root.path(), "local")
+        let root = tempfile::tempdir().expect("tempdir");
+        let config = with_bots(&format!("{BASE}{bad}"), &[("acme", "")]);
+        let err = load_bots(&config, root.path())
             .err()
             .map(|e| e.to_string())
             .expect("refused");
         assert!(err.contains("acme"), "{err}");
         assert!(err.contains("datastore.source.kind"), "{err}");
+    }
+
+    /// S3: a `tenants/` folder stops serve, the terminal, `token` and `evolve`, naming the folder
+    /// and saying what to do; with none there, nothing is refused.
+    #[test]
+    fn a_tenants_folder_stops_startup_naming_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        refuse_legacy_tenants(dir.path()).expect("no tenants/ is no refusal");
+        std::fs::create_dir(dir.path().join(TENANT_DIR)).expect("tenants dir");
+        let err = refuse_legacy_tenants(dir.path())
+            .err()
+            .map(|e| e.to_string())
+            .expect("refused");
+        assert!(
+            err.contains(&dir.path().join(TENANT_DIR).display().to_string()),
+            "{err}"
+        );
+        assert!(err.contains("[[bots]]"), "{err}");
+        assert!(err.contains("docs/connecting-clients.md"), "{err}");
+        assert!(err.contains("rename or remove tenants/"), "{err}");
+        // `load_bots` itself does not look: the admin saves config.toml beside the folder.
+        let bots = load_bots(BASE, dir.path()).expect("loads beside tenants/");
+        assert_eq!(bots.len(), 1);
+    }
+
+    /// S3: a bot that leaves a field out takes config.toml's value; `modules` replaces the base's
+    /// list; no `[[bots]]` is the one bot `local`, exactly as config.toml alone.
+    #[test]
+    fn a_bot_field_left_out_takes_config_toml_s_value() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        library(dir.path(), MODULE_DIR, "shared", &a_module("shared_tool"));
+        library(dir.path(), MODULE_DIR, "orders", &a_module("orders_tool"));
+        let base = format!(
+            "{BASE}[library]\nmodules = [\"shared\"]\n\
+             [[bots]]\nid = \"sales\"\n\
+             [[bots]]\nid = \"returns\"\nmodules = [\"orders\"]\n\
+             [[bots]]\nid = \"bare\"\nmodules = []\n"
+        );
+        let bots = load_bots(&base, dir.path()).expect("loads");
+        let ids: Vec<&str> = bots.iter().map(|b| b.id.as_str()).collect();
+        assert_eq!(ids, ["sales", "returns", "bare"], "in the order listed");
+        let tools = |b: &TenantConfig| -> Vec<String> {
+            b.app
+                .http_components
+                .iter()
+                .map(|c| c.name.clone())
+                .collect()
+        };
+        assert_eq!(bots[0].app.persona.text, "the shared persona");
+        assert_eq!(bots[0].app.memory.window_turns, 7);
+        assert_eq!(bots[0].app.store.path, "ns.sqlite");
+        assert_eq!(tools(&bots[0]), ["shared_tool"]);
+        assert_eq!(tools(&bots[1]), ["orders_tool"], "modules replaces");
+        assert!(tools(&bots[2]).is_empty(), "[] means none");
+        assert_eq!(bots[1].app.persona.text, "the shared persona");
+
+        for text in [BASE.to_string(), format!("bots = []\n{BASE}")] {
+            let one = load_bots(&text, dir.path()).expect("loads");
+            assert_eq!(one.len(), 1);
+            assert_eq!(one[0].id, crate::DEFAULT_TENANT);
+            assert_eq!(one[0].app.persona.text, "the shared persona");
+            assert_eq!(one[0].app.store.path, "ns.sqlite");
+        }
+    }
+
+    /// S3: a bot that sets either persona field decides its persona, and its `persona_text` beats
+    /// its `persona`; a bot that sets neither gets the base rule (inline text beats a reference).
+    #[test]
+    fn a_bot_s_inline_persona_beats_its_library_persona() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        library(dir.path(), PERSONA_DIR, "sales-voice", "The sales voice.\n");
+        library(dir.path(), PERSONA_DIR, "house", "The house voice.\n");
+        let base = format!(
+            "{BASE}[library]\npersona = \"house\"\n\
+             [[bots]]\nid = \"both\"\npersona = \"sales-voice\"\npersona_text = \"Inline wins.\"\n\
+             [[bots]]\nid = \"named\"\npersona = \"sales-voice\"\n\
+             [[bots]]\nid = \"inline\"\npersona_text = \"Only inline.\"\n\
+             [[bots]]\nid = \"neither\"\n"
+        );
+        let bots = load_bots(&base, dir.path()).expect("loads");
+        assert_eq!(bots[0].app.persona.text, "Inline wins.");
+        assert_eq!(
+            bots[1].app.persona.text, "The sales voice.",
+            "the bot's reference beats the base's inline text"
+        );
+        assert_eq!(bots[2].app.persona.text, "Only inline.");
+        assert_eq!(
+            bots[3].app.persona.text, "the shared persona",
+            "the base wrote its own text, so its reference is not used"
+        );
+
+        let missing = format!("{BASE}[[bots]]\nid = \"sales\"\npersona = \"nowhere\"\n");
+        let err = load_bots(&missing, dir.path())
+            .err()
+            .map(|e| e.to_string())
+            .expect("refused");
+        assert!(
+            err.contains("\"sales\"") && err.contains("nowhere"),
+            "{err}"
+        );
+    }
+
+    /// S3: a bot cannot carry a key it does not own, such as a shared section.
+    #[test]
+    fn an_unknown_bot_key_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for (key, text) in [
+            (
+                "store",
+                "[[bots]]\nid = \"sales\"\n[bots.store]\npath = \"x.sqlite\"\n",
+            ),
+            (
+                "persona_txt",
+                "[[bots]]\nid = \"sales\"\npersona_txt = \"a misspelt key\"\n",
+            ),
+        ] {
+            let err = load_bots(&format!("{BASE}{text}"), dir.path())
+                .err()
+                .map(|e| e.to_string())
+                .expect("refused");
+            assert!(err.contains(key), "{key}: {err}");
+        }
+    }
+
+    /// S3: `flow` and `rest_flow` left out take `[library]`'s; a bot's own replace them.
+    #[test]
+    fn a_bot_flow_left_out_takes_the_library_flow() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        crate::flowlib::put(dir.path(), &named_flow("trip", 1)).expect("trip");
+        crate::flowlib::put(dir.path(), &named_flow("returns", 1)).expect("returns");
+        let base = format!(
+            "{BASE}[library]\nflow = \"trip\"\nrest_flow = \"triage\"\n\
+             [[bots]]\nid = \"sales\"\n\
+             [[bots]]\nid = \"returns\"\nflow = \"returns\"\nrest_flow = \"calm\"\n"
+        );
+        let bots = load_bots(&base, dir.path()).expect("loads");
+        let flow = |b: &TenantConfig| b.app.resolved_flow.as_ref().map(|f| f.id.clone());
+        assert_eq!(flow(&bots[0]).as_deref(), Some("trip"));
+        assert_eq!(bots[0].app.library.rest_flow.as_deref(), Some("triage"));
+        assert_eq!(flow(&bots[1]).as_deref(), Some("returns"));
+        assert_eq!(bots[1].app.library.rest_flow.as_deref(), Some("calm"));
+
+        let missing = format!("{BASE}[[bots]]\nid = \"sales\"\nflow = \"nowhere\"\n");
+        let err = load_bots(&missing, dir.path())
+            .err()
+            .map(|e| e.to_string())
+            .expect("refused");
+        assert!(
+            err.contains("\"sales\"") && err.contains("nowhere"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn bot_ids_equal_ignoring_case_are_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let text = format!("{BASE}[[bots]]\nid = \"Sales\"\n[[bots]]\nid = \"sales\"\n");
+        let err = load_bots(&text, dir.path())
+            .err()
+            .map(|e| e.to_string())
+            .expect("refused");
+        assert!(
+            err.contains("\"Sales\"") && err.contains("\"sales\""),
+            "{err}"
+        );
+    }
+
+    /// S3: with `[[bots]]`, a number belongs to the bot that lists it. One left on `[whatsapp]`
+    /// is refused, as is a bot's number with no `[whatsapp]` to take the secrets from, and a
+    /// number two bots claim (both named). Without `[[bots]]`, `phone_number_id` is `local`'s.
+    #[test]
+    fn a_number_on_config_toml_beside_bots_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wa = |number: &str| {
+            format!(
+                "[whatsapp]\n{number}access_token_env = \"T\"\napp_secret_env = \"S\"\n\
+                 session_salt_env = \"L\"\n"
+            )
+        };
+        let refused = |text: &str| {
+            load_bots(text, dir.path())
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| panic!("accepted:\n{text}"))
+        };
+
+        let beside = format!(
+            "{BASE}{}[[bots]]\nid = \"sales\"\n",
+            wa("phone_number_id = \"1111\"\n")
+        );
+        let err = refused(&beside);
+        assert!(err.contains("phone_number_id"), "{err}");
+
+        let no_section = format!("{BASE}[[bots]]\nid = \"sales\"\nwhatsapp_numbers = [\"1111\"]\n");
+        let err = refused(&no_section);
+        assert!(err.contains("sales") && err.contains("[whatsapp]"), "{err}");
+
+        let twice = format!(
+            "{BASE}{}[[bots]]\nid = \"sales\"\nwhatsapp_numbers = [\"1111\"]\n\
+             [[bots]]\nid = \"returns\"\nwhatsapp_numbers = [\"1111\"]\n",
+            wa("")
+        );
+        let err = refused(&twice);
+        assert!(
+            err.contains("\"sales\"") && err.contains("\"returns\"") && err.contains("1111"),
+            "{err}"
+        );
+
+        let listed = format!(
+            "{BASE}{}[[bots]]\nid = \"sales\"\nwhatsapp_numbers = [\"1111\"]\n",
+            wa("")
+        );
+        let set = load_bots(&listed, dir.path()).expect("a number under its bot");
+        assert_eq!(set[0].whatsapp_numbers, ["1111"]);
+        assert!(set[0].web, "web defaults to true");
+
+        let implicit = format!("{BASE}{}", wa("phone_number_id = \"1111\"\n"));
+        let set = load_bots(&implicit, dir.path()).expect("the implicit bot");
+        assert_eq!(set[0].id, crate::DEFAULT_TENANT);
+        assert_eq!(set[0].whatsapp_numbers, ["1111"]);
+    }
+
+    /// A `[whatsapp]` section that no number uses would open no webhook and
+    /// say nothing; refused, with `[[bots]]` and without.
+    #[test]
+    fn a_whatsapp_section_with_no_number_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wa = "[whatsapp]\naccess_token_env = \"T\"\napp_secret_env = \"S\"\n\
+                  session_salt_env = \"L\"\n";
+        for text in [
+            format!("{BASE}{wa}"),
+            format!("{BASE}{wa}[[bots]]\nid = \"sales\"\n"),
+        ] {
+            let err = load_bots(&text, dir.path())
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| panic!("accepted:\n{text}"));
+            assert!(
+                err.contains("[whatsapp]") && err.contains("no number"),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_bot_id_that_is_not_a_file_name_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let long = "a".repeat(65);
+        for id in ["", "../up", "a.b", "a b", "a/b", long.as_str()] {
+            let text = format!("{BASE}[[bots]]\nid = \"{id}\"\n");
+            let err = load_bots(&text, dir.path())
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| panic!("{id:?} was accepted"));
+            assert!(err.contains("bot "), "{id:?}: {err}");
+        }
+        let max = "a".repeat(64);
+        let text = format!("{BASE}[[bots]]\nid = \"{max}\"\n[[bots]]\nid = \"A-z_09\"\n");
+        load_bots(&text, dir.path()).expect("64 characters and the whole charset are fine");
+    }
+
+    /// S3: each listed bot learns into `<stem>.<id>.<ext>`, even a single one, and the implicit
+    /// `local` keeps today's files.
+    #[test]
+    fn two_bots_get_their_own_learned_and_ledger_paths() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = |b: &TenantConfig| {
+            (
+                b.app.evolution.learned_path.clone(),
+                b.app.evolution.ledger_path.clone(),
+            )
+        };
+        let local = load_bots(BASE, dir.path()).expect("loads");
+        assert_eq!(
+            paths(&local[0]),
+            ("learned.toml".into(), "evolution-ledger.json".into())
+        );
+
+        let two = format!("{BASE}[[bots]]\nid = \"sales\"\n[[bots]]\nid = \"returns\"\n");
+        let bots = load_bots(&two, dir.path()).expect("loads");
+        assert_eq!(
+            paths(&bots[0]),
+            (
+                "learned.sales.toml".into(),
+                "evolution-ledger.sales.json".into()
+            )
+        );
+        assert_eq!(
+            paths(&bots[1]),
+            (
+                "learned.returns.toml".into(),
+                "evolution-ledger.returns.json".into()
+            )
+        );
+
+        let one = format!(
+            "{BASE}[evolution]\nlearned_path = \"data/rules.v2/learned.toml\"\n\
+             ledger_path = \"ledger\"\n[[bots]]\nid = \"sales\"\n"
+        );
+        let bots = load_bots(&one, dir.path()).expect("loads");
+        assert_eq!(
+            paths(&bots[0]),
+            (
+                "data/rules.v2/learned.sales.toml".into(),
+                "ledger.sales".into()
+            ),
+            "one listed bot is derived too; a dot in a folder is not the extension"
+        );
+    }
+
+    /// S3d: a single bot, listed or the implicit `local`, learns from every session, because
+    /// terminal and shared-auth session ids carry no bot id; with two each keeps to its own.
+    #[test]
+    fn one_bot_has_no_session_prefix() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let prefix = |b: &TenantConfig| {
+            b.app
+                .evolution
+                .pass_config(false, &b.app.memory, &b.app.models)
+                .session_prefix
+        };
+        let local = load_bots(BASE, dir.path()).expect("loads");
+        assert_eq!(prefix(&local[0]), None);
+
+        let one = format!("{BASE}[[bots]]\nid = \"sales\"\n");
+        let bots = load_bots(&one, dir.path()).expect("loads");
+        assert_eq!(prefix(&bots[0]), None);
+
+        let two = format!("{BASE}[[bots]]\nid = \"sales\"\n[[bots]]\nid = \"returns\"\n");
+        let bots = load_bots(&two, dir.path()).expect("loads");
+        assert_eq!(prefix(&bots[0]), Some("sales/".to_string()));
+        assert_eq!(prefix(&bots[1]), Some("returns/".to_string()));
+    }
+
+    /// S3d: the store's own upkeep runs in one pass per store, the first bot's.
+    #[test]
+    fn only_the_first_bot_runs_the_store_wide_steps() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wide = |b: &TenantConfig| {
+            b.app
+                .evolution
+                .pass_config(false, &b.app.memory, &b.app.models)
+                .store_wide
+        };
+        let local = load_bots(BASE, dir.path()).expect("loads");
+        assert!(wide(&local[0]));
+
+        let one = format!("{BASE}[[bots]]\nid = \"sales\"\n");
+        assert!(wide(&load_bots(&one, dir.path()).expect("loads")[0]));
+
+        let three = format!(
+            "{BASE}[[bots]]\nid = \"sales\"\n[[bots]]\nid = \"returns\"\n[[bots]]\nid = \"hr\"\n"
+        );
+        let bots = load_bots(&three, dir.path()).expect("loads");
+        assert_eq!(
+            bots.iter().map(wide).collect::<Vec<_>>(),
+            vec![true, false, false]
+        );
     }
 }

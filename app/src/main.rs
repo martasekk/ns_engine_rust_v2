@@ -91,24 +91,49 @@ async fn main() {
     // at the points that differ: the channel, the fact scope, the banner.
     let serve = args.get(1).map(String::as_str) == Some("serve");
 
-    // The tenant set this working directory serves (plan T1.2). With no
-    // `tenants/` directory that is one tenant called `local` built from
-    // `config.toml` alone, which is this process exactly as it was; the
-    // overlays are refused by name here rather than at the first turn.
+    // A `tenants/` folder stops everything that runs the config (single-company plan, S3): serve,
+    // the terminal, `token` and `evolve`. Not `admin` above, whose company pages still edit it, and
+    // not the read-only one-shot subcommands above.
+    if let Err(e) = tenant::refuse_legacy_tenants(std::path::Path::new(".")) {
+        eprintln!("{e}");
+        std::process::exit(1);
+    }
+
+    // The bots `config.toml` configures (single-company plan, S3). With no
+    // `[[bots]]` that is one bot called `local` built from `config.toml`
+    // alone, which is this process exactly as it was; a bot that will not
+    // load is refused by name here rather than at the first turn.
     //
     // Read before the flags because `token` is a subcommand of the *set*
     // rather than of a session, and flag parsing would otherwise refuse its
     // arguments before the set had been looked at.
-    let set = tenant::load_set(&cfg_text, std::path::Path::new("."), DEFAULT_TENANT)
-        .unwrap_or_else(|e| {
+    let set = tenant::load_bots(&cfg_text, std::path::Path::new(".")).unwrap_or_else(|e| {
+        eprintln!("{e}");
+        std::process::exit(1);
+    });
+
+    // `ns-app evolve [--bot ID] [--dry-run] [--spend]`: the idle pass by hand, for one bot (S3):
+    // the one `--bot` names, or the first, picked as the terminal picks it.
+    if args.get(1).map(String::as_str) == Some("evolve") {
+        let (bot, flags) = cli::take_bot_flag(&args[2..]).unwrap_or_else(|e| {
+            eprintln!("{e}");
+            std::process::exit(2);
+        });
+        let mut bot = serve::pick_bot(set, bot.as_deref()).unwrap_or_else(|e| {
             eprintln!("{e}");
             std::process::exit(1);
         });
+        // The same swap the terminal gets: NS_PROVIDER=ollama ns-app evolve.
+        bot.app
+            .llm
+            .apply_overrides(env_override("NS_PROVIDER"), env_override("NS_MODEL"));
+        std::process::exit(cli::evolve(&bot, &flags, schema_profile).await);
+    }
 
-    // `ns-app token <tenant>`: a credential for one of this working
-    // directory's companies, printed and nothing else. Here rather than in
-    // `run_oneshot` because it is the first subcommand that needs the tenant
-    // set — a company's signing key is its own, and the set is what holds it.
+    // `ns-app token <bot>`: a credential for one of this working
+    // directory's web bots, printed and nothing else. Here rather than in
+    // `run_oneshot` because it needs the bots: the set says which ids a
+    // token may name.
     if args.get(1).map(String::as_str) == Some("token") {
         match cli::mint_token(&set, &args[2..]) {
             // Alone on stdout, so `TOKEN=$(ns-app token acme)` is the whole
@@ -125,8 +150,18 @@ async fn main() {
     // M12 T6.1: the metered-session flags. `serve` takes its session ids
     // from its clients, so only the ceiling means anything there.
     let flags_from = if serve { 2 } else { 1 };
+    // S3: `--bot <id>` picks the terminal's bot; `serve` runs every bot.
+    let (bot, flags) =
+        cli::take_bot_flag(&args[flags_from.min(args.len())..]).unwrap_or_else(|e| {
+            eprintln!("{e}");
+            std::process::exit(2);
+        });
+    if serve && bot.is_some() {
+        eprintln!("`ns-app serve` runs every bot in config.toml; --bot is for the terminal");
+        std::process::exit(2);
+    }
     let (max_requests, cli_session) = match cli::parse_repl_args(
-        &args[flags_from.min(args.len())..],
+        &flags,
         env_override("NS_MAX_REQUESTS"),
         env_override("NS_SESSION"),
     ) {
@@ -138,13 +173,13 @@ async fn main() {
     };
 
     // `serve` is the whole set: one socket, and every company's engine built
-    // at startup (single-company plan, S1). The terminal below is unchanged - one
-    // tenant, one dispatcher, and more than one of them still refused.
+    // at startup (single-company plan, S1). The terminal below runs one bot, one
+    // dispatcher: the one `--bot` names, or the first (S3).
     if serve {
         serve::serve_shard(set, max_requests).await;
         return;
     }
-    let mut tenant = serve::one_tenant(set).unwrap_or_else(|e| {
+    let mut tenant = serve::pick_bot(set, bot.as_deref()).unwrap_or_else(|e| {
         eprintln!("{e}");
         std::process::exit(1);
     });

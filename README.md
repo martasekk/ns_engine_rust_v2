@@ -18,7 +18,7 @@ crates/memory-sqlite  the event log and an FTS5 index over it
 crates/provenance     where a fact came from
 crates/evolution      the self-improvement pass: mine → propose → gate → apply
 crates/channel-cli    a REPL channel, generic over reader/writer
-crates/channel-hub    one queue per company, one set of windows per session
+crates/channel-hub    one queue per bot, one set of windows per session
 crates/channel-tcp    the socket: one JSON object per line
 crates/channel-http   web chat windows, one-shot requests, platform webhooks
 crates/identity       who a caller is, per channel, before anything downstream
@@ -133,11 +133,15 @@ bind), and export the token. `NS_POINTER_ADDR` overrides the address.
 ns-app admin      # a settings page on loopback, with a one-time token
 ```
 
-Provider and models, the listen addresses, the companies this process hosts,
-and the credentials each of them needs. It edits `config.toml` and
-`tenants/*.toml` in place with their comments intact, and refuses any save
-that would not load — so a mistake is a message on screen rather than a
-process that will not start.
+Provider and models, the listen addresses, and the credentials the process
+needs. It edits `config.toml` in place with its comments intact, and refuses
+any save that would not load — so a mistake is a message on screen rather
+than a process that will not start. The bots a company runs are `[[bots]]`
+entries in `config.toml`, edited by hand for now (`config.example.toml`,
+`docs/connecting-clients.md`). The page's company pages still edit
+`tenants/*.toml`, which `ns-app serve` and the terminal no longer read: they
+stop and name a `tenants/` folder until its companies are moved into
+`[[bots]]`.
 
 The page links to a second one, **Flows**: an editor for the flows kept in
 `flows/<id>/<version>.json` beside the config. A flow narrows which of a

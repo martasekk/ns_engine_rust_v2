@@ -1,8 +1,8 @@
-//! `ns-app serve`: how many companies this process runs, and the socket
-//! they arrive on.
+//! `ns-app serve`: the bots this process runs, and the socket they arrive
+//! on.
 //!
-//! One listener, every configured engine built at startup, and one refusal
-//! ([`one_tenant`]) that the terminal shares.
+//! One listener, every configured engine built at startup on one store, and
+//! the terminal's choice of one bot ([`pick_bot`]).
 
 use crate::clients::check_trace_dir;
 use crate::{env_override, factory, tenant};
@@ -10,39 +10,32 @@ use nsengine::dispatch::{Dispatcher, TurnFailure};
 use nsengine::turn::EngineError;
 use std::sync::Arc;
 
-/// The one tenant this process runs, out of the set the working directory
-/// resolved to, or the message to print and stop on.
+/// The one bot the terminal, `evolve` and `eval-recall --live` run, out of the
+/// bots `config.toml` configures: the one `--bot` names, or the first when no
+/// `--bot` was given (`--live` takes no `--bot` and refuses two bots first).
 ///
-/// Two refusals, and neither is a fallback. More than one tenant is a shard,
-/// which is `ns-app serve`; the terminal is one
-/// person at one company. *None* is a `tenants/` directory
-/// holding no overlay at all — a `README.md` in there, or the overlays moved
-/// aside for a moment — and running it under the base config would put a
-/// company's traffic on the shared persona and the shared store, which is
-/// exactly what a missing overlay is already refused for
-/// (`TenantError::Missing`). An operator who wants the base config deletes
-/// the directory; one who left it empty by accident is told so.
-pub(crate) fn one_tenant(
-    mut set: Vec<tenant::TenantConfig>,
-) -> Result<tenant::TenantConfig, String> {
-    if set.is_empty() {
-        return Err(format!(
-            "{}/ holds no overlay — a tenant is its overlay, so an empty directory is refused \
-             rather than run on the base config. Remove the directory to serve config.toml \
-             alone.",
-            tenant::TENANT_DIR
-        ));
-    }
-    if set.len() > 1 {
-        let ids: Vec<&str> = set.iter().map(|t| t.id.as_str()).collect();
-        return Err(format!(
-            "{} tenants are configured ({}) - the terminal is one person at one company, so it \
-             serves one tenant; `ns-app serve` is what hosts a set.",
-            set.len(),
+/// An unknown id is refused, listing the ids, rather than falling back to the
+/// first: the operator asked for a bot that is not there. *None* cannot come
+/// out of `tenant::load_bots`, which always yields at least the bot `local`,
+/// and is refused rather than indexed into.
+pub(crate) fn pick_bot(
+    set: Vec<tenant::TenantConfig>,
+    wanted: Option<&str>,
+) -> Result<tenant::TenantConfig, tenant::TenantError> {
+    let ids: Vec<String> = set.iter().map(|t| t.id.clone()).collect();
+    // `load_bots` always yields at least the bot `local`, so an empty set
+    // only reaches here as "no such bot".
+    let found = match wanted {
+        Some(wanted) => set.into_iter().find(|t| t.id == wanted),
+        None => set.into_iter().next(),
+    };
+    found.ok_or_else(|| tenant::TenantError::Bot {
+        bot: wanted.unwrap_or_default().to_string(),
+        detail: format!(
+            "--bot names no configured bot - config.toml configures: {}",
             ids.join(", ")
-        ));
-    }
-    Ok(set.remove(0))
+        ),
+    })
 }
 
 /// `ns-app serve`: one listener, and every configured engine built before the
@@ -57,18 +50,15 @@ pub(crate) fn one_tenant(
 /// table - and the socket itself, which is one for the whole process.
 pub(crate) async fn serve_shard(mut set: Vec<tenant::TenantConfig>, max_requests: Option<u32>) {
     if set.is_empty() {
-        // The same refusal the terminal gives, for the same reason: a
-        // company is its overlay, and an empty directory is not one.
-        match one_tenant(set) {
-            Err(e) => eprintln!("{e}"),
-            Ok(_) => unreachable!("an empty set holds no tenant"),
-        }
+        // `tenant::load_bots` always yields at least the bot `local`; refused
+        // rather than indexed into.
+        eprintln!("no bot is configured");
         std::process::exit(1);
     }
     for tenant in &mut set {
-        // Serving is the multi-tenant shape even at one tenant, so the wire
-        // trace is per tenant (plan H10): NS_TRACE names a directory and
-        // each company writes its own file in it. Refused here, at startup,
+        // Serving is the many-bot shape even at one bot, so the wire
+        // trace is per bot (plan H10): NS_TRACE names a directory and
+        // each bot writes its own file in it. Refused here, at startup,
         // rather than on the first request.
         if let Err(e) = check_trace_dir(&tenant.id) {
             eprintln!("{e}");
@@ -80,11 +70,12 @@ pub(crate) async fn serve_shard(mut set: Vec<tenant::TenantConfig>, max_requests
             .llm
             .apply_overrides(env_override("NS_PROVIDER"), env_override("NS_MODEL"));
     }
-    // `[serve]` and the shard ceiling are process-owned
-    // (`tenant::PROCESS_OWNED`), so any member's copy is the process's.
+    // `[serve]` and the shard ceiling are read from the one `config.toml`
+    // every bot parses, and a `[[bots]]` entry cannot set them, so any
+    // member's copy is the process's.
     let process = &set[0];
-    // Plan B6: the ceiling on turns running at once across every tenant this
-    // process hosts - the shard's, not a company's. Read before the bind, so
+    // Plan B6: the ceiling on turns running at once across every bot this
+    // process runs - the shard's, not a bot's. Read before the bind, so
     // a typo is refused while the port is still free.
     let shard = nsengine::dispatch::ShardSlots::new(
         process
@@ -101,11 +92,11 @@ pub(crate) async fn serve_shard(mut set: Vec<tenant::TenantConfig>, max_requests
         e.exit()
     }
     // Which resolver the listener decides identity with is the whole of
-    // `[serve] auth`, now over the whole set: a token minted by one company
-    // reaches that company's engine and no other. A missing token, an
-    // unnamed signing key, or one shared token asked to stand for several
-    // companies is refused before the socket.
-    let auth = match factory::shard_resolver(&set) {
+    // `[serve] auth`, over every web bot: one key set, and a token's `iss`
+    // names the bot it reaches; a `web = false` bot has no row. A missing
+    // token, an unnamed signing key, or one shared token asked to stand for
+    // several web bots is refused before the socket.
+    let auth = match factory::serve_resolver(&set) {
         Ok(auth) => auth,
         Err(e) => e.exit(),
     };
@@ -130,13 +121,20 @@ pub(crate) async fn serve_shard(mut set: Vec<tenant::TenantConfig>, max_requests
         )
         .exit()
     }
-    // Every company's catalogue keys, also while the ports are free, so a
-    // missing key is refused by name instead of failing a build below.
+    // The catalogue's keys, also while the ports are free, so a missing key
+    // is refused by name instead of failing a build below. One `[datastore]`
+    // serves every bot.
     if let Err(e) = factory::datastore_secrets()
-        .and_then(|secrets| factory::shard_datastore_keys(&set, &secrets))
+        .and_then(|secrets| factory::check_datastore_keys(&process.app, &secrets))
     {
         e.exit()
     }
+    // One store for the whole process (S3): `[store]` is shared, so it is
+    // opened once, before the bind, and every engine gets the same handle.
+    let store: Arc<dyn nscore::MemoryStore> = match crate::models::store(&process.app) {
+        Ok(store) => Arc::new(store),
+        Err(e) => e.exit(),
+    };
     // Every company's queue before either way in serves: an ingress refuses
     // a message for a company with no queue, so a queue opened after the
     // bind would turn away whoever spoke first.
@@ -189,7 +187,11 @@ pub(crate) async fn serve_shard(mut set: Vec<tenant::TenantConfig>, max_requests
     for (tenant, channel) in set.iter().zip(channels) {
         let built = match factory::build_engine(
             tenant,
-            factory::Mode::Serve { channel, addr },
+            factory::Mode::Serve {
+                channel,
+                addr,
+                store: store.clone(),
+            },
             max_requests,
         )
         .await
@@ -311,71 +313,10 @@ mod tests {
     use crate::clients::trace_path;
     use crate::DEFAULT_TENANT;
 
-    /// Write a tenant set under a scratch root and hand back the root.
-    fn tenant_root(files: &[(&str, &str)]) -> tempfile::TempDir {
-        let dir = tempfile::tempdir().expect("tempdir");
-        std::fs::create_dir(dir.path().join(tenant::TENANT_DIR)).expect("tenants dir");
-        for (id, text) in files {
-            std::fs::write(
-                dir.path()
-                    .join(tenant::TENANT_DIR)
-                    .join(format!("{id}.toml")),
-                text,
-            )
-            .expect("overlay");
-        }
-        dir
-    }
-
-    /// R1. A `tenants/` directory holding no overlay — a `README.md` in
-    /// there, or the files moved aside for a moment — used to take the
-    /// vector's first element and abort the process on an index panic. It is
-    /// a refusal now, with the directory named, because running it on the
-    /// base config would put a company on the shared persona and the shared
-    /// store.
-    #[test]
-    fn an_empty_tenants_directory_does_not_panic() {
-        let root = tenant_root(&[]);
-        let set = tenant::load_set("", root.path(), DEFAULT_TENANT).expect("an empty set loads");
-        assert!(set.is_empty(), "the directory holds no overlay");
-        let err = match one_tenant(set) {
-            Err(e) => e,
-            Ok(t) => panic!("an empty tenants/ must be refused, not run as {:?}", t.id),
-        };
-        assert!(err.contains(tenant::TENANT_DIR), "{err}");
-
-        // And the two cases either side of it are unchanged: one tenant is
-        // that tenant, more than one is still refused for the terminal.
-        let root = tenant_root(&[("acme", "")]);
-        let set = tenant::load_set("", root.path(), DEFAULT_TENANT).expect("one overlay");
-        assert_eq!(one_tenant(set).expect("one tenant").id, "acme");
-
-        // Each names its own store, learned file and ledger, because a set
-        // that shares any of the three is refused before it gets here.
-        let root = tenant_root(&[
-            (
-                "acme",
-                "[store]\npath = \"ns-acme.sqlite\"\n\
-                 [evolution]\nlearned_path = \"l-acme.toml\"\nledger_path = \"g-acme.json\"\n",
-            ),
-            (
-                "beta",
-                "[store]\npath = \"ns-beta.sqlite\"\n\
-                 [evolution]\nlearned_path = \"l-beta.toml\"\nledger_path = \"g-beta.json\"\n",
-            ),
-        ]);
-        let set = tenant::load_set("", root.path(), DEFAULT_TENANT).expect("two overlays");
-        let err = match one_tenant(set) {
-            Err(e) => e,
-            Ok(_) => panic!("two tenants must be refused"),
-        };
-        assert!(err.contains("acme") && err.contains("beta"), "{err}");
-    }
-
     /// Chat-elements plan, CE-3, on the serve path: through the channel
     /// `serve` opens for a company, with the real hub behind it, a reply
     /// reaches the window whole: its elements and the company's labels, not
-    /// the text fallback. (Was a registry test; the registry went in S1.)
+    /// the text fallback.
     #[tokio::test]
     async fn a_companys_reply_reaches_the_window_with_its_elements() {
         use nscore::chat::{Choice, Element, ElementId, Labels, Reply, Shape};
@@ -478,15 +419,36 @@ mod tests {
         assert_eq!(stop.code(), 3, "the terminal's status for a cap");
     }
 
-    /// R2. The trace file is named for the tenant that was resolved, not for
-    /// the id the process would have used had there been no overlay: a
-    /// single `tenants/acme.toml` writes `acme.jsonl`. Labelling it before
-    /// the set was loaded put acme's prompts in `local.jsonl`.
+    /// S3: the terminal runs the first bot by default, the one `--bot`
+    /// names otherwise, and refuses an id that is not configured, listing
+    /// the ids that are.
+    #[test]
+    fn pick_bot_defaults_to_the_first_and_refuses_an_unknown_id() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let text = "[[bots]]\nid = \"sales\"\n[[bots]]\nid = \"returns\"\n";
+        let set = || tenant::load_bots(text, root.path()).expect("two bots");
+        assert_eq!(pick_bot(set(), None).expect("the first").id, "sales");
+        assert_eq!(
+            pick_bot(set(), Some("returns")).expect("the named one").id,
+            "returns"
+        );
+        let err = match pick_bot(set(), Some("support")) {
+            Err(e) => e.to_string(),
+            Ok(t) => panic!("an unknown bot was picked: {}", t.id),
+        };
+        assert!(err.contains("support"), "{err}");
+        assert!(err.contains("sales") && err.contains("returns"), "{err}");
+    }
+
+    /// R2. The trace file is named for the bot that was resolved, not for
+    /// the id the process would have used had there been no `[[bots]]`: a
+    /// single bot `acme` writes `acme.jsonl`. Labelling it before the set
+    /// was loaded put acme's prompts in `local.jsonl`.
     #[test]
     fn a_tenants_trace_is_named_for_the_tenant_not_the_default() {
-        let root = tenant_root(&[("acme", "")]);
-        let set = tenant::load_set("", root.path(), DEFAULT_TENANT).expect("one overlay");
-        let tenant = one_tenant(set).expect("one tenant");
+        let root = tempfile::tempdir().expect("tempdir");
+        let set = tenant::load_bots("[[bots]]\nid = \"acme\"\n", root.path()).expect("one overlay");
+        let tenant = pick_bot(set, None).expect("one tenant");
         assert_ne!(tenant.id, DEFAULT_TENANT, "the overlay names it");
 
         let dir = root.path().join("trace");

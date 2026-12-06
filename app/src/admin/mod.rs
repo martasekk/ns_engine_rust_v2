@@ -684,15 +684,23 @@ impl Admin {
     ) -> Result<(), String> {
         document::loads_as_config(doc).map_err(|e| e.to_string())?;
         let text = doc.to_string();
-        let tenant = match company {
-            None => crate::tenant::load_base(&text, &self.root, crate::DEFAULT_TENANT),
+        match company {
+            // config.toml is every bot in it, each judged as startup builds it. A `tenants/`
+            // folder beside it is not judged here: startup refuses it, and these pages still
+            // edit it until S5.
+            None => {
+                let bots =
+                    crate::tenant::load_bots(&text, &self.root).map_err(|e| e.to_string())?;
+                bots.iter().try_for_each(|bot| bot.app.resolves())
+            }
             Some(id) => {
                 let base = std::fs::read_to_string(self.config_path()).unwrap_or_default();
                 crate::tenant::load_overlay(&base, &text, &self.root, id)
+                    .map_err(|e| e.to_string())?
+                    .app
+                    .resolves()
             }
         }
-        .map_err(|e| e.to_string())?;
-        tenant.app.resolves()
     }
 
     fn company_ids(&self) -> Vec<String> {
@@ -962,8 +970,7 @@ fn resolved_datastore(
     overlay_text: Option<&str>,
     id: &str,
 ) -> Option<nsdatastore::DatastoreConfig> {
-    let tenant = nsdatastore::TenantId::parse(id).ok()?;
-    nsdatastore::DatastoreConfig::from_texts_if_present(base_text, overlay_text, &tenant)
+    crate::tenant::datastore_of(base_text, overlay_text, id)
         .ok()
         .flatten()
 }
@@ -1531,6 +1538,46 @@ provider = \"ollama\"
             std::fs::read_to_string(dir.path().join("config.toml")).expect("reads"),
             text,
             "the file on disk is what it was"
+        );
+    }
+
+    /// S3: config.toml with `[[bots]]` saves beside a `tenants/` folder, which startup refuses but
+    /// these pages still edit; the bots are kept, and a save that breaks one is refused.
+    #[tokio::test]
+    async fn admin_saves_config_with_bots_beside_a_tenants_folder() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let before = "[serve]\nmax_connections = 8\n\n[[bots]]\nid = \"sales\"\n\
+                      persona_text = \"We sell.\"\n\n[[bots]]\nid = \"returns\"\n";
+        std::fs::write(dir.path().join("config.toml"), before).expect("the config");
+        std::fs::create_dir(dir.path().join(crate::tenant::TENANT_DIR)).expect("tenants dir");
+        std::fs::write(
+            dir.path().join(crate::tenant::TENANT_DIR).join("acme.toml"),
+            "[persona]\ntext = \"acme\"\n",
+        )
+        .expect("the overlay");
+        let admin = admin(dir.path());
+
+        let saved = save(&admin, r#"{"values":{"serve.max_connections":"9"}}"#).await;
+        assert_eq!(saved.status, 200, "{}", body_text(&saved));
+        let text = std::fs::read_to_string(dir.path().join("config.toml")).expect("reads");
+        let cfg = crate::config::AppConfig::parse(&text).expect("it loads");
+        assert_eq!(cfg.serve.max_connections, 9, "{text}");
+        let ids: Vec<&str> = cfg.bots.iter().map(|b| b.id.as_str()).collect();
+        assert_eq!(ids, ["sales", "returns"], "{text}");
+
+        // A config whose bots do not load is refused at the save, and the file is untouched.
+        let broken = format!("{text}\n[[bots]]\nid = \"SALES\"\n");
+        std::fs::write(dir.path().join("config.toml"), &broken).expect("the config");
+        let refused = save(&admin, r#"{"values":{"serve.max_connections":"10"}}"#).await;
+        assert_eq!(refused.status, 400);
+        assert!(
+            body_text(&refused).contains("SALES"),
+            "{}",
+            body_text(&refused)
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("config.toml")).expect("reads"),
+            broken
         );
     }
 
@@ -2586,11 +2633,8 @@ page_url = "https://www.shop.example"
         .await;
         assert_eq!(refused.status, 400);
         let said = String::from_utf8_lossy(&refused.body);
-        let tenant = nsdatastore::TenantId::parse(crate::DEFAULT_TENANT).expect("an id");
-        let runtime = nsdatastore::DatastoreConfig::from_texts(
+        let runtime = nsdatastore::DatastoreConfig::from_text(
             "[datastore]\nurl = \"http://127.0.0.1:7700\"\n",
-            None,
-            &tenant,
         )
         .expect_err("half a section does not check")
         .to_string();
@@ -2652,9 +2696,7 @@ page_url = "https://www.shop.example"
             !text.contains("live_stock"),
             "an empty optional table: {text}"
         );
-        let tenant = nsdatastore::TenantId::parse(crate::DEFAULT_TENANT).expect("an id");
-        let ds = nsdatastore::DatastoreConfig::from_texts(&text, None, &tenant)
-            .expect("the section checks");
+        let ds = nsdatastore::DatastoreConfig::from_text(&text).expect("the section checks");
         assert_eq!(ds.url, "http://127.0.0.1:7700");
         let cfg = AppConfig::parse(&text).expect("parses");
         assert!(!cfg.router.enabled, "{text}");

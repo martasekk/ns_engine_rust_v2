@@ -2695,19 +2695,32 @@ fn refuse_for_live(cfg: &crate::config::AppConfig, env: &LiveEnv) -> Result<(), 
     }
 }
 
-/// The config as `main` resolves it for the terminal (the tenant set, so a
-/// `tenants/<id>.toml` overlay applies, narrowed to its one tenant; then
-/// `NS_PROVIDER` / `NS_MODEL`), checked by [`refuse_for_live`], with its
-/// store moved to `db`.
+/// The config as `main` resolves it for the terminal (a `tenants/` folder
+/// refused, then the bots, narrowed to its one bot; then `NS_PROVIDER` /
+/// `NS_MODEL`), checked by [`refuse_for_live`], with its store moved to `db`.
+/// With no `[[bots]]` the bot is named [`LIVE_TENANT`], as before.
 fn live_tenant(
     text: &str,
     root: &Path,
     db: Option<&Path>,
     env: &LiveEnv,
 ) -> Result<crate::tenant::TenantConfig, LiveError> {
-    let set = crate::tenant::load_set(text, root, LIVE_TENANT)
-        .map_err(|e| LiveError::Tenant(e.to_string()))?;
-    let mut tenant = crate::serve::one_tenant(set).map_err(LiveError::Tenant)?;
+    crate::tenant::refuse_legacy_tenants(root).map_err(|e| LiveError::Tenant(e.to_string()))?;
+    let set = crate::tenant::load_bots(text, root).map_err(|e| LiveError::Tenant(e.to_string()))?;
+    // `--live` has no `--bot` flag, so more than one bot is refused rather than the first taken.
+    if set.len() > 1 {
+        let ids: Vec<&str> = set.iter().map(|t| t.id.as_str()).collect();
+        return Err(LiveError::Tenant(format!(
+            "{} bots are configured ({}) - eval-recall --live runs one bot.",
+            set.len(),
+            ids.join(", ")
+        )));
+    }
+    let mut tenant =
+        crate::serve::pick_bot(set, None).map_err(|e| LiveError::Tenant(e.to_string()))?;
+    if tenant.app.bots.is_empty() && tenant.id == crate::DEFAULT_TENANT {
+        tenant.id = LIVE_TENANT.to_string();
+    }
     tenant
         .app
         .llm
@@ -5343,10 +5356,11 @@ answers = [["odesláno"], ["PPL"]]
 
     const LIVE_BASE: &str = "[persona]\ntext = \"the base persona\"\n";
 
-    /// `--live` resolves the config as the terminal does: a
-    /// `tenants/<id>.toml` overlay wins over the base, the store moves to
-    /// the question's file, and two overlays are refused as the terminal
-    /// refuses them.
+    /// `--live` resolves the config as the terminal does: a bot's own
+    /// settings win over the base (a `[[bots]]` entry since S3, a
+    /// `tenants/<id>.toml` overlay before), the store moves to the
+    /// question's file, and two bots are refused as the terminal refuses
+    /// them.
     #[test]
     fn live_tenant_applies_the_tenant_overlay() {
         let env = LiveEnv::default();
@@ -5354,30 +5368,37 @@ answers = [["odesláno"], ["PPL"]]
         let base = live_tenant(LIVE_BASE, plain.path(), None, &env).unwrap();
         assert_eq!(base.app.persona.text, "the base persona");
 
-        let shop = live_root(
-            LIVE_BASE,
-            &[(
-                "shop",
-                "[persona]\ntext = \"the shop persona\"\n[store]\npath = \"ns-shop.sqlite\"\n",
-            )],
-        );
+        // S3: the company's own settings are a `[[bots]]` entry now, not a `tenants/` overlay.
+        let shop_text =
+            format!("{LIVE_BASE}[[bots]]\nid = \"shop\"\npersona_text = \"the shop persona\"\n");
+        let shop = live_root(&shop_text, &[]);
         let db = shop.path().join("q-live.sqlite");
-        let tenant = live_tenant(LIVE_BASE, shop.path(), Some(&db), &env).unwrap();
+        let tenant = live_tenant(&shop_text, shop.path(), Some(&db), &env).unwrap();
         assert_eq!(tenant.id, "shop");
         assert_eq!(tenant.app.persona.text, "the shop persona");
         assert_eq!(tenant.app.store.path, db.display().to_string());
 
-        let two = live_root(
-            LIVE_BASE,
-            &[
-                ("one", "[store]\npath = \"ns-one.sqlite\"\n"),
-                ("two", "[store]\npath = \"ns-two.sqlite\"\n"),
-            ],
-        );
+        let two_text = format!("{LIVE_BASE}[[bots]]\nid = \"one\"\n[[bots]]\nid = \"two\"\n");
+        let two = live_root(&two_text, &[]);
         assert!(matches!(
-            live_tenant(LIVE_BASE, two.path(), None, &env),
+            live_tenant(&two_text, two.path(), None, &env),
             Err(LiveError::Tenant(_))
         ));
+    }
+
+    /// S3: `--live` refuses a `tenants/` folder as the terminal does, naming it.
+    #[test]
+    fn live_refuses_a_tenants_folder() {
+        let env = LiveEnv::default();
+        let root = live_root(LIVE_BASE, &[("shop", "[persona]\ntext = \"shop\"\n")]);
+        let refused = live_tenant(LIVE_BASE, root.path(), None, &env)
+            .err()
+            .unwrap();
+        assert!(matches!(refused, LiveError::Tenant(_)), "{refused}");
+        assert!(
+            refused.to_string().contains("tenants/ is no longer read"),
+            "{refused}"
+        );
     }
 
     /// `--live` runs only from the config's folder, and says why.
@@ -5452,10 +5473,14 @@ args_schema = { type = "object", properties = { product = { type = "string" } },
         assert!(said.contains("check_stock"), "{said}");
         assert!(said.contains("D3"), "{said}");
 
-        let overlay = format!("[store]\npath = \"ns-shop.sqlite\"\n{tool}");
-        let root = live_root(LIVE_BASE, &[("shop", &overlay)]);
+        // S3: a tool only one bot brings, through its own `modules`, is refused as well.
+        let shop_text = format!("{LIVE_BASE}[[bots]]\nid = \"shop\"\nmodules = [\"stock\"]\n");
+        let root = live_root(&shop_text, &[]);
+        let modules = root.path().join(crate::tenant::MODULE_DIR);
+        std::fs::create_dir(&modules).unwrap();
+        std::fs::write(modules.join("stock.toml"), tool).unwrap();
         assert!(matches!(
-            live_tenant(LIVE_BASE, root.path(), None, &env),
+            live_tenant(&shop_text, root.path(), None, &env),
             Err(LiveError::ReachesOutside(_))
         ));
 

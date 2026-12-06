@@ -1,15 +1,16 @@
 //! `ns-datastore`: the importer of one company's public datastore.
 //!
 //! ```text
-//! ns-datastore init                      --tenant <id> --config <file>
-//! ns-datastore sync [--full | --compare] [--force] --tenant <id> --config <file>
-//! ns-datastore sync-info --dir <folder>  --tenant <id> --config <file>
-//! ns-datastore status                    --tenant <id> --config <file>
-//! ns-datastore watch                     --tenant <id> --config <file>
+//! ns-datastore init                      --config <file>
+//! ns-datastore sync [--full | --compare] [--force] --config <file>
+//! ns-datastore sync-info --dir <folder>  --config <file>
+//! ns-datastore status                    --config <file>
+//! ns-datastore watch                     --config <file>
 //! ```
 //!
 //! Exit codes: 0 done, 1 refused or failed, 2 usage. Flags choose only the
-//! command and the company; everything else is the `[datastore]` section.
+//! command and the config file; everything else is that file's one
+//! `[datastore]` section.
 //! Arguments are parsed by hand, as `app/src/cli.rs` does. No key is ever
 //! printed: `init` prints the names of the variables it wrote.
 //!
@@ -21,7 +22,7 @@
 use nsdatastore::{
     env_file, lock_path, read_info_dir, DatastoreConfig, DatastoreError, EnvName, Force, Importer,
     MeiliClient, Outcome, PrestaShopSource, RefusalText, ReqwestTransport, Schedule, Secrets,
-    ShopSource, SourceConfig, TenantId, UnixSeconds, Watch, WriterLock,
+    ShopSource, SourceConfig, UnixSeconds, Watch, WriterLock,
 };
 use std::fmt::Display;
 use std::path::PathBuf;
@@ -31,7 +32,7 @@ use std::sync::Arc;
 /// Read from the environment of the one `init` run, never from `.env`.
 const MASTER_KEY_ENV: &str = "NS_MEILI_MASTER_KEY";
 
-const USAGE: &str = "usage: ns-datastore <init | sync [--full | --compare] [--force] | sync-info --dir <folder> | status | watch> --tenant <id> --config <file>";
+const USAGE: &str = "usage: ns-datastore <init | sync [--full | --compare] [--force] | sync-info --dir <folder> | status | watch> --config <file>";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SyncKind {
@@ -52,7 +53,6 @@ enum Command {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Args {
     command: Command,
-    tenant: String,
     config: PathBuf,
 }
 
@@ -63,11 +63,10 @@ fn usage(why: impl Display) -> String {
 fn parse_args(args: &[String]) -> Result<Args, String> {
     let mut rest = args.iter();
     let name = rest.next().ok_or_else(|| usage("no command given"))?;
-    let (mut tenant, mut config, mut dir) = (None, None, None);
+    let (mut config, mut dir) = (None, None);
     let (mut full, mut compare, mut force) = (false, false, false);
     while let Some(arg) = rest.next() {
         let slot = match arg.as_str() {
-            "--tenant" => &mut tenant,
             "--config" => &mut config,
             "--dir" => &mut dir,
             "--full" | "--compare" | "--force" => {
@@ -91,7 +90,6 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             return Err(usage(format!("{arg} given twice")));
         }
     }
-    let tenant = tenant.ok_or_else(|| usage("--tenant is required"))?;
     let config = PathBuf::from(config.ok_or_else(|| usage("--config is required"))?);
     let sync_flags = full || compare || force;
     let command = match name.as_str() {
@@ -123,11 +121,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         }
         other => return Err(usage(format!("unknown command {other:?}"))),
     };
-    Ok(Args {
-        command,
-        tenant,
-        config,
-    })
+    Ok(Args { command, config })
 }
 
 /// How a command ended, before it becomes an exit code.
@@ -175,8 +169,7 @@ fn shop(cfg: &DatastoreConfig, secrets: &Secrets) -> Result<Box<dyn ShopSource>,
 }
 
 async fn run(args: Args) -> Result<Ended, DatastoreError> {
-    let tenant = TenantId::parse(&args.tenant)?;
-    let cfg = DatastoreConfig::load(&args.config, &tenant)?;
+    let cfg = DatastoreConfig::load(&args.config)?;
     let names = cfg.indexes()?;
     // Before any key is read or request sent, so that a second writer is
     // refused for the lock and for nothing else. Held until `run` returns.
@@ -274,7 +267,7 @@ mod tests {
         parse_args(&args(s)).map(|a| a.command)
     }
 
-    const CO: &str = "--tenant acme --config c.toml";
+    const CO: &str = "--config c.toml";
 
     #[test]
     fn every_command_parses() {
@@ -297,7 +290,6 @@ mod tests {
             Ok(Command::SyncInfo(PathBuf::from("info")))
         );
         let parsed = parse_args(&args(&format!("status {CO}"))).unwrap();
-        assert_eq!(parsed.tenant, "acme");
         assert_eq!(parsed.config, PathBuf::from("c.toml"));
     }
 
@@ -318,8 +310,7 @@ mod tests {
     fn usage_mistakes_are_refused() {
         for bad in [
             String::new(),
-            "sync --config c.toml".into(),
-            "sync --tenant acme".into(),
+            "sync".into(),
             format!("watch --full {CO}"),
             format!("sync --full --compare {CO}"),
             format!("sync --force {CO}"),
@@ -327,9 +318,10 @@ mod tests {
             format!("sync-info {CO}"),
             format!("status --dir x {CO}"),
             format!("sync --full --full {CO}"),
-            format!("sync {CO} --tenant other"),
+            format!("sync {CO} --config other"),
             format!("sync {CO} --verbose"),
-            "sync --tenant".into(),
+            "sync --config".into(),
+            "sync --tenant acme --config c.toml".into(),
         ] {
             let err = parse_args(&args(&bad)).unwrap_err();
             assert!(err.contains("usage:"), "{bad:?}: {err}");

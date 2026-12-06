@@ -27,14 +27,14 @@ pub(crate) fn budget_specs(profile: nscore::SchemaProfile) -> Vec<nscore::Action
     specs
 }
 
-/// `ns-app evolve [--dry-run] [--spend]` → Ok((dry_run, spend))
+/// `ns-app evolve [--bot ID] [--dry-run] [--spend]`, `--bot` already taken out → Ok((dry_run, spend))
 ///
 /// M12 T0.2: `--dry-run` alone now spends nothing — no judge, no note
 /// proposer, no probes — and `--spend` is the only way to buy those lanes
 /// back out of one. Without `--dry-run` the pass spends anyway, so
 /// `--spend` there is accepted and says nothing new.
 fn parse_evolve_args(args: &[String]) -> Result<(bool, bool), String> {
-    let usage = || format!("usage: ns-app evolve [--dry-run] [--spend] (got {args:?})");
+    let usage = || format!("usage: ns-app evolve [--bot ID] [--dry-run] [--spend] (got {args:?})");
     let (mut dry_run, mut spend) = (false, false);
     for arg in args {
         let flag = match arg.as_str() {
@@ -48,6 +48,51 @@ fn parse_evolve_args(args: &[String]) -> Result<(bool, bool), String> {
         *flag = true;
     }
     Ok((dry_run, spend))
+}
+
+/// Why `--bot` could not be taken out of the flags.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum BotFlagError {
+    /// `--bot` was the last flag, with no id after it.
+    NoValue,
+    /// `--bot` was given more than once.
+    Twice,
+}
+
+impl std::fmt::Display for BotFlagError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoValue => f.write_str("--bot needs a bot id — usage: ns-app [--bot ID]"),
+            Self::Twice => f.write_str("--bot is given twice — usage: ns-app [--bot ID]"),
+        }
+    }
+}
+
+impl std::error::Error for BotFlagError {}
+
+/// `--bot <id>` taken out of the terminal's flags → Ok((bot, the other flags)).
+///
+/// Stripped before [`parse_repl_args`], which then sees exactly the flags it
+/// always did. Given twice, or with no value, is refused.
+pub(crate) fn take_bot_flag(
+    args: &[String],
+) -> Result<(Option<String>, Vec<String>), BotFlagError> {
+    let mut bot = None;
+    let mut rest = Vec::with_capacity(args.len());
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        if arg != "--bot" {
+            rest.push(arg.clone());
+            continue;
+        }
+        let Some(value) = it.next() else {
+            return Err(BotFlagError::NoValue);
+        };
+        if bot.replace(value.clone()).is_some() {
+            return Err(BotFlagError::Twice);
+        }
+    }
+    Ok((bot, rest))
 }
 
 /// `ns-app [--max-requests N] [--session ID]` → Ok((max_requests, session))
@@ -250,45 +295,55 @@ pub(crate) async fn run_oneshot(
         std::process::exit(code);
     }
 
-    // `ns-app evolve [--dry-run]`: driver A (spec M5 §5). The symbolic lane
-    // needs no key; without one the notes lane is skipped with a warning.
-    if args.get(1).map(String::as_str) == Some("evolve") {
-        let (dry_run, spend) = match parse_evolve_args(&args[2..]) {
-            Ok(flags) => flags,
-            Err(e) => {
-                eprintln!("{e}");
-                std::process::exit(2);
-            }
-        };
-        if dry_run && !spend {
-            eprintln!(
-                "dry run: the judge, the note proposer and the probes are skipped \
-                 (add --spend to buy them)."
-            );
-        }
-        let rules = factory::load_rules(cfg).unwrap_or_else(|e| e.exit());
-        let tools = factory::build_tools(cfg, schema_profile)
-            .await
-            .unwrap_or_else(|e| e.exit());
-        let emitter = factory::role(cfg, Role::Emitter).unwrap_or_else(|e| e.exit());
-        // `ns-app evolve` is the idle pass run by hand, in the terminal: one
-        // tenant on one box, so NS_TRACE is the file it names (plan B7).
-        let pass = factory::build_pass(cfg, rules, &tools, &emitter, dry_run, spend, None);
-        // M8 T3.1: `evolve` is the idle pass run by hand, and the embeddings
-        // backfill is one of its steps — so this store needs the encoder the
-        // running harness's does, or `ns-app evolve` would be the one place
-        // the backfill never happens.
-        let store = models::store(cfg).unwrap_or_else(|e| e.exit());
-        match pass.run_report(&store).await {
-            Ok(report) => println!("{report}"),
-            Err(e) => {
-                eprintln!("evolve: {e}");
-                std::process::exit(1);
-            }
-        }
-        return true;
-    }
     false
+}
+
+/// `ns-app evolve [--bot ID] [--dry-run] [--spend]`: driver A (spec M5 §5), the idle pass run by
+/// hand for one bot, into that bot's learned and ledger files and over its own sessions (S3).
+/// `args` are the flags after `evolve` with `--bot` already taken out. The symbolic lane needs no
+/// key; without one the notes lane is skipped with a warning. Returns the exit code.
+pub(crate) async fn evolve(
+    bot: &crate::tenant::TenantConfig,
+    args: &[String],
+    schema_profile: nscore::SchemaProfile,
+) -> i32 {
+    let cfg = &bot.app;
+    let (dry_run, spend) = match parse_evolve_args(args) {
+        Ok(flags) => flags,
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
+    };
+    if dry_run && !spend {
+        eprintln!(
+            "dry run: the judge, the note proposer and the probes are skipped \
+             (add --spend to buy them)."
+        );
+    }
+    let rules = factory::load_rules(cfg).unwrap_or_else(|e| e.exit());
+    let tools = factory::build_tools(cfg, schema_profile)
+        .await
+        .unwrap_or_else(|e| e.exit());
+    let emitter = factory::role(cfg, Role::Emitter).unwrap_or_else(|e| e.exit());
+    // `ns-app evolve` is the idle pass run by hand, in the terminal: one
+    // bot on one box, so NS_TRACE is the file it names (plan B7).
+    let pass = factory::build_pass(cfg, rules, &tools, &emitter, dry_run, spend, None);
+    // M8 T3.1: `evolve` is the idle pass run by hand, and the embeddings
+    // backfill is one of its steps — so this store needs the encoder the
+    // running harness's does, or `ns-app evolve` would be the one place
+    // the backfill never happens.
+    let store = models::store(cfg).unwrap_or_else(|e| e.exit());
+    match pass.run_report(&store).await {
+        Ok(report) => {
+            println!("{report}");
+            0
+        }
+        Err(e) => {
+            eprintln!("evolve: {e}");
+            1
+        }
+    }
 }
 
 /// `ns-app providers`: the presets, which keys are present, which one this
@@ -454,13 +509,21 @@ pub(crate) fn mint_token(
     }
     let tenant = set.iter().find(|t| &t.id == id).ok_or_else(|| {
         // The configured ids, because the likeliest mistake here is a typo
-        // or a company whose overlay was never written.
+        // or a bot that is not listed in config.toml.
         let known: Vec<&str> = set.iter().map(|t| t.id.as_str()).collect();
         format!(
             "no tenant {id:?} is configured — this working directory serves: {}",
             known.join(", ")
         )
     })?;
+    if !tenant.web {
+        // `serve` gives this bot no key row, so the token would be refused
+        // as an unknown tenant at the first line.
+        return Err(format!(
+            "bot {id:?} has web = false: serve accepts no token for it, so none is minted — \
+             it is reached only by its WhatsApp numbers"
+        ));
+    }
     if tenant.app.serve.auth != crate::config::AuthMode::Jwt {
         // Minting against a server that will not verify tokens is a token
         // that cannot be used, and the refusal it would meet says only that
@@ -473,7 +536,7 @@ pub(crate) fn mint_token(
     // The *current* key, which is the one tokens are signed with; a second
     // name in `signing_key_envs` is the key being rotated out, still
     // accepted but no longer minted with.
-    let auth = factory::tenant_auth(tenant).map_err(|e| e.to_string())?;
+    let auth = factory::tenant_auth(&tenant.app, &tenant.id).map_err(|e| e.to_string())?;
     nsidentity::mint_hs256(
         &auth.current,
         &tenant.id,
@@ -561,6 +624,59 @@ mod tests {
         assert_eq!(arg(&["--spend", "--dry-run"]), Ok((true, true)));
         assert!(arg(&["--wat"]).is_err());
         assert!(arg(&["--dry-run", "--dry-run"]).is_err());
+    }
+
+    /// S3: `--bot X` comes out wherever it stands, and the rest reaches
+    /// `parse_repl_args` in order. No value, or given twice, is refused.
+    #[test]
+    fn take_bot_flag_strips_bot_and_its_value() {
+        let args = |flags: &[&str]| flags.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(take_bot_flag(&args(&[])), Ok((None, vec![])));
+        assert_eq!(
+            take_bot_flag(&args(&[
+                "--session",
+                "s1",
+                "--bot",
+                "sales",
+                "--max-requests",
+                "5"
+            ])),
+            Ok((
+                Some("sales".to_string()),
+                args(&["--session", "s1", "--max-requests", "5"])
+            ))
+        );
+        assert_eq!(
+            take_bot_flag(&args(&["--session", "s1"])),
+            Ok((None, args(&["--session", "s1"])))
+        );
+        assert_eq!(take_bot_flag(&args(&["--bot"])), Err(BotFlagError::NoValue));
+        assert_eq!(
+            take_bot_flag(&args(&["--bot", "a", "--bot", "b"])),
+            Err(BotFlagError::Twice)
+        );
+    }
+
+    /// S3: a bot with `web = false` has no key row in `serve`, so a token for
+    /// it could never be used; none is minted. A web bot beside it still gets
+    /// one.
+    #[test]
+    fn a_token_is_not_minted_for_a_web_disabled_bot() {
+        let root = tempfile::tempdir().expect("tempdir");
+        // A variable no other test touches, so this cannot race one.
+        std::env::set_var("NS_TEST_S3C_MINT_KEY", "a signing key");
+        let config = "[serve]\nauth = \"jwt\"\n\
+             [auth]\nsigning_key_envs = [\"NS_TEST_S3C_MINT_KEY\"]\n\
+             [[bots]]\nid = \"sales\"\n\
+             [[bots]]\nid = \"returns\"\nweb = false\n";
+        let set = crate::tenant::load_bots(config, root.path()).expect("loads");
+        let arg = |id: &str| vec![id.to_string()];
+        mint_token(&set, &arg("sales")).expect("the web bot's token");
+        let err = mint_token(&set, &arg("returns")).expect_err("no token for a closed bot");
+        assert!(
+            err.contains("returns") && err.contains("web = false"),
+            "{err}"
+        );
     }
 
     /// M12 T6.1: the two flags a metered live session is run with.

@@ -21,12 +21,10 @@
 //! open_box = { name = "A - ROZBALENÉ", warranty_months = 24 }
 //! ```
 //!
-//! **Overlay.** A company's `tenants/<id>.toml` beside the base file lays its
-//! own `[datastore]` over the base's by the rule of `app/src/tenant.rs`: a key
-//! the overlay leaves out keeps the base's value, a key it sets replaces it,
-//! tables merge key by key, and every other value, arrays included, replaces
-//! wholesale. The rule is a dozen lines, written again here because the app's
-//! copy is private to it; the tests below are the app's cases.
+//! **One section.** This crate reads the one `[datastore]` of the text it is
+//! given. `index_prefix` defaults to `local`. A caller that lays a company's
+//! own settings over the base (the app's admin, until its company overlays
+//! go) merges the two tables itself and hands the result here.
 //!
 //! **Keys** are named by variable, never written here. A variable is read
 //! from the process environment, then from the `.env` beside the config.
@@ -48,12 +46,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Where the overlays are, beside the base file.
-pub const TENANT_DIR: &str = "tenants";
 /// The file of key values, beside the base file. Gitignored.
 pub const ENV_FILE: &str = ".env";
 
-const TENANT_MAX: usize = 64;
+const DEFAULT_INDEX_PREFIX: &str = "local";
 const DEFAULT_KEY_ENV: &str = "NS_DATASTORE_KEY";
 const DEFAULT_IMPORT_KEY_ENV: &str = "NS_DATASTORE_IMPORT_KEY";
 const DEFAULT_KEEP_SOLD_DAYS: u32 = 7;
@@ -72,32 +68,6 @@ fn file_error(path: &Path, reason: impl Into<String>) -> DatastoreError {
     DatastoreError::File {
         path: path.display().to_string(),
         reason: reason.into(),
-    }
-}
-
-/// A company's id: letters, digits, `-` and `_`, at most 64. It names the
-/// overlay file, so nothing in it can climb out of `tenants/`.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct TenantId(String);
-
-impl TenantId {
-    pub fn parse(s: &str) -> Result<Self, DatastoreError> {
-        let ok = !s.is_empty()
-            && s.len() <= TENANT_MAX
-            && s.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
-        if ok {
-            Ok(Self(s.to_string()))
-        } else {
-            Err(invalid(
-                "tenant",
-                format!("must be 1 to {TENANT_MAX} of A-Z, a-z, 0-9, '-' and '_'"),
-            ))
-        }
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
     }
 }
 
@@ -230,7 +200,7 @@ pub struct LiveStockConfig {
     pub key_env: EnvName,
 }
 
-/// The `[datastore]` section, checked. Built only by [`DatastoreConfig::from_texts`]
+/// The `[datastore]` section, checked. Built only by [`DatastoreConfig::from_text`]
 /// and [`DatastoreConfig::load`], so every field has passed its check.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DatastoreConfig {
@@ -240,8 +210,8 @@ pub struct DatastoreConfig {
     pub key_env: EnvName,
     /// The variable of the import key; read by the importer only.
     pub import_key_env: EnvName,
-    /// What every index name of this company starts with; the tenant id
-    /// unless set.
+    /// What every index name of this company starts with; `local` unless
+    /// set.
     pub index_prefix: IndexUid,
     pub info: InfoIndex,
     pub keep_sold: KeepSold,
@@ -296,23 +266,6 @@ struct RawLiveStock {
     key_env: String,
 }
 
-/// Tables key by key; everything else replaces. `app/src/tenant.rs`'s rule.
-fn merge(base: &mut toml::Value, over: toml::Value) {
-    match (base, over) {
-        (toml::Value::Table(b), toml::Value::Table(o)) => {
-            for (k, v) in o {
-                match b.get_mut(&k) {
-                    Some(slot) => merge(slot, v),
-                    None => {
-                        b.insert(k, v);
-                    }
-                }
-            }
-        }
-        (slot, v) => *slot = v,
-    }
-}
-
 /// A table's `kind`, taken out of it so that the rest can be read as that
 /// kind's settings.
 fn take_kind(field: &'static str, table: &mut toml::Table) -> Result<SourceKind, DatastoreError> {
@@ -360,65 +313,32 @@ fn section(text: &str, what: &'static str) -> Result<Option<toml::Value>, Datast
 }
 
 impl DatastoreConfig {
-    /// The section from the base file's text and, when there is one, the
-    /// tenant overlay's. Every other section of either file is left alone:
-    /// they belong to the app.
-    pub fn from_texts(
-        base: &str,
-        overlay: Option<&str>,
-        tenant: &TenantId,
-    ) -> Result<Self, DatastoreError> {
-        Self::from_texts_if_present(base, overlay, tenant)?
+    /// The `[datastore]` section of `text`. Every other section is left
+    /// alone: they belong to the app.
+    pub fn from_text(text: &str) -> Result<Self, DatastoreError> {
+        Self::from_text_if_present(text)?
             .ok_or_else(|| invalid("datastore", "the section is missing"))
     }
 
-    /// As [`from_texts`](Self::from_texts), for a reader to whom the section
-    /// is optional (the chatbot): `None` when neither text has `[datastore]`,
-    /// and the same checks as `from_texts` when either has.
-    pub fn from_texts_if_present(
-        base: &str,
-        overlay: Option<&str>,
-        tenant: &TenantId,
-    ) -> Result<Option<Self>, DatastoreError> {
-        let mut merged = section(base, "config")?;
-        let over = match overlay {
-            Some(text) => section(text, "tenant overlay")?,
-            None => None,
-        };
-        if let Some(over) = over {
-            match &mut merged {
-                Some(slot) => merge(slot, over),
-                None => merged = Some(over),
-            }
-        }
-        let Some(merged) = merged else {
+    /// As [`from_text`](Self::from_text), for a reader to whom the section is
+    /// optional (the chatbot): `None` when the text has no `[datastore]`, and
+    /// the same checks as `from_text` when it has.
+    pub fn from_text_if_present(text: &str) -> Result<Option<Self>, DatastoreError> {
+        let Some(section) = section(text, "config")? else {
             return Ok(None);
         };
-        let raw: RawSection = merged.try_into().map_err(section_error)?;
-        Self::check(raw, tenant).map(Some)
+        let raw: RawSection = section.try_into().map_err(section_error)?;
+        Self::check(raw).map(Some)
     }
 
-    /// Reads `config` and, when `tenants/<tenant>.toml` exists beside it, that
-    /// overlay. A missing overlay is not an error here, unlike in the app: a
-    /// company may have nothing of its own to say about its datastore.
-    pub fn load(config: &Path, tenant: &TenantId) -> Result<Self, DatastoreError> {
-        let base =
+    /// Reads the `[datastore]` section of the file at `config`.
+    pub fn load(config: &Path) -> Result<Self, DatastoreError> {
+        let text =
             std::fs::read_to_string(config).map_err(|e| file_error(config, e.to_string()))?;
-        let overlay_path = config_dir(config)
-            .join(TENANT_DIR)
-            .join(format!("{}.toml", tenant.as_str()));
-        let overlay = if overlay_path.is_file() {
-            Some(
-                std::fs::read_to_string(&overlay_path)
-                    .map_err(|e| file_error(&overlay_path, e.to_string()))?,
-            )
-        } else {
-            None
-        };
-        Self::from_texts(&base, overlay.as_deref(), tenant)
+        Self::from_text(&text)
     }
 
-    fn check(raw: RawSection, tenant: &TenantId) -> Result<Self, DatastoreError> {
+    fn check(raw: RawSection) -> Result<Self, DatastoreError> {
         let url = check_address("datastore.url", &raw.url)?;
         let key_env = EnvName::parse(
             "datastore.key_env",
@@ -436,7 +356,8 @@ impl DatastoreConfig {
                 "is the same variable as key_env; the two keys differ",
             ));
         }
-        let index_prefix = IndexUid::parse(raw.index_prefix.as_deref().unwrap_or(tenant.as_str()))?;
+        let index_prefix =
+            IndexUid::parse(raw.index_prefix.as_deref().unwrap_or(DEFAULT_INDEX_PREFIX))?;
         let info = match raw.info {
             Some(false) => InfoIndex::Off,
             Some(true) | None => InfoIndex::On,
@@ -534,7 +455,7 @@ impl DatastoreConfig {
     }
 }
 
-/// The folder a config file is in: where `tenants/` and `.env` are.
+/// The folder a config file is in: where `.env` is.
 pub fn config_dir(config: &Path) -> PathBuf {
     match config.parent() {
         Some(dir) if !dir.as_os_str().is_empty() => dir.to_path_buf(),
@@ -738,10 +659,6 @@ currency = "CZK"
 page_url = "https://www.shop.example"
 "#;
 
-    fn tenant() -> TenantId {
-        TenantId::parse("acme").unwrap()
-    }
-
     fn base_with(extra: &str) -> String {
         BASE.replace(
             "[datastore.source]",
@@ -757,11 +674,11 @@ page_url = "https://www.shop.example"
 
     #[test]
     fn the_defaults() {
-        let cfg = DatastoreConfig::from_texts(BASE, None, &tenant()).unwrap();
+        let cfg = DatastoreConfig::from_text(BASE).unwrap();
         assert_eq!(cfg.url, "http://127.0.0.1:7700");
         assert_eq!(cfg.key_env.as_str(), "NS_DATASTORE_KEY");
         assert_eq!(cfg.import_key_env.as_str(), "NS_DATASTORE_IMPORT_KEY");
-        assert_eq!(cfg.index_prefix.as_str(), "acme");
+        assert_eq!(cfg.index_prefix.as_str(), "local");
         assert_eq!(cfg.info, InfoIndex::On);
         assert_eq!(cfg.keep_sold_days, 7);
         assert_eq!(cfg.keep_sold, KeepSold::days(7));
@@ -774,12 +691,12 @@ page_url = "https://www.shop.example"
         assert_eq!(s.stock_list_every(), Duration::from_secs(300));
         assert_eq!(s.condition("open_box"), None);
         let names = cfg.indexes().unwrap();
-        assert_eq!(names.products.as_str(), "acme_products");
-        assert_eq!(names.products_next.as_str(), "acme_products_next");
-        assert_eq!(names.info.as_str(), "acme_info");
-        assert_eq!(names.sync.as_str(), "acme_sync");
-        assert_eq!(names.prefix.as_str(), "acme");
-        assert_eq!(names.info_next.as_str(), "acme_info_next");
+        assert_eq!(names.products.as_str(), "local_products");
+        assert_eq!(names.products_next.as_str(), "local_products_next");
+        assert_eq!(names.info.as_str(), "local_info");
+        assert_eq!(names.sync.as_str(), "local_sync");
+        assert_eq!(names.prefix.as_str(), "local");
+        assert_eq!(names.info_next.as_str(), "local_info_next");
     }
 
     #[test]
@@ -814,7 +731,7 @@ kind = "prestashop"
 url = "https://www.shop.example"
 key_env = "ACME_LIVE"
 "#;
-        let cfg = DatastoreConfig::from_texts(text, None, &tenant()).unwrap();
+        let cfg = DatastoreConfig::from_text(text).unwrap();
         assert_eq!(cfg.url, "http://search.internal:7700");
         assert_eq!(cfg.key_env.as_str(), "ACME_SEARCH");
         assert_eq!(cfg.import_key_env.as_str(), "ACME_IMPORT");
@@ -849,30 +766,25 @@ key_env = "ACME_LIVE"
     #[test]
     fn an_unknown_kind_is_refused_naming_it() {
         let text = BASE.replace("kind = \"prestashop\"", "kind = \"shopify\"");
-        let err = DatastoreConfig::from_texts(&text, None, &tenant())
-            .unwrap_err()
-            .to_string();
+        let err = DatastoreConfig::from_text(&text).unwrap_err().to_string();
         assert!(err.contains("datastore.source.kind"), "{err}");
         assert!(err.contains("shopify"), "{err}");
         let live = format!(
             "{BASE}\n[datastore.live_stock]\nkind = \"woo\"\nurl = \"https://a.example\"\nkey_env = \"K\"\n"
         );
-        let err = DatastoreConfig::from_texts(&live, None, &tenant())
-            .unwrap_err()
-            .to_string();
+        let err = DatastoreConfig::from_text(&live).unwrap_err().to_string();
         assert!(err.contains("datastore.live_stock.kind"), "{err}");
     }
 
     #[test]
     fn a_misspelt_key_is_refused_not_defaulted() {
-        let err = DatastoreConfig::from_texts(&base_with("keep_sold_day = 3"), None, &tenant())
+        let err = DatastoreConfig::from_text(&base_with("keep_sold_day = 3"))
             .unwrap_err()
             .to_string();
         assert!(err.contains("keep_sold_day"), "{err}");
-        let err =
-            DatastoreConfig::from_texts(&format!("{BASE}order_line = true\n"), None, &tenant())
-                .unwrap_err()
-                .to_string();
+        let err = DatastoreConfig::from_text(&format!("{BASE}order_line = true\n"))
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("order_line"), "{err}");
     }
 
@@ -891,7 +803,7 @@ key_env = "ACME_LIVE"
                 "datastore.import_key_env",
             ),
         ] {
-            let err = DatastoreConfig::from_texts(&base_with(extra), None, &tenant()).unwrap_err();
+            let err = DatastoreConfig::from_text(&base_with(extra)).unwrap_err();
             match err {
                 DatastoreError::Invalid { field: f, .. } => assert_eq!(f, field, "{extra}"),
                 other => panic!("{extra}: {other:?}"),
@@ -901,12 +813,12 @@ key_env = "ACME_LIVE"
 
     #[test]
     fn a_missing_section_is_refused() {
-        let err = DatastoreConfig::from_texts("[serve]\nlisten = \"x\"\n", None, &tenant())
+        let err = DatastoreConfig::from_text("[serve]\nlisten = \"x\"\n")
             .unwrap_err()
             .to_string();
         assert!(err.contains("datastore"), "{err}");
         let no_source = "[datastore]\nurl = \"http://127.0.0.1:7700\"\n";
-        let err = DatastoreConfig::from_texts(no_source, None, &tenant())
+        let err = DatastoreConfig::from_text(no_source)
             .unwrap_err()
             .to_string();
         assert!(err.contains("datastore.source"), "{err}");
@@ -914,30 +826,14 @@ key_env = "ACME_LIVE"
 
     #[test]
     fn an_optional_reader_gets_none_without_the_section_and_the_same_checks_with_it() {
-        let none =
-            DatastoreConfig::from_texts_if_present("[serve]\nlisten = \"x\"\n", None, &tenant())
-                .unwrap();
+        let none = DatastoreConfig::from_text_if_present("[serve]\nlisten = \"x\"\n").unwrap();
         assert_eq!(none, None);
-        let none = DatastoreConfig::from_texts_if_present(
-            "",
-            Some("[persona]\ntext = \"x\"\n"),
-            &tenant(),
-        )
-        .unwrap();
+        let none = DatastoreConfig::from_text_if_present("[persona]\ntext = \"x\"\n").unwrap();
         assert_eq!(none, None);
-        let some = DatastoreConfig::from_texts_if_present(BASE, None, &tenant()).unwrap();
-        assert_eq!(
-            some,
-            Some(DatastoreConfig::from_texts(BASE, None, &tenant()).unwrap())
-        );
-        // Only in the overlay is present too.
-        let some = DatastoreConfig::from_texts_if_present("", Some(BASE), &tenant()).unwrap();
-        assert_eq!(
-            some.map(|c| c.index_prefix.as_str().to_string()),
-            Some("acme".into())
-        );
+        let some = DatastoreConfig::from_text_if_present(BASE).unwrap();
+        assert_eq!(some, Some(DatastoreConfig::from_text(BASE).unwrap()));
         let no_source = "[datastore]\nurl = \"http://127.0.0.1:7700\"\n";
-        let err = DatastoreConfig::from_texts_if_present(no_source, None, &tenant())
+        let err = DatastoreConfig::from_text_if_present(no_source)
             .unwrap_err()
             .to_string();
         assert!(err.contains("datastore.source"), "{err}");
@@ -952,7 +848,7 @@ key_env = "ACME_LIVE"
         // check reads the source shop with the source's key.
         let dir = tempfile::tempdir().unwrap();
         let empty = Secrets::load(&dir.path().join(ENV_FILE), |_| None).unwrap();
-        let fallback = DatastoreConfig::from_texts(BASE, None, &tenant()).unwrap();
+        let fallback = DatastoreConfig::from_text(BASE).unwrap();
         let err = fallback
             .live_check(&empty)
             .err()
@@ -965,7 +861,7 @@ key_env = "ACME_LIVE"
         .unwrap();
         assert!(fallback.live_check(&shop_keyed).is_ok());
 
-        let on = DatastoreConfig::from_texts(&format!("{BASE}{LIVE}"), None, &tenant()).unwrap();
+        let on = DatastoreConfig::from_text(&format!("{BASE}{LIVE}")).unwrap();
         let err = on.live_check(&empty).err().map(|e| e.to_string()).unwrap();
         assert!(err.contains("NS_LIVE_KEY"), "{err}");
         // The section's own key, not the source's, is the one it needs.
@@ -988,99 +884,39 @@ key_env = "ACME_LIVE"
     #[test]
     fn the_live_check_asks_the_live_stock_shop_with_its_key_else_the_source_shop_with_its_own() {
         let source_url = "https://www.shop.example";
-        let fallback = DatastoreConfig::from_texts(BASE, None, &tenant()).unwrap();
+        let fallback = DatastoreConfig::from_text(BASE).unwrap();
         let (settings, key_env) = fallback.live_target().unwrap();
         assert_eq!(settings.url(), source_url);
         assert_eq!(key_env.as_str(), "NS_PRESTASHOP_KEY");
 
-        let on = DatastoreConfig::from_texts(&format!("{BASE}{LIVE}"), None, &tenant()).unwrap();
+        let on = DatastoreConfig::from_text(&format!("{BASE}{LIVE}")).unwrap();
         let (settings, key_env) = on.live_target().unwrap();
         assert_eq!(settings.url(), "https://live.shop.example");
         assert_eq!(settings.key_env(), "NS_LIVE_KEY");
         assert_eq!(key_env.as_str(), "NS_LIVE_KEY");
     }
 
-    /// `tenant.rs`'s `an_absent_overlay_key_keeps_the_base_value`, on this
-    /// section: present replaces, absent keeps the base's, and a table the
-    /// overlay names keeps the base's other keys.
     #[test]
-    fn a_tenant_file_is_laid_over_the_base() {
-        let base = base_with(
-            "keep_sold_days = 3\n[datastore.source.conditions]\nopen_box = { name = \"A\", warranty_months = 24 }",
-        );
-        let overlay = r#"
-[serve]
-listen = "ignored by this section"
-
-[datastore]
-keep_sold_days = 10
-index_prefix = "acme_shop"
-
-[datastore.source]
-order_lines = true
-
-[datastore.source.conditions]
-used = { name = "C", warranty_months = 12 }
-"#;
-        let cfg = DatastoreConfig::from_texts(&base, Some(overlay), &tenant()).unwrap();
-        // Present: replaced.
-        assert_eq!(cfg.keep_sold_days, 10);
-        assert_eq!(cfg.index_prefix.as_str(), "acme_shop");
-        // Absent: the base's.
-        assert_eq!(cfg.url, "http://127.0.0.1:7700");
-        let s = prestashop(&cfg);
-        assert_eq!(s.order_lines(), OrderLines::On);
-        assert_eq!(s.currency().as_str(), "CZK");
-        // A nested table merges key by key.
-        assert_eq!(s.condition("open_box").unwrap().name(), "A");
-        assert_eq!(s.condition("used").unwrap().name(), "C");
-    }
-
-    /// The rest of `tenant.rs`'s rule: a value that is not a table, an array
-    /// included, replaces wholesale.
-    #[test]
-    fn the_merge_replaces_arrays_whole_and_merges_tables() {
-        let mut base: toml::Value =
-            toml::from_str("a = [1, 2]\nb = 1\n[t]\nx = 1\ny = 2\n").unwrap();
-        let over: toml::Value = toml::from_str("a = [3]\n[t]\ny = 5\nz = 6\n").unwrap();
-        merge(&mut base, over);
-        let want: toml::Value =
-            toml::from_str("a = [3]\nb = 1\n[t]\nx = 1\ny = 5\nz = 6\n").unwrap();
-        assert_eq!(base, want);
-    }
-
-    #[test]
-    fn an_overlay_can_bring_the_whole_section() {
-        let base = "[serve]\nlisten = \"x\"\n";
-        let cfg = DatastoreConfig::from_texts(base, Some(BASE), &tenant()).unwrap();
-        assert_eq!(cfg.index_prefix.as_str(), "acme");
-    }
-
-    #[test]
-    fn load_reads_the_overlay_beside_the_config_when_there_is_one() {
+    fn load_reads_the_datastore_section_of_the_config_file() {
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("config.toml");
         std::fs::write(&config, BASE).unwrap();
-        let cfg = DatastoreConfig::load(&config, &tenant()).unwrap();
+        let cfg = DatastoreConfig::load(&config).unwrap();
         assert_eq!(cfg.keep_sold_days, 7);
-        std::fs::create_dir(dir.path().join(TENANT_DIR)).unwrap();
-        std::fs::write(
-            dir.path().join(TENANT_DIR).join("acme.toml"),
-            "[datastore]\nkeep_sold_days = 2\n",
-        )
-        .unwrap();
-        let cfg = DatastoreConfig::load(&config, &tenant()).unwrap();
-        assert_eq!(cfg.keep_sold_days, 2);
-        let other = DatastoreConfig::load(&config, &TenantId::parse("other").unwrap()).unwrap();
-        assert_eq!(other.keep_sold_days, 7);
     }
 
     #[test]
-    fn a_tenant_id_cannot_leave_the_tenant_folder() {
-        for bad in ["", "../acme", "a/b", "a.b", "a\\b"] {
-            assert!(TenantId::parse(bad).is_err(), "{bad:?}");
-        }
-        assert!(TenantId::parse("acme-2_b").is_ok());
+    fn from_text_reads_the_one_section_with_the_default_prefix() {
+        let cfg = DatastoreConfig::from_text(BASE).unwrap();
+        assert_eq!(cfg.index_prefix.as_str(), "local");
+        assert_eq!(cfg.indexes().unwrap().products.as_str(), "local_products");
+        assert_eq!(cfg.url, "http://127.0.0.1:7700");
+        let named = DatastoreConfig::from_text(&base_with("index_prefix = \"acme\"")).unwrap();
+        assert_eq!(named.index_prefix.as_str(), "acme");
+        let err = DatastoreConfig::from_text("[serve]\nlisten = \"x\"\n")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("datastore"), "{err}");
     }
 
     #[test]
