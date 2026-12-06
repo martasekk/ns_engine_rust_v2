@@ -17,7 +17,7 @@ use base64::Engine as _;
 use nschannel_http::platform::MockReplyTransport;
 use nschannel_http::whatsapp::{Account, WhatsApp};
 use nschannel_http::{HttpChannel, HttpConfig, Origins, PlatformEndpoint, SeenIds};
-use nschannel_hub::{Hub, TenantChannel};
+use nschannel_hub::{BotChannel, Hub};
 use nscore::{Channel, Incoming};
 use nsidentity::{hmac_sha256, Hello, Hs256Verifier, IdentityResolver, TenantAuth};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -83,8 +83,8 @@ fn config() -> HttpConfig {
 /// The channels each company's engine drains, opened before any client
 /// speaks, as `serve` opens them at startup.
 struct Opened {
-    acme: Arc<TenantChannel>,
-    beta: Arc<TenantChannel>,
+    acme: Arc<BotChannel>,
+    beta: Arc<BotChannel>,
 }
 
 /// A shard with the HTTP way in open, the hub behind it, and both
@@ -115,7 +115,7 @@ async fn bound_with(
 
 /// What `serve` does at startup for each company: open its queue and keep
 /// the channel its engine drains.
-fn open(hub: &Hub, tenant: &str) -> Arc<TenantChannel> {
+fn open(hub: &Hub, tenant: &str) -> Arc<BotChannel> {
     hub.open(tenant)
         .expect("an open hub opens each company once")
 }
@@ -129,7 +129,7 @@ async fn nothing_reached(opened: &Opened) -> bool {
     acme.is_err() && beta.is_err()
 }
 
-async fn tenant_recv(ch: &TenantChannel) -> Incoming {
+async fn bot_recv(ch: &BotChannel) -> Incoming {
     timeout(T, ch.recv())
         .await
         .expect("recv in time")
@@ -314,7 +314,7 @@ async fn a_web_chat_window_holds_a_session_and_hears_its_reply() {
     window.say("hello there").await;
 
     let acme = opened.acme;
-    let incoming = tenant_recv(&acme).await;
+    let incoming = bot_recv(&acme).await;
     assert_eq!(incoming.text, "hello there");
     // The session is the credential's, not the window's: the browser never
     // named one and could not have.
@@ -358,7 +358,7 @@ async fn a_reply_reaches_a_web_window_and_a_desktop_socket_at_once() {
     window.hello(&token(ACME, "acme", "u1")).await;
     window.say("from the browser").await;
 
-    let first = tenant_recv(&acme).await;
+    let first = bot_recv(&acme).await;
     assert_eq!(first.text, "from the browser");
 
     // The desktop app, on the same credential and therefore the same
@@ -374,7 +374,7 @@ async fn a_reply_reaches_a_web_window_and_a_desktop_socket_at_once() {
         .await
         .expect("write");
 
-    let second = tenant_recv(&acme).await;
+    let second = bot_recv(&acme).await;
     assert_eq!(second.text, "from the desktop");
     assert_eq!(
         second.session, first.session,
@@ -412,7 +412,7 @@ async fn a_web_client_cannot_choose_its_session_id() {
     window.say("whose conversation is this").await;
 
     let acme = opened.acme;
-    assert_eq!(tenant_recv(&acme).await.session.0, "acme/web/u1");
+    assert_eq!(bot_recv(&acme).await.session.0, "acme/web/u1");
 }
 
 #[tokio::test]
@@ -424,7 +424,7 @@ async fn a_window_with_a_token_for_another_company_never_reaches_it() {
     window.hello(&token(BETA, "beta", "u1")).await;
     window.say("hello").await;
 
-    let got = tenant_recv(&opened.beta).await;
+    let got = bot_recv(&opened.beta).await;
     assert_eq!(
         got.text, "hello",
         "the token's issuer, not the client's wish"
@@ -475,7 +475,7 @@ async fn a_browser_on_an_unlisted_origin_is_refused() {
     window.hello(&token(ACME, "acme", "u1")).await;
     window.say("hello from the widget").await;
     let acme = opened.acme;
-    assert_eq!(tenant_recv(&acme).await.text, "hello from the widget");
+    assert_eq!(bot_recv(&acme).await.text, "hello from the widget");
 }
 
 // --------------------------------------------------- one message, one reply
@@ -491,7 +491,7 @@ async fn a_posted_message_gets_its_reply_in_the_response() {
     let engine = tokio::spawn({
         let acme = opened.acme.clone();
         async move {
-            let incoming = tenant_recv(&acme).await;
+            let incoming = bot_recv(&acme).await;
             acme.send(&incoming.session, &format!("you said {}", incoming.text))
                 .await
                 .expect("send");
@@ -551,7 +551,7 @@ async fn a_turn_that_outlasts_the_wait_is_a_504_and_keeps_running() {
     });
 
     let acme = opened.acme;
-    let incoming = tenant_recv(&acme).await;
+    let incoming = bot_recv(&acme).await;
     let (status, body) = timeout(T, posting).await.expect("in time").expect("joined");
     assert_eq!(status, 504, "{body}");
     assert!(body.contains(&incoming.session.0), "{body}");
@@ -592,7 +592,7 @@ fn whatsapp() -> (Arc<PlatformEndpoint>, Arc<MockReplyTransport>) {
     let adapter = WhatsApp::new(
         vec![Account {
             phone_number_id: "111".into(),
-            tenant: "acme".into(),
+            bot: "acme".into(),
             access_token: "acme-graph-token".into(),
             app_secret: WA_SECRET.into(),
             session_salt: "acme-salt".into(),
@@ -640,7 +640,7 @@ async fn a_signed_delivery_runs_a_turn_and_its_reply_goes_back_to_the_platform()
     assert_eq!(status, 200, "{answered}");
 
     let acme = opened.acme;
-    let incoming = tenant_recv(&acme).await;
+    let incoming = bot_recv(&acme).await;
     assert_eq!(incoming.text, "is my order ready");
     assert!(
         incoming.session.0.starts_with("acme/whatsapp/"),
@@ -690,7 +690,7 @@ async fn a_repeated_message_id_runs_one_turn() {
         assert_eq!(status, 200);
     }
     let acme = opened.acme;
-    assert_eq!(tenant_recv(&acme).await.text, "hello");
+    assert_eq!(bot_recv(&acme).await.text, "hello");
     assert!(
         timeout(QUIET, acme.recv()).await.is_err(),
         "the retries ran no further turn"
@@ -723,8 +723,8 @@ async fn a_batch_is_enqueued_in_timestamp_order() {
     assert_eq!(status, 200);
 
     let acme = opened.acme;
-    assert_eq!(tenant_recv(&acme).await.text, "first");
-    assert_eq!(tenant_recv(&acme).await.text, "second");
+    assert_eq!(bot_recv(&acme).await.text, "first");
+    assert_eq!(bot_recv(&acme).await.text, "second");
 }
 
 #[tokio::test]
@@ -815,7 +815,7 @@ async fn the_shard_stays_up_while_any_way_in_is_open() {
     let mut window = WebClient::open(http.local_addr(), None).await;
     window.hello(&token(ACME, "acme", "u1")).await;
     window.say("still serving").await;
-    assert_eq!(tenant_recv(&acme).await.text, "still serving");
+    assert_eq!(bot_recv(&acme).await.text, "still serving");
 
     drop(acme);
     drop(http);
@@ -940,8 +940,8 @@ async fn a_reply_with_elements_reaches_two_web_windows_in_the_shared_shape() {
     tab.say("one").await;
     other.say("two").await;
     let acme = opened.acme;
-    let session = tenant_recv(&acme).await.session;
-    tenant_recv(&acme).await;
+    let session = bot_recv(&acme).await.session;
+    bot_recv(&acme).await;
 
     for (reply, line) in [
         (choices_reply(), choices_line(&session.0)),
@@ -968,10 +968,10 @@ async fn an_answer_frame_reaches_the_engine_with_its_answer() {
     window.send(PRESS).await;
     window.send(FILLED).await;
     let acme = opened.acme;
-    let pressed = tenant_recv(&acme).await;
+    let pressed = bot_recv(&acme).await;
     assert_eq!(pressed.text, "Continue");
     assert_eq!(pressed.answer, Some(press_answer()));
-    let filled = tenant_recv(&acme).await;
+    let filled = bot_recv(&acme).await;
     assert_eq!(filled.text, "Order number: ZR-1001");
     assert_eq!(filled.answer, Some(filled_answer()));
 }
@@ -987,7 +987,7 @@ async fn a_malformed_answer_is_ignored_and_the_window_stays() {
     }
     window.say("after").await;
     let acme = opened.acme;
-    let after = tenant_recv(&acme).await;
+    let after = bot_recv(&acme).await;
     assert_eq!(after.text, "after");
     assert_eq!(after.answer, None);
     acme.send(&after.session, "still here").await.unwrap();
@@ -1002,7 +1002,7 @@ async fn a_posted_answer_gets_the_elements_in_its_response() {
     let engine = tokio::spawn({
         let acme = opened.acme.clone();
         async move {
-            let incoming = tenant_recv(&acme).await;
+            let incoming = bot_recv(&acme).await;
             acme.send_reply(&incoming.session, &form_reply(), &Labels::default())
                 .await
                 .unwrap();
@@ -1039,7 +1039,7 @@ async fn a_platform_reply_is_the_text_fallback_in_the_companys_words() {
     .await;
     assert_eq!(status, 200);
     let acme = opened.acme;
-    let incoming = tenant_recv(&acme).await;
+    let incoming = bot_recv(&acme).await;
     let czech = Labels {
         please_send: "Pošlete prosím".into(),
         ..Labels::default()

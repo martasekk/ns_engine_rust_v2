@@ -75,5 +75,5 @@ mod wire;
 // `nschannel_tcp::TcpChannel` is what the app imports, and moving the queues
 // into the hub is not a reason to rewrite its imports.
 pub use listener::{BindError, TcpChannel};
-pub use nschannel_hub::{TenantChannel, INBOUND_DEPTH};
+pub use nschannel_hub::{BotChannel, INBOUND_DEPTH};
 pub use wire::{HELLO_MAX, HELLO_TIMEOUT};

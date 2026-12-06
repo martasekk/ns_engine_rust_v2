@@ -41,7 +41,7 @@ use crate::platform::{Arrival, Platform, Rejected, ReplyTo, ReplyTransport};
 /// The Graph API version replies are sent to. Named so that moving to the
 /// next one is a config change and not a code change.
 pub const DEFAULT_GRAPH_VERSION: &str = "v21.0";
-/// The channel segment in a session id: `<tenant>/whatsapp/<subject>`.
+/// The channel segment in a session id: `<bot>/whatsapp/<subject>`.
 pub const CHANNEL: &str = "whatsapp";
 
 /// One business account this shard answers for, and the company it belongs
@@ -51,7 +51,7 @@ pub struct Account {
     /// Meta's id for the business number. The only thing in a delivery that
     /// says which company it is for, and it is inside the signed payload.
     pub phone_number_id: String,
-    pub tenant: String,
+    pub bot: String,
     /// The token replies are sent with. Never logged.
     pub access_token: String,
     /// The app secret Meta signs this account's deliveries with.
@@ -153,7 +153,7 @@ impl Platform for WhatsApp {
                     };
                     let at = message.timestamp.parse::<u64>().unwrap_or(0);
                     arrivals.push(Arrival {
-                        tenant: account.tenant.clone(),
+                        bot: account.bot.clone(),
                         session: session_for(account, &message.from),
                         text,
                         message_id: message.id,
@@ -221,7 +221,7 @@ fn session_for(account: &Account, customer_id: &str) -> SessionId {
     // collide, short enough to read in a log line, and `[0-9a-f]` is inside
     // the charset a session segment may use (`nsidentity::valid_claim`).
     let subject: String = digest.chars().take(32).collect();
-    SessionId(format!("{}/{CHANNEL}/{subject}", account.tenant))
+    SessionId(format!("{}/{CHANNEL}/{subject}", account.bot))
 }
 
 fn hex(bytes: &[u8; 32]) -> String {
@@ -301,7 +301,7 @@ mod tests {
     fn account(tenant: &str, number: &str, secret: &str) -> Account {
         Account {
             phone_number_id: number.into(),
-            tenant: tenant.into(),
+            bot: tenant.into(),
             access_token: format!("{tenant}-token"),
             app_secret: secret.into(),
             session_salt: format!("{tenant}-salt"),
@@ -393,7 +393,7 @@ mod tests {
                 .accept(&signed(secret, &body), body.as_bytes())
                 .expect("accepted");
             assert_eq!(arrivals.len(), 1);
-            assert_eq!(arrivals[0].tenant, tenant);
+            assert_eq!(arrivals[0].bot, tenant);
             assert!(
                 arrivals[0]
                     .session

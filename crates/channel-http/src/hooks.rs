@@ -211,16 +211,13 @@ pub(crate) async fn delivery(serve: &Arc<Serve>, request: &Request, peer: Socket
 
     let mut ran = 0usize;
     for arrival in arrivals {
-        if !endpoint
-            .seen
-            .first_time(&arrival.tenant, &arrival.message_id)
-        {
+        if !endpoint.seen.first_time(&arrival.bot, &arrival.message_id) {
             // A retry, or a message repeated inside one batch. Silently
             // right: the platform wants a 200 and nothing else.
             continue;
         }
         endpoint.ensure_reply_path(&serve.hub, &arrival);
-        let Some(tx) = serve.hub.sender_for(&arrival.tenant) else {
+        let Some(tx) = serve.hub.sender_for(&arrival.bot) else {
             // Shutting down, or this company has no queue (the resolver only
             // yields companies opened at startup). The platform retries.
             return Response::refused(503);
@@ -233,7 +230,7 @@ pub(crate) async fn delivery(serve: &Arc<Serve>, request: &Request, peer: Socket
                 "http: {peer}: {}'s queue for {} did not take a message within {ENQUEUE_DEADLINE:?}; \
                  asking the platform to retry",
                 endpoint.name(),
-                arrival.tenant,
+                arrival.bot,
             );
             // The platform retries, and the retry is de-duplicated if this
             // one did land after all. Better than dropping it: a customer

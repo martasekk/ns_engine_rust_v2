@@ -268,7 +268,7 @@ async fn one_process_serves_two_tenants_with_different_personas_over_one_port() 
                 }
             };
             Ok(Identity {
-                tenant: tenant.to_string(),
+                bot: tenant.to_string(),
                 session: nsidentity::session_id(tenant, "u1"),
                 trust: Trust::Verified,
             })

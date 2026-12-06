@@ -10,9 +10,9 @@ use serde::{Deserialize, Serialize};
 /// Who a connection speaks for, once what it presented has been checked.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Identity {
-    /// The company the session belongs to. Also the first segment of the
-    /// session id, so two companies cannot collide in one flat namespace.
-    pub tenant: String,
+    /// The bot the session belongs to. Also the first segment of the
+    /// session id, so two bots cannot collide in one flat namespace.
+    pub bot: String,
     pub session: SessionId,
     pub trust: Trust,
 }
@@ -62,8 +62,8 @@ pub enum Denied {
     IssuedInTheFuture { iat: u64, now: u64, skew: u64 },
     #[error("claims a life of {lifetime}s, more than the {max}s a token may hold")]
     LifetimeTooLong { lifetime: u64, max: u64 },
-    #[error("presented token does not match the shared token of tenant {tenant:?}")]
-    WrongSharedToken { tenant: String },
+    #[error("presented token does not match the shared token of bot {bot:?}")]
+    WrongSharedToken { bot: String },
 }
 
 /// Turns one channel's arrival into an identity.

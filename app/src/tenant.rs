@@ -92,9 +92,9 @@ const PROCESS_OWNED: [&str; 7] = [
     "engine.shard_worker_slots",
 ];
 
-/// One tenant, resolved: the id it is addressed by and the config a factory
+/// One bot, resolved: the id it is addressed by and the config a factory
 /// builds its engine from.
-pub(crate) struct TenantConfig {
+pub(crate) struct BotConfig {
     pub(crate) id: String,
     pub(crate) app: AppConfig,
     /// The WhatsApp numbers this bot answers, with `app.whatsapp`'s secrets.
@@ -248,11 +248,7 @@ impl std::fmt::Display for TenantError {
 impl std::error::Error for TenantError {}
 
 /// One tenant: the base config with `<dir>/<id>.toml` laid over it.
-pub(crate) fn load_one(
-    base_text: &str,
-    root: &Path,
-    id: &str,
-) -> Result<TenantConfig, TenantError> {
+pub(crate) fn load_one(base_text: &str, root: &Path, id: &str) -> Result<BotConfig, TenantError> {
     let path = root.join(TENANT_DIR).join(format!("{id}.toml"));
     let shown = path.display().to_string();
     let overlay_text = std::fs::read_to_string(&path).map_err(|_| TenantError::Missing {
@@ -275,7 +271,7 @@ pub(crate) fn load_overlay(
     overlay_text: &str,
     root: &Path,
     id: &str,
-) -> Result<TenantConfig, TenantError> {
+) -> Result<BotConfig, TenantError> {
     let shown = root
         .join(TENANT_DIR)
         .join(format!("{id}.toml"))
@@ -291,7 +287,7 @@ pub(crate) fn load_overlay(
     };
     resolve_library(&mut app, writes_its_own_persona(asked), root, id)?;
     app.datastore = resolve_datastore(base_text, Some(overlay_text), id)?;
-    Ok(TenantConfig {
+    Ok(BotConfig {
         id: id.to_string(),
         whatsapp_numbers: own_number(&app),
         web: true,
@@ -309,18 +305,18 @@ pub(crate) fn load_overlay(
 ///
 /// `tenants/` is not looked at: the callers that run the config call
 /// [`refuse_legacy_tenants`] first, and the admin, which still edits it, does not.
-pub(crate) fn load_bots(base_text: &str, root: &Path) -> Result<Vec<TenantConfig>, TenantError> {
+pub(crate) fn load_bots(base_text: &str, root: &Path) -> Result<Vec<BotConfig>, TenantError> {
     let mut base = AppConfig::parse(base_text).map_err(TenantError::Base)?;
     let bots = std::mem::take(&mut base.bots);
     if bots.is_empty() {
-        let id = crate::DEFAULT_TENANT;
+        let id = crate::DEFAULT_BOT;
         resolve_library(&mut base, writes_its_own_persona(base_text), root, id)?;
         base.datastore = resolve_datastore(base_text, None, id)?;
         let whatsapp_numbers = own_number(&base);
         if base.whatsapp.is_some() && whatsapp_numbers.is_empty() {
             return Err(unanswered_whatsapp());
         }
-        return Ok(vec![TenantConfig {
+        return Ok(vec![BotConfig {
             id: id.to_string(),
             whatsapp_numbers,
             web: true,
@@ -399,7 +395,7 @@ pub(crate) fn load_bots(base_text: &str, root: &Path) -> Result<Vec<TenantConfig
         app.evolution.store_wide = i == 0;
         resolve_library(&mut app, keep_inline, root, &bot.id)?;
         app.datastore = datastore.clone();
-        set.push(TenantConfig {
+        set.push(BotConfig {
             id: bot.id,
             app,
             whatsapp_numbers: bot
@@ -1749,7 +1745,7 @@ mod tests {
         let bots = load_bots(&base, dir.path()).expect("loads");
         let ids: Vec<&str> = bots.iter().map(|b| b.id.as_str()).collect();
         assert_eq!(ids, ["sales", "returns", "bare"], "in the order listed");
-        let tools = |b: &TenantConfig| -> Vec<String> {
+        let tools = |b: &BotConfig| -> Vec<String> {
             b.app
                 .http_components
                 .iter()
@@ -1767,7 +1763,7 @@ mod tests {
         for text in [BASE.to_string(), format!("bots = []\n{BASE}")] {
             let one = load_bots(&text, dir.path()).expect("loads");
             assert_eq!(one.len(), 1);
-            assert_eq!(one[0].id, crate::DEFAULT_TENANT);
+            assert_eq!(one[0].id, crate::DEFAULT_BOT);
             assert_eq!(one[0].app.persona.text, "the shared persona");
             assert_eq!(one[0].app.store.path, "ns.sqlite");
         }
@@ -1844,7 +1840,7 @@ mod tests {
              [[bots]]\nid = \"returns\"\nflow = \"returns\"\nrest_flow = \"calm\"\n"
         );
         let bots = load_bots(&base, dir.path()).expect("loads");
-        let flow = |b: &TenantConfig| b.app.resolved_flow.as_ref().map(|f| f.id.clone());
+        let flow = |b: &BotConfig| b.app.resolved_flow.as_ref().map(|f| f.id.clone());
         assert_eq!(flow(&bots[0]).as_deref(), Some("trip"));
         assert_eq!(bots[0].app.library.rest_flow.as_deref(), Some("triage"));
         assert_eq!(flow(&bots[1]).as_deref(), Some("returns"));
@@ -1926,7 +1922,7 @@ mod tests {
 
         let implicit = format!("{BASE}{}", wa("phone_number_id = \"1111\"\n"));
         let set = load_bots(&implicit, dir.path()).expect("the implicit bot");
-        assert_eq!(set[0].id, crate::DEFAULT_TENANT);
+        assert_eq!(set[0].id, crate::DEFAULT_BOT);
         assert_eq!(set[0].whatsapp_numbers, ["1111"]);
     }
 
@@ -1974,7 +1970,7 @@ mod tests {
     #[test]
     fn two_bots_get_their_own_learned_and_ledger_paths() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let paths = |b: &TenantConfig| {
+        let paths = |b: &BotConfig| {
             (
                 b.app.evolution.learned_path.clone(),
                 b.app.evolution.ledger_path.clone(),
@@ -2023,7 +2019,7 @@ mod tests {
     #[test]
     fn one_bot_has_no_session_prefix() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let prefix = |b: &TenantConfig| {
+        let prefix = |b: &BotConfig| {
             b.app
                 .evolution
                 .pass_config(false, &b.app.memory, &b.app.models)
@@ -2046,7 +2042,7 @@ mod tests {
     #[test]
     fn only_the_first_bot_runs_the_store_wide_steps() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let wide = |b: &TenantConfig| {
+        let wide = |b: &BotConfig| {
             b.app
                 .evolution
                 .pass_config(false, &b.app.memory, &b.app.models)

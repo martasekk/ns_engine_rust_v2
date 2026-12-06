@@ -21,7 +21,7 @@ use config::AppConfig;
 
 /// The one tenant a process with no tenant set is: `ns-app` on its own is
 /// the company called `local` (multi-tenant plan §2).
-pub(crate) const DEFAULT_TENANT: &str = "local";
+pub(crate) const DEFAULT_BOT: &str = "local";
 
 /// What was asked for, in the order it has to be asked in: a subcommand
 /// that answers and stops, `serve`, or the terminal.
@@ -179,20 +179,19 @@ async fn main() {
         serve::serve_shard(set, max_requests).await;
         return;
     }
-    let mut tenant = serve::pick_bot(set, bot.as_deref()).unwrap_or_else(|e| {
+    let mut bot = serve::pick_bot(set, bot.as_deref()).unwrap_or_else(|e| {
         eprintln!("{e}");
         std::process::exit(1);
     });
     // The same swap the base config gets: NS_PROVIDER=ollama ns-app.
-    tenant
-        .app
+    bot.app
         .llm
         .apply_overrides(env_override("NS_PROVIDER"), env_override("NS_MODEL"));
-    let tenant = tenant;
+    let bot = bot;
     let mode = factory::Mode::Cli {
         session: cli_session,
     };
-    let built = factory::build_engine(&tenant, mode, max_requests)
+    let built = factory::build_engine(&bot, mode, max_requests)
         .await
         .unwrap_or_else(|e| e.exit());
     // Exactly the dispatcher `Engine::run` built for itself (`crates/engine`,

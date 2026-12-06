@@ -1,8 +1,8 @@
-//! One inbound queue per company.
+//! One inbound queue per bot.
 //!
-//! Nothing outside this module reaches the queue map: a company's queue is
+//! Nothing outside this module reaches the queue map: a bot's queue is
 //! made by [`Hub::open`], which hands its receiving end to the one
-//! [`TenantChannel`] that drains it, and messages go in through
+//! [`BotChannel`] that drains it, and messages go in through
 //! [`Hub::sender_for`].
 
 use std::sync::atomic::Ordering;
@@ -11,17 +11,17 @@ use std::sync::Arc;
 use nscore::Incoming;
 use tokio::sync::mpsc;
 
+use crate::bot::BotChannel;
 use crate::hub::Hub;
-use crate::tenant::TenantChannel;
 
-/// Messages waiting for one company's engine, across every way in to that
-/// company. Full means those reading tasks stop reading until it drains —
-/// backpressure, never a drop, and never a company's flood held against
+/// Messages waiting for one bot's engine, across every way in to that
+/// bot. Full means those reading tasks stop reading until it drains —
+/// backpressure, never a drop, and never a bot's flood held against
 /// another's queue.
 pub const INBOUND_DEPTH: usize = 64;
 
-/// One company's queue, as the hub keeps it: the sending end. The receiving
-/// end belongs to the company's [`TenantChannel`] from the moment the queue
+/// One bot's queue, as the hub keeps it: the sending end. The receiving
+/// end belongs to the bot's [`BotChannel`] from the moment the queue
 /// is opened, so once that channel is dropped every send fails and
 /// [`Hub::hand_over`] reports the caller finished with.
 pub(crate) struct Queue {
@@ -29,40 +29,40 @@ pub(crate) struct Queue {
 }
 
 impl Hub {
-    /// Makes this company's queue and returns the channel its engine drains
-    /// it through. Call it once per company, before any way in serves.
+    /// Makes this bot's queue and returns the channel its engine drains
+    /// it through. Call it once per bot, before any way in serves.
     ///
-    /// `None` when the hub is shut down, or when this company's queue was
-    /// already opened: a company has one engine, and two drains of one queue
+    /// `None` when the hub is shut down, or when this bot's queue was
+    /// already opened: a bot has one engine, and two drains of one queue
     /// would split its conversation in half.
-    pub fn open(&self, tenant: &str) -> Option<Arc<TenantChannel>> {
+    pub fn open(&self, bot: &str) -> Option<Arc<BotChannel>> {
         let mut queues = self.queues();
         // Under the lock, as the shutdown clears the map under it too: a
         // queue made after that clear would be one nothing will ever fill.
-        if self.closed.load(Ordering::SeqCst) || queues.contains_key(tenant) {
+        if self.closed.load(Ordering::SeqCst) || queues.contains_key(bot) {
             return None;
         }
         let (tx, rx) = mpsc::channel(INBOUND_DEPTH);
-        queues.insert(tenant.to_string(), Queue { tx });
+        queues.insert(bot.to_string(), Queue { tx });
         drop(queues);
-        Some(Arc::new(TenantChannel::new(self.me(), rx)))
+        Some(Arc::new(BotChannel::new(self.me(), rx)))
     }
 
-    /// The sender for this company's queue. Look it up per message and
+    /// The sender for this bot's queue. Look it up per message and
     /// never hold it: a caller blocked on a full queue is then blocked on
-    /// that company's queue as it stands now, so a flood delays that
-    /// company's own callers and nothing else. It is a map lookup and a
+    /// that bot's queue as it stands now, so a flood delays that
+    /// bot's own callers and nothing else. It is a map lookup and a
     /// clone under an uncontended lock, against a turn that takes seconds.
     ///
     /// `None` once the hub is shut down, or when no queue was
-    /// [opened](Self::open) for this company: either way nothing would read
+    /// [opened](Self::open) for this bot: either way nothing would read
     /// what went in.
-    pub fn sender_for(&self, tenant: &str) -> Option<mpsc::Sender<Incoming>> {
+    pub fn sender_for(&self, bot: &str) -> Option<mpsc::Sender<Incoming>> {
         let queues = self.queues();
         if self.closed.load(Ordering::SeqCst) {
             return None;
         }
-        queues.get(tenant).map(|queue| queue.tx.clone())
+        queues.get(bot).map(|queue| queue.tx.clone())
     }
 }
 
@@ -72,8 +72,8 @@ mod tests {
 
     use crate::hub::Hub;
 
-    /// A company's queue exists because it was opened, once, and nowhere
-    /// else: a second open, or a sender for a company never opened, is
+    /// A bot's queue exists because it was opened, once, and nowhere
+    /// else: a second open, or a sender for a bot never opened, is
     /// nothing, and after the shutdown nothing can be opened.
     #[tokio::test]
     async fn a_queue_is_opened_once_and_only_by_open() {

@@ -303,7 +303,7 @@ pub(crate) async fn run_oneshot(
 /// `args` are the flags after `evolve` with `--bot` already taken out. The symbolic lane needs no
 /// key; without one the notes lane is skipped with a warning. Returns the exit code.
 pub(crate) async fn evolve(
-    bot: &crate::tenant::TenantConfig,
+    bot: &crate::tenant::BotConfig,
     args: &[String],
     schema_profile: nscore::SchemaProfile,
 ) -> i32 {
@@ -484,7 +484,7 @@ fn render_dump(events: &[nscore::Event]) -> String {
 /// Nothing but the token is printed, so `TOKEN=$(ns-app token acme)` is the
 /// whole of using it. Everything else goes to stderr.
 pub(crate) fn mint_token(
-    set: &[crate::tenant::TenantConfig],
+    set: &[crate::tenant::BotConfig],
     args: &[String],
 ) -> Result<String, String> {
     let usage = "usage: ns-app token <tenant> [--subject ID] [--minutes N]";
@@ -507,39 +507,39 @@ pub(crate) fn mint_token(
             _ => return Err(usage.to_string()),
         }
     }
-    let tenant = set.iter().find(|t| &t.id == id).ok_or_else(|| {
+    let bot = set.iter().find(|t| &t.id == id).ok_or_else(|| {
         // The configured ids, because the likeliest mistake here is a typo
         // or a bot that is not listed in config.toml.
         let known: Vec<&str> = set.iter().map(|t| t.id.as_str()).collect();
         format!(
-            "no tenant {id:?} is configured — this working directory serves: {}",
+            "no bot {id:?} is configured — this working directory serves: {}",
             known.join(", ")
         )
     })?;
-    if !tenant.web {
+    if !bot.web {
         // `serve` gives this bot no key row, so the token would be refused
-        // as an unknown tenant at the first line.
+        // as an unknown bot at the first line.
         return Err(format!(
             "bot {id:?} has web = false: serve accepts no token for it, so none is minted — \
              it is reached only by its WhatsApp numbers"
         ));
     }
-    if tenant.app.serve.auth != crate::config::AuthMode::Jwt {
+    if bot.app.serve.auth != crate::config::AuthMode::Jwt {
         // Minting against a server that will not verify tokens is a token
         // that cannot be used, and the refusal it would meet says only that
         // something was denied.
         return Err(format!(
-            "tenant {id:?} runs [serve] auth = \"shared\", which verifies no token — set \
+            "bot {id:?} runs [serve] auth = \"shared\", which verifies no token — set \
              auth = \"jwt\" and give [auth] signing_key_envs a variable to mint against"
         ));
     }
     // The *current* key, which is the one tokens are signed with; a second
     // name in `signing_key_envs` is the key being rotated out, still
     // accepted but no longer minted with.
-    let auth = factory::tenant_auth(&tenant.app, &tenant.id).map_err(|e| e.to_string())?;
+    let auth = factory::tenant_auth(&bot.app, &bot.id).map_err(|e| e.to_string())?;
     nsidentity::mint_hs256(
         &auth.current,
-        &tenant.id,
+        &bot.id,
         &subject,
         nsidentity::now_secs(),
         minutes.saturating_mul(60),

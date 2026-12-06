@@ -46,7 +46,7 @@ pub struct Hub {
 
 impl Hub {
     pub fn new() -> Arc<Hub> {
-        // Cyclic because two of the things a hub hands out hold it: a tenant
+        // Cyclic because two of the things a hub hands out hold it: a bot
         // channel, which delivers replies through the sink map, and a sink
         // handle, which removes its own entry. Keeping the reference here
         // rather than asking every caller for `&Arc<Self>` keeps `open` and
@@ -93,7 +93,7 @@ impl Hub {
         self.shutdown.notified()
     }
 
-    /// Ends the hub: no queue can be opened or fed any more, every tenant channel
+    /// Ends the hub: no queue can be opened or fed any more, every bot channel
     /// reports closed once it has drained what it already had, and every
     /// task parked on [`notified`](Self::notified) wakes.
     ///
@@ -146,7 +146,7 @@ impl Hub {
         tokio::select! {
             // Biased, so a message that has already been read off the wire
             // still lands when its queue has room: the shutdown ends what is
-            // *waiting*, and what a tenant channel already has it still
+            // *waiting*, and what a bot channel already has it still
             // drains.
             biased;
             sent = tx.send(incoming) => sent.is_ok(),

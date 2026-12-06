@@ -10,7 +10,7 @@
 
 use crate::config::{AppConfig, AuthMode, Role, RoleTarget, ServeSection};
 use crate::env_override;
-use crate::tenant::TenantConfig;
+use crate::tenant::BotConfig;
 use nscore::{Channel, HarnessBuilder, SessionId, Tool};
 use nsengine::store::NoopConsolidator;
 use nsengine::turn::{Engine, EngineConfig};
@@ -79,10 +79,10 @@ pub(crate) enum StartupError {
     /// Plan A6: `auth = "jwt"` with nothing to verify against — either
     /// `[auth] signing_key_envs` names no variable, or one it names is not
     /// exported. Refused by name rather than started with an empty key
-    /// table, which would refuse every client instead. `tenant` lists the
+    /// table, which would refuse every client instead. `bots` lists the
     /// web bots that needed the keys.
     MissingSigningKeys {
-        tenant: String,
+        bots: String,
         env: String,
     },
     /// Plan A6: the shared token proves the caller read an env var and
@@ -95,8 +95,8 @@ pub(crate) enum StartupError {
     /// one web bot under `auth = "shared"` could only ever route every client
     /// to whichever bot the token was said to stand for. Refused at startup
     /// rather than served as one bot wearing everybody's name.
-    SharedAuthManyTenants {
-        tenants: Vec<String>,
+    SharedAuthManyBots {
+        bots: Vec<String>,
     },
     /// The listener would not bind.
     Serve(String),
@@ -139,9 +139,9 @@ impl std::fmt::Display for StartupError {
                 "{env} is not set — `ns-app serve` needs a token; every client presents it in \
                  its first line."
             ),
-            Self::MissingSigningKeys { tenant, env } => write!(
+            Self::MissingSigningKeys { bots, env } => write!(
                 f,
-                "web bots {tenant}: {env} is not set — [serve] auth = \"jwt\" verifies every \
+                "web bots {bots}: {env} is not set — [serve] auth = \"jwt\" verifies every \
                  token against the keys [auth] signing_key_envs names."
             ),
             Self::SharedAuthOffLoopback { listen } => write!(
@@ -150,13 +150,13 @@ impl std::fmt::Display for StartupError {
                  everyone proves nothing, so it is loopback only — set auth = \"jwt\" to serve \
                  an address other machines can reach."
             ),
-            Self::SharedAuthManyTenants { tenants } => write!(
+            Self::SharedAuthManyBots { bots } => write!(
                 f,
                 "{} web bots are configured ({}) with [serve] auth = \"shared\": one token for \
                  everyone cannot tell them apart, so every client would arrive as the same \
                  bot - set auth = \"jwt\", or web = false on all but one bot.",
-                tenants.len(),
-                tenants.join(", ")
+                bots.len(),
+                bots.join(", ")
             ),
             Self::Serve(e) => write!(f, "serve: {e}"),
             Self::Harness(e) => write!(f, "ns-harness: cannot assemble the harness: {e}"),
@@ -177,20 +177,20 @@ impl std::error::Error for StartupError {}
 /// no web bot at all the table is empty in either mode and no key is read:
 /// every client is refused, and WhatsApp is the only way in.
 pub(crate) fn serve_resolver(
-    set: &[TenantConfig],
+    set: &[BotConfig],
 ) -> Result<Arc<dyn IdentityResolver<Hello>>, StartupError> {
     let Some(first) = set.first() else {
         // `serve` refuses an empty set before it reaches this.
         return Err(StartupError::Config("no bot to serve".into()));
     };
     let cfg = &first.app;
-    let web: Vec<&TenantConfig> = set.iter().filter(|t| t.web).collect();
+    let web: Vec<&BotConfig> = set.iter().filter(|t| t.web).collect();
     let Some(only) = web.first() else {
         return Ok(Arc::new(Hs256Verifier::new(HashMap::new())));
     };
     match cfg.serve.auth {
-        AuthMode::Shared if web.len() > 1 => Err(StartupError::SharedAuthManyTenants {
-            tenants: web.iter().map(|t| t.id.clone()).collect(),
+        AuthMode::Shared if web.len() > 1 => Err(StartupError::SharedAuthManyBots {
+            bots: web.iter().map(|t| t.id.clone()).collect(),
         }),
         AuthMode::Shared => {
             let Some(token) = cfg.serve.token() else {
@@ -198,7 +198,7 @@ pub(crate) fn serve_resolver(
                     env: cfg.serve.token_env.clone(),
                 });
             };
-            // `SHARED_TENANT` in the channel is the CLI's `local`, which is
+            // `SHARED_BOT` in the channel is the CLI's `local`, which is
             // this bot's id in exactly the case shared auth is for.
             Ok(Arc::new(SharedTokenResolver::new(token, only.id.clone())))
         }
@@ -223,7 +223,7 @@ pub(crate) fn serve_resolver(
 pub(crate) fn tenant_auth(cfg: &AppConfig, bots: &str) -> Result<TenantAuth, StartupError> {
     if cfg.auth.signing_key_envs.is_empty() {
         return Err(StartupError::MissingSigningKeys {
-            tenant: bots.to_string(),
+            bots: bots.to_string(),
             env: "[auth] signing_key_envs".to_string(),
         });
     }
@@ -231,13 +231,13 @@ pub(crate) fn tenant_auth(cfg: &AppConfig, bots: &str) -> Result<TenantAuth, Sta
         .auth
         .signing_keys()
         .map_err(|env| StartupError::MissingSigningKeys {
-            tenant: bots.to_string(),
+            bots: bots.to_string(),
             env,
         })?;
     let mut keys = keys.into_iter();
     let Some(current) = keys.next() else {
         return Err(StartupError::MissingSigningKeys {
-            tenant: bots.to_string(),
+            bots: bots.to_string(),
             env: "[auth] signing_key_envs".to_string(),
         });
     };
@@ -261,7 +261,7 @@ pub(crate) fn tenant_auth(cfg: &AppConfig, bots: &str) -> Result<TenantAuth, Sta
 /// a named refusal rather than an account that would fail every signature at
 /// run time.
 pub(crate) fn shard_platforms(
-    set: &[TenantConfig],
+    set: &[BotConfig],
     http: &crate::config::HttpSection,
 ) -> Result<Vec<Arc<nschannel_http::PlatformEndpoint>>, StartupError> {
     let accounts = whatsapp_accounts(set)?;
@@ -308,7 +308,7 @@ pub(crate) fn shard_platforms(
 /// One WhatsApp account per (bot, number), each with the shared `[whatsapp]`
 /// secrets (`set[0]`'s copy: every bot parses the same config.toml).
 fn whatsapp_accounts(
-    set: &[TenantConfig],
+    set: &[BotConfig],
 ) -> Result<Vec<nschannel_http::whatsapp::Account>, StartupError> {
     let Some(first) = set.iter().find(|t| !t.whatsapp_numbers.is_empty()) else {
         return Ok(Vec::new());
@@ -346,12 +346,12 @@ fn whatsapp_accounts(
                 return Err(StartupError::Config(format!(
                     "bots {:?} and {:?} both claim WhatsApp number {number}: a delivery for it \
                      could only be given to one of them",
-                    other.tenant, bot.id
+                    other.bot, bot.id
                 )));
             }
             accounts.push(nschannel_http::whatsapp::Account {
                 phone_number_id: number.clone(),
-                tenant: bot.id.clone(),
+                bot: bot.id.clone(),
                 access_token: access_token.clone(),
                 app_secret: app_secret.clone(),
                 session_salt: session_salt.clone(),
@@ -388,7 +388,7 @@ pub(crate) async fn check_serve_address(cfg: &ServeSection) -> Result<(), Startu
     Ok(())
 }
 
-/// One tenant, built: the engine and the two things running it takes.
+/// One bot, built: the engine and the two things running it takes.
 ///
 /// `Engine::run` consumes the engine, and `config`/`parts` are the engine's
 /// own, so an `Arc<Engine>` can be neither run nor asked for its channel or
@@ -397,13 +397,13 @@ pub(crate) async fn check_serve_address(cfg: &ServeSection) -> Result<(), Startu
 /// hands them back rather than the engine exporting its internals for two
 /// scalars (plan B2). The caller builds `Dispatcher::new(engine, channel,
 /// worker_slots)`, which is what `Engine::run` built for itself.
-pub(crate) struct BuiltTenant {
+pub(crate) struct BuiltBot {
     pub engine: Arc<Engine>,
     pub channel: Arc<dyn Channel>,
     pub worker_slots: usize,
 }
 
-/// One tenant's config and one mode in, one running-ready `Engine` out.
+/// One bot's config and one mode in, one running-ready `Engine` out.
 ///
 /// The order of construction is load-bearing and is the order `main` used:
 /// every semantic check the chat path needs happens before anything is
@@ -411,17 +411,17 @@ pub(crate) struct BuiltTenant {
 /// the first turn. The listener is no longer among them: `serve` hands one
 /// in already bound (plan A1).
 pub(crate) async fn build_engine(
-    tenant: &TenantConfig,
+    bot: &BotConfig,
     mode: Mode,
     max_requests: Option<u32>,
-) -> Result<BuiltTenant, StartupError> {
+) -> Result<BuiltBot, StartupError> {
     // The bot's resolved config — the shared `config.toml` with this bot's
     // `[[bots]]` fields already laid over it (S3). Everything below reads it
     // exactly as it read the process-wide config before.
-    let cfg = &tenant.app;
+    let cfg = &bot.app;
     // Both were resolved in `main` before the subcommands, which is where
     // they are still reported from; re-resolving here is pure, and keeps
-    // the factory a function of the tenant's config alone.
+    // the factory a function of the bot's config alone.
     let schema_profile = cfg.llm.schema_profile().map_err(StartupError::Llm)?;
 
     let (tcp, cli_session, shared_store) = match mode {
@@ -436,7 +436,7 @@ pub(crate) async fn build_engine(
     // Plan B7: which company's file this engine's clients trace into. The
     // terminal is `None` — one tenant on one box, where NS_TRACE names the
     // file itself and always has.
-    let trace_tenant: Option<&str> = serve.then_some(tenant.id.as_str());
+    let trace_bot: Option<&str> = serve.then_some(bot.id.as_str());
 
     // One model writes the reply and chooses the actions, so there is one
     // target to resolve. The summarizer still resolves on its own, and can
@@ -475,13 +475,8 @@ pub(crate) async fn build_engine(
     let mut b = HarnessBuilder::new();
     b.set_emitter(Box::new(
         nsllm::emitter::CloudEmitter::new(
-            crate::client_for(
-                &emitter_target,
-                transport.clone(),
-                &emitter_key,
-                trace_tenant,
-            )
-            .with_usage_sink(usage.clone(), "emitter"),
+            crate::client_for(&emitter_target, transport.clone(), &emitter_key, trace_bot)
+                .with_usage_sink(usage.clone(), "emitter"),
             emitter_target.model.clone(),
         )
         .with_shape(shape(
@@ -533,7 +528,7 @@ pub(crate) async fn build_engine(
         let target = role(cfg, Role::Summarizer)?;
         match target.key() {
             Some(role_key) => {
-                let c = crate::client_for(&target, transport.clone(), &role_key, trace_tenant)
+                let c = crate::client_for(&target, transport.clone(), &role_key, trace_bot)
                     .with_usage_sink(usage.clone(), "summarizer");
                 b.set_summarizer(Box::new(
                     nsllm::summarizer::CloudSummarizer::new(c, target.model.clone())
@@ -565,7 +560,7 @@ pub(crate) async fn build_engine(
             &emitter_target,
             false,
             true,
-            trace_tenant,
+            trace_bot,
         )));
     } else {
         if let (Some(cap), true) = (max_requests, cfg.evolution.enabled) {
@@ -685,7 +680,7 @@ pub(crate) async fn build_engine(
         ),
         None => println!("type text, /quit to exit  ·  `ns-app providers` lists the backends"),
     }
-    Ok(BuiltTenant {
+    Ok(BuiltBot {
         engine,
         channel,
         worker_slots,
@@ -929,7 +924,7 @@ pub(crate) fn build_pass(
     spend: bool,
     // Plan B7: the company whose trace file the pass's own paid lanes append
     // to. `None` is the terminal and `ns-app evolve`, which are one tenant.
-    trace_tenant: Option<&str>,
+    trace_bot: Option<&str>,
 ) -> nsevolution::pass::EvolutionPass {
     let specs: Vec<nscore::ActionSpec> = tools.iter().map(|t| t.spec().clone()).collect();
     let mut pass_cfg = cfg.evolution.pass_config(dry_run, &cfg.memory, &cfg.models);
@@ -1006,7 +1001,7 @@ pub(crate) fn build_pass(
             let mut pass = pass;
             if let Some(judge) = nsevolution::client_eval::ClientEvaluator::for_model(
                 cfg.models.judge_model.as_deref(),
-                crate::client_for(emitter, transport.clone(), &key, trace_tenant)
+                crate::client_for(emitter, transport.clone(), &key, trace_bot)
                     .with_usage_sink(judge_sink.clone(), "judge"),
                 |c| nsevolution::client_eval::JudgeConfig {
                     // Sonnet 5's shape, and harmless on anything else: no
@@ -1039,7 +1034,7 @@ pub(crate) fn build_pass(
             let factory_sink = probe_sink.clone();
             // The factory outlives this call, so the tenant it traces under
             // is owned rather than borrowed from the config.
-            let factory_trace = trace_tenant.map(str::to_string);
+            let factory_trace = trace_bot.map(str::to_string);
             let emitter_factory: nsevolution::notes::EmitterFactory = Arc::new(move || {
                 let c = crate::client_for(
                     &factory_target,
@@ -1057,7 +1052,7 @@ pub(crate) fn build_pass(
                 persona: cfg.persona.text.clone(),
             };
             let proposer = nsevolution::notes::ClientNoteProposer {
-                client: crate::client_for(emitter, transport, &key, trace_tenant)
+                client: crate::client_for(emitter, transport, &key, trace_bot)
                     .with_usage_sink(proposer_sink.clone(), "notes-proposer"),
                 model,
             };
@@ -1077,11 +1072,7 @@ mod tests {
     /// provider resolves a key without one being exported, and every path it
     /// writes to lives under `root`. `listen` is the address the caller has
     /// already bound, which is the whole point of the serve tests below.
-    fn serve_fixture(
-        root: &std::path::Path,
-        listen: SocketAddr,
-        ids: &[&str],
-    ) -> Vec<TenantConfig> {
+    fn serve_fixture(root: &std::path::Path, listen: SocketAddr, ids: &[&str]) -> Vec<BotConfig> {
         // One shared store, and learned and ledger paths each bot derives its own from, all
         // under `root`.
         let mut base = format!(
@@ -1110,7 +1101,7 @@ mod tests {
         root: &std::path::Path,
         scope: &str,
         accounts: &[(&str, &str)],
-    ) -> Vec<crate::tenant::TenantConfig> {
+    ) -> Vec<crate::tenant::BotConfig> {
         let addr: SocketAddr = "127.0.0.1:7399".parse().expect("a literal address");
         let ids: Vec<&str> = accounts.iter().map(|(id, _)| *id).collect();
         let mut set = serve_fixture(root, addr, &ids);
@@ -1226,7 +1217,7 @@ mod tests {
     /// hands each engine, and what `Mode::Serve` takes. Opened on the
     /// listener's hub as `serve` opens each company at startup; `local` is
     /// the company a shared-token listener speaks for.
-    async fn tenant_channel_of(listener: &nschannel_tcp::TcpChannel) -> Arc<dyn Channel> {
+    async fn bot_channel_of(listener: &nschannel_tcp::TcpChannel) -> Arc<dyn Channel> {
         listener
             .hub()
             .open("local")
@@ -1337,7 +1328,7 @@ mod tests {
             .resolve(hello("sales"))
             .await
             .expect("the web bot's token is accepted");
-        assert_eq!(sales.tenant, "sales");
+        assert_eq!(sales.bot, "sales");
         assert!(
             matches!(
                 resolver.resolve(hello("returns")).await,
@@ -1378,7 +1369,7 @@ mod tests {
         let routes: Vec<(String, String)> = whatsapp_accounts(&set)
             .expect("the accounts")
             .into_iter()
-            .map(|a| (a.phone_number_id, a.tenant))
+            .map(|a| (a.phone_number_id, a.bot))
             .collect();
         let route = |n: &str, b: &str| (n.to_string(), b.to_string());
         assert_eq!(
@@ -1442,7 +1433,7 @@ mod tests {
     }
 
     /// The store `serve` opens once for every bot: the first bot's `[store]`.
-    fn shared_store(set: &[TenantConfig]) -> Arc<dyn nscore::MemoryStore> {
+    fn shared_store(set: &[BotConfig]) -> Arc<dyn nscore::MemoryStore> {
         Arc::new(crate::models::store(&set[0].app).expect("the shared store"))
     }
 
@@ -1493,7 +1484,7 @@ mod tests {
             .await
             .expect("the caller's listener");
         let addr = listener.local_addr();
-        let channel = tenant_channel_of(&listener).await;
+        let channel = bot_channel_of(&listener).await;
         let set = serve_fixture(root.path(), addr, &["acme"]);
         assert_eq!(
             Arc::strong_count(&channel),
@@ -1596,7 +1587,7 @@ mod tests {
             .await
             .expect("the caller's listener");
         let addr = listener.local_addr();
-        let channel = tenant_channel_of(&listener).await;
+        let channel = bot_channel_of(&listener).await;
         let set = serve_fixture(root.path(), addr, &["acme", "beta"]);
         assert_eq!(set.len(), 2);
 
