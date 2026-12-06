@@ -214,7 +214,7 @@ merges:
   in its report;
 - it gets its own `check-deps` rule.
 
-### 4.1 Phase 8, first slice: turn-loop dead code (proposed 6 Dec, waiting for the owner)
+### 4.1 Phase 8, first slice: turn-loop dead code (approved and built 6 Dec, except P8.5)
 
 From a critique of the turn loop on 6 Dec: the `how` skill (`.claude/skills/how/`), three critics (Opus, Fable,
 Sonnet). Every item was re-grepped over `crates/` and `app/` before it was listed here. Branch `turn-loop-cleanup`.
@@ -230,6 +230,15 @@ No behaviour changes, no on-disk format changes, no new public items.
 | P8.5 | `EngineConfig::activation_weight`, `activation_half_life_days`: the engine never reads them; the store gets the values straight from the app config (`app/src/models.rs:254-256`). Copies in `app/src/factory.rs:613-614` and `testkit/src/eval.rs:1155-1156` go. `app/src/eval.rs:541, 641` read the default half-life through `EngineConfig::default()`: replaced by the app config's own default (`default_activation_half_life_days`, 7.0, the same value) | engine, app, testkit | none |
 | P8.6 | `Tier::allows_relevant_facts` (`core/src/router.rs:80`): test-only; the rule it encoded was dropped on 2026-09-14 (`turn/prompt.rs:74-89`) | core | `core/src/router.rs:220` `assert!(!Tier::Chat.allows_relevant_facts())` |
 | P8.7 | `app/src/models.rs:249` `.expect("open sqlite store")` becomes a build error, so a bad store path is reported instead of a panic (a Phase 1 item, taken early because it is one site) | app | none |
+
+**State, 6 Dec.** The owner approved all seven items, including the two named assertions. Built on
+`turn-loop-cleanup`:
+- P8.1 `c0f7554`, P8.2 `c0df14c`, P8.3 `39134db`, P8.4 `d138424`, P8.6 `11450cd`, P8.7 `861ce42`. Each commit was
+  checked with `cargo check` or `clippy` and the tests of the crates it touches; `verify` ran once on the branch tip.
+- P8.4 also corrected a stale testkit comment (`eval.rs`, the abstention fixture).
+- **P8.5 is on hold.** Removing the two engine fields also removes four assertions this table did not list. They are
+  in `app/src/recall_eval.rs`, in `the_eval_engine_matches_the_shipped_defaults` and the hybrid-arm check: they
+  compare `EngineConfig`'s activation values with `MemorySection`'s. The owner decides.
 
 Kept out of this slice, for the owner:
 - `EventKind::Corrected` is read in engine and evolution but written by nothing outside tests. Removing a serde
