@@ -244,9 +244,14 @@ pub fn recall_tuning(recall: &crate::config::RecallSection) -> nsmemory_sqlite::
 /// One function because five call sites open this database and four of them
 /// were one `.with_activation` chain that a fifth knob would have made a
 /// fifth place to forget.
-pub fn store(cfg: &crate::config::AppConfig) -> nsmemory_sqlite::SqliteStore {
+pub(crate) fn store(
+    cfg: &crate::config::AppConfig,
+) -> Result<nsmemory_sqlite::SqliteStore, crate::factory::StartupError> {
     let mut store = nsmemory_sqlite::SqliteStore::open(std::path::Path::new(&cfg.store.path))
-        .expect("open sqlite store")
+        .map_err(|e| crate::factory::StartupError::Store {
+            path: cfg.store.path.clone(),
+            detail: e.to_string(),
+        })?
         // M9 T3.1/T3.2. The composition root is where the `[memory]` knobs
         // meet the store; `EngineConfig` carries the same two numbers for
         // anything that reads the config as one object. Both default to
@@ -259,7 +264,7 @@ pub fn store(cfg: &crate::config::AppConfig) -> nsmemory_sqlite::SqliteStore {
     if let Some(enc) = recall_encoder(cfg) {
         store = store.with_encoder(enc);
     }
-    store
+    Ok(store)
 }
 
 #[cfg(test)]

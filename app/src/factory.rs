@@ -56,6 +56,11 @@ pub(crate) enum StartupError {
         path: String,
         detail: String,
     },
+    /// `[store] path` would not open as the SQLite store.
+    Store {
+        path: String,
+        detail: String,
+    },
     /// A configured desktop with no token, which is a config error rather
     /// than the warning an unreachable desktop gets.
     MissingPointerToken {
@@ -125,6 +130,7 @@ impl std::fmt::Display for StartupError {
             Self::Config(e) => write!(f, "config.toml: {e}"),
             Self::Llm(e) => write!(f, "{e}"),
             Self::Rules { path, detail } => write!(f, "{path}: {detail}"),
+            Self::Store { path, detail } => write!(f, "store {path}: {detail}"),
             Self::MissingPointerToken { env, addr } => write!(
                 f,
                 "{env} is not set — [pointer] addr = {addr:?} needs the agent's token."
@@ -486,7 +492,7 @@ pub(crate) async fn build_engine(
         // prefix is worth one. Either off means the request is today's.
         .with_prompt_cache(emitter_target.prompt_cache && cfg.llm.prompt_cache_emitter),
     ));
-    b.set_memory(Arc::new(crate::models::store(cfg)));
+    b.set_memory(Arc::new(crate::models::store(cfg)?));
     // Says whether the local model service is answering, when one is asked
     // for. Before the channel so the line lands with the other startup
     // reports rather than in the middle of the first turn.
