@@ -165,6 +165,13 @@ path = "ns.sqlite"
 # the process is one bot called `local`, built from this file alone, with the
 # [evolution] paths as written.
 #
+# `whatsapp_numbers` lists the Meta phone_number_ids a bot answers, with the
+# one [whatsapp] section's secrets; a number belongs to one bot, and with
+# [[bots]] `[whatsapp] phone_number_id` is left out. `web = false` (default
+# true) gives a bot no row in the serve key table, so no web or TCP token can
+# name it. One [auth] key set serves every web bot; a token's `iss` is the bot
+# id. With no [[bots]], phone_number_id is the number of `local`.
+#
 # A tenants/ folder is no longer read: serve, the terminal, `token` and
 # `evolve` stop and name it until its companies are moved here.
 # [[bots]]
@@ -172,6 +179,7 @@ path = "ns.sqlite"
 # persona = "sales-voice"
 # modules = ["orders", "checkout"]
 # flow = "checkout"
+# whatsapp_numbers = ["1111"]
 #
 # [[bots]]
 # id = "returns"
@@ -179,6 +187,8 @@ path = "ns.sqlite"
 # modules = ["orders"]
 # flow = "returns"
 # rest_flow = "triage"
+# web = false
+# whatsapp_numbers = ["2222"]
 
 # Which of this company's modules a group of its people may reach.
 #
@@ -389,7 +399,8 @@ recall_sessions = 3
 
 # `ns-app serve` — who may connect, and how: `[serve]` (the socket),
 # `[http]` (chat windows, one-shot requests, platform webhooks) and
-# `[whatsapp]` (one company's account, per tenant). None of it is read by
+# `[whatsapp]` (the account's secrets, shared by every bot; each bot lists its
+# own `whatsapp_numbers`). None of it is read by
 # the CLI, so it lives beside a worked client of each kind rather than here:
 # crates/channel-http/examples/serve-config.toml, explained in
 # docs/connecting-clients.md.

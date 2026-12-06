@@ -118,6 +118,13 @@ pub struct BotSection {
     /// Replaces `[library] modules` (`[]` means none).
     #[serde(default)]
     pub modules: Option<Vec<String>>,
+    /// The Meta `phone_number_id`s this bot answers, with the shared `[whatsapp]` secrets. A
+    /// number belongs to one bot.
+    #[serde(default)]
+    pub whatsapp_numbers: Vec<String>,
+    /// Whether a web or TCP token may name this bot. `false` for a bot reached only by WhatsApp.
+    #[serde(default = "default_true")]
+    pub web: bool,
 }
 
 /// The startup line for a catalogue behind the router: the chat tier carries
@@ -205,7 +212,9 @@ impl HttpSection {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 pub struct WhatsAppSection {
     /// Meta's id for the business number. What a delivery is routed to this
-    /// company by, and the only thing in the payload that says so.
+    /// company by, and the only thing in the payload that says so. Left out
+    /// when `[[bots]]` exists: each bot lists its own `whatsapp_numbers`.
+    #[serde(default)]
     pub phone_number_id: String,
     /// The env var holding the token replies are sent with.
     pub access_token_env: String,

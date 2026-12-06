@@ -1,8 +1,8 @@
 //! `ns-app serve`: how many companies this process runs, and the socket
 //! they arrive on.
 //!
-//! One listener, every configured engine built at startup, and one refusal
-//! ([`one_tenant`]) that the terminal shares.
+//! One listener, every configured engine built at startup on one store, and
+//! the terminal's choice of one bot ([`pick_bot`]).
 
 use crate::clients::check_trace_dir;
 use crate::{env_override, factory, tenant};
@@ -10,13 +10,12 @@ use nsengine::dispatch::{Dispatcher, TurnFailure};
 use nsengine::turn::EngineError;
 use std::sync::Arc;
 
-/// The one tenant this process runs, out of the set the working directory
-/// resolved to, or the message to print and stop on.
+/// The one bot `eval-recall --live` runs, or the message to print and stop on.
 ///
-/// Two refusals, and neither is a fallback. More than one tenant is a shard,
-/// which is `ns-app serve`; the terminal is one person at one company. *None*
-/// cannot come out of `tenant::load_bots`, which always yields at least the
-/// bot `local`, and is refused rather than indexed into.
+/// More than one bot is refused: `--live` has no `--bot` flag, and its test
+/// `live_tenant_applies_the_tenant_overlay` pins the refusal. The terminal
+/// chooses with [`pick_bot`] instead. *None* cannot come out of
+/// `tenant::load_bots`, and is refused rather than indexed into.
 pub(crate) fn one_tenant(
     mut set: Vec<tenant::TenantConfig>,
 ) -> Result<tenant::TenantConfig, String> {
@@ -26,13 +25,39 @@ pub(crate) fn one_tenant(
     if set.len() > 1 {
         let ids: Vec<&str> = set.iter().map(|t| t.id.as_str()).collect();
         return Err(format!(
-            "{} tenants are configured ({}) - the terminal is one person at one company, so it \
-             serves one tenant; `ns-app serve` is what hosts a set.",
+            "{} bots are configured ({}) - eval-recall --live runs one bot.",
             set.len(),
             ids.join(", ")
         ));
     }
     Ok(set.remove(0))
+}
+
+/// The one bot the terminal runs, out of the bots `config.toml` configures:
+/// the one `--bot` names, or the first when no `--bot` was given.
+///
+/// An unknown id is refused, listing the ids, rather than falling back to the
+/// first: the operator asked for a bot that is not there. *None* cannot come
+/// out of `tenant::load_bots`, which always yields at least the bot `local`,
+/// and is refused rather than indexed into.
+pub(crate) fn pick_bot(
+    set: Vec<tenant::TenantConfig>,
+    wanted: Option<&str>,
+) -> Result<tenant::TenantConfig, tenant::TenantError> {
+    let ids: Vec<String> = set.iter().map(|t| t.id.clone()).collect();
+    // `load_bots` always yields at least the bot `local`, so an empty set
+    // only reaches here as "no such bot".
+    let found = match wanted {
+        Some(wanted) => set.into_iter().find(|t| t.id == wanted),
+        None => set.into_iter().next(),
+    };
+    found.ok_or_else(|| tenant::TenantError::Bot {
+        bot: wanted.unwrap_or_default().to_string(),
+        detail: format!(
+            "--bot names no configured bot - config.toml configures: {}",
+            ids.join(", ")
+        ),
+    })
 }
 
 /// `ns-app serve`: one listener, and every configured engine built before the
@@ -47,12 +72,9 @@ pub(crate) fn one_tenant(
 /// table - and the socket itself, which is one for the whole process.
 pub(crate) async fn serve_shard(mut set: Vec<tenant::TenantConfig>, max_requests: Option<u32>) {
     if set.is_empty() {
-        // The same refusal the terminal gives, for the same reason: a
-        // company is its overlay, and an empty directory is not one.
-        match one_tenant(set) {
-            Err(e) => eprintln!("{e}"),
-            Ok(_) => unreachable!("an empty set holds no tenant"),
-        }
+        // `tenant::load_bots` always yields at least the bot `local`; refused
+        // rather than indexed into.
+        eprintln!("no bot is configured");
         std::process::exit(1);
     }
     for tenant in &mut set {
@@ -91,11 +113,11 @@ pub(crate) async fn serve_shard(mut set: Vec<tenant::TenantConfig>, max_requests
         e.exit()
     }
     // Which resolver the listener decides identity with is the whole of
-    // `[serve] auth`, now over the whole set: a token minted by one company
-    // reaches that company's engine and no other. A missing token, an
-    // unnamed signing key, or one shared token asked to stand for several
-    // companies is refused before the socket.
-    let auth = match factory::shard_resolver(&set) {
+    // `[serve] auth`, over every web bot: one key set, and a token's `iss`
+    // names the bot it reaches; a `web = false` bot has no row. A missing
+    // token, an unnamed signing key, or one shared token asked to stand for
+    // several web bots is refused before the socket.
+    let auth = match factory::serve_resolver(&set) {
         Ok(auth) => auth,
         Err(e) => e.exit(),
     };
@@ -120,13 +142,20 @@ pub(crate) async fn serve_shard(mut set: Vec<tenant::TenantConfig>, max_requests
         )
         .exit()
     }
-    // Every company's catalogue keys, also while the ports are free, so a
-    // missing key is refused by name instead of failing a build below.
+    // The catalogue's keys, also while the ports are free, so a missing key
+    // is refused by name instead of failing a build below. One `[datastore]`
+    // serves every bot.
     if let Err(e) = factory::datastore_secrets()
-        .and_then(|secrets| factory::shard_datastore_keys(&set, &secrets))
+        .and_then(|secrets| factory::check_datastore_keys(&process.app, &secrets))
     {
         e.exit()
     }
+    // One store for the whole process (S3): `[store]` is shared, so it is
+    // opened once, before the bind, and every engine gets the same handle.
+    let store: Arc<dyn nscore::MemoryStore> = match crate::models::store(&process.app) {
+        Ok(store) => Arc::new(store),
+        Err(e) => e.exit(),
+    };
     // Every company's queue before either way in serves: an ingress refuses
     // a message for a company with no queue, so a queue opened after the
     // bind would turn away whoever spoke first.
@@ -179,7 +208,11 @@ pub(crate) async fn serve_shard(mut set: Vec<tenant::TenantConfig>, max_requests
     for (tenant, channel) in set.iter().zip(channels) {
         let built = match factory::build_engine(
             tenant,
-            factory::Mode::Serve { channel, addr },
+            factory::Mode::Serve {
+                channel,
+                addr,
+                store: store.clone(),
+            },
             max_requests,
         )
         .await
@@ -405,6 +438,27 @@ mod tests {
         };
         assert!(stop.to_string().starts_with("metered:"), "{stop}");
         assert_eq!(stop.code(), 3, "the terminal's status for a cap");
+    }
+
+    /// S3: the terminal runs the first bot by default, the one `--bot`
+    /// names otherwise, and refuses an id that is not configured, listing
+    /// the ids that are.
+    #[test]
+    fn pick_bot_defaults_to_the_first_and_refuses_an_unknown_id() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let text = "[[bots]]\nid = \"sales\"\n[[bots]]\nid = \"returns\"\n";
+        let set = || tenant::load_bots(text, root.path()).expect("two bots");
+        assert_eq!(pick_bot(set(), None).expect("the first").id, "sales");
+        assert_eq!(
+            pick_bot(set(), Some("returns")).expect("the named one").id,
+            "returns"
+        );
+        let err = match pick_bot(set(), Some("support")) {
+            Err(e) => e.to_string(),
+            Ok(t) => panic!("an unknown bot was picked: {}", t.id),
+        };
+        assert!(err.contains("support"), "{err}");
+        assert!(err.contains("sales") && err.contains("returns"), "{err}");
     }
 
     /// R2. The trace file is named for the tenant that was resolved, not for

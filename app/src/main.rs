@@ -139,8 +139,18 @@ async fn main() {
     // M12 T6.1: the metered-session flags. `serve` takes its session ids
     // from its clients, so only the ceiling means anything there.
     let flags_from = if serve { 2 } else { 1 };
+    // S3: `--bot <id>` picks the terminal's bot; `serve` runs every bot.
+    let (bot, flags) =
+        cli::take_bot_flag(&args[flags_from.min(args.len())..]).unwrap_or_else(|e| {
+            eprintln!("{e}");
+            std::process::exit(2);
+        });
+    if serve && bot.is_some() {
+        eprintln!("`ns-app serve` runs every bot in config.toml; --bot is for the terminal");
+        std::process::exit(2);
+    }
     let (max_requests, cli_session) = match cli::parse_repl_args(
-        &args[flags_from.min(args.len())..],
+        &flags,
         env_override("NS_MAX_REQUESTS"),
         env_override("NS_SESSION"),
     ) {
@@ -152,13 +162,13 @@ async fn main() {
     };
 
     // `serve` is the whole set: one socket, and every company's engine built
-    // at startup (single-company plan, S1). The terminal below is unchanged - one
-    // tenant, one dispatcher, and more than one of them still refused.
+    // at startup (single-company plan, S1). The terminal below runs one bot, one
+    // dispatcher: the one `--bot` names, or the first (S3).
     if serve {
         serve::serve_shard(set, max_requests).await;
         return;
     }
-    let mut tenant = serve::one_tenant(set).unwrap_or_else(|e| {
+    let mut tenant = serve::pick_bot(set, bot.as_deref()).unwrap_or_else(|e| {
         eprintln!("{e}");
         std::process::exit(1);
     });

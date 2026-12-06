@@ -92,6 +92,10 @@ const PROCESS_OWNED: [&str; 7] = [
 pub(crate) struct TenantConfig {
     pub(crate) id: String,
     pub(crate) app: AppConfig,
+    /// The WhatsApp numbers this bot answers, with `app.whatsapp`'s secrets.
+    pub(crate) whatsapp_numbers: Vec<String>,
+    /// Whether the serve key table has a row for this bot, so a web or TCP token may name it.
+    pub(crate) web: bool,
 }
 
 /// A tenant set that refused itself, with the tenant and the file named.
@@ -284,6 +288,8 @@ pub(crate) fn load_overlay(
     app.datastore = resolve_datastore(base_text, Some(overlay_text), id)?;
     Ok(TenantConfig {
         id: id.to_string(),
+        whatsapp_numbers: own_number(&app),
+        web: true,
         app,
     })
 }
@@ -305,11 +311,18 @@ pub(crate) fn load_bots(base_text: &str, root: &Path) -> Result<Vec<TenantConfig
         let id = crate::DEFAULT_TENANT;
         resolve_library(&mut base, writes_its_own_persona(base_text), root, id)?;
         base.datastore = resolve_datastore(base_text, None, id)?;
+        let whatsapp_numbers = own_number(&base);
+        if base.whatsapp.is_some() && whatsapp_numbers.is_empty() {
+            return Err(unanswered_whatsapp());
+        }
         return Ok(vec![TenantConfig {
             id: id.to_string(),
+            whatsapp_numbers,
+            web: true,
             app: base,
         }]);
     }
+    check_bot_numbers(&base, &bots)?;
     for (i, bot) in bots.iter().enumerate() {
         if !valid_library_name(&bot.id) {
             return Err(TenantError::Bot {
@@ -371,9 +384,91 @@ pub(crate) fn load_bots(base_text: &str, root: &Path) -> Result<Vec<TenantConfig
         app.evolution.ledger_path = ledger;
         resolve_library(&mut app, keep_inline, root, &bot.id)?;
         app.datastore = datastore.clone();
-        set.push(TenantConfig { id: bot.id, app });
+        set.push(TenantConfig {
+            id: bot.id,
+            app,
+            whatsapp_numbers: bot
+                .whatsapp_numbers
+                .iter()
+                .map(|n| n.trim().to_string())
+                .collect(),
+            web: bot.web,
+        });
     }
     Ok(set)
+}
+
+/// The number of a config without `[[bots]]`: `[whatsapp] phone_number_id`, when it is set.
+fn own_number(app: &AppConfig) -> Vec<String> {
+    app.whatsapp
+        .as_ref()
+        .map(|w| w.phone_number_id.trim())
+        .filter(|n| !n.is_empty())
+        .map(|n| vec![n.to_string()])
+        .unwrap_or_default()
+}
+
+/// With `[[bots]]`, every number is listed under the bot that answers it: none on `[whatsapp]`,
+/// none without a `[whatsapp]` section to take the secrets from, and none claimed twice, since a
+/// delivery for it could reach only one of them.
+fn check_bot_numbers(
+    base: &AppConfig,
+    bots: &[crate::config::BotSection],
+) -> Result<(), TenantError> {
+    if base
+        .whatsapp
+        .as_ref()
+        .is_some_and(|w| !w.phone_number_id.trim().is_empty())
+    {
+        return Err(TenantError::Base(
+            "[whatsapp] phone_number_id is set beside [[bots]]: list each number under the bot \
+             that answers it, as whatsapp_numbers, and leave phone_number_id out"
+                .to_string(),
+        ));
+    }
+    let mut claimed: Vec<(&str, &str)> = Vec::new();
+    for bot in bots {
+        if !bot.whatsapp_numbers.is_empty() && base.whatsapp.is_none() {
+            return Err(TenantError::Bot {
+                bot: bot.id.clone(),
+                detail: "whatsapp_numbers needs a [whatsapp] section in config.toml, which holds \
+                         the account's secrets"
+                    .to_string(),
+            });
+        }
+        for number in &bot.whatsapp_numbers {
+            let number = number.trim();
+            if number.is_empty() {
+                return Err(TenantError::Bot {
+                    bot: bot.id.clone(),
+                    detail: "whatsapp_numbers holds a blank number".to_string(),
+                });
+            }
+            if let Some((_, first)) = claimed.iter().find(|(n, _)| *n == number) {
+                return Err(TenantError::Bot {
+                    bot: bot.id.clone(),
+                    detail: format!(
+                        "WhatsApp number {number} is also claimed by bot {first:?}: a delivery \
+                         for it could only be given to one of them"
+                    ),
+                });
+            }
+            claimed.push((number, &bot.id));
+        }
+    }
+    if base.whatsapp.is_some() && claimed.is_empty() {
+        return Err(unanswered_whatsapp());
+    }
+    Ok(())
+}
+
+/// A `[whatsapp]` section that no number uses: refused rather than opening
+/// no webhook in silence, as a missing `phone_number_id` was before S3.
+fn unanswered_whatsapp() -> TenantError {
+    TenantError::Base(
+        "[whatsapp] is set but no number is: give phone_number_id, or with [[bots]] list each          number under its bot as whatsapp_numbers"
+            .to_string(),
+    )
 }
 
 /// A listed bot's learned and ledger files: `<stem>.<id>.<ext>` of `[evolution]`'s, so
@@ -1762,6 +1857,83 @@ mod tests {
             err.contains("\"Sales\"") && err.contains("\"sales\""),
             "{err}"
         );
+    }
+
+    /// S3: with `[[bots]]`, a number belongs to the bot that lists it. One left on `[whatsapp]`
+    /// is refused, as is a bot's number with no `[whatsapp]` to take the secrets from, and a
+    /// number two bots claim (both named). Without `[[bots]]`, `phone_number_id` is `local`'s.
+    #[test]
+    fn a_number_on_config_toml_beside_bots_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wa = |number: &str| {
+            format!(
+                "[whatsapp]\n{number}access_token_env = \"T\"\napp_secret_env = \"S\"\n\
+                 session_salt_env = \"L\"\n"
+            )
+        };
+        let refused = |text: &str| {
+            load_bots(text, dir.path())
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| panic!("accepted:\n{text}"))
+        };
+
+        let beside = format!(
+            "{BASE}{}[[bots]]\nid = \"sales\"\n",
+            wa("phone_number_id = \"1111\"\n")
+        );
+        let err = refused(&beside);
+        assert!(err.contains("phone_number_id"), "{err}");
+
+        let no_section = format!("{BASE}[[bots]]\nid = \"sales\"\nwhatsapp_numbers = [\"1111\"]\n");
+        let err = refused(&no_section);
+        assert!(err.contains("sales") && err.contains("[whatsapp]"), "{err}");
+
+        let twice = format!(
+            "{BASE}{}[[bots]]\nid = \"sales\"\nwhatsapp_numbers = [\"1111\"]\n\
+             [[bots]]\nid = \"returns\"\nwhatsapp_numbers = [\"1111\"]\n",
+            wa("")
+        );
+        let err = refused(&twice);
+        assert!(
+            err.contains("\"sales\"") && err.contains("\"returns\"") && err.contains("1111"),
+            "{err}"
+        );
+
+        let listed = format!(
+            "{BASE}{}[[bots]]\nid = \"sales\"\nwhatsapp_numbers = [\"1111\"]\n",
+            wa("")
+        );
+        let set = load_bots(&listed, dir.path()).expect("a number under its bot");
+        assert_eq!(set[0].whatsapp_numbers, ["1111"]);
+        assert!(set[0].web, "web defaults to true");
+
+        let implicit = format!("{BASE}{}", wa("phone_number_id = \"1111\"\n"));
+        let set = load_bots(&implicit, dir.path()).expect("the implicit bot");
+        assert_eq!(set[0].id, crate::DEFAULT_TENANT);
+        assert_eq!(set[0].whatsapp_numbers, ["1111"]);
+    }
+
+    /// A `[whatsapp]` section that no number uses would open no webhook and
+    /// say nothing; refused, with `[[bots]]` and without.
+    #[test]
+    fn a_whatsapp_section_with_no_number_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wa = "[whatsapp]\naccess_token_env = \"T\"\napp_secret_env = \"S\"\n\
+                  session_salt_env = \"L\"\n";
+        for text in [
+            format!("{BASE}{wa}"),
+            format!("{BASE}{wa}[[bots]]\nid = \"sales\"\n"),
+        ] {
+            let err = load_bots(&text, dir.path())
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| panic!("accepted:\n{text}"));
+            assert!(
+                err.contains("[whatsapp]") && err.contains("no number"),
+                "{err}"
+            );
+        }
     }
 
     #[test]

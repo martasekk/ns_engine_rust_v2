@@ -50,6 +50,29 @@ fn parse_evolve_args(args: &[String]) -> Result<(bool, bool), String> {
     Ok((dry_run, spend))
 }
 
+/// `--bot <id>` taken out of the terminal's flags → Ok((bot, the other flags)).
+///
+/// Stripped before [`parse_repl_args`], which then sees exactly the flags it
+/// always did. Given twice, or with no value, is refused.
+pub(crate) fn take_bot_flag(args: &[String]) -> Result<(Option<String>, Vec<String>), String> {
+    let mut bot = None;
+    let mut rest = Vec::with_capacity(args.len());
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        if arg != "--bot" {
+            rest.push(arg.clone());
+            continue;
+        }
+        let Some(value) = it.next() else {
+            return Err("--bot needs a bot id — usage: ns-app [--bot ID]".to_string());
+        };
+        if bot.replace(value.clone()).is_some() {
+            return Err("--bot is given twice — usage: ns-app [--bot ID]".to_string());
+        }
+    }
+    Ok((bot, rest))
+}
+
 /// `ns-app [--max-requests N] [--session ID]` → Ok((max_requests, session))
 ///
 /// M12 T6.1: the two things a metered live session needs that the config
@@ -461,6 +484,14 @@ pub(crate) fn mint_token(
             known.join(", ")
         )
     })?;
+    if !tenant.web {
+        // `serve` gives this bot no key row, so the token would be refused
+        // as an unknown tenant at the first line.
+        return Err(format!(
+            "bot {id:?} has web = false: serve accepts no token for it, so none is minted — \
+             it is reached only by its WhatsApp numbers"
+        ));
+    }
     if tenant.app.serve.auth != crate::config::AuthMode::Jwt {
         // Minting against a server that will not verify tokens is a token
         // that cannot be used, and the refusal it would meet says only that
@@ -473,7 +504,7 @@ pub(crate) fn mint_token(
     // The *current* key, which is the one tokens are signed with; a second
     // name in `signing_key_envs` is the key being rotated out, still
     // accepted but no longer minted with.
-    let auth = factory::tenant_auth(tenant).map_err(|e| e.to_string())?;
+    let auth = factory::tenant_auth(&tenant.app, &tenant.id).map_err(|e| e.to_string())?;
     nsidentity::mint_hs256(
         &auth.current,
         &tenant.id,
@@ -561,6 +592,56 @@ mod tests {
         assert_eq!(arg(&["--spend", "--dry-run"]), Ok((true, true)));
         assert!(arg(&["--wat"]).is_err());
         assert!(arg(&["--dry-run", "--dry-run"]).is_err());
+    }
+
+    /// S3: `--bot X` comes out wherever it stands, and the rest reaches
+    /// `parse_repl_args` in order. No value, or given twice, is refused.
+    #[test]
+    fn take_bot_flag_strips_bot_and_its_value() {
+        let args = |flags: &[&str]| flags.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(take_bot_flag(&args(&[])), Ok((None, vec![])));
+        assert_eq!(
+            take_bot_flag(&args(&[
+                "--session",
+                "s1",
+                "--bot",
+                "sales",
+                "--max-requests",
+                "5"
+            ])),
+            Ok((
+                Some("sales".to_string()),
+                args(&["--session", "s1", "--max-requests", "5"])
+            ))
+        );
+        assert_eq!(
+            take_bot_flag(&args(&["--session", "s1"])),
+            Ok((None, args(&["--session", "s1"])))
+        );
+        assert!(take_bot_flag(&args(&["--bot"])).is_err());
+        assert!(take_bot_flag(&args(&["--bot", "a", "--bot", "b"])).is_err());
+    }
+
+    /// S3: a bot with `web = false` has no key row in `serve`, so a token for
+    /// it could never be used; none is minted. A web bot beside it still gets
+    /// one.
+    #[test]
+    fn a_token_is_not_minted_for_a_web_disabled_bot() {
+        let root = tempfile::tempdir().expect("tempdir");
+        // A variable no other test touches, so this cannot race one.
+        std::env::set_var("NS_TEST_S3C_MINT_KEY", "a signing key");
+        let config = "[serve]\nauth = \"jwt\"\n\
+             [auth]\nsigning_key_envs = [\"NS_TEST_S3C_MINT_KEY\"]\n\
+             [[bots]]\nid = \"sales\"\n\
+             [[bots]]\nid = \"returns\"\nweb = false\n";
+        let set = crate::tenant::load_bots(config, root.path()).expect("loads");
+        let arg = |id: &str| vec![id.to_string()];
+        mint_token(&set, &arg("sales")).expect("the web bot's token");
+        let err = mint_token(&set, &arg("returns")).expect_err("no token for a closed bot");
+        assert!(
+            err.contains("returns") && err.contains("web = false"),
+            "{err}"
+        );
     }
 
     /// M12 T6.1: the two flags a metered live session is run with.

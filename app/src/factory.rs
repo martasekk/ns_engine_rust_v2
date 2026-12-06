@@ -32,10 +32,12 @@ pub(crate) enum Mode {
     /// landed on, a fact scope per session. The listener belongs to the
     /// caller because one socket feeds every company in the process, and a
     /// factory that bound one for itself could only ever build one engine
-    /// (plan A1).
+    /// (plan A1). The store is the caller's for the same reason: every bot
+    /// in the process writes to one `[store]`, opened once (S3).
     Serve {
         channel: Arc<dyn Channel>,
         addr: SocketAddr,
+        store: Arc<dyn nscore::MemoryStore>,
     },
 }
 
@@ -77,7 +79,8 @@ pub(crate) enum StartupError {
     /// Plan A6: `auth = "jwt"` with nothing to verify against — either
     /// `[auth] signing_key_envs` names no variable, or one it names is not
     /// exported. Refused by name rather than started with an empty key
-    /// table, which would refuse every client instead.
+    /// table, which would refuse every client instead. `tenant` lists the
+    /// web bots that needed the keys.
     MissingSigningKeys {
         tenant: String,
         env: String,
@@ -88,11 +91,10 @@ pub(crate) enum StartupError {
     SharedAuthOffLoopback {
         listen: String,
     },
-    /// Plan B9: one shared token cannot tell two companies apart, so a set
-    /// of more than one tenant under `auth = "shared"` could only ever route
-    /// every client to whichever company the token was said to stand for.
-    /// Refused at startup rather than served as one company wearing
-    /// everybody's name.
+    /// Plan B9: one shared token cannot tell two bots apart, so more than
+    /// one web bot under `auth = "shared"` could only ever route every client
+    /// to whichever bot the token was said to stand for. Refused at startup
+    /// rather than served as one bot wearing everybody's name.
     SharedAuthManyTenants {
         tenants: Vec<String>,
     },
@@ -140,7 +142,7 @@ impl std::fmt::Display for StartupError {
             ),
             Self::MissingSigningKeys { tenant, env } => write!(
                 f,
-                "tenant {tenant:?}: {env} is not set — [serve] auth = \"jwt\" verifies every \
+                "web bots {tenant}: {env} is not set — [serve] auth = \"jwt\" verifies every \
                  token against the keys [auth] signing_key_envs names."
             ),
             Self::SharedAuthOffLoopback { listen } => write!(
@@ -151,9 +153,9 @@ impl std::fmt::Display for StartupError {
             ),
             Self::SharedAuthManyTenants { tenants } => write!(
                 f,
-                "{} tenants are configured ({}) with [serve] auth = \"shared\": one token for \
+                "{} web bots are configured ({}) with [serve] auth = \"shared\": one token for \
                  everyone cannot tell them apart, so every client would arrive as the same \
-                 company - set auth = \"jwt\" to serve more than one.",
+                 bot - set auth = \"jwt\", or web = false on all but one bot.",
                 tenants.len(),
                 tenants.join(", ")
             ),
@@ -165,19 +167,32 @@ impl std::fmt::Display for StartupError {
 
 impl std::error::Error for StartupError {}
 
-/// The resolver the listener will decide identity with, built from one
-/// tenant's `[serve] auth` and `[auth]` (plan A6).
+/// The resolver the listener decides identity with, for every bot this
+/// process serves (plan A6; S3: one key set).
 ///
-/// Shared is today: one token from `token_env`, every client it, and a
-/// session id the client chooses. JWT is a key table — current key first,
-/// the one it replaced second — and a session id derived from the claims.
-/// Either way this is the whole difference between the two modes; the
-/// listener itself has one code path.
+/// Only bots with `web = true` can be named by a client. Under JWT the key
+/// table has one row per web bot, each built from the one shared `[auth]`,
+/// and a token's `iss` names the bot; a token naming a bot without a row is
+/// refused as an unknown tenant. Shared auth is one token that names one
+/// bot, so it serves exactly one web bot and refuses more, naming them. With
+/// no web bot at all the table is empty in either mode and no key is read:
+/// every client is refused, and WhatsApp is the only way in.
 pub(crate) fn serve_resolver(
-    tenant: &TenantConfig,
+    set: &[TenantConfig],
 ) -> Result<Arc<dyn IdentityResolver<Hello>>, StartupError> {
-    let cfg = &tenant.app;
+    let Some(first) = set.first() else {
+        // `serve` refuses an empty set before it reaches this.
+        return Err(StartupError::Config("no bot to serve".into()));
+    };
+    let cfg = &first.app;
+    let web: Vec<&TenantConfig> = set.iter().filter(|t| t.web).collect();
+    let Some(only) = web.first() else {
+        return Ok(Arc::new(Hs256Verifier::new(HashMap::new())));
+    };
     match cfg.serve.auth {
+        AuthMode::Shared if web.len() > 1 => Err(StartupError::SharedAuthManyTenants {
+            tenants: web.iter().map(|t| t.id.clone()).collect(),
+        }),
         AuthMode::Shared => {
             let Some(token) = cfg.serve.token() else {
                 return Err(StartupError::MissingServeToken {
@@ -185,25 +200,31 @@ pub(crate) fn serve_resolver(
                 });
             };
             // `SHARED_TENANT` in the channel is the CLI's `local`, which is
-            // this tenant's id in exactly the case shared auth is for.
-            Ok(Arc::new(SharedTokenResolver::new(token, tenant.id.clone())))
+            // this bot's id in exactly the case shared auth is for.
+            Ok(Arc::new(SharedTokenResolver::new(token, only.id.clone())))
         }
         AuthMode::Jwt => {
-            let table = HashMap::from([(tenant.id.clone(), tenant_auth(tenant)?)]);
+            let names = web
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let mut table = HashMap::new();
+            for bot in &web {
+                // `TenantAuth` is not `Clone`, so each row reads `[auth]` again.
+                table.insert(bot.id.clone(), tenant_auth(cfg, &names)?);
+            }
             Ok(Arc::new(Hs256Verifier::new(table)))
         }
     }
 }
 
-/// One company's signing material, or the refusal that names what is
-/// missing. Split out of [`serve_resolver`] so the shard's table (many
-/// companies, one verifier) is built from the same reading of `[auth]` as a
-/// single company's.
-pub(crate) fn tenant_auth(tenant: &TenantConfig) -> Result<TenantAuth, StartupError> {
-    let cfg = &tenant.app;
+/// The signing material of the one shared `[auth]`, or the refusal that
+/// names what is missing and the bots (`bots`) that needed it.
+pub(crate) fn tenant_auth(cfg: &AppConfig, bots: &str) -> Result<TenantAuth, StartupError> {
     if cfg.auth.signing_key_envs.is_empty() {
         return Err(StartupError::MissingSigningKeys {
-            tenant: tenant.id.clone(),
+            tenant: bots.to_string(),
             env: "[auth] signing_key_envs".to_string(),
         });
     }
@@ -211,81 +232,47 @@ pub(crate) fn tenant_auth(tenant: &TenantConfig) -> Result<TenantAuth, StartupEr
         .auth
         .signing_keys()
         .map_err(|env| StartupError::MissingSigningKeys {
-            tenant: tenant.id.clone(),
+            tenant: bots.to_string(),
             env,
         })?;
     let mut keys = keys.into_iter();
+    let Some(current) = keys.next() else {
+        return Err(StartupError::MissingSigningKeys {
+            tenant: bots.to_string(),
+            env: "[auth] signing_key_envs".to_string(),
+        });
+    };
     Ok(TenantAuth {
-        current: keys.next().expect("signing_key_envs is not empty"),
+        current,
         previous: keys.next(),
         iat_floor: cfg.auth.iat_floor,
     })
 }
 
-/// The platforms this shard answers webhooks for, built out of the set.
+/// The platforms this process answers webhooks for.
 ///
-/// The division is the same one `[serve]` and `[auth]` already draw, and it
-/// is worth stating because it is the whole reason a hundred companies can
-/// share one endpoint: the *endpoint* is the process's — one URL, one
-/// verification token, one file of already-answered message ids — while the
-/// *account* is the company's. A delivery is routed to a company by the
-/// business number inside its own signed payload, so two companies on one
-/// URL are separated by something neither of them can write.
+/// The endpoint is the process's - one URL, one verification token, one file
+/// of already-answered message ids - and so is the account: one `[whatsapp]`
+/// section holds the secrets every number is answered with. What a bot owns
+/// is its numbers (`whatsapp_numbers`). A delivery is routed by the business
+/// number inside its own signed payload, so each number reaches the one bot
+/// that lists it.
 ///
-/// A company with no `[whatsapp]` section is simply not reachable that way;
-/// a company with one whose secrets are not exported is a named refusal
-/// rather than an account that would fail every signature at run time.
+/// No bot with a number opens no endpoint; secrets that are not exported are
+/// a named refusal rather than an account that would fail every signature at
+/// run time.
 pub(crate) fn shard_platforms(
     set: &[TenantConfig],
     http: &crate::config::HttpSection,
 ) -> Result<Vec<Arc<nschannel_http::PlatformEndpoint>>, StartupError> {
-    let mut accounts = Vec::new();
-    for tenant in set {
-        let Some(cfg) = &tenant.app.whatsapp else {
-            continue;
-        };
-        let secret = |env: &str| -> Result<String, StartupError> {
-            std::env::var(env)
-                .ok()
-                .map(|v| v.trim().to_string())
-                .filter(|v| !v.is_empty())
-                .ok_or_else(|| {
-                    StartupError::Config(format!(
-                        "tenant {:?} configures [whatsapp] but {env} is unset: an account whose \
-                         secrets are missing would refuse every delivery Meta sent it",
-                        tenant.id
-                    ))
-                })
-        };
-        accounts.push(nschannel_http::whatsapp::Account {
-            phone_number_id: cfg.phone_number_id.clone(),
-            tenant: tenant.id.clone(),
-            access_token: secret(&cfg.access_token_env)?,
-            app_secret: secret(&cfg.app_secret_env)?,
-            session_salt: secret(&cfg.session_salt_env)?,
-        });
-    }
+    let accounts = whatsapp_accounts(set)?;
     if accounts.is_empty() {
         return Ok(Vec::new());
     }
-    // Two companies on one business number would each receive the other's
-    // customers. Refused here, with both named, for the same reason two
-    // companies on one store path are (plan H9).
-    for (i, account) in accounts.iter().enumerate() {
-        if let Some(other) = accounts[..i]
-            .iter()
-            .find(|a| a.phone_number_id == account.phone_number_id)
-        {
-            return Err(StartupError::Config(format!(
-                "tenants {:?} and {:?} both claim WhatsApp number {}: a delivery for it could \
-                 only be given to one of them",
-                other.tenant, account.tenant, account.phone_number_id
-            )));
-        }
-    }
     let graph_version = set
-        .iter()
-        .find_map(|t| t.app.whatsapp.as_ref().map(|w| w.graph_version.clone()))
+        .first()
+        .and_then(|t| t.app.whatsapp.as_ref())
+        .map(|w| w.graph_version.clone())
         .unwrap_or_else(crate::config::default_graph_version);
     let verify_env = http.whatsapp_verify_token_env.trim();
     if verify_env.is_empty() {
@@ -319,35 +306,60 @@ pub(crate) fn shard_platforms(
     )])
 }
 
-/// The resolver for a whole shard: one listener, every company in the set
-/// (plan B9).
-///
-/// `[serve]` is process-owned (`tenant::PROCESS_OWNED`), so the mode is read
-/// off any member and is the same for all of them; `[auth]` is deliberately
-/// per company, so the key table has a row each and a token minted by one
-/// company reaches only its own engine. Shared auth is the exception and it
-/// is a refusal: one token names one company, so it can serve a set of one
-/// and nothing larger.
-pub(crate) fn shard_resolver(
+/// One WhatsApp account per (bot, number), each with the shared `[whatsapp]`
+/// secrets (`set[0]`'s copy: every bot parses the same config.toml).
+fn whatsapp_accounts(
     set: &[TenantConfig],
-) -> Result<Arc<dyn IdentityResolver<Hello>>, StartupError> {
-    let Some(first) = set.first() else {
-        // `main` refuses an empty set before it reaches this.
-        return Err(StartupError::Config("no tenant to serve".into()));
+) -> Result<Vec<nschannel_http::whatsapp::Account>, StartupError> {
+    let Some(first) = set.iter().find(|t| !t.whatsapp_numbers.is_empty()) else {
+        return Ok(Vec::new());
     };
-    match first.app.serve.auth {
-        AuthMode::Shared if set.len() > 1 => Err(StartupError::SharedAuthManyTenants {
-            tenants: set.iter().map(|t| t.id.clone()).collect(),
-        }),
-        AuthMode::Shared => serve_resolver(first),
-        AuthMode::Jwt => {
-            let mut table = HashMap::new();
-            for tenant in set {
-                table.insert(tenant.id.clone(), tenant_auth(tenant)?);
+    let Some(cfg) = set.first().and_then(|t| t.app.whatsapp.as_ref()) else {
+        return Err(StartupError::Config(format!(
+            "bot {:?} lists whatsapp_numbers but there is no [whatsapp] section to take the \
+             account's secrets from",
+            first.id
+        )));
+    };
+    let secret = |env: &str| -> Result<String, StartupError> {
+        std::env::var(env)
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| {
+                StartupError::Config(format!(
+                    "bot {:?} answers WhatsApp but [whatsapp] names {env}, which is unset: an \
+                     account whose secrets are missing would refuse every delivery Meta sent it",
+                    first.id
+                ))
+            })
+    };
+    let access_token = secret(&cfg.access_token_env)?;
+    let app_secret = secret(&cfg.app_secret_env)?;
+    let session_salt = secret(&cfg.session_salt_env)?;
+    let mut accounts: Vec<nschannel_http::whatsapp::Account> = Vec::new();
+    for bot in set {
+        for number in &bot.whatsapp_numbers {
+            // Two bots on one business number would each receive the other's
+            // customers. `load_bots` refuses it already; refused here too, with
+            // both named, so no set reaches the adapter with it.
+            if let Some(other) = accounts.iter().find(|a| &a.phone_number_id == number) {
+                return Err(StartupError::Config(format!(
+                    "bots {:?} and {:?} both claim WhatsApp number {number}: a delivery for it \
+                     could only be given to one of them",
+                    other.tenant, bot.id
+                )));
             }
-            Ok(Arc::new(Hs256Verifier::new(table)))
+            accounts.push(nschannel_http::whatsapp::Account {
+                phone_number_id: number.clone(),
+                tenant: bot.id.clone(),
+                access_token: access_token.clone(),
+                app_secret: app_secret.clone(),
+                session_salt: session_salt.clone(),
+            });
         }
     }
+    Ok(accounts)
 }
 
 /// Plan A6: shared auth on an address other machines can reach, refused
@@ -413,9 +425,13 @@ pub(crate) async fn build_engine(
     // the factory a function of the tenant's config alone.
     let schema_profile = cfg.llm.schema_profile().map_err(StartupError::Llm)?;
 
-    let (tcp, cli_session) = match mode {
-        Mode::Cli { session } => (None, session),
-        Mode::Serve { channel, addr } => (Some((channel, addr)), String::new()),
+    let (tcp, cli_session, shared_store) = match mode {
+        Mode::Cli { session } => (None, session, None),
+        Mode::Serve {
+            channel,
+            addr,
+            store,
+        } => (Some((channel, addr)), String::new(), Some(store)),
     };
     let serve = tcp.is_some();
     // Plan B7: which company's file this engine's clients trace into. The
@@ -479,7 +495,12 @@ pub(crate) async fn build_engine(
         // prefix is worth one. Either off means the request is today's.
         .with_prompt_cache(emitter_target.prompt_cache && cfg.llm.prompt_cache_emitter),
     ));
-    b.set_memory(Arc::new(crate::models::store(cfg)?));
+    // `serve` hands every bot the one store it opened; the terminal opens its own.
+    let memory: Arc<dyn nscore::MemoryStore> = match shared_store {
+        Some(store) => store,
+        None => Arc::new(crate::models::store(cfg)?),
+    };
+    b.set_memory(memory);
     // Says whether the local model service is answering, when one is asked
     // for. Before the channel so the line lands with the other startup
     // reports rather than in the middle of the first turn.
@@ -723,24 +744,20 @@ pub(crate) fn datastore_secrets() -> Result<nsdatastore::Secrets, StartupError> 
         .map_err(datastore_error)
 }
 
-/// DS-7 review, finding 2: every company's datastore keys (the search key and
-/// the key the live check reads the shop with), read while the ports are
-/// still free, so a missing key is refused naming the company and the
-/// variable, as `shard_platforms` does for WhatsApp. Sends nothing.
-pub(crate) fn shard_datastore_keys(
-    set: &[TenantConfig],
+/// DS-7 review, finding 2: the catalogue's keys (the search key and the key
+/// the live check reads the shop with), read while the ports are still free,
+/// so a missing key is refused naming the variable, as `shard_platforms` does
+/// for WhatsApp. One `[datastore]` serves every bot, so it is checked once.
+/// Sends nothing.
+pub(crate) fn check_datastore_keys(
+    cfg: &AppConfig,
     secrets: &nsdatastore::Secrets,
 ) -> Result<(), StartupError> {
-    for tenant in set {
-        let Some(ds) = &tenant.app.datastore else {
-            continue;
-        };
-        let named = |e: nsdatastore::DatastoreError| {
-            StartupError::Config(format!("tenant {:?} [datastore] {e}", tenant.id))
-        };
-        secrets.key(&ds.key_env).map_err(named)?;
-        ds.live_check(secrets).map_err(named)?;
-    }
+    let Some(ds) = &cfg.datastore else {
+        return Ok(());
+    };
+    secrets.key(&ds.key_env).map_err(datastore_error)?;
+    ds.live_check(secrets).map_err(datastore_error)?;
     Ok(())
 }
 
@@ -1098,19 +1115,23 @@ mod tests {
         let addr: SocketAddr = "127.0.0.1:7399".parse().expect("a literal address");
         let ids: Vec<&str> = accounts.iter().map(|(id, _)| *id).collect();
         let mut set = serve_fixture(root, addr, &ids);
+        // S3: one shared `[whatsapp]` holds the secrets, named for the scope and every bot;
+        // each bot lists its own number. Set on the bots directly, so a set `load_bots` would
+        // refuse (one number twice) still reaches `shard_platforms`.
+        let up = format!("{}_{}", scope, ids.join("_")).to_uppercase();
+        std::env::set_var(format!("NS_TEST_WA_TOKEN_{up}"), "a-graph-token");
+        std::env::set_var(format!("NS_TEST_WA_SECRET_{up}"), "an-app-secret");
+        std::env::set_var(format!("NS_TEST_WA_SALT_{up}"), "a-salt");
         for (tenant, (id, number)) in set.iter_mut().zip(accounts) {
             assert_eq!(&tenant.id, id, "the fixture keeps the order it was given");
-            let up = format!("{}_{}", scope.to_uppercase(), id.to_uppercase());
             tenant.app.whatsapp = Some(crate::config::WhatsAppSection {
-                phone_number_id: (*number).to_string(),
+                phone_number_id: String::new(),
                 access_token_env: format!("NS_TEST_WA_TOKEN_{up}"),
                 app_secret_env: format!("NS_TEST_WA_SECRET_{up}"),
                 session_salt_env: format!("NS_TEST_WA_SALT_{up}"),
                 graph_version: "v21.0".into(),
             });
-            std::env::set_var(format!("NS_TEST_WA_TOKEN_{up}"), "a-graph-token");
-            std::env::set_var(format!("NS_TEST_WA_SECRET_{up}"), "an-app-secret");
-            std::env::set_var(format!("NS_TEST_WA_SALT_{up}"), "a-salt");
+            tenant.whatsapp_numbers = vec![(*number).to_string()];
         }
         set
     }
@@ -1226,7 +1247,7 @@ mod tests {
         // Named nothing.
         let mut set = serve_fixture(root.path(), addr, &["acme"]);
         set[0].app.serve.auth = crate::config::AuthMode::Jwt;
-        let err = match serve_resolver(&set[0]) {
+        let err = match serve_resolver(&set) {
             Err(e) => e.to_string(),
             Ok(_) => panic!("jwt with no signing keys must be refused"),
         };
@@ -1237,7 +1258,7 @@ mod tests {
         // touches, so this cannot race one.
         std::env::remove_var("NS_TEST_A6_SIGNING_KEY");
         set[0].app.auth.signing_key_envs = vec!["NS_TEST_A6_SIGNING_KEY".into()];
-        let err = match serve_resolver(&set[0]) {
+        let err = match serve_resolver(&set) {
             Err(e) => e.to_string(),
             Ok(_) => panic!("a key env that is not set must be refused"),
         };
@@ -1246,67 +1267,184 @@ mod tests {
 
         // Exported, and the resolver builds.
         std::env::set_var("NS_TEST_A6_SIGNING_KEY", "a signing key");
-        serve_resolver(&set[0]).expect("the tenant's verifier");
+        serve_resolver(&set).expect("the tenant's verifier");
         std::env::remove_var("NS_TEST_A6_SIGNING_KEY");
     }
 
-    /// Plan B9. One listener decides identity for every company on it, so
-    /// the key table has a row per company and each row is read from that
-    /// company's own `[auth]`. A set whose second member names a key nobody
-    /// exported is refused by that member's name, which is what proves the
-    /// table is built from the whole set rather than from its first entry.
-    #[test]
-    fn the_shard_resolver_reads_every_tenants_keys() {
-        let root = tempfile::tempdir().expect("tempdir");
-        let addr: SocketAddr = "127.0.0.1:7379".parse().expect("a literal address");
-        let mut set = serve_fixture(root.path(), addr, &["acme", "globex"]);
-        for tenant in &mut set {
-            tenant.app.serve.auth = crate::config::AuthMode::Jwt;
-            tenant.app.auth.signing_key_envs =
-                vec![format!("NS_TEST_B9_KEY_{}", tenant.id.to_uppercase())];
-        }
-        std::env::set_var("NS_TEST_B9_KEY_ACME", "acme's signing key");
-        std::env::remove_var("NS_TEST_B9_KEY_GLOBEX");
-
-        let err = match shard_resolver(&set) {
-            Err(e) => e.to_string(),
-            Ok(_) => panic!("a company with no key to verify against must be refused"),
-        };
-        assert!(err.contains("globex"), "{err}");
-        assert!(err.contains("NS_TEST_B9_KEY_GLOBEX"), "{err}");
-
-        std::env::set_var("NS_TEST_B9_KEY_GLOBEX", "globex's signing key");
-        shard_resolver(&set).expect("the shard's verifier");
-        std::env::remove_var("NS_TEST_B9_KEY_ACME");
-        std::env::remove_var("NS_TEST_B9_KEY_GLOBEX");
-    }
-
-    /// Plan B9. The shared token is one secret that names one company, so a
-    /// shard of several under it would answer every client as whichever
-    /// company the token was said to stand for. Refused at startup, with
-    /// the companies named, rather than served as one wearing all their
-    /// names. One company under shared auth is unchanged.
+    /// Plan B9, S3. The shared token is one secret that names one bot, so
+    /// two web bots under it would answer every client as whichever bot the
+    /// token was said to stand for. Refused at startup, with both named. One
+    /// web bot beside a WhatsApp-only bot (`web = false`) builds, since only
+    /// the web bot can be named by a client; and one bot alone is unchanged.
     #[test]
     fn shared_auth_cannot_serve_more_than_one_tenant() {
         let root = tempfile::tempdir().expect("tempdir");
         let addr: SocketAddr = "127.0.0.1:7380".parse().expect("a literal address");
-        let set = serve_fixture(root.path(), addr, &["acme", "globex"]);
-        let err = match shard_resolver(&set) {
+        let mut set = serve_fixture(root.path(), addr, &["acme", "globex"]);
+        let err = match serve_resolver(&set) {
             Err(e) => e.to_string(),
-            Ok(_) => panic!("one token cannot tell two companies apart"),
+            Ok(_) => panic!("one token cannot tell two web bots apart"),
         };
         assert!(err.contains("acme") && err.contains("globex"), "{err}");
 
-        // And one company under the same auth still builds its resolver,
-        // which is `ns-app serve` on a laptop exactly as it was. Its own
-        // root, since a fixture's overlays stay in the directory.
-        let alone = tempfile::tempdir().expect("tempdir");
-        let mut set = serve_fixture(alone.path(), addr, &["acme"]);
         // A variable no other test touches, so this cannot race one.
         std::env::set_var("NS_TEST_B9_SHARED_TOKEN", "t0k");
+        for bot in &mut set {
+            bot.app.serve.token_env = "NS_TEST_B9_SHARED_TOKEN".into();
+        }
+        set[1].web = false;
+        serve_resolver(&set).expect("one web bot plus a WhatsApp-only bot under shared auth");
+
+        // And one bot under the same auth still builds its resolver, which
+        // is `ns-app serve` on a laptop exactly as it was.
+        let alone = tempfile::tempdir().expect("tempdir");
+        let mut set = serve_fixture(alone.path(), addr, &["acme"]);
         set[0].app.serve.token_env = "NS_TEST_B9_SHARED_TOKEN".into();
-        shard_resolver(&set).expect("one company under shared auth");
+        serve_resolver(&set).expect("one bot under shared auth");
         std::env::remove_var("NS_TEST_B9_SHARED_TOKEN");
+    }
+
+    /// S3: one key set. Every web bot has a row built from the one `[auth]`,
+    /// and a token whose `iss` names a bot with `web = false` finds no row and
+    /// is refused, however well it is signed.
+    #[tokio::test]
+    async fn a_web_disabled_bot_has_no_key_row_so_its_token_is_refused() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let addr: SocketAddr = "127.0.0.1:7381".parse().expect("a literal address");
+        let mut set = serve_fixture(root.path(), addr, &["sales", "returns"]);
+        // A variable no other test touches, so this cannot race one.
+        std::env::set_var("NS_TEST_S3C_SIGNING_KEY", "the one signing key");
+        for bot in &mut set {
+            bot.app.serve.auth = AuthMode::Jwt;
+            bot.app.auth.signing_key_envs = vec!["NS_TEST_S3C_SIGNING_KEY".into()];
+        }
+        set[1].web = false;
+        let resolver = serve_resolver(&set).expect("the verifier");
+        let token = |bot: &str| {
+            nsidentity::mint_hs256(
+                b"the one signing key",
+                bot,
+                "u1",
+                nsidentity::now_secs(),
+                600,
+            )
+            .expect("a token")
+        };
+        let hello = |bot: &str| Hello {
+            token: token(bot),
+            session: None,
+        };
+        let sales = resolver
+            .resolve(hello("sales"))
+            .await
+            .expect("the web bot's token is accepted");
+        assert_eq!(sales.tenant, "sales");
+        assert!(
+            matches!(
+                resolver.resolve(hello("returns")).await,
+                Err(nsidentity::Denied::UnknownTenant { .. })
+            ),
+            "a token naming a web = false bot must find no key row"
+        );
+
+        // No web bot at all: an empty table, and no key is read.
+        std::env::remove_var("NS_TEST_S3C_SIGNING_KEY");
+        set[0].web = false;
+        let resolver = serve_resolver(&set).expect("an empty verifier, with no key read");
+        assert!(resolver.resolve(hello("sales")).await.is_err());
+    }
+
+    /// S3: each number a bot lists reaches that bot, with the shared
+    /// `[whatsapp]` secrets, read through `load_bots` as startup reads them.
+    #[test]
+    fn each_whatsapp_number_reaches_its_bot() {
+        let root = tempfile::tempdir().expect("tempdir");
+        // Variables no other test touches, so this cannot race one.
+        for env in [
+            "NS_TEST_S3C_WA_TOKEN",
+            "NS_TEST_S3C_WA_SECRET",
+            "NS_TEST_S3C_WA_SALT",
+        ] {
+            std::env::set_var(env, "a-secret");
+        }
+        let config = "[whatsapp]\naccess_token_env = \"NS_TEST_S3C_WA_TOKEN\"\n\
+             app_secret_env = \"NS_TEST_S3C_WA_SECRET\"\n\
+             session_salt_env = \"NS_TEST_S3C_WA_SALT\"\n\
+             [[bots]]\nid = \"sales\"\nwhatsapp_numbers = [\"1111\", \"3333\"]\n\
+             [[bots]]\nid = \"returns\"\nweb = false\nwhatsapp_numbers = [\"2222\"]\n\
+             [[bots]]\nid = \"site\"\n";
+        let set = crate::tenant::load_bots(config, root.path()).expect("loads");
+        assert_eq!(set[0].whatsapp_numbers, ["1111", "3333"]);
+        assert!(set[0].web && !set[1].web && set[2].web);
+        let routes: Vec<(String, String)> = whatsapp_accounts(&set)
+            .expect("the accounts")
+            .into_iter()
+            .map(|a| (a.phone_number_id, a.tenant))
+            .collect();
+        let route = |n: &str, b: &str| (n.to_string(), b.to_string());
+        assert_eq!(
+            routes,
+            [
+                route("1111", "sales"),
+                route("3333", "sales"),
+                route("2222", "returns")
+            ]
+        );
+        assert_eq!(
+            shard_platforms(&set, &http_with_verify("NS_TEST_S3C_WA_VERIFY"))
+                .expect("one endpoint")
+                .len(),
+            1
+        );
+    }
+
+    /// S3: every bot's engine is built on the one store `serve` opened. The
+    /// `[store] path` points into a folder that does not exist, so a build
+    /// that opened its own store would fail; each engine holds the handle it
+    /// was given instead.
+    #[tokio::test]
+    async fn serve_builds_every_bot_on_one_store() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let addr: SocketAddr = "127.0.0.1:9".parse().expect("a fixture address");
+        let opened = shared_store(&serve_fixture(root.path(), addr, &["sales"]));
+        let mut set = serve_fixture(root.path(), addr, &["sales", "returns"]);
+        let missing = root.path().join("no-such-folder").join("ns.sqlite");
+        for bot in &mut set {
+            bot.app.store.path = missing.display().to_string();
+        }
+        assert!(
+            crate::models::store(&set[0].app).is_err(),
+            "the fixture's own store path cannot be opened"
+        );
+        let before = Arc::strong_count(&opened);
+        let hub = nschannel_hub::Hub::new();
+        let _open = hub.ingress();
+        let mut built = Vec::new();
+        for bot in &set {
+            let channel: Arc<dyn Channel> = hub.open(&bot.id).expect("each bot's queue");
+            built.push(
+                build_engine(
+                    bot,
+                    Mode::Serve {
+                        channel,
+                        addr,
+                        store: opened.clone(),
+                    },
+                    None,
+                )
+                .await
+                .unwrap_or_else(|e| panic!("{} could not be built: {e}", bot.id)),
+            );
+        }
+        assert!(
+            Arc::strong_count(&opened) >= before + set.len(),
+            "every engine holds the one store"
+        );
+    }
+
+    /// The store `serve` opens once for every bot: the first bot's `[store]`.
+    fn shared_store(set: &[TenantConfig]) -> Arc<dyn nscore::MemoryStore> {
+        Arc::new(crate::models::store(&set[0].app).expect("the shared store"))
     }
 
     /// Plan A6. One token for everyone proves the caller read an env var and
@@ -1369,6 +1507,7 @@ mod tests {
             Mode::Serve {
                 channel: channel.clone(),
                 addr,
+                store: shared_store(&set),
             },
             None,
         )
@@ -1421,6 +1560,7 @@ mod tests {
             Mode::Serve {
                 channel: channel.clone(),
                 addr,
+                store: shared_store(&set),
             },
             None,
         )
@@ -1467,6 +1607,7 @@ mod tests {
                 Mode::Serve {
                     channel: channel.clone(),
                     addr,
+                    store: shared_store(&set),
                 },
                 None,
             )
@@ -1656,9 +1797,9 @@ mod tests {
         tools.iter().map(|t| t.spec().name.clone()).collect()
     }
 
-    /// DS-7 review, finding 2: `serve` checks every company's catalogue keys
-    /// before the bind, naming the company and the variable, and a company
-    /// without `[datastore]` needs none.
+    /// DS-7 review, finding 2: `serve` checks the catalogue's keys before the
+    /// bind, naming the variable, and a config without `[datastore]` needs
+    /// none. S3: one `[datastore]` serves every bot, so it is checked once.
     #[test]
     fn serve_refuses_a_company_whose_catalogue_keys_are_missing_before_the_bind() {
         let root = tempfile::tempdir().expect("tempdir");
@@ -1676,23 +1817,22 @@ mod tests {
             })
             .expect("secrets")
         };
-        let refused = |secrets: &nsdatastore::Secrets| match shard_datastore_keys(&set, secrets) {
-            Ok(()) => panic!("a missing key passed the check"),
-            Err(e) => e.to_string(),
-        };
+        let refused =
+            |secrets: &nsdatastore::Secrets| match check_datastore_keys(&set[0].app, secrets) {
+                Ok(()) => panic!("a missing key passed the check"),
+                Err(e) => e.to_string(),
+            };
 
         let err = refused(&with(&[]));
-        assert!(err.contains("\"acme\""), "{err}");
         assert!(err.contains("ACME_SEARCH"), "{err}");
         // The search key alone is not enough: the live check needs the shop's.
         let err = refused(&with(&["ACME_SEARCH"]));
-        assert!(err.contains("\"acme\""), "{err}");
         assert!(err.contains(SHOP_KEY), "{err}");
-        assert!(shard_datastore_keys(&set, &with(&["ACME_SEARCH", SHOP_KEY])).is_ok());
+        assert!(check_datastore_keys(&set[0].app, &with(&["ACME_SEARCH", SHOP_KEY])).is_ok());
 
         let plain = tempfile::tempdir().expect("tempdir");
         let alone = crate::tenant::load_bots("", plain.path()).expect("loads");
-        assert!(shard_datastore_keys(&alone, &with(&[])).is_ok());
+        assert!(check_datastore_keys(&alone[0].app, &with(&[])).is_ok());
     }
 
     /// The acceptance test for a missing key: startup stops, naming the

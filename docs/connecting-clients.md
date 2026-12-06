@@ -77,6 +77,11 @@ bot shares the rest of the file: one `[store]`, one `[llm]`, one `[auth]`. Each 
 own files, `learned.<id>.toml` and `evolution-ledger.<id>.json` beside the `[evolution]` paths. With
 no `[[bots]]` the process is one bot called `local`, built from `config.toml` alone.
 
+One `[auth]` is one key set: under `auth = "jwt"` every bot is verified against the same keys, and a
+token's `iss` names the bot it talks to. A bot with `web = false` has no row in that table, so no
+web or TCP token reaches it (and `ns-app token` will not mint one); it is reached only by its
+WhatsApp numbers. Under `auth = "shared"` exactly one bot may be a web bot.
+
 A `tenants/` folder is no longer read: `ns-app serve`, the terminal, `token` and `evolve` stop and
 name it. Move each company into a `[[bots]]` entry, then rename or remove the folder.
 
@@ -135,7 +140,7 @@ library serves both and changing transport is changing how you connect.
 
 **The session is the server's to decide, never the client's to claim.** Under
 `auth = "jwt"` the session id is derived from the credential
-(`<tenant>/<channel>/<subject>`) and the `session` field is ignored. A client
+(`<bot>/<channel>/<subject>`, the bot being the token's `iss`) and the `session` field is ignored. A client
 cannot name itself into somebody else's conversation, and a second window
 presenting the same credential *joins* the conversation rather than
 displacing the first.
@@ -207,7 +212,8 @@ A complete page, with the reconnect and the close codes handled, is
 to be read and thrown away rather than served from here.
 
 **Where the token comes from.** The company's own back end mints it: an
-HS256 JWT signed with that company's signing key, `iss` the tenant id, `sub`
+HS256 JWT signed with the key `[auth] signing_key_envs` names (one key set for every bot), `iss`
+the id of the bot it talks to, `sub`
 an opaque per-user subject (never an email address or a phone number), with
 `iat` and `exp` set. The browser never holds the signing key. Close codes:
 `4001` the hello was not accepted, `1009` a frame or message past its bound,
@@ -220,11 +226,12 @@ to see whether any of this works — `ns-app` will mint one:
 ns-app token acme --subject martin --minutes 120
 ```
 
-It reads that company's *current* signing key from the variable its
+It reads the *current* signing key from the variable
 `[auth] signing_key_envs` names, and prints the token and nothing else, so
-`TOKEN=$(ns-app token acme)` is the whole of using it. It refuses a company
-running `auth = "shared"`, which verifies no token, and refuses a subject the
-session id cannot be made of. It is not part of the production path: there,
+`TOKEN=$(ns-app token acme)` is the whole of using it. It refuses a bot with
+`web = false`, which `serve` accepts no token for, a process running
+`auth = "shared"`, which verifies no token, and a subject the session id
+cannot be made of. It is not part of the production path: there,
 the company mints its own, in its own service, at the moment it knows which
 of *its* users is on the page.
 
@@ -291,27 +298,37 @@ listen = "127.0.0.1:8787"
 whatsapp_verify_token_env = "NS_WA_VERIFY_TOKEN"
 seen_path = "ns-webhooks-seen.tsv"
 
-# tenants/acme.toml — the account is the company's
+# the account's secrets, one [whatsapp] for every bot; with [[bots]],
+# phone_number_id is left out (startup refuses it there)
 [whatsapp]
-phone_number_id = "123456789012345"
-access_token_env = "NS_WA_TOKEN_ACME"
-app_secret_env   = "NS_WA_SECRET_ACME"
-session_salt_env = "NS_WA_SALT_ACME"
+access_token_env = "NS_WA_TOKEN"
+app_secret_env   = "NS_WA_SECRET"
+session_salt_env = "NS_WA_SALT"
+
+# each business number belongs to the bot that lists it
+[[bots]]
+id = "sales"
+whatsapp_numbers = ["123456789012345"]
+
+[[bots]]
+id = "returns"
+web = false                     # WhatsApp only: no web or TCP token names it
+whatsapp_numbers = ["123456789012346"]
 ```
+
+With no `[[bots]]`, `[whatsapp] phone_number_id` is the number of the one bot `local`, as before.
 
 Point Meta at `https://<your host>/hooks/whatsapp`. It will `GET` it once
 with `hub.challenge`, which is answered only if `hub.verify_token` matches;
 after that it `POST`s deliveries signed with the app secret.
 
-Two companies on one endpoint are separated by the business number inside
-their own signed payloads, and a payload signed with one company's secret
-that names another company's number is refused — otherwise any company on
-the shard could speak as any other.
+Bots on one endpoint are separated by the business number inside the signed
+payload: each number reaches the bot that lists it, and a number two bots
+list is refused at startup, naming both.
 
 **A phone number never becomes a session id.** The subject is
-`HMAC(that company's salt, customer id)`, so the id the engine sees, stores
-facts under and writes into its log is opaque, and the same customer at two
-companies is two unrelated subjects. The number itself exists only in the
+`HMAC(the account's salt, customer id)`, so the id the engine sees, stores
+facts under and writes into its log is opaque. The number itself exists only in the
 reply path, in memory, while the conversation is live.
 
 **The send window.** Meta allows free-form business messages only inside a
