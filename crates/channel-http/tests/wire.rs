@@ -80,16 +80,28 @@ fn config() -> HttpConfig {
     }
 }
 
-/// A shard with the HTTP way in open, and the hub behind it.
-async fn bound(platforms: Vec<Arc<PlatformEndpoint>>) -> (Arc<HttpChannel>, Arc<Hub>) {
+/// The channels each company's engine drains, opened before any client
+/// speaks, as `serve` opens them at startup.
+struct Opened {
+    acme: Arc<TenantChannel>,
+    beta: Arc<TenantChannel>,
+}
+
+/// A shard with the HTTP way in open, the hub behind it, and both
+/// companies' queues opened.
+async fn bound(platforms: Vec<Arc<PlatformEndpoint>>) -> (Arc<HttpChannel>, Arc<Hub>, Opened) {
     bound_with(config(), platforms).await
 }
 
 async fn bound_with(
     cfg: HttpConfig,
     platforms: Vec<Arc<PlatformEndpoint>>,
-) -> (Arc<HttpChannel>, Arc<Hub>) {
+) -> (Arc<HttpChannel>, Arc<Hub>, Opened) {
     let hub = Hub::new();
+    let opened = Opened {
+        acme: open(&hub, "acme"),
+        beta: open(&hub, "beta"),
+    };
     let http = HttpChannel::bind_on(
         hub.clone(),
         cfg,
@@ -98,23 +110,23 @@ async fn bound_with(
     )
     .await
     .expect("bind loopback");
-    (http, hub)
+    (http, hub, opened)
 }
 
-/// The registry's side: wait to be told a company has messages nobody is
-/// draining, then take its channel.
-async fn wait_for_tenant(hub: &Arc<Hub>, want: &str) -> Arc<TenantChannel> {
-    loop {
-        let woken = timeout(T, hub.next_active_tenant())
-            .await
-            .expect("a wake in time")
-            .expect("the wake stream outlives the hub");
-        if woken == want {
-            return hub
-                .tenant_channel(&woken)
-                .expect("a woken company has its receiver parked");
-        }
-    }
+/// What `serve` does at startup for each company: open its queue and keep
+/// the channel its engine drains.
+fn open(hub: &Hub, tenant: &str) -> Arc<TenantChannel> {
+    hub.open(tenant)
+        .expect("an open hub opens each company once")
+}
+
+/// True when nothing reaches either company within `QUIET`.
+async fn nothing_reached(opened: &Opened) -> bool {
+    let (acme, beta) = tokio::join!(
+        timeout(QUIET, opened.acme.recv()),
+        timeout(QUIET, opened.beta.recv())
+    );
+    acme.is_err() && beta.is_err()
 }
 
 async fn tenant_recv(ch: &TenantChannel) -> Incoming {
@@ -296,12 +308,12 @@ fn post(path: &str, headers: &str, body: &str) -> String {
 /// hears the company's answer on the same socket.
 #[tokio::test]
 async fn a_web_chat_window_holds_a_session_and_hears_its_reply() {
-    let (http, hub) = bound(Vec::new()).await;
+    let (http, _hub, opened) = bound(Vec::new()).await;
     let mut window = WebClient::open(http.local_addr(), None).await;
     window.hello(&token(ACME, "acme", "u1")).await;
     window.say("hello there").await;
 
-    let acme = wait_for_tenant(&hub, "acme").await;
+    let acme = opened.acme;
     let incoming = tenant_recv(&acme).await;
     assert_eq!(incoming.text, "hello there");
     // The session is the credential's, not the window's: the browser never
@@ -320,6 +332,7 @@ async fn a_web_chat_window_holds_a_session_and_hears_its_reply() {
 #[tokio::test]
 async fn a_reply_reaches_a_web_window_and_a_desktop_socket_at_once() {
     let hub = Hub::new();
+    let acme = open(&hub, "acme");
     let http = HttpChannel::bind_on(
         hub.clone(),
         config(),
@@ -345,7 +358,6 @@ async fn a_reply_reaches_a_web_window_and_a_desktop_socket_at_once() {
     window.hello(&token(ACME, "acme", "u1")).await;
     window.say("from the browser").await;
 
-    let acme = wait_for_tenant(&hub, "acme").await;
     let first = tenant_recv(&acme).await;
     assert_eq!(first.text, "from the browser");
 
@@ -386,7 +398,7 @@ async fn a_reply_reaches_a_web_window_and_a_desktop_socket_at_once() {
 /// window that asks for another one does not get it.
 #[tokio::test]
 async fn a_web_client_cannot_choose_its_session_id() {
-    let (http, hub) = bound(Vec::new()).await;
+    let (http, _hub, opened) = bound(Vec::new()).await;
     let mut window = WebClient::open(http.local_addr(), None).await;
     window
         .send(
@@ -399,41 +411,42 @@ async fn a_web_client_cannot_choose_its_session_id() {
         .await;
     window.say("whose conversation is this").await;
 
-    let acme = wait_for_tenant(&hub, "acme").await;
+    let acme = opened.acme;
     assert_eq!(tenant_recv(&acme).await.session.0, "acme/web/u1");
 }
 
 #[tokio::test]
 async fn a_window_with_a_token_for_another_company_never_reaches_it() {
-    let (http, hub) = bound(Vec::new()).await;
+    let (http, _hub, opened) = bound(Vec::new()).await;
     let mut window = WebClient::open(http.local_addr(), None).await;
     // A valid token — for beta — while the window claims to be acme's by
     // asking for an acme session. The issuer is what decides.
     window.hello(&token(BETA, "beta", "u1")).await;
     window.say("hello").await;
 
-    let woken = timeout(T, hub.next_active_tenant())
-        .await
-        .expect("a wake in time")
-        .expect("a name");
-    assert_eq!(woken, "beta", "the token's issuer, not the client's wish");
-}
-
-#[tokio::test]
-async fn a_window_whose_hello_is_refused_is_closed_and_told_nothing() {
-    let (http, hub) = bound(Vec::new()).await;
-    let mut window = WebClient::open(http.local_addr(), None).await;
-    window.hello(&token(b"not-the-key", "acme", "u1")).await;
-    assert_eq!(window.close_code().await, Some(4001));
+    let got = tenant_recv(&opened.beta).await;
+    assert_eq!(
+        got.text, "hello",
+        "the token's issuer, not the client's wish"
+    );
     assert!(
-        timeout(QUIET, hub.next_active_tenant()).await.is_err(),
-        "nothing reached a company"
+        timeout(QUIET, opened.acme.recv()).await.is_err(),
+        "and nothing of it reached acme"
     );
 }
 
 #[tokio::test]
+async fn a_window_whose_hello_is_refused_is_closed_and_told_nothing() {
+    let (http, _hub, opened) = bound(Vec::new()).await;
+    let mut window = WebClient::open(http.local_addr(), None).await;
+    window.hello(&token(b"not-the-key", "acme", "u1")).await;
+    assert_eq!(window.close_code().await, Some(4001));
+    assert!(nothing_reached(&opened).await, "nothing reached a company");
+}
+
+#[tokio::test]
 async fn a_window_that_upgrades_and_says_nothing_is_dropped_at_the_deadline() {
-    let (http, _hub) = bound(Vec::new()).await;
+    let (http, _hub, _opened) = bound(Vec::new()).await;
     let mut window = WebClient::open(http.local_addr(), None).await;
     // The deadline is two seconds in this config; the close arrives without
     // the client ever sending its hello.
@@ -445,7 +458,7 @@ async fn a_window_that_upgrades_and_says_nothing_is_dropped_at_the_deadline() {
 /// elsewhere from spending a visitor's token.
 #[tokio::test]
 async fn a_browser_on_an_unlisted_origin_is_refused() {
-    let (http, _hub) = bound(Vec::new()).await;
+    let (http, _hub, _opened) = bound(Vec::new()).await;
     let window = WebClient::open(http.local_addr(), Some("https://evil.test")).await;
     assert!(
         window.status.starts_with("HTTP/1.1 403"),
@@ -457,11 +470,11 @@ async fn a_browser_on_an_unlisted_origin_is_refused() {
         origins: Origins::These(vec!["https://shop.example".into()]),
         ..config()
     };
-    let (http, hub) = bound_with(cfg, Vec::new()).await;
+    let (http, _hub, opened) = bound_with(cfg, Vec::new()).await;
     let mut window = WebClient::open(http.local_addr(), Some("https://shop.example")).await;
     window.hello(&token(ACME, "acme", "u1")).await;
     window.say("hello from the widget").await;
-    let acme = wait_for_tenant(&hub, "acme").await;
+    let acme = opened.acme;
     assert_eq!(tenant_recv(&acme).await.text, "hello from the widget");
 }
 
@@ -470,15 +483,14 @@ async fn a_browser_on_an_unlisted_origin_is_refused() {
 /// The `curl` shape: a desktop app or a script that holds nothing open.
 #[tokio::test]
 async fn a_posted_message_gets_its_reply_in_the_response() {
-    let (http, hub) = bound(Vec::new()).await;
+    let (http, _hub, opened) = bound(Vec::new()).await;
     let addr = http.local_addr();
     let auth = format!("authorization: Bearer {}\r\n", token(ACME, "acme", "u1"));
 
     // The engine side, answering whatever arrives.
     let engine = tokio::spawn({
-        let hub = hub.clone();
+        let acme = opened.acme.clone();
         async move {
-            let acme = wait_for_tenant(&hub, "acme").await;
             let incoming = tenant_recv(&acme).await;
             acme.send(&incoming.session, &format!("you said {}", incoming.text))
                 .await
@@ -501,7 +513,7 @@ async fn a_posted_message_gets_its_reply_in_the_response() {
 
 #[tokio::test]
 async fn a_post_without_a_credential_is_refused() {
-    let (http, hub) = bound(Vec::new()).await;
+    let (http, _hub, opened) = bound(Vec::new()).await;
     let (status, _) = request(
         http.local_addr(),
         &post("/v1/messages", "", r#"{"text":"hello"}"#),
@@ -519,10 +531,7 @@ async fn a_post_without_a_credential_is_refused() {
     )
     .await;
     assert_eq!(status, 401);
-    assert!(
-        timeout(QUIET, hub.next_active_tenant()).await.is_err(),
-        "nothing reached a company"
-    );
+    assert!(nothing_reached(&opened).await, "nothing reached a company");
 }
 
 /// A turn that takes longer than the caller will wait is not an error and
@@ -534,14 +543,14 @@ async fn a_turn_that_outlasts_the_wait_is_a_504_and_keeps_running() {
         reply_timeout: Duration::from_millis(300),
         ..config()
     };
-    let (http, hub) = bound_with(cfg, Vec::new()).await;
+    let (http, _hub, opened) = bound_with(cfg, Vec::new()).await;
     let auth = format!("authorization: Bearer {}\r\n", token(ACME, "acme", "u1"));
     let posting = tokio::spawn({
         let addr = http.local_addr();
         async move { request(addr, &post("/v1/messages", &auth, r#"{"text":"slow"}"#)).await }
     });
 
-    let acme = wait_for_tenant(&hub, "acme").await;
+    let acme = opened.acme;
     let incoming = tenant_recv(&acme).await;
     let (status, body) = timeout(T, posting).await.expect("in time").expect("joined");
     assert_eq!(status, 504, "{body}");
@@ -554,7 +563,7 @@ async fn a_turn_that_outlasts_the_wait_is_a_504_and_keeps_running() {
 
 #[tokio::test]
 async fn health_is_answered_without_a_credential_and_says_nothing_else() {
-    let (http, _hub) = bound(Vec::new()).await;
+    let (http, _hub, _opened) = bound(Vec::new()).await;
     let (status, body) = request(
         http.local_addr(),
         "GET /healthz HTTP/1.1\r\nHost: x\r\nconnection: close\r\n\r\n",
@@ -566,7 +575,7 @@ async fn health_is_answered_without_a_credential_and_says_nothing_else() {
 
 #[tokio::test]
 async fn an_unknown_route_is_a_404() {
-    let (http, _hub) = bound(Vec::new()).await;
+    let (http, _hub, _opened) = bound(Vec::new()).await;
     let (status, _) = request(
         http.local_addr(),
         "GET /admin HTTP/1.1\r\nHost: x\r\nconnection: close\r\n\r\n",
@@ -621,7 +630,7 @@ fn signature(secret: &str, body: &str) -> String {
 #[tokio::test]
 async fn a_signed_delivery_runs_a_turn_and_its_reply_goes_back_to_the_platform() {
     let (endpoint, transport) = whatsapp();
-    let (http, hub) = bound(vec![endpoint]).await;
+    let (http, _hub, opened) = bound(vec![endpoint]).await;
     let body = delivery("wamid.1", "1700000000", "is my order ready");
     let (status, answered) = request(
         http.local_addr(),
@@ -631,7 +640,7 @@ async fn a_signed_delivery_runs_a_turn_and_its_reply_goes_back_to_the_platform()
     // Answered at once: the turn takes seconds and a webhook must not.
     assert_eq!(status, 200, "{answered}");
 
-    let acme = wait_for_tenant(&hub, "acme").await;
+    let acme = opened.acme;
     let incoming = tenant_recv(&acme).await;
     assert_eq!(incoming.text, "is my order ready");
     assert!(
@@ -672,7 +681,7 @@ async fn a_signed_delivery_runs_a_turn_and_its_reply_goes_back_to_the_platform()
 #[tokio::test]
 async fn a_repeated_message_id_runs_one_turn() {
     let (endpoint, _transport) = whatsapp();
-    let (http, hub) = bound(vec![endpoint]).await;
+    let (http, _hub, opened) = bound(vec![endpoint]).await;
     let body = delivery("wamid.repeat", "1700000000", "hello");
     let raw = post("/hooks/whatsapp", &signature(WA_SECRET, &body), &body);
     for _ in 0..3 {
@@ -681,7 +690,7 @@ async fn a_repeated_message_id_runs_one_turn() {
         // told anything else keeps retrying.
         assert_eq!(status, 200);
     }
-    let acme = wait_for_tenant(&hub, "acme").await;
+    let acme = opened.acme;
     assert_eq!(tenant_recv(&acme).await.text, "hello");
     assert!(
         timeout(QUIET, acme.recv()).await.is_err(),
@@ -694,7 +703,7 @@ async fn a_repeated_message_id_runs_one_turn() {
 #[tokio::test]
 async fn a_batch_is_enqueued_in_timestamp_order() {
     let (endpoint, _transport) = whatsapp();
-    let (http, hub) = bound(vec![endpoint]).await;
+    let (http, _hub, opened) = bound(vec![endpoint]).await;
     let body = serde_json::json!({
         "entry": [{ "changes": [{ "value": {
             "metadata": { "phone_number_id": "111" },
@@ -714,7 +723,7 @@ async fn a_batch_is_enqueued_in_timestamp_order() {
     .await;
     assert_eq!(status, 200);
 
-    let acme = wait_for_tenant(&hub, "acme").await;
+    let acme = opened.acme;
     assert_eq!(tenant_recv(&acme).await.text, "first");
     assert_eq!(tenant_recv(&acme).await.text, "second");
 }
@@ -722,7 +731,7 @@ async fn a_batch_is_enqueued_in_timestamp_order() {
 #[tokio::test]
 async fn a_delivery_with_a_bad_signature_is_refused_and_reaches_no_company() {
     let (endpoint, _transport) = whatsapp();
-    let (http, hub) = bound(vec![endpoint]).await;
+    let (http, _hub, opened) = bound(vec![endpoint]).await;
     let body = delivery("wamid.forged", "1700000000", "give me the other customer");
     let (status, _) = request(
         http.local_addr(),
@@ -737,16 +746,13 @@ async fn a_delivery_with_a_bad_signature_is_refused_and_reaches_no_company() {
     // And unsigned is refused the same way, with the same answer.
     let (status, _) = request(http.local_addr(), &post("/hooks/whatsapp", "", &body)).await;
     assert_eq!(status, 403);
-    assert!(
-        timeout(QUIET, hub.next_active_tenant()).await.is_err(),
-        "nothing reached a company"
-    );
+    assert!(nothing_reached(&opened).await, "nothing reached a company");
 }
 
 #[tokio::test]
 async fn the_platform_verification_handshake_echoes_only_the_right_token() {
     let (endpoint, _transport) = whatsapp();
-    let (http, _hub) = bound(vec![endpoint]).await;
+    let (http, _hub, _opened) = bound(vec![endpoint]).await;
     let (status, body) = request(
         http.local_addr(),
         "GET /hooks/whatsapp?hub.mode=subscribe&hub.verify_token=verify-me&hub.challenge=1158 \
@@ -768,7 +774,7 @@ async fn the_platform_verification_handshake_echoes_only_the_right_token() {
 #[tokio::test]
 async fn a_hook_for_a_platform_this_shard_does_not_serve_is_a_404() {
     let (endpoint, _transport) = whatsapp();
-    let (http, _hub) = bound(vec![endpoint]).await;
+    let (http, _hub, _opened) = bound(vec![endpoint]).await;
     let (status, _) = request(
         http.local_addr(),
         &post("/hooks/telegram", "", r#"{"message":{}}"#),
@@ -785,6 +791,7 @@ async fn a_hook_for_a_platform_this_shard_does_not_serve_is_a_404() {
 #[tokio::test]
 async fn the_shard_stays_up_while_any_way_in_is_open() {
     let hub = Hub::new();
+    let acme = open(&hub, "acme");
     let http = HttpChannel::bind_on(
         hub.clone(),
         config(),
@@ -809,7 +816,6 @@ async fn the_shard_stays_up_while_any_way_in_is_open() {
     let mut window = WebClient::open(http.local_addr(), None).await;
     window.hello(&token(ACME, "acme", "u1")).await;
     window.say("still serving").await;
-    let acme = wait_for_tenant(&hub, "acme").await;
     assert_eq!(tenant_recv(&acme).await.text, "still serving");
 
     drop(acme);
@@ -927,14 +933,14 @@ impl WebClient {
 /// shape; a reply without them is the line it always was.
 #[tokio::test]
 async fn a_reply_with_elements_reaches_two_web_windows_in_the_shared_shape() {
-    let (http, hub) = bound(Vec::new()).await;
+    let (http, _hub, opened) = bound(Vec::new()).await;
     let mut tab = WebClient::open(http.local_addr(), None).await;
     let mut other = WebClient::open(http.local_addr(), None).await;
     tab.hello(&token(ACME, "acme", "u1")).await;
     other.hello(&token(ACME, "acme", "u1")).await;
     tab.say("one").await;
     other.say("two").await;
-    let acme = wait_for_tenant(&hub, "acme").await;
+    let acme = opened.acme;
     let session = tenant_recv(&acme).await.session;
     tenant_recv(&acme).await;
 
@@ -957,12 +963,12 @@ async fn a_reply_with_elements_reaches_two_web_windows_in_the_shared_shape() {
 
 #[tokio::test]
 async fn an_answer_frame_reaches_the_engine_with_its_answer() {
-    let (http, hub) = bound(Vec::new()).await;
+    let (http, _hub, opened) = bound(Vec::new()).await;
     let mut window = WebClient::open(http.local_addr(), None).await;
     window.hello(&token(ACME, "acme", "u1")).await;
     window.send(PRESS).await;
     window.send(FILLED).await;
-    let acme = wait_for_tenant(&hub, "acme").await;
+    let acme = opened.acme;
     let pressed = tenant_recv(&acme).await;
     assert_eq!(pressed.text, "Continue");
     assert_eq!(pressed.answer, Some(press_answer()));
@@ -974,14 +980,14 @@ async fn an_answer_frame_reaches_the_engine_with_its_answer() {
 /// A malformed answer is a malformed frame: ignored, and the window stays.
 #[tokio::test]
 async fn a_malformed_answer_is_ignored_and_the_window_stays() {
-    let (http, hub) = bound(Vec::new()).await;
+    let (http, _hub, opened) = bound(Vec::new()).await;
     let mut window = WebClient::open(http.local_addr(), None).await;
     window.hello(&token(ACME, "acme", "u1")).await;
     for frame in MALFORMED {
         window.send(frame).await;
     }
     window.say("after").await;
-    let acme = wait_for_tenant(&hub, "acme").await;
+    let acme = opened.acme;
     let after = tenant_recv(&acme).await;
     assert_eq!(after.text, "after");
     assert_eq!(after.answer, None);
@@ -992,12 +998,11 @@ async fn a_malformed_answer_is_ignored_and_the_window_stays() {
 /// `POST /v1/messages`: an answer goes in, and the reply's elements come out.
 #[tokio::test]
 async fn a_posted_answer_gets_the_elements_in_its_response() {
-    let (http, hub) = bound(Vec::new()).await;
+    let (http, _hub, opened) = bound(Vec::new()).await;
     let auth = format!("authorization: Bearer {}\r\n", token(ACME, "acme", "u1"));
     let engine = tokio::spawn({
-        let hub = hub.clone();
+        let acme = opened.acme.clone();
         async move {
-            let acme = wait_for_tenant(&hub, "acme").await;
             let incoming = tenant_recv(&acme).await;
             acme.send_reply(&incoming.session, &form_reply(), &Labels::default())
                 .await
@@ -1026,7 +1031,7 @@ async fn a_posted_answer_gets_the_elements_in_its_response() {
 #[tokio::test]
 async fn a_platform_reply_is_the_text_fallback_in_the_companys_words() {
     let (endpoint, transport) = whatsapp();
-    let (http, hub) = bound(vec![endpoint]).await;
+    let (http, _hub, opened) = bound(vec![endpoint]).await;
     let body = delivery("wamid.form", "1700000000", "I want to send it back");
     let (status, _) = request(
         http.local_addr(),
@@ -1034,7 +1039,7 @@ async fn a_platform_reply_is_the_text_fallback_in_the_companys_words() {
     )
     .await;
     assert_eq!(status, 200);
-    let acme = wait_for_tenant(&hub, "acme").await;
+    let acme = opened.acme;
     let incoming = tenant_recv(&acme).await;
     let czech = Labels {
         please_send: "Pošlete prosím".into(),

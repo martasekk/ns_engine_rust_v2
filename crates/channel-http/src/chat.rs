@@ -186,6 +186,8 @@ pub(crate) async fn serve(
         // Looked up per message, so this waits on the queue that company has
         // at this moment and holds up nobody else's.
         let Some(tx) = serve.hub.sender_for(&tenant) else {
+            // The hub has gone, or this company has no queue; nothing would
+            // read this.
             break;
         };
         if !serve.hub.hand_over(&tx, incoming).await {

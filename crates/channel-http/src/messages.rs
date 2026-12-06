@@ -58,7 +58,9 @@ pub(crate) async fn one_message(
     // quickly must not answer into a session nobody is holding yet.
     let (_held, mut replies) = serve.hub.attach(&session);
     let Some(tx) = serve.hub.sender_for(&tenant) else {
-        // The shard is shutting down. Retryable, and said so.
+        // The shard is shutting down, or this company has no queue (the
+        // resolver only yields companies opened at startup, so in production
+        // it is the shutdown). Retryable, and said so.
         return Response::refused(503);
     };
     // An answer that names neither or both of a choice and values is a

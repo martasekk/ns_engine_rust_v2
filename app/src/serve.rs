@@ -137,6 +137,17 @@ pub(crate) async fn serve_shard(mut set: Vec<tenant::TenantConfig>, max_requests
     {
         e.exit()
     }
+    // Every company's queue before either way in serves: an ingress refuses
+    // a message for a company with no queue, so a queue opened after the
+    // bind would turn away whoever spoke first.
+    let mut channels = Vec::with_capacity(set.len());
+    for tenant in &set {
+        let Some(channel) = open_channel(&hub, &tenant.id) else {
+            factory::StartupError::Serve(format!("the hub closed before {} could start", tenant.id))
+                .exit()
+        };
+        channels.push(channel);
+    }
     // One socket serves the whole process, so the bind is the caller's and
     // not the factory's (plan A1): a shard building one engine per company
     // would otherwise reach for the same address once per tenant.
@@ -175,11 +186,7 @@ pub(crate) async fn serve_shard(mut set: Vec<tenant::TenantConfig>, max_requests
     // fails here is a config error, refused by name. The listeners are already
     // up, so a message sent meanwhile waits in its company's queue.
     let mut runs = tokio::task::JoinSet::new();
-    for tenant in &set {
-        let Some(channel) = open_channel(&hub, &tenant.id) else {
-            factory::StartupError::Serve(format!("the hub closed before {} could start", tenant.id))
-                .exit()
-        };
+    for (tenant, channel) in set.iter().zip(channels) {
         let built = match factory::build_engine(
             tenant,
             factory::Mode::Serve { channel, addr },
@@ -214,12 +221,11 @@ pub(crate) async fn serve_shard(mut set: Vec<tenant::TenantConfig>, max_requests
     }
 }
 
-/// This company's queue in the hub, made now rather than on its first
-/// message, and the channel its engine drains it through. `None` once the hub
-/// is closed.
+/// This company's queue in the hub, made at startup, and the channel its
+/// engine drains it through. `None` once the hub is closed or when the
+/// company's queue was already opened.
 fn open_channel(hub: &nschannel_hub::Hub, tenant: &str) -> Option<Arc<dyn nscore::Channel>> {
-    hub.sender_for(tenant)?;
-    let channel = hub.tenant_channel(tenant)?;
+    let channel = hub.open(tenant)?;
     Some(channel as Arc<dyn nscore::Channel>)
 }
 

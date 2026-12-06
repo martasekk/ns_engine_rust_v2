@@ -140,17 +140,9 @@ async fn bound_jwt(key: &[u8]) -> Arc<TcpChannel> {
 }
 
 /// True when nothing reaches this company's engine within `QUIET`: its
-/// queue exists and is empty. A different claim from
-/// [`no_tenant_woken`]'s, which is that no queue exists at all.
+/// queue was opened and is still empty.
 async fn nothing_received(ch: &TenantChannel) -> bool {
     timeout(QUIET, ch.recv()).await.is_err()
-}
-
-/// True when no company is announced within `QUIET`. The first message to
-/// reach a company creates its queue and wakes once, so a silent wake
-/// stream is nothing having been queued for anybody.
-async fn no_tenant_woken(ch: &TcpChannel) -> bool {
-    !matches!(timeout(QUIET, ch.next_active_tenant()).await, Ok(Some(_)))
 }
 
 fn sid(s: &str) -> SessionId {
@@ -172,20 +164,25 @@ async fn bound_two() -> Arc<TcpChannel> {
     .expect("bind loopback")
 }
 
-/// The registry's side of a cold company: wait to be told it has messages
-/// nobody is draining, then take its channel.
-async fn wait_for_tenant(ch: &TcpChannel, want: &str) -> Arc<TenantChannel> {
-    loop {
-        let woken = timeout(T, ch.next_active_tenant())
-            .await
-            .expect("a wake in time")
-            .expect("the wake stream outlives the listener");
-        if woken == want {
-            return ch
-                .tenant_channel(&woken)
-                .expect("a woken company has its receiver parked");
+/// What `serve` does at startup for each company: open its queue, before
+/// any client speaks, and keep the channel its engine drains.
+fn open(ch: &TcpChannel, tenant: &str) -> Arc<TenantChannel> {
+    ch.hub()
+        .open(tenant)
+        .expect("an open hub opens each company once")
+}
+
+/// Waits until this company's queue holds a message nobody has taken yet,
+/// without taking it.
+async fn wait_queued(ch: &TcpChannel, tenant: &str) {
+    let tx = ch.hub().sender_for(tenant).expect("an opened queue");
+    timeout(T, async {
+        while tx.capacity() == INBOUND_DEPTH {
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
-    }
+    })
+    .await
+    .expect("a message queued in time");
 }
 
 async fn tenant_recv(ch: &TenantChannel) -> Incoming {
@@ -204,6 +201,9 @@ async fn one_tenants_flood_does_not_delay_another() {
     // so the flooding client is certainly still writing at the end.
     const FLOOD: usize = INBOUND_DEPTH * 8;
     let ch = bound_two().await;
+    let beta = open(&ch, "beta");
+    // acme's engine is opened but reads nothing until the end.
+    let acme = open(&ch, "acme");
 
     let mut flooding = Client::connect(ch.local_addr()).await;
     flooding.hello(&token(ACME, "acme", "u1"), "").await;
@@ -219,7 +219,6 @@ async fn one_tenants_flood_does_not_delay_another() {
     beta_client.hello(&token(BETA, "beta", "u1"), "").await;
     beta_client.say("from beta").await;
 
-    let beta = wait_for_tenant(&ch, "beta").await;
     let incoming = tenant_recv(&beta).await;
     assert_eq!(incoming.session, sid("beta/web/u1"));
     assert_eq!(incoming.text, "from beta");
@@ -235,8 +234,7 @@ async fn one_tenants_flood_does_not_delay_another() {
         "acme is still blocked on its own queue, so that is what beta overtook"
     );
     // And nothing of acme's was dropped to let beta past: its queue is
-    // full of it, and drains when somebody finally takes it.
-    let acme = ch.tenant_channel("acme").expect("acme's queue exists");
+    // full of it, and drains when its engine finally reads.
     for _ in 0..INBOUND_DEPTH {
         assert_eq!(tenant_recv(&acme).await.session, sid("acme/web/u1"));
     }
@@ -249,13 +247,13 @@ async fn one_tenants_flood_does_not_delay_another() {
 #[tokio::test]
 async fn listener_shutdown_unblocks_a_connection_stalled_on_a_full_tenant_queue() {
     let ch = bound_jwt(ACME).await;
+    let acme = open(&ch, "acme");
     let mut c = Client::connect(ch.local_addr()).await;
     c.hello(&token(ACME, "acme", "u1"), "").await;
     c.say("first").await;
 
     // The engine's side: it takes the queue, reads one message and then
     // stops, so everything after this piles up and stays there.
-    let acme = wait_for_tenant(&ch, "acme").await;
     assert_eq!(tenant_recv(&acme).await.text, "first");
 
     // Enough to fill the queue and then the socket buffers behind it. The
@@ -289,30 +287,18 @@ async fn listener_shutdown_unblocks_a_connection_stalled_on_a_full_tenant_queue(
     assert!(matches!(closed, ChannelError::Closed), "{closed}");
 }
 
-/// (B3) A company with no queue yet gets one on its first message, and the
-/// wake that says so is one wake however much it then says.
+/// (B3) A company's messages reach its opened queue in the order they
+/// were said.
 #[tokio::test]
-async fn a_cold_tenants_first_message_wakes_the_listener_once() {
+async fn a_companys_messages_reach_its_opened_queue_in_order() {
     let ch = bound_jwt(ACME).await;
+    let acme = open(&ch, "acme");
     let mut c = Client::connect(ch.local_addr()).await;
     c.hello(&token(ACME, "acme", "u1"), "").await;
     for i in 0..3 {
         c.say(&format!("m{i}")).await;
     }
 
-    let woken = timeout(T, ch.next_active_tenant())
-        .await
-        .expect("a wake in time")
-        .expect("the wake stream outlives the listener");
-    assert_eq!(woken, "acme");
-    assert!(
-        timeout(QUIET, ch.next_active_tenant()).await.is_err(),
-        "three messages, one wake"
-    );
-
-    // The wake was not instead of the messages: all three are in the queue
-    // it announced.
-    let acme = ch.tenant_channel("acme").expect("its receiver is parked");
     for i in 0..3 {
         assert_eq!(tenant_recv(&acme).await.text, format!("m{i}"));
     }
@@ -324,6 +310,8 @@ async fn a_cold_tenants_first_message_wakes_the_listener_once() {
 #[tokio::test]
 async fn dropping_the_listener_closes_every_tenant_channel_after_it_drains() {
     let ch = bound_two().await;
+    let acme = open(&ch, "acme");
+    let beta = open(&ch, "beta");
     let mut a = Client::connect(ch.local_addr()).await;
     a.hello(&token(ACME, "acme", "u1"), "").await;
     a.say("from acme").await;
@@ -331,8 +319,8 @@ async fn dropping_the_listener_closes_every_tenant_channel_after_it_drains() {
     b.hello(&token(BETA, "beta", "u1"), "").await;
     b.say("from beta").await;
 
-    let acme = wait_for_tenant(&ch, "acme").await;
-    let beta = wait_for_tenant(&ch, "beta").await;
+    wait_queued(&ch, "acme").await;
+    wait_queued(&ch, "beta").await;
     drop(ch);
 
     for (name, tenant) in [("acme", &acme), ("beta", &beta)] {
@@ -356,6 +344,7 @@ async fn dropping_the_listener_closes_every_tenant_channel_after_it_drains() {
 #[tokio::test]
 async fn two_sessions_each_receive_only_their_own_replies() {
     let ch = bound(8).await;
+    let local = open(&ch, LOCAL);
     let mut a = Client::connect(ch.local_addr()).await;
     let mut b = Client::connect(ch.local_addr()).await;
     a.hello("t0k", "a").await;
@@ -363,7 +352,6 @@ async fn two_sessions_each_receive_only_their_own_replies() {
     a.say("from a").await;
     b.say("from b").await;
 
-    let local = wait_for_tenant(&ch, LOCAL).await;
     let mut got = [tenant_recv(&local).await, tenant_recv(&local).await];
     got.sort_by(|x, y| x.session.0.cmp(&y.session.0));
     assert_eq!(got[0].session, sid("a"));
@@ -390,21 +378,22 @@ async fn two_sessions_each_receive_only_their_own_replies() {
 #[tokio::test]
 async fn a_wrong_token_is_closed_before_any_message() {
     let ch = bound(8).await;
+    let local = open(&ch, LOCAL);
     let mut c = Client::connect(ch.local_addr()).await;
     c.hello("nope", "a").await;
     c.say("must never arrive").await;
     assert_eq!(c.read().await, None, "closed, nothing sent");
-    assert!(no_tenant_woken(&ch).await);
+    assert!(nothing_received(&local).await);
 
     let mut c = Client::connect(ch.local_addr()).await;
     c.line("this is not a hello").await;
     assert_eq!(c.read().await, None, "a malformed hello is closed too");
-    assert!(no_tenant_woken(&ch).await);
+    assert!(nothing_received(&local).await);
 
     let mut c = Client::connect(ch.local_addr()).await;
     c.hello("t0k", "").await;
     assert_eq!(c.read().await, None, "an empty session id is refused");
-    assert!(no_tenant_woken(&ch).await);
+    assert!(nothing_received(&local).await);
 }
 
 /// (c) With `max_connections = 2` the third connection is closed at once,
@@ -413,6 +402,7 @@ async fn a_wrong_token_is_closed_before_any_message() {
 #[tokio::test]
 async fn the_connection_past_the_cap_is_closed_and_the_others_keep_working() {
     let ch = bound(2).await;
+    let local = open(&ch, LOCAL);
     let addr = ch.local_addr();
     let mut one = Client::connect(addr).await;
     let mut two = Client::connect(addr).await;
@@ -421,7 +411,6 @@ async fn the_connection_past_the_cap_is_closed_and_the_others_keep_working() {
     one.say("1").await;
     two.say("2").await;
     // Both are live: their messages came through.
-    let local = wait_for_tenant(&ch, LOCAL).await;
     tenant_recv(&local).await;
     tenant_recv(&local).await;
 
@@ -462,10 +451,10 @@ async fn the_connection_past_the_cap_is_closed_and_the_others_keep_working() {
 #[tokio::test]
 async fn a_reply_to_a_departed_session_is_dropped_without_panic() {
     let ch = bound(8).await;
+    let local = open(&ch, LOCAL);
     let mut c = Client::connect(ch.local_addr()).await;
     c.hello("t0k", "gone").await;
     c.say("hi").await;
-    let local = wait_for_tenant(&ch, LOCAL).await;
     assert_eq!(tenant_recv(&local).await.session, sid("gone"));
     drop(c);
     // Let the connection task see the EOF and release the session.
@@ -521,12 +510,12 @@ async fn bind_refuses_an_empty_token_and_a_non_loopback_address_unless_allowed()
 #[tokio::test]
 async fn two_connections_on_one_session_both_receive_the_reply() {
     let ch = bound(8).await;
+    let local = open(&ch, LOCAL);
     let mut tab = Client::connect(ch.local_addr()).await;
     tab.hello("t0k", "s").await;
     tab.say("from the tab").await;
     // The message proves the hello was processed, so this connection holds
     // its session by the time the reply goes out.
-    let local = wait_for_tenant(&ch, LOCAL).await;
     assert_eq!(tenant_recv(&local).await.text, "from the tab");
 
     let mut phone = Client::connect(ch.local_addr()).await;
@@ -551,13 +540,13 @@ async fn two_connections_on_one_session_both_receive_the_reply() {
 #[tokio::test]
 async fn closing_one_of_two_connections_leaves_the_other_serving() {
     let ch = bound(8).await;
+    let local = open(&ch, LOCAL);
     let mut leaving = Client::connect(ch.local_addr()).await;
     let mut staying = Client::connect(ch.local_addr()).await;
     leaving.hello("t0k", "s").await;
     staying.hello("t0k", "s").await;
     leaving.say("1").await;
     staying.say("2").await;
-    let local = wait_for_tenant(&ch, LOCAL).await;
     tenant_recv(&local).await;
     tenant_recv(&local).await;
 
@@ -584,13 +573,13 @@ async fn closing_one_of_two_connections_leaves_the_other_serving() {
 async fn a_stalled_connection_does_not_delay_the_other_holder_of_its_session() {
     const FLOOD: usize = 200;
     let ch = bound(8).await;
+    let local = open(&ch, LOCAL);
     let mut stalled = Client::connect(ch.local_addr()).await;
     let mut reading = Client::connect(ch.local_addr()).await;
     stalled.hello("t0k", "s").await;
     reading.hello("t0k", "s").await;
     stalled.say("1").await;
     reading.say("2").await;
-    let local = wait_for_tenant(&ch, LOCAL).await;
     tenant_recv(&local).await;
     tenant_recv(&local).await;
     // `stalled` never calls `read` from here on.
@@ -625,13 +614,13 @@ async fn a_stalled_connection_does_not_delay_the_other_holder_of_its_session() {
 #[tokio::test]
 async fn a_malformed_line_is_ignored_and_the_connection_stays() {
     let ch = bound(8).await;
+    let local = open(&ch, LOCAL);
     let mut c = Client::connect(ch.local_addr()).await;
     c.hello("t0k", "m").await;
     c.line(r#"{"nope": 1}"#).await;
     c.line("").await;
     c.line("plain words").await;
     c.say("after").await;
-    let local = wait_for_tenant(&ch, LOCAL).await;
     assert_eq!(tenant_recv(&local).await.text, "after");
     assert!(
         nothing_received(&local).await,
@@ -652,11 +641,11 @@ async fn a_malformed_line_is_ignored_and_the_connection_stays() {
 async fn a_client_cannot_choose_its_session_id() {
     const KEY: &[u8] = b"acme-signing-key";
     let ch = bound_jwt(KEY).await;
+    let acme = open(&ch, "acme");
     let mut c = Client::connect(ch.local_addr()).await;
     c.hello(&token(KEY, "acme", "u1"), "acme/web/victim").await;
     c.say("hello").await;
 
-    let acme = wait_for_tenant(&ch, "acme").await;
     let incoming = tenant_recv(&acme).await;
     assert_eq!(
         incoming.session,
@@ -682,13 +671,13 @@ async fn a_client_cannot_choose_its_session_id() {
 async fn a_jwt_hello_derives_its_session_and_ignores_the_clients_session_field() {
     const KEY: &[u8] = b"acme-signing-key";
     let ch = bound_jwt(KEY).await;
+    let acme = open(&ch, "acme");
 
     let mut without = Client::connect(ch.local_addr()).await;
     without
         .line(&serde_json::json!({"token": token(KEY, "acme", "u1")}).to_string())
         .await;
     without.say("no session field").await;
-    let acme = wait_for_tenant(&ch, "acme").await;
     assert_eq!(tenant_recv(&acme).await.session, sid("acme/web/u1"));
 
     // A second subject of the same tenant is a different session, derived
@@ -723,6 +712,8 @@ async fn a_token_for_one_tenant_cannot_reach_another() {
     )
     .await
     .expect("bind loopback");
+    let acme_tenant = open(&ch, "acme");
+    let other_tenant = open(&ch, "other");
 
     // Tenant `other`'s key, claiming to be tenant `acme`.
     let mut forged = Client::connect(ch.local_addr()).await;
@@ -731,19 +722,18 @@ async fn a_token_for_one_tenant_cannot_reach_another() {
         .await;
     forged.say("must never arrive").await;
     assert_eq!(forged.read().await, None, "closed, nothing sent");
-    assert!(no_tenant_woken(&ch).await);
+    assert!(nothing_received(&acme_tenant).await);
+    assert!(nothing_received(&other_tenant).await);
 
     // The same subject name under each tenant is two distinct sessions.
     let mut a = Client::connect(ch.local_addr()).await;
     a.hello(&token(ACME, "acme", "u1"), "").await;
     a.say("from acme").await;
-    let acme_tenant = wait_for_tenant(&ch, "acme").await;
     assert_eq!(tenant_recv(&acme_tenant).await.session, sid("acme/web/u1"));
 
     let mut b = Client::connect(ch.local_addr()).await;
     b.hello(&token(OTHER, "other", "u1"), "").await;
     b.say("from other").await;
-    let other_tenant = wait_for_tenant(&ch, "other").await;
     assert_eq!(
         tenant_recv(&other_tenant).await.session,
         sid("other/web/u1")
@@ -773,6 +763,7 @@ async fn a_silent_connection_is_dropped_at_the_hello_deadline() {
     )
     .await
     .expect("bind loopback");
+    let local = open(&ch, LOCAL);
 
     let mut silent = Client::connect(ch.local_addr()).await;
     assert_eq!(
@@ -788,13 +779,10 @@ async fn a_silent_connection_is_dropped_at_the_hello_deadline() {
         let mut c = Client::connect(ch.local_addr()).await;
         c.hello("t0k", "s").await;
         c.say("here").await;
-        // The company is cold until somebody gets in, so the wake is what
-        // says one did; the message it announced is then in its queue.
-        if let Ok(Some(tenant)) = timeout(QUIET, ch.next_active_tenant()).await {
-            let local = ch
-                .tenant_channel(&tenant)
-                .expect("a woken company has its receiver parked");
-            assert_eq!(tenant_recv(&local).await.session, sid("s"));
+        // Nothing reaches the queue until somebody gets in, so a message
+        // arriving is what says one did.
+        if let Ok(Ok(incoming)) = timeout(QUIET, local.recv()).await {
+            assert_eq!(incoming.session, sid("s"));
             spoke = Some(c);
             break;
         }
@@ -807,6 +795,7 @@ async fn a_silent_connection_is_dropped_at_the_hello_deadline() {
 #[tokio::test]
 async fn an_oversized_hello_is_refused_without_buffering_it() {
     let ch = bound(8).await;
+    let local = open(&ch, LOCAL);
 
     let mut huge = Client::connect(ch.local_addr()).await;
     // Twice the bound, on one line, with no newline until the very end: a
@@ -815,7 +804,7 @@ async fn an_oversized_hello_is_refused_without_buffering_it() {
     huge.hello("t0k", &session).await;
     huge.say("must never arrive").await;
     assert_eq!(huge.read().await, None, "closed, nothing sent");
-    assert!(no_tenant_woken(&ch).await);
+    assert!(nothing_received(&local).await);
 
     // A hello that fits is untouched by the bound. The envelope around the
     // session id is well under a hundred bytes.
@@ -823,7 +812,6 @@ async fn an_oversized_hello_is_refused_without_buffering_it() {
     let session = "y".repeat(HELLO_MAX as usize - 100);
     fits.hello("t0k", &session).await;
     fits.say("arrives").await;
-    let local = wait_for_tenant(&ch, LOCAL).await;
     let incoming = tenant_recv(&local).await;
     assert_eq!(incoming.session, sid(&session));
     assert_eq!(incoming.text, "arrives");
@@ -963,13 +951,13 @@ fn filled_answer() -> Answer {
 #[tokio::test]
 async fn a_reply_with_elements_reaches_two_connections_in_the_shared_shape() {
     let ch = bound(8).await;
+    let local = open(&ch, LOCAL);
     let mut tab = Client::connect(ch.local_addr()).await;
     let mut phone = Client::connect(ch.local_addr()).await;
     tab.hello("t0k", "s").await;
     phone.hello("t0k", "s").await;
     tab.say("one").await;
     phone.say("two").await;
-    let local = wait_for_tenant(&ch, LOCAL).await;
     tenant_recv(&local).await;
     tenant_recv(&local).await;
 
@@ -994,11 +982,11 @@ async fn a_reply_with_elements_reaches_two_connections_in_the_shared_shape() {
 #[tokio::test]
 async fn an_answer_line_reaches_the_engine_with_its_answer() {
     let ch = bound(8).await;
+    let local = open(&ch, LOCAL);
     let mut c = Client::connect(ch.local_addr()).await;
     c.hello("t0k", "s").await;
     c.line(PRESS).await;
     c.line(FILLED).await;
-    let local = wait_for_tenant(&ch, LOCAL).await;
     let pressed = tenant_recv(&local).await;
     assert_eq!(pressed.text, "Continue");
     assert_eq!(pressed.answer, Some(press_answer()));
@@ -1011,13 +999,13 @@ async fn an_answer_line_reaches_the_engine_with_its_answer() {
 #[tokio::test]
 async fn a_malformed_answer_line_is_ignored_and_the_connection_stays() {
     let ch = bound(8).await;
+    let local = open(&ch, LOCAL);
     let mut c = Client::connect(ch.local_addr()).await;
     c.hello("t0k", "s").await;
     for line in MALFORMED {
         c.line(line).await;
     }
     c.say("after").await;
-    let local = wait_for_tenant(&ch, LOCAL).await;
     let after = tenant_recv(&local).await;
     assert_eq!(after.text, "after");
     assert_eq!(after.answer, None);

@@ -1215,25 +1215,14 @@ mod tests {
     }
 
     /// One company's side of a listener the caller has bound: what `serve`
-    /// hands each engine, and what `Mode::Serve` takes. The queue
-    /// only exists once somebody has spoken for that company, so the
-    /// fixture speaks - a hello and one line, exactly as a client would.
+    /// hands each engine, and what `Mode::Serve` takes. Opened on the
+    /// listener's hub as `serve` opens each company at startup; `local` is
+    /// the company a shared-token listener speaks for.
     async fn tenant_channel_of(listener: &nschannel_tcp::TcpChannel) -> Arc<dyn Channel> {
-        use tokio::io::AsyncWriteExt;
-        let mut client = tokio::net::TcpStream::connect(listener.local_addr())
-            .await
-            .expect("connect to the caller's listener");
-        client
-            .write_all(b"{\"token\":\"t\",\"session\":\"s\"}\n{\"text\":\"hi\"}\n")
-            .await
-            .expect("the hello and one line");
-        let tenant = listener
-            .next_active_tenant()
-            .await
-            .expect("the wake stream outlives the listener");
         listener
-            .tenant_channel(&tenant)
-            .expect("a woken company has its receiver parked")
+            .hub()
+            .open("local")
+            .expect("an open hub opens a company once")
     }
 
     /// Plan A6. `auth = "jwt"` and nothing to verify against is a process

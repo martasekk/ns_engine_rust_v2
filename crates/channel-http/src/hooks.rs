@@ -221,6 +221,8 @@ pub(crate) async fn delivery(serve: &Arc<Serve>, request: &Request, peer: Socket
         }
         endpoint.ensure_reply_path(&serve.hub, &arrival);
         let Some(tx) = serve.hub.sender_for(&arrival.tenant) else {
+            // Shutting down, or this company has no queue (the resolver only
+            // yields companies opened at startup). The platform retries.
             return Response::refused(503);
         };
         let incoming = Incoming::text(arrival.session.clone(), arrival.text.clone());
