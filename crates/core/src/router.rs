@@ -73,13 +73,6 @@ impl Tier {
     pub fn allows_tools(self) -> bool {
         self != Tier::Chat
     }
-
-    /// Whether the query-relevant fact slice is worth its tokens here. The
-    /// pinned core is shown at every tier — it is what stops the emitter
-    /// asking for the user's name again (M6 F2).
-    pub fn allows_relevant_facts(self) -> bool {
-        self != Tier::Chat
-    }
 }
 
 /// How many of the registered tools ride on a turn (M10 T2.1).
@@ -217,7 +210,6 @@ mod tests {
         assert!(Tier::Chat < Tier::Task && Tier::Task < Tier::Deep);
         assert!(!Tier::Chat.allows_tools());
         assert!(Tier::Task.allows_tools() && Tier::Deep.allows_tools());
-        assert!(!Tier::Chat.allows_relevant_facts());
         assert_eq!(Tier::Chat.budget(6000), 3000);
         assert_eq!(Tier::Task.budget(6000), 6000);
         assert_eq!(Tier::Deep.budget(6000), 6000);

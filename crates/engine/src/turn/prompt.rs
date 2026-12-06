@@ -43,16 +43,10 @@ pub(super) struct Compose<'a> {
     pub flow_note: Option<&'a str>,
 }
 
-/// A composed prompt: what is sent, what describes it, and whether the call
-/// was offered the choice of answering instead of acting.
+/// A composed prompt: what is sent, and what describes it.
 pub(super) struct Prompt {
     pub ctx: EmitterContext,
     pub manifest: ContextManifest,
-    /// M13 T2.1. Carried out of here because an answer is only ever taken
-    /// from a call that was offered one — a recorded double may return one
-    /// anyway, and with the knob off this turn must be the turn it was before
-    /// M12, event for event.
-    pub offered_answer: bool,
 }
 
 impl Engine {
@@ -159,10 +153,9 @@ impl Engine {
             Some(nscore::Ablate::Guidance) => ctx.guidance.clear(),
             None => {}
         }
-        // M12 T4.3: chat-tier only, and only with the knob on. Filled after
-        // the fit and the ablation, so `memory_silent` is a statement about
-        // the context as sent rather than as composed — the same thing the
-        // replier's silence line says.
+        // M12 T4.3: filled after the fit and the ablation, so
+        // `memory_silent` is a statement about the context as sent rather
+        // than as composed.
         // On every tier the offer is the same sentence — call the next tool
         // or write the reply — so the loop ends when the model says it is
         // done rather than when it names the action that says so.
@@ -171,7 +164,6 @@ impl Engine {
         // no second model to hand an unfinished turn to, so a call that was
         // not offered the answer could only end the turn with a fallback.
         // The knobs that used to gate it by tier are gone with it.
-        let offered_answer = true;
         {
             let reply_guidance = if self.cfg.archive_foreign_notes {
                 c.rules
@@ -218,10 +210,6 @@ impl Engine {
         manifest.tier = self.cfg.router.is_some().then_some(c.tier);
         manifest.route_cues = c.route_cues.to_vec();
 
-        Prompt {
-            ctx,
-            manifest,
-            offered_answer,
-        }
+        Prompt { ctx, manifest }
     }
 }

@@ -617,8 +617,7 @@ impl Channel for NullChannel {
 /// (`facts_in_context` 10, `relevant_max` 5, `pinned_prefixes` `user.`), with
 /// the arm's router. Hybrid recall is off on the lexical arms and is
 /// `[recall] hybrid` of [`LocalConfig::shipped`] on the hybrid one, as
-/// `factory.rs` sets `recall_hybrid: cfg.recall.hybrid`. `reply_regenerate`
-/// is off as `factory.rs` sets it for every deployment.
+/// `factory.rs` sets `recall_hybrid: cfg.recall.hybrid`.
 fn engine_config(arm: Arm) -> EngineConfig {
     EngineConfig {
         router: Some(arm.router()),
@@ -626,7 +625,6 @@ fn engine_config(arm: Arm) -> EngineConfig {
             Arm::Routed | Arm::Task => false,
             Arm::Hybrid => LocalConfig::shipped().recall.hybrid,
         },
-        reply_regenerate: false,
         ..EngineConfig::default()
     }
 }
@@ -1285,12 +1283,13 @@ async fn probe(
     at: Timestamp,
 ) -> Result<Probe, RunError> {
     let db = copy_pool(pool, dir, question, arm)?;
-    let cfg = EngineConfig::default();
+    // The shipped `[memory]` activation defaults, as `models::store` applies them.
+    let mem = crate::config::MemorySection::default();
     // No encoder: `put_fact` writes no vector and makes no call, and
     // `search_facts` is the lexical ranking the shipped default runs.
     let store = Arc::new(
         SqliteStore::open(&db)?
-            .with_activation(cfg.activation_weight, cfg.activation_half_life_days),
+            .with_activation(mem.activation_weight, mem.activation_half_life_days),
     );
     for seed in &question.facts {
         store.put_fact(seed_fact(seed, scope, at)).await?;
@@ -3673,11 +3672,6 @@ text = "What is my password?"
             assert_eq!(eval.relevant_max, mem.relevant_max);
             assert_eq!(eval.pinned_prefixes, mem.pinned_prefixes);
             assert_eq!(eval.pinned_max, mem.pinned_max);
-            assert_eq!(eval.activation_weight, mem.activation_weight);
-            assert_eq!(
-                eval.activation_half_life_days,
-                mem.activation_half_life_days
-            );
             assert_eq!(eval.recall_top_k, mem.recall_top_k);
             // The module doc: the Deep tier's pre-emptive recall holds no
             // more than the facts block's relevant slice already does.
@@ -3751,13 +3745,7 @@ text = "What is my password?"
         assert_eq!(hybrid.relevant_max, mem.relevant_max);
         assert_eq!(hybrid.pinned_prefixes, mem.pinned_prefixes);
         assert_eq!(hybrid.pinned_max, mem.pinned_max);
-        assert_eq!(hybrid.activation_weight, mem.activation_weight);
-        assert_eq!(
-            hybrid.activation_half_life_days,
-            mem.activation_half_life_days
-        );
         assert_eq!(hybrid.recall_top_k, mem.recall_top_k);
-        assert!(!hybrid.reply_regenerate);
         let forced = Arm::Hybrid.router().route(&nsengine::router::RouteInput {
             user_text: "Dobrý den.",
             pending_confirmation: false,
@@ -5521,7 +5509,6 @@ args_schema = { type = "object", properties = { product = { type = "string" } },
             b.set_consolidator(Box::new(NoopConsolidator));
             let cfg = EngineConfig {
                 scope_for: Arc::new(|_| LIVE_SCOPE.to_string()),
-                reply_regenerate: false,
                 ..EngineConfig::default()
             };
             Ok(Arc::new(Engine::new(

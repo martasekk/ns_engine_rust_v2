@@ -56,6 +56,11 @@ pub(crate) enum StartupError {
         path: String,
         detail: String,
     },
+    /// `[store] path` would not open as the SQLite store.
+    Store {
+        path: String,
+        detail: String,
+    },
     /// A configured desktop with no token, which is a config error rather
     /// than the warning an unreachable desktop gets.
     MissingPointerToken {
@@ -125,6 +130,7 @@ impl std::fmt::Display for StartupError {
             Self::Config(e) => write!(f, "config.toml: {e}"),
             Self::Llm(e) => write!(f, "{e}"),
             Self::Rules { path, detail } => write!(f, "{path}: {detail}"),
+            Self::Store { path, detail } => write!(f, "store {path}: {detail}"),
             Self::MissingPointerToken { env, addr } => write!(
                 f,
                 "{env} is not set — [pointer] addr = {addr:?} needs the agent's token."
@@ -486,7 +492,7 @@ pub(crate) async fn build_engine(
         // prefix is worth one. Either off means the request is today's.
         .with_prompt_cache(emitter_target.prompt_cache && cfg.llm.prompt_cache_emitter),
     ));
-    b.set_memory(Arc::new(crate::models::store(cfg)));
+    b.set_memory(Arc::new(crate::models::store(cfg)?));
     // Says whether the local model service is answering, when one is asked
     // for. Before the channel so the line lands with the other startup
     // reports rather than in the middle of the first turn.
@@ -595,13 +601,6 @@ pub(crate) async fn build_engine(
         caps: cfg.memory.caps(),
         facts_in_context: cfg.memory.facts_in_context,
         reply_grounding_check: cfg.memory.reply_grounding_check,
-        // A flagged draft is logged and stands as written. This was the
-        // `Strong` half of a capability knob that no longer exists
-        // (2026-09-14): every deployment is now the strong one, and the
-        // second call the weak setting bought was a rewrite by the same
-        // model that had just been told what it got wrong.
-        reply_regenerate: false,
-
         // M13 T3.1: and the third branch, act *and* answer, likewise.
         act_and_answer: cfg.llm.act_and_answer,
         max_echo_ratio: cfg.memory.max_echo_ratio,
@@ -610,8 +609,6 @@ pub(crate) async fn build_engine(
         pinned_prefixes: cfg.memory.pinned_prefixes.clone(),
         pinned_max: cfg.memory.pinned_max,
         relevant_max: cfg.memory.relevant_max,
-        activation_weight: cfg.memory.activation_weight,
-        activation_half_life_days: cfg.memory.activation_half_life_days,
         obligations_max: cfg.memory.obligations_max,
         obligation_check: cfg.memory.obligation_check,
         guidance_max: cfg.memory.guidance_max,

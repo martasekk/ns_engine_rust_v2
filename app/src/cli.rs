@@ -278,7 +278,7 @@ pub(crate) async fn run_oneshot(
         // backfill is one of its steps — so this store needs the encoder the
         // running harness's does, or `ns-app evolve` would be the one place
         // the backfill never happens.
-        let store = models::store(cfg);
+        let store = models::store(cfg).unwrap_or_else(|e| e.exit());
         match pass.run_report(&store).await {
             Ok(report) => println!("{report}"),
             Err(e) => {

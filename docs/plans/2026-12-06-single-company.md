@@ -1,0 +1,167 @@
+# One company per instance, with several bots
+
+**Date:** 2026-12-06. **State:** researched and drafted 6 Dec; the owner's decisions of 6 Dec are in section 2, and
+the plan is rewritten to match; **waiting for the owner** (section 7). Nothing built.
+**Owner direction:** 2 Dec, "keep the whole engine for only one company, I will probably rather run multiple
+instances" (log of `2026-11-30-architecture-cleanup.md`); 6 Dec, "make the codebase simpler, by expecting only one
+tenant, only one company, albeit with multiple bots". **Base:** `main` at `a5daf1e`. **Rules:** `CLAUDE.md`,
+`docs/rust-guardrails.md`.
+
+It reverses merged, approved work: the multi-tenant runtime (`app/src/serve.rs`, `app/src/registry/`), the
+`tenants/` overlays, the company list in the admin UI (flow switching FS-1), `tenants/<id>/flows/` (flow switching
+D1) and the per-company `index_prefix` check (public datastore DS-7). Each step below is its own commit set on its own
+branch, passes `node scripts/verify.mjs`, and starts only after the owner approves it.
+
+## 1. Current state (research, 6 Dec; line numbers on `a5daf1e`)
+
+- **The single-company path already exists.** With no `tenants/` folder, `load_set` returns one tenant `local` built
+  from `config.toml` (`app/src/tenant.rs:326-333`). The terminal mode builds one engine eagerly and runs one
+  `Dispatcher` (`app/src/main.rs:146-181`).
+- **`ns-app serve` always takes the multi-tenant path,** even for one company:
+  - per-company queues and a wake stream in the hub;
+  - the engine built lazily by `TenantRegistry`, evicted when idle, and rebuilt;
+  - `ShardSlots` around the dispatcher;
+  - a trace folder with `<id>.jsonl` (`serve.rs:57-201`).
+- **What exists only for many companies** (rough sizes, code plus tests):
+
+  | Where | What | Size |
+  |---|---|---|
+  | `app/src/registry/` | lazy build, eviction, quarantine, shard-fatal classification, per-company stats | about 1,580 lines, about 740 of them tests |
+  | `app/src/serve.rs` | `serve_shard`, `tenant_builder`, the shard checks | about 200 lines |
+  | `app/src/tenant.rs` | overlays, `PROCESS_OWNED`, `check_private_paths`, `check_index_prefixes`, company flow folders | about 600 code, about 500 tests |
+  | `app/src/factory.rs` | `shard_resolver`, `shard_platforms` (one number per company), `shard_datastore_keys`, `SharedAuthManyTenants`, `UnknownTenant`, per-company trace names | a few hundred lines |
+  | `crates/channel-hub` | `queues.rs`, `tenant.rs` (`TenantChannel`, park on drop), the wake stream | about 350 of 751 lines |
+  | `crates/engine/src/dispatch.rs` | `ShardSlots` plus 3 tests in `engine/tests/turn_loop.rs:4150-4216` | about 120 lines |
+  | `crates/identity` | the per-company key table in `Hs256Verifier`, `Denied::UnknownTenant` | about 100 lines |
+  | `crates/datastore/src/config.rs` | `TENANT_DIR`, `TenantId`, the overlay, `--tenant` on `ns-datastore` | some 100 lines |
+  | `app/src/admin/` and its JS | company list, add company, `?company=`, `Owner::Company` | several hundred lines (not measured) |
+
+- **On disk.**
+  - The store has no tenant column.
+  - Session ids carry the company as their first segment: `{iss}/web/{sub}` (`identity/src/vocabulary.rs:112`) and
+    `{tenant}/whatsapp/{hmac}` (`channel-http/src/whatsapp.rs:212-224`).
+  - The default datastore `index_prefix` is the company id (`datastore/src/config.rs:439`).
+  - Tokens carry it in `iss`.
+  - This checkout has an untracked `tenants/eztrreztg.toml` (its own `store.path` and signing key env) and
+    `tenants/eztrreztg/flows/`.
+- **Bots today.** One company is one bot (flow switching, 2 Dec): a general bot plus flows that Jev switches on. Several
+  bots per company was set aside then (`2026-12-02-flow-switching.md:16, 137`).
+
+## 2. Decisions (owner, 6 Dec)
+
+- **"Multiple bots" is (b) and (c):** a company may run several bots, for example one per channel or WhatsApp number,
+  each with its own persona and flows, all sharing one company and one store.
+- **What a bot is (owner, later on 6 Dec):** "a company could have one bot solely for selling and one only for customer
+  returns, separate programs". So a bot is a separate program with its own job, persona, flows and tools, not a flow
+  inside one bot.
+- **Several bots in one process (owner, later on 6 Dec):** the bots "may share some items, mainly probably customer
+  info", so they run in one process over one store, as sections 3 to 6 describe.
+- **No compatibility with today's data:** the program is still in testing. Stored sessions, facts, minted tokens and
+  datastore indexes may be dropped and rebuilt, so no `company_id` key is kept for old ids.
+
+## 3. Is the shard machinery worth keeping for several bots?
+
+The question was asked on 6 Dec. The answer is mostly no. Each part of today's machinery exists for many *independent*
+companies, each with its own store, keys and failures:
+
+| Part | Why it exists | With several bots of one company |
+|---|---|---|
+| Lazy build and idle eviction (`registry/`) | hundreds of companies, most idle, too many engines to build up front | a handful of bots, known in `config.toml`: build them all at startup, and fail fast on a bad config |
+| Quarantine with backoff | one broken company must not take down the others | a broken bot is a config error in your own file: refuse to start, fix it, restart |
+| Shard-fatal classification of store errors | one company's store can fail alone | one shared store fails for every bot at once: end the process |
+| Per-company keys, private-path and index-prefix checks | companies must not read each other's data | the bots *share* the store, the index and the keys on purpose |
+| Per-company stats and report | billing and health per company | optional: a per-bot turn counter if wanted (`CountedChannel` already counts) |
+| `ShardSlots`, one concurrency cap across dispatchers | cap model calls across companies | **keep**: each bot still gets its own `Dispatcher`, and one cap across them bounds spend and provider rate limits. About 40 lines |
+| Per-key inbound queues in the hub | route each message to its company's engine | **keep the keying**, by bot: queues made at startup, one per bot, with no wake stream and no park on drop |
+
+So the multi-company runtime (`registry/`, the overlay merge, the private-path and per-company key machinery) goes. The
+routing key stays, renamed from tenant to bot, and the shared slot cap stays.
+
+## 4. Shape after the change
+
+- **`config.toml`** holds everything shared: `[store]`, `[llm]`, `[auth]`, `[datastore]`, `[evolution]`, `[http]`.
+- **A bot** is an entry in a `[[bots]]` list, which replaces `tenants/<id>.toml`. Each bot has:
+  - `id`;
+  - `persona`;
+  - its flows folder and `rest_flow`;
+  - optionally its module or tool set;
+  - its bindings: WhatsApp `phone_number_id`s, and whether web tokens may name it.
+- **Ingress picks the bot.**
+  - The resolver returns `(bot, session)` where it returns `(tenant, session)` today.
+  - Web and TCP: a `bot` claim in the token (`iss` becomes the company's one issuer).
+  - WhatsApp: the `phone_number_id` the message came in on.
+  - Session ids become `{bot}/{channel}/{subject}`.
+- **Customer info is shared across bots.** Facts are scoped by customer, not by bot. Today `serve` scopes facts by
+  the whole session id (`factory.rs:587-591`). The new scope drops the bot segment, giving `{channel}/{subject}`.
+  - What the returns bot learns about a customer (name, address, order number), the sales bot sees on its next turn
+    with that customer.
+  - Each bot keeps its own conversation history, because events stay per session.
+  - Linking one person across channels (their web login and their WhatsApp number) is not in this plan.
+- **`serve`** builds every bot's engine at startup over one shared `Arc<SqliteStore>`, and runs one `Dispatcher` per bot
+  on its hub queue, all behind one `ShardSlots`.
+- **The terminal** runs one bot, picked with `--bot <id>`; the first bot is the default.
+- **The admin UI** shows the company's settings once, and lists the bots with each bot's persona and flows, where it
+  lists companies today.
+
+## 5. Steps
+
+Every step ends with `node scripts/verify.mjs` green, on branch `single-company`, started after `turn-loop-cleanup`
+merges.
+
+| Step | What | Crates | Net lines (estimate) |
+|---|---|---|---|
+| S1 | `serve` builds every configured engine at startup and runs one `Dispatcher` per engine under one `ShardSlots`; delete `registry/` (lazy build, eviction, quarantine, shard-fatal classification), `tenant_builder` and `UnknownTenant`. Still reads `tenants/` for now | app | about -1,700 |
+| S2 | The hub's queues are made at startup, one per key, with no wake stream and no park on drop (`TenantChannel`'s `Drop`, `take_parked`, `next_active_tenant` go). **Fix the lost-reply blindness here (critique A#1):** `deliver` returns how many windows took the reply, and an undelivered reply is reported instead of `Ok(())`. `Dispatcher` takes its channel from the engine instead of being handed a second copy | channel-hub, channel-tcp, channel-http, engine, app | about -250 |
+| S3 | Config: `[[bots]]` in `config.toml` replaces the `tenants/` overlays; one store, one datastore index, one key set. Delete `load_set`'s overlay merge, `PROCESS_OWNED`, `check_private_paths`, `check_index_prefixes`, the datastore overlay and `--tenant`, `shard_resolver` and `shard_datastore_keys`; `shard_platforms` maps numbers to bots | app, datastore | about -900 |
+| S4 | Rename tenant to bot through identity (`Identity.bot`, the `bot` claim, one issuer) and the channels; session ids become `{bot}/{channel}/{subject}`; facts are scoped by `{channel}/{subject}`, so customer info is shared across bots; `ns-app token <bot>` | identity, channel-tcp, channel-http, app | about -100 |
+| S5 | Admin UI: the company list becomes a bot list; company settings are shown once | app (Rust and JS) | about -300 (not measured) |
+
+**Effect on other plans:**
+- The cleanup plan's Phase 5 (`ns-registry`) is no longer needed.
+- F21's unbounded channels in `registry/` go with S1.
+- Flow switching keeps working per bot.
+
+## 6. Tests removed with the code they test (each needs the owner's yes before its step)
+
+- **S1:**
+  - every test in `app/src/registry/mod.rs`. `a_companys_reply_reaches_the_window_with_its_elements` is rewritten
+    against the new serve path rather than dropped.
+  - `a_message_for_an_unknown_tenant_is_refused_not_built`.
+- **S2:** `a_message_landing_during_tenant_teardown_is_not_lost` and the other park and wake tests. The hub's shutdown
+  and sink tests stay.
+- **S3:**
+  - in `app/src/tenant.rs`, the overlay, process-owned-key, path-clash and index-prefix-clash tests. The flow, library
+    and no-`tenants/` tests move to the bot list and stay.
+  - in `app/src/factory.rs`, `the_shard_resolver_reads_every_tenants_keys` and
+    `shared_auth_cannot_serve_more_than_one_tenant`.
+- **S4:** `a_token_for_an_unknown_tenant_is_refused` becomes "a token naming an unknown bot is refused";
+  `a_payload_signed_by_another_tenants_secret_is_refused` goes, since there is one company secret.
+- **Kept, unlike the 6 Dec draft:**
+  - the three `ShardSlots` tests;
+  - `two_tenants_claiming_one_whatsapp_number_are_refused_naming_both`, which becomes "two bots on one number";
+  - `factory_builds_two_tenants_with_different_personas_and_tools`, which becomes "two bots with different personas".
+- **Not yet inventoried:**
+  - the admin company-endpoint tests;
+  - the channel-tcp and channel-http tests besides `whatsapp.rs`;
+  - `app/tests/e2e.rs`;
+  - testkit.
+
+## 7. Questions for the owner
+
+0. ~~Do the bots share anything at runtime?~~ Answered 6 Dec: yes, mainly customer info, so several bots in one
+   process.
+1. **What may differ per bot?** Proposed:
+   - per bot: persona, flows, `rest_flow`, module or tool set, channel bindings;
+   - shared: store, models, datastore, keys.
+2. **Learned rules (evolution): one set for the company, or one per bot?** One set is simpler, and it is today's shape
+   per company.
+3. **Approve S1** and its test removals in section 6?
+
+## 8. Step state
+
+| Step | State | Commit | Note |
+|---|---|---|---|
+| Research | done 6 Dec | | one read-only agent; it stopped at its turn limit, so section 6's "not yet inventoried" items stay open |
+| Owner decisions | done 6 Dec | | bots are (b) and (c), separate programs such as sales and returns; old data need not survive; one process, customer info shared |
+| Owner approval of S1 | waiting | | section 7 |
+| S1-S5 | not started | | |

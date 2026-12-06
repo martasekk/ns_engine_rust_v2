@@ -34,17 +34,11 @@ pub struct EngineConfig {
     pub caps: nscore::Caps,
     /// M6 §6.5: standing facts shown to both models per turn.
     pub facts_in_context: usize,
-    /// M6 §4.5: flag and regenerate (once) a reply that states numbers,
-    /// quotes or names absent from everything the model was shown — or that
-    /// copies its own prompt instead of answering. Off in replay and probes,
-    /// where recorded doubles stand in for the replier.
+    /// M6 §4.5: log a reply that states numbers, quotes or names absent from
+    /// everything the model was shown — or that copies its own prompt
+    /// instead of answering. Logged only, the reply is sent as written. Off
+    /// in replay and probes, where recorded doubles stand in for the model.
     pub reply_grounding_check: bool,
-    /// M12 T1.2: whether a flagged draft is regenerated, split out of
-    /// `reply_grounding_check` so the observation and the billed second call
-    /// can be decided apart. On by default, which is today's behaviour;
-    /// `main.rs` turns it off under `Capability::Strong`, where the draft
-    /// is still flagged and still logged but stands as written.
-    pub reply_regenerate: bool,
     /// M13 T3.1: let one call do both — run the action *and* speak the text
     /// it came with, instead of the text becoming rationale and the turn
     /// buying a second call to say what it just did. Off by default, and
@@ -74,26 +68,13 @@ pub struct EngineConfig {
     pub pinned_max: usize,
     /// M6 §6.5: facts lexically relevant to the current message.
     pub relevant_max: usize,
-    /// M9 T3.1: the activation prior's weight, and the half-life of its
-    /// fact term in days. Default 0.0 — pre-M9 ranking exactly.
-    ///
-    /// Carried here because `[memory]` is this struct's mirror and every
-    /// knob in that section has to be readable from one place, but *applied*
-    /// on the store: `lexical_rank` and `search_turns` live behind
-    /// `MemoryStore`, whose four implementors include two test doubles that
-    /// have no ranking to knob. The composition root reads these two and
-    /// hands them to `with_activation` on the store it opens; the engine
-    /// itself never consults them.
-    pub activation_weight: f32,
-    pub activation_half_life_days: f32,
     /// M9 T2.1: how many obligations `obligations_for` may extract from one
     /// user message. 0 renders no block at all.
     pub obligations_max: usize,
     /// M9 T2.1: check the drafted reply against this turn's `answer:`
-    /// obligations and regenerate once if one went unaddressed. Off until
-    /// T0.4's ablation arm has priced the block — the extraction over-fires
-    /// on cs+en mixed text, and the cost of a false positive is a second
-    /// billed call.
+    /// obligations and log a `ReplyFlagged` if one went unaddressed; the
+    /// reply is sent as written. Off by default: the extraction over-fires
+    /// on cs+en mixed text.
     pub obligation_check: bool,
     /// M9 T2.2: guidance notes rendered into either context, at most. The
     /// tail is dropped and reported; file order is the priority order.
@@ -274,7 +255,6 @@ impl Default for EngineConfig {
             caps: nscore::Caps::default(),
             facts_in_context: 10,
             reply_grounding_check: true,
-            reply_regenerate: true,
             act_and_answer: false,
             max_echo_ratio: 0.6,
             scope_for: std::sync::Arc::new(|_| "global".to_string()),
@@ -282,8 +262,6 @@ impl Default for EngineConfig {
             pinned_prefixes: vec!["user.".into()],
             pinned_max: 5,
             relevant_max: 5,
-            activation_weight: 0.5,
-            activation_half_life_days: 7.0,
             obligations_max: 5,
             obligation_check: false,
             guidance_max: 6,

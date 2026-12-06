@@ -29,8 +29,8 @@ impl Engine {
         &self.cfg.labels
     }
 
-    /// One turn: its reply text and the elements the engine offers under it (chat-elements plan).
-    /// Nothing offers an element yet (CE-2), so the elements are always empty.
+    /// One turn: its reply text and the elements the engine offers under it (chat-elements plan):
+    /// at most one, chosen near the end of the turn, and none unless `chat_elements` is on.
     pub async fn run_turn_full(
         &self,
         incoming: Incoming,
@@ -337,8 +337,7 @@ impl Engine {
         let mut proposed_this_turn = false;
         let mut settled: Option<ReplyPolicy> = None;
         // M12 T4.3: the reply text the emitter call already produced, when
-        // the turn settled on an answer rather than an action. `None` is
-        // every turn before M12 and every turn with the knob off.
+        // the turn settled on an answer rather than an action.
         let mut pre_draft: Option<String> = None;
         // M13 T3.1: an answer that arrived *beside* an action, held until the
         // action has actually run. It cannot be settled on at proposal time:
@@ -404,11 +403,7 @@ impl Engine {
 
                     // b. emitter context: what the model is shown, and the manifest
                     // that says what it cost (`prompt.rs`).
-                    let Prompt {
-                        ctx,
-                        manifest,
-                        offered_answer,
-                    } = self
+                    let Prompt { ctx, manifest } = self
                         .compose_prompt(&Compose {
                             events: log.events(),
                             state: &state,
@@ -437,12 +432,9 @@ impl Engine {
                     let mut emitted_say: Option<String>;
                     let mut proposal = match proposed {
                         Ok(e) => {
-                            // An answer is only ever taken from a call that was
-                            // offered the choice. A double may return one anyway;
-                            // with the knob off this turn must be the turn it was
-                            // before M12, event for event.
-                            emitted_answer = offered_answer.then_some(e.answer).flatten();
-                            emitted_say = offered_answer.then_some(e.say).flatten();
+                            // Every call is offered the answer (since 2026-09-14).
+                            emitted_answer = e.answer;
+                            emitted_say = e.say;
                             e.proposal
                         }
                         Err(e) => {
@@ -988,7 +980,6 @@ impl Engine {
                         user_text: &user_text,
                         rules: &rules,
                         turn,
-                        usage: &usage,
                         hybrid_facts: self.cfg.recall_hybrid && tier != nscore::Tier::Chat,
                         pre_draft,
                     },

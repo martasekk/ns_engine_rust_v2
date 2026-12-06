@@ -1149,11 +1149,6 @@ impl Harness {
             // M9 T0.4. `None` on every existing run, so the suite's numbers
             // are the ones they have always been.
             ablate: self.run.ablate,
-            // M9 T3.3. The store is where the prior is applied; these two
-            // are the config mirror, so a fixture that reads the engine's
-            // configuration sees the weight the arm is actually running at.
-            activation_weight: self.run.activation_weight,
-            activation_half_life_days: ACTIVATION_HALF_LIFE,
             // M10 T5.4. `false` on every existing run, so the ten abilities
             // and the thirty fixtures keep the numbers they have.
             obligation_check: self.run.obligation_check,
@@ -2106,11 +2101,9 @@ async fn knowledge_updates(run: Run) -> Ability {
 /// So the double is made to invent one, which is the recorded failure this
 /// stands for: turn 93 replied "the session has reached 185 messages…", a
 /// number from nowhere. §4.6 records that the interceptor (§4.5) would have
-/// flagged it. Here it does: `ReplyFlagged` is logged and the single
-/// regeneration is handed the span by name in `do_not_state`. That
-/// regeneration is a second billed call, which is why this row spends three
-/// reply calls over two turns where every other fixture spends one per turn —
-/// the cost of the check, measured rather than assumed.
+/// flagged it. Here it does: `ReplyFlagged` is logged and the draft is sent
+/// as written. (Until 2026-09-14 the flag also bought a second billed call
+/// that regenerated the reply; that call went with the second reply model.)
 ///
 /// The memory is not empty: `user.name` is stored first, so what is being
 /// graded is a missing key, not a missing store (F4's junk keys with values

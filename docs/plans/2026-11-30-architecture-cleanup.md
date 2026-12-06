@@ -122,6 +122,14 @@ Duplication:
 | F21 | Unbounded channels (`channel-hub/src/hub.rs:64`, `app/src/registry/mod.rs:397`, `:635`) | presence | 7 |
 | F15 | `tokio::Mutex` held across `.await` to serialize one connection, receiver or build (8 sites at `ab2c3c6`) | not rechecked | D4 |
 | F22 | `std::fs` inside async code (43 uses in `admin/mod.rs`, 9 in `tenant.rs`) | presence | 5 |
+| T1 | Turn-loop critique, 6 Dec: a failed store write is handled three ways (`flush` prints, the end-of-turn append fails the turn, the summary path returns `Err` for the dispatcher to print), and all of it is `eprintln!` with no session or turn (about 49 sites). There is no `tracing` dependency. | presence | 7 (new dep: owner) |
+| T2 | A due rolling summary blocks the next turn with no timeout, and holds neither the tenant nor the shard permit (`dispatch.rs:619-626`, `turn/memory.rs:161`) | presence | 7 |
+| T3 | `EngineError::Channel(String)` is never returned by `run_turn_full`; the dispatcher uses it for a `recv` error, a `send_reply` error and a session task's `JoinError`, flattened to text (`turn/mod.rs:73-84`, `dispatch.rs:409, 487, 667`) | presence | 7 |
+| T4 | Where a proposal came from (`TEXT_FALLBACK_PREFIX`, `ANSWERED_IN_EMITTER_PREFIX`) and which kind a `ReplyFlagged` is (`UNADDRESSED_PREFIX`) are string prefixes in free text, matched in five crates (`core/src/event.rs:273-308`). A fix must keep old event JSON byte-identical (the hash chain). | presence | 7 |
+| T5 | `ToolCtx.artifacts` hands every tool the whole `MemoryStore` (about 25 methods) where it needs two (`core/src/traits.rs:9-13`); a narrow `ArtifactStore` port would need the owner's yes | presence | 7 (new trait: owner) |
+| T6 | `Rejected.proposal_of = EventId(0)` means "no proposal" (`turn/run.rs:469`, `state.rs:752, 811`); a named constant plus an accessor keeps the stored type | presence | 7 |
+| T7 | `Emitter::propose` is the required method but nothing in production calls it; the engine calls only `propose_or_answer`, whose default ends the turn on the fallback (`core/src/traits.rs:168-194`) | presence | 7 (port change: owner) |
+| T8 | A session task ends on its first turn error and the user gets no reply (`dispatch.rs:650-653`) | presence | 7 |
 
 Dropped:
 - F1, replaced by 1.3;
@@ -205,6 +213,47 @@ merges:
 - it gets the `#![allow]` ratchet line if it needs one, and `LINT_DEBT_MAX` goes up by one in that merge, said plainly
   in its report;
 - it gets its own `check-deps` rule.
+
+### 4.1 Phase 8, first slice: turn-loop dead code (approved and built 6 Dec)
+
+From a critique of the turn loop on 6 Dec: the `how` skill (`.claude/skills/how/`), three critics (Opus, Fable,
+Sonnet). Every item was re-grepped over `crates/` and `app/` before it was listed here. Branch `turn-loop-cleanup`.
+One commit per item, each passing `verify`; a `core` field and its `engine` and `app` callers land in one commit.
+No behaviour changes, no on-disk format changes, no new public items.
+
+| Item | What goes | Crates | Test assertion removed (needs the owner's yes) |
+|---|---|---|---|
+| P8.1 | Stale comments that describe the removed second reply model or old states: `core/src/event.rs:68-91` (`ReplyFailed`, `ReplyFlagged`, `ReplyEchoed`), `engine/src/turn/config.rs:37-46, 92-96` (including the non-existent `Capability::Strong`), `turn/reply.rs:40-46, 225-230`, `turn/run.rs:33` (elements are offered now), `core/src/usage.rs:225` and `engine/src/ground.rs:11, 195` (`Replier`, `CloudReplier`, which do not exist), `turn/prompt.rs:51-54, 162` and `run.rs:340-342, 440-443` ("with the knob off") | core, engine | none |
+| P8.2 | `offered_answer`: always `true` (`turn/prompt.rs:55, 174, 224`), and `run.rs:444-445` filters on it. `true.then_some(x).flatten()` is `x`, so this is behaviour-identical | engine | none |
+| P8.3 | `EngineConfig::reply_regenerate`: written, never read (`turn/config.rs:47, 277`; setters `app/src/factory.rs:603`, `app/src/recall_eval.rs:629, 5524`) | engine, app | `app/src/recall_eval.rs:3760` `assert!(!hybrid.reply_regenerate)` |
+| P8.4 | `ReplyContext::do_not_state`, `do_not_repeat` (always empty, never read) and `ReplyContext::usage` / `Draft::usage` (set, never read; the compiler confirms when the reader is gone); inline the one-call `make_ctx` closure and its leftover double block (`turn/reply.rs:98-222`) | core, engine | none (two test constructors in `ground.rs:537-566` lose the two fields) |
+| P8.5 | `EngineConfig::activation_weight`, `activation_half_life_days`: the engine never reads them; the store gets the values straight from the app config (`app/src/models.rs:254-256`). Copies in `app/src/factory.rs:613-614` and `testkit/src/eval.rs:1155-1156` go. `app/src/eval.rs:541, 641` read the default half-life through `EngineConfig::default()`: replaced by the app config's own default (`default_activation_half_life_days`, 7.0, the same value) | engine, app, testkit | none |
+| P8.6 | `Tier::allows_relevant_facts` (`core/src/router.rs:80`): test-only; the rule it encoded was dropped on 2026-09-14 (`turn/prompt.rs:74-89`) | core | `core/src/router.rs:220` `assert!(!Tier::Chat.allows_relevant_facts())` |
+| P8.7 | `app/src/models.rs:249` `.expect("open sqlite store")` becomes a build error, so a bad store path is reported instead of a panic (a Phase 1 item, taken early because it is one site) | app | none |
+
+**State, 6 Dec.** The owner approved all seven items, including the two named assertions. Built on
+`turn-loop-cleanup`:
+- P8.1 `c0f7554`, P8.2 `c0df14c`, P8.3 `39134db`, P8.4 `d138424`, P8.6 `11450cd`, P8.7 `861ce42`. Each commit was
+  checked with `cargo check` or `clippy` and the tests of the crates it touches; `verify` ran once on the branch tip.
+- P8.4 also corrected a stale testkit comment (`eval.rs`, the abstention fixture).
+- **P8.5 was held, then built:** `1021b7f`.
+  - Removing the two engine fields also removed four assertions this table did not list: in
+    `app/src/recall_eval.rs`, in `the_eval_engine_matches_the_shipped_defaults` and the hybrid-arm check. They
+    compared `EngineConfig`'s activation values with `MemorySection`'s. The owner approved their removal the same day.
+  - A third reader the critique missed, `recall_eval.rs::probe`, now reads `MemorySection::default()`, the same 0.5
+    and 7.0.
+  - `verify` passed on `1021b7f`: 1,688 tests, 65 s.
+
+Kept out of this slice, for the owner:
+- `EventKind::Corrected` is read in engine and evolution but written by nothing outside tests. Removing a serde
+  variant makes any stored log that holds one unreadable; only the dev store `ns.sqlite` was checked (none there).
+- `FlowDef::fast_path`, `FastPathRule`, `reply_template`, `templates`, `follow_up_ms`: nothing in the engine runs
+  them; they are in flow files on disk. Whether the fast path is coming is the owner's call.
+- `Event.parent` is always `None` but is stored and hashed: reserved, not removable.
+- Moving `generate_reply`'s early return above the fact selection saves work per turn but changes what runs: a perf
+  change, not dead code.
+- The hub's silent reply loss (critic A#1), `CountedChannel` counting undelivered replies, `ShardSlots` and the
+  channel passed twice to `Dispatcher`: these go or change in `2026-12-06-single-company.md`, step S4.
 
 ## 5. Risks
 

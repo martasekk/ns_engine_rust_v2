@@ -218,19 +218,6 @@ pub struct ReplyContext {
     pub turn_trace: String,
     /// Reply-scoped learned notes (M6 §8.5).
     pub guidance: Vec<String>,
-    /// Claims the grounding interceptor found unsupported in a first draft
-    /// (M6 §4.5); non-empty only on the single regeneration.
-    pub do_not_state: Vec<String>,
-    /// Spans a first draft lifted verbatim out of its own prompt.
-    /// **Currently never populated:** the copy check was demoted from gate to
-    /// monitor after an ablation measured its true-positive rate at zero
-    /// (plan §8), so nothing regenerates on an echo. Kept as the seam for a
-    /// reference-aware copy check, which is what the entrainment literature
-    /// actually operationalizes — overlap against a gold answer, not overlap
-    /// in the abstract. Rendered by the replier when set.
-    pub do_not_repeat: Vec<String>,
-    /// The sink this call records into; see [`EmitterContext::usage`].
-    pub usage: Option<std::sync::Arc<crate::usage::UsageSink>>,
 }
 
 /// What the summarizer folds in (M6 §5.1): the previous summary for

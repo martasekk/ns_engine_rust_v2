@@ -222,7 +222,7 @@ pub struct ContextManifest {
 /// up immediately after it.
 ///
 /// A side channel rather than a return value because the three model roles
-/// sit behind [`crate::Emitter`], [`crate::Replier`] and
+/// sit behind [`crate::Emitter`], [`crate::TurnClassifier`] and
 /// [`crate::Summarizer`], whose signatures say nothing about tokens and
 /// which every double in the test suite implements. Widening those traits
 /// would push an accounting concern into the contract the whole engine mocks
