@@ -91,8 +91,8 @@ ns-app serve
 TOKEN=$(ns-app token acme --subject martin)
 ```
 
-Nothing is built until someone speaks: the first message for `acme` is what
-opens its database and builds its engine. Its sessions are `acme/web/martin`
+Every company's engine is built when `ns-app serve` starts, so a config
+mistake stops the start rather than a customer's first message. Its sessions are `acme/web/martin`
 and the like — the company is the first segment, so two companies cannot
 collide, and a token for one cannot name a session of the other.
 

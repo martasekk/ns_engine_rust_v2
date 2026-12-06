@@ -175,8 +175,8 @@ async fn serve_answers_a_tcp_client_through_the_dispatcher() {
 
     // The client speaks first, as one does to a cold company: its hello and
     // its line create the company's queue, and the wake is what says so.
-    // The engine is then built on that company's own channel, which is how
-    // `serve` builds one (`registry.rs`).
+    // The engine is then built on that company's own channel, the channel
+    // `serve` opens for it at startup.
     let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
     let (r, mut w) = stream.into_split();
     w.write_all(b"{\"token\":\"t0k\",\"session\":\"s1\"}\n{\"text\":\"hi\"}\n")
@@ -240,7 +240,7 @@ async fn serve_answers_a_tcp_client_through_the_dispatcher() {
 ///
 /// Each client presents its own company's token, the listener hands each
 /// company its own inbound queue, and a dispatcher per company drains it -
-/// the shape `main` now runs through the tenant registry. What is proven
+/// the shape `serve` runs: one dispatcher per company. What is proven
 /// here is the isolation the shard exists for: each client gets the reply
 /// only its own company's engine could have produced, and each company's
 /// store holds its own turn and nothing of the other's.
@@ -293,9 +293,9 @@ async fn one_process_serves_two_tenants_with_different_personas_over_one_port() 
     .unwrap();
     let addr = listener.local_addr();
 
-    // Both clients speak before either engine exists, which is the shard's
-    // cold start: the listener queues each company's message and names the
-    // company, and only then is an engine built for it.
+    // Both clients speak before either engine exists: the listener queues
+    // each company's message, and the engines are built after, as `serve`
+    // builds them after binding its listeners.
     let mut clients = Vec::new();
     for token in ["acme-token", "globex-token"] {
         let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
@@ -308,8 +308,9 @@ async fn one_process_serves_two_tenants_with_different_personas_over_one_port() 
         clients.push((BufReader::new(r), w));
     }
 
-    // The wake loop, as the registry runs it: a company that has spoken and
-    // has nobody draining it gets an engine of its own.
+    // A company that has spoken and has nobody draining it gets an engine of
+    // its own, found through the hub's wake stream (`serve` builds every
+    // engine at startup instead).
     let mut stores = std::collections::HashMap::new();
     let mut runs = Vec::new();
     for _ in 0..2 {

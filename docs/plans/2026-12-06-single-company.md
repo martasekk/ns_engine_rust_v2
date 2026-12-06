@@ -150,12 +150,14 @@ merges.
 
 0. ~~Do the bots share anything at runtime?~~ Answered 6 Dec: yes, mainly customer info, so several bots in one
    process.
-1. **What may differ per bot?** Proposed:
+1. ~~What may differ per bot?~~ Answered 6 Dec, as proposed:
    - per bot: persona, flows, `rest_flow`, module or tool set, channel bindings;
    - shared: store, models, datastore, keys.
-2. **Learned rules (evolution): one set for the company, or one per bot?** One set is simpler, and it is today's shape
-   per company.
-3. **Approve S1** and its test removals in section 6?
+2. ~~Learned rules: one set or one per bot?~~ Answered 6 Dec: **one per bot**.
+   - Each bot gets its own `learned_path` and ledger.
+   - Its evolution pass mines only its own sessions, those whose id starts with `{bot}/`.
+   - This lands in S3.
+3. ~~Approve S1?~~ Approved 6 Dec, with its test removals.
 
 ## 8. Step state
 
@@ -163,5 +165,6 @@ merges.
 |---|---|---|---|
 | Research | done 6 Dec | | one read-only agent; it stopped at its turn limit, so section 6's "not yet inventoried" items stay open |
 | Owner decisions | done 6 Dec | | bots are (b) and (c), separate programs such as sales and returns; old data need not survive; one process, customer info shared |
-| Owner approval of S1 | waiting | | section 7 |
-| S1-S5 | not started | | |
+| Owner approval of S1 | done 6 Dec | | with the test removals in section 6 |
+| S1 | done 6 Dec | see `git log` | `serve` builds every engine at startup; `registry/` (about 1,580 lines), `tenant_builder` and `UnknownTenant` deleted. Smoke run: `ns-app serve` built its engine and opened the store before any message, then listened. A reviewer agent found no must-fix; its three should-fix items are applied: any engine error, `max_requests` included, now stops `serve` (exit 3 for a cap, 1 for a failure; a capped engine left running would hold connections it never answers), `run_all` has a test, and the comments and `docs/connecting-clients.md` no longer describe the lazy build. The hub and channel crates still describe the wake stream; S2 removes it |
+| S2-S5 | not started | | |

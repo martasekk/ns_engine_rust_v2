@@ -10,7 +10,6 @@ mod flowlib;
 mod grade;
 mod models;
 mod recall_eval;
-mod registry;
 mod serve;
 mod tenant;
 
@@ -138,8 +137,8 @@ async fn main() {
         }
     };
 
-    // `serve` is the whole set: one socket, and an engine per company built
-    // on its first message (plan B9). The terminal below is unchanged - one
+    // `serve` is the whole set: one socket, and every company's engine built
+    // at startup (single-company plan, S1). The terminal below is unchanged - one
     // tenant, one dispatcher, and more than one of them still refused.
     if serve {
         serve::serve_shard(set, max_requests).await;
@@ -164,8 +163,8 @@ async fn main() {
     // Exactly the dispatcher `Engine::run` built for itself (`crates/engine`,
     // `turn/run.rs`): the engine, its channel, its slot count, and the
     // default `Fatal` failure policy. Built here instead so the engine stays
-    // in the `Arc` the tenant registry will hold it in (plan B2) - taking it
-    // back out would panic the moment a second handle existed.
+    // in an `Arc`, as `serve` holds it (plan B2) - taking it back out would
+    // panic the moment a second handle existed.
     let dispatcher =
         nsengine::dispatch::Dispatcher::new(built.engine, built.channel, built.worker_slots);
     match dispatcher.run().await {

@@ -1,19 +1,20 @@
 //! `ns-app serve`: how many companies this process runs, and the socket
 //! they arrive on.
 //!
-//! One listener, no engine until a company speaks, and one refusal
-//! ([`one_tenant`]) that the terminal shares: a set of more than one is a
-//! shard, and a shard is this file.
+//! One listener, every configured engine built at startup, and one refusal
+//! ([`one_tenant`]) that the terminal shares.
 
 use crate::clients::check_trace_dir;
-use crate::{env_override, factory, registry, tenant};
+use crate::{env_override, factory, tenant};
+use nsengine::dispatch::{Dispatcher, TurnFailure};
+use nsengine::turn::EngineError;
 use std::sync::Arc;
 
 /// The one tenant this process runs, out of the set the working directory
 /// resolved to, or the message to print and stop on.
 ///
 /// Two refusals, and neither is a fallback. More than one tenant is a shard,
-/// which is `ns-app serve` and the tenant registry; the terminal is one
+/// which is `ns-app serve`; the terminal is one
 /// person at one company. *None* is a `tenants/` directory
 /// holding no overlay at all — a `README.md` in there, or the overlays moved
 /// aside for a moment — and running it under the base config would put a
@@ -44,16 +45,16 @@ pub(crate) fn one_tenant(
     Ok(set.remove(0))
 }
 
-/// `ns-app serve`: one listener, and an engine per company built on that
-/// company's first message (plan B9).
+/// `ns-app serve`: one listener, and every configured engine built before the
+/// first message (single-company plan, step S1).
 ///
-/// The shape is the registry's, not a dispatcher's: nothing is built at
-/// startup, because a shard of twenty companies would otherwise dial twenty
-/// sets of providers and open twenty databases for the two that will speak
-/// today. What startup does own is everything a mistake should be loud
-/// about while the port is still free - the trace directory, the shard
-/// ceiling, the listen address, the key table - and the socket itself, which
-/// is one for the process however many companies arrive on it.
+/// Every engine this process runs is named in its config, so each is built
+/// at startup: a config mistake stops the start instead of a customer's first
+/// turn. Each engine gets its own dispatcher on its own hub queue, and one
+/// `ShardSlots` caps the turns running at once across all of them. Startup
+/// also owns everything a mistake should be loud about while the port is
+/// still free - the trace directory, the ceiling, the listen address, the key
+/// table - and the socket itself, which is one for the whole process.
 pub(crate) async fn serve_shard(mut set: Vec<tenant::TenantConfig>, max_requests: Option<u32>) {
     if set.is_empty() {
         // The same refusal the terminal gives, for the same reason: a
@@ -109,9 +110,9 @@ pub(crate) async fn serve_shard(mut set: Vec<tenant::TenantConfig>, max_requests
         Err(e) => e.exit(),
     };
     // Every way in meets at one hub: a company's queue is filled by its
-    // sockets, its browser windows and its platform webhooks alike, and the
-    // registry watches the hub rather than one listener per transport. It is
-    // also the shutdown now — the last way in closed, not the first.
+    // sockets, its browser windows and its platform webhooks alike, and its
+    // engine drains that one queue rather than one per transport. It is also
+    // the shutdown — the last way in closed, not the first.
     let hub = nschannel_hub::Hub::new();
     // The platforms this shard answers webhooks for, read while the ports
     // are still free: a company whose WhatsApp secrets are missing is a
@@ -129,9 +130,8 @@ pub(crate) async fn serve_shard(mut set: Vec<tenant::TenantConfig>, max_requests
         )
         .exit()
     }
-    // Every company's catalogue keys, also while the ports are free: a
-    // company's engine is built at its first message, and a key missing
-    // then would leave that customer without a reply.
+    // Every company's catalogue keys, also while the ports are free, so a
+    // missing key is refused by name instead of failing a build below.
     if let Err(e) = factory::datastore_secrets()
         .and_then(|secrets| factory::shard_datastore_keys(&set, &secrets))
     {
@@ -171,33 +171,111 @@ pub(crate) async fn serve_shard(mut set: Vec<tenant::TenantConfig>, max_requests
     } else {
         None
     };
-    let registry = Arc::new(registry::TenantRegistry::new(
-        tenant_builder(set, addr, max_requests),
-        hub,
-        shard,
-        registry::RegistryLimits::default(),
-    ));
-    // The wake loop replaces the single dispatcher: a company that speaks
-    // and has nobody draining its queue gets an engine, and a company's own
-    // failure stops that company alone. `Err` is the one thing no company
-    // can decide for itself (plan B5), and it ends the process the way a
-    // dead engine always has - the reason on stderr, a non-zero status.
-    let outcome = registry.clone().serve().await;
-    // Held until the wake loop is over: each is a way in, and dropping the
+    // Every engine now, while a mistake can still stop the start: a build that
+    // fails here is a config error, refused by name. The listeners are already
+    // up, so a message sent meanwhile waits in its company's queue.
+    let mut runs = tokio::task::JoinSet::new();
+    for tenant in &set {
+        let Some(channel) = open_channel(&hub, &tenant.id) else {
+            factory::StartupError::Serve(format!("the hub closed before {} could start", tenant.id))
+                .exit()
+        };
+        let built = match factory::build_engine(
+            tenant,
+            factory::Mode::Serve { channel, addr },
+            max_requests,
+        )
+        .await
+        {
+            Ok(built) => built,
+            Err(e) => e.exit(),
+        };
+        // Serve's policy: one session's failure ends that session, and what
+        // ends a dispatcher is decided in `run_all`.
+        let run = Dispatcher::with_failure_policy(
+            built.engine,
+            built.channel,
+            built.worker_slots,
+            TurnFailure::Isolate,
+        )
+        .with_shard_slots(shard.clone())
+        .run();
+        let id = tenant.id.clone();
+        runs.spawn(async move { (id, run.await) });
+    }
+    let outcome = run_all(runs).await;
+    // Held until every dispatcher is done: each is a way in, and dropping the
     // last of them is what shuts the hub down.
     drop(listener);
     drop(http);
-    // What each company cost while this shard was up (plan B8), printed
-    // where it can still be read: after the wake loop, whichever way it
-    // ended. Nothing else in the process counts per company.
-    let report = registry.report();
-    if !report.is_empty() {
-        eprint!("{report}");
+    if let Err(stop) = outcome {
+        eprintln!("engine stopped: {stop}");
+        std::process::exit(stop.code());
     }
-    if let Err(fatal) = outcome {
-        eprintln!("engine stopped: {fatal}");
-        std::process::exit(1);
+}
+
+/// This company's queue in the hub, made now rather than on its first
+/// message, and the channel its engine drains it through. `None` once the hub
+/// is closed.
+fn open_channel(hub: &nschannel_hub::Hub, tenant: &str) -> Option<Arc<dyn nscore::Channel>> {
+    hub.sender_for(tenant)?;
+    let channel = hub.tenant_channel(tenant)?;
+    Some(channel as Arc<dyn nscore::Channel>)
+}
+
+/// Why `serve` stopped.
+#[derive(Debug)]
+enum RunStop {
+    /// An engine's dispatcher ended with an error:
+    /// - a store error (every engine here writes to a store on one disk);
+    /// - a failed session task, which `Isolate` reports as a channel error;
+    /// - `max_requests` reached.
+    ///
+    /// Any of these ends the process. A capped engine left running would keep
+    /// accepting messages it never answers, and its stuck connections would
+    /// use up `[serve] max_connections` for every company.
+    Engine { tenant: String, error: EngineError },
+    /// A dispatcher task panicked or was cancelled.
+    Task(tokio::task::JoinError),
+}
+
+impl RunStop {
+    /// The exit status: 3 for a metered run that reached its cap, as the
+    /// terminal uses, so a script can tell it ended early; 1 for a failure.
+    fn code(&self) -> i32 {
+        match self {
+            Self::Engine {
+                error: EngineError::RequestCap { .. },
+                ..
+            } => 3,
+            Self::Engine { .. } | Self::Task(_) => 1,
+        }
     }
+}
+
+impl std::fmt::Display for RunStop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Engine { tenant, error } => write!(f, "{tenant}: {error}"),
+            Self::Task(e) => write!(f, "a dispatcher task ended: {e}"),
+        }
+    }
+}
+
+/// Wait for every dispatcher. One that ends cleanly (the hub closed) is
+/// waited past; the first that ends with an error, or whose task fails,
+/// stops them all: returning drops the set, which aborts the rest.
+async fn run_all(
+    mut runs: tokio::task::JoinSet<(String, Result<(), EngineError>)>,
+) -> Result<(), RunStop> {
+    while let Some(done) = runs.join_next().await {
+        match done {
+            Ok((_, Ok(()))) => {}
+            Ok((tenant, Err(error))) => return Err(RunStop::Engine { tenant, error }),
+            Err(e) => return Err(RunStop::Task(e)),
+        }
+    }
+    Ok(())
 }
 
 /// `[http]` as the channel crate wants it. A translation and nothing more,
@@ -219,33 +297,6 @@ fn http_config(cfg: &crate::config::HttpSection) -> nschannel_http::HttpConfig {
             nschannel_http::Origins::These(cfg.origins.clone())
         },
     }
-}
-
-/// How the registry builds one company: its overlay out of the set that was
-/// loaded, on the channel the registry hands it (plan B9).
-///
-/// A name the set does not hold is refused rather than built. The identity
-/// layer already refuses an unknown company before it can have a queue, so
-/// this is the same answer given twice on purpose: the alternative to a
-/// refusal here is not an error, it is a company quietly assembled from the
-/// base config, on the shared persona and the shared store.
-fn tenant_builder(
-    set: Vec<tenant::TenantConfig>,
-    addr: std::net::SocketAddr,
-    max_requests: Option<u32>,
-) -> registry::BuildTenant<factory::BuiltTenant> {
-    let by_id: Arc<std::collections::HashMap<String, tenant::TenantConfig>> =
-        Arc::new(set.into_iter().map(|t| (t.id.clone(), t)).collect());
-    Arc::new(move |id, channel| {
-        let by_id = by_id.clone();
-        Box::pin(async move {
-            let Some(tenant) = by_id.get(&id) else {
-                return Err(factory::StartupError::UnknownTenant { tenant: id });
-            };
-            factory::build_engine(tenant, factory::Mode::Serve { channel, addr }, max_requests)
-                .await
-        })
-    })
 }
 
 #[cfg(test)]
@@ -288,7 +339,7 @@ mod tests {
         assert!(err.contains(tenant::TENANT_DIR), "{err}");
 
         // And the two cases either side of it are unchanged: one tenant is
-        // that tenant, more than one is still the registry's refusal.
+        // that tenant, more than one is still refused for the terminal.
         let root = tenant_root(&[("acme", "")]);
         let set = tenant::load_set("", root.path(), DEFAULT_TENANT).expect("one overlay");
         assert_eq!(one_tenant(set).expect("one tenant").id, "acme");
@@ -315,39 +366,110 @@ mod tests {
         assert!(err.contains("acme") && err.contains("beta"), "{err}");
     }
 
-    /// Plan B9. The shard builds a company out of the set that was loaded,
-    /// and a name that set does not hold is refused. The danger it guards
-    /// is not an error going unreported: it is a company quietly assembled
-    /// from the base config - shared persona, shared store - because the
-    /// builder took whatever it could find rather than what was asked for.
+    /// Chat-elements plan, CE-3, on the serve path: through the channel
+    /// `serve` opens for a company, with the real hub behind it, a reply
+    /// reaches the window whole: its elements and the company's labels, not
+    /// the text fallback. (Was a registry test; the registry went in S1.)
     #[tokio::test]
-    async fn a_message_for_an_unknown_tenant_is_refused_not_built() {
-        struct NullChannel;
-        #[async_trait::async_trait]
-        impl nscore::Channel for NullChannel {
-            async fn recv(&self) -> Result<nscore::Incoming, nscore::ChannelError> {
-                Err(nscore::ChannelError::Closed)
-            }
-            async fn send(
-                &self,
-                _s: &nscore::SessionId,
-                _t: &str,
-            ) -> Result<(), nscore::ChannelError> {
-                Ok(())
-            }
-        }
-
-        let root = tenant_root(&[("acme", "[store]\npath = \"ns-acme.sqlite\"\n")]);
-        let set = tenant::load_set("", root.path(), DEFAULT_TENANT).expect("one overlay");
-        assert_eq!(set.len(), 1, "one company is configured");
-        let build = tenant_builder(set, "127.0.0.1:0".parse().expect("a literal address"), None);
-        let channel: Arc<dyn nscore::Channel> = Arc::new(NullChannel);
-        let err = match build("globex".to_string(), channel).await {
-            Err(e) => e.to_string(),
-            Ok(_) => panic!("a company nobody configured must not be built"),
+    async fn a_companys_reply_reaches_the_window_with_its_elements() {
+        use nscore::chat::{Choice, Element, ElementId, Labels, Reply, Shape};
+        use nscore::{Incoming, SessionId};
+        let hub = nschannel_hub::Hub::new();
+        let _open = hub.ingress();
+        let session = SessionId("acme/web/u1".into());
+        let (_window, mut replies) = hub.attach(&session);
+        let reply = Reply {
+            text: "Mám pokračovat?".into(),
+            elements: vec![Element {
+                id: ElementId("2-1".into()),
+                shape: Shape::Choices {
+                    options: vec![
+                        Choice {
+                            id: "confirm".into(),
+                            label: "Potvrdit".into(),
+                        },
+                        Choice {
+                            id: "cancel".into(),
+                            label: "Zrušit".into(),
+                        },
+                    ],
+                },
+            }],
         };
-        assert!(err.contains("globex"), "{err}");
-        assert!(err.contains(tenant::TENANT_DIR), "{err}");
+        let labels = Labels {
+            confirm: "Potvrdit".into(),
+            cancel: "Zrušit".into(),
+            please_send: "Pošlete prosím".into(),
+            ..Labels::default()
+        };
+        let channel = open_channel(&hub, "acme").expect("an open hub opens a channel");
+        let tx = hub.sender_for("acme").expect("the queue serve opened");
+        assert!(
+            hub.hand_over(&tx, Incoming::text(session.clone(), "hi".into()))
+                .await
+        );
+        let incoming = channel.recv().await.expect("the message arrives");
+        channel
+            .send_reply(&incoming.session, &reply, &labels)
+            .await
+            .expect("delivered");
+
+        let out = tokio::time::timeout(std::time::Duration::from_secs(5), replies.recv())
+            .await
+            .expect("a reply in time")
+            .expect("the window is held");
+        assert_eq!(out.reply, reply, "the elements, not the text fallback");
+        assert_eq!(out.labels, labels);
+    }
+
+    /// S1's failure policy: the first engine to stop with an error stops
+    /// `serve`, whichever error it is, and the exit status says whether it
+    /// was a cap (3) or a failure (1). An engine that ends cleanly does not.
+    #[tokio::test]
+    async fn the_first_engine_to_fail_stops_serve_with_its_status() {
+        let mut runs = tokio::task::JoinSet::new();
+        runs.spawn(async { ("clean".to_string(), Ok(())) });
+        runs.spawn(async {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            (
+                "broken".to_string(),
+                Err(EngineError::Channel("session task: cancelled".into())),
+            )
+        });
+        runs.spawn(async {
+            std::future::pending::<()>().await;
+            ("idle".to_string(), Ok(()))
+        });
+        let stop = match tokio::time::timeout(std::time::Duration::from_secs(5), run_all(runs))
+            .await
+            .expect("run_all returns once an engine fails")
+        {
+            Err(stop) => stop,
+            Ok(()) => panic!("a failed engine must stop serve"),
+        };
+        assert!(stop.to_string().starts_with("broken:"), "{stop}");
+        assert_eq!(stop.code(), 1);
+
+        let mut runs = tokio::task::JoinSet::new();
+        runs.spawn(async {
+            (
+                "metered".to_string(),
+                Err(EngineError::RequestCap { spent: 1, cap: 1 }),
+            )
+        });
+        runs.spawn(async {
+            std::future::pending::<()>().await;
+            ("idle".to_string(), Ok(()))
+        });
+        let stop = match tokio::time::timeout(std::time::Duration::from_secs(5), run_all(runs))
+            .await
+            .expect("a capped engine stops serve too")
+        {
+            Err(stop) => stop,
+            Ok(()) => panic!("a capped engine must stop serve"),
+        };
+        assert!(stop.to_string().starts_with("metered:"), "{stop}");
+        assert_eq!(stop.code(), 3, "the terminal's status for a cap");
     }
 
     /// R2. The trace file is named for the tenant that was resolved, not for
