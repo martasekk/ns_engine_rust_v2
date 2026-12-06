@@ -78,6 +78,20 @@ async fn main() {
         return;
     }
 
+    // A `tenants/` folder stops everything that runs the config (single-company plan, S3): serve,
+    // the terminal, `token` and `evolve`. Not `admin` above, whose company pages still edit it, and
+    // not the read-only one-shot subcommands. `evolve` is refused here, before `run_oneshot`
+    // runs it; the rest below.
+    let refuse_legacy_tenants = || {
+        if let Err(e) = tenant::refuse_legacy_tenants(std::path::Path::new(".")) {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+    };
+    if args.get(1).map(String::as_str) == Some("evolve") {
+        refuse_legacy_tenants();
+    }
+
     // Every subcommand that answers out of a local log or a local config
     // and then stops. The live session below is what is left when none of
     // them was asked for.
@@ -91,19 +105,19 @@ async fn main() {
     // at the points that differ: the channel, the fact scope, the banner.
     let serve = args.get(1).map(String::as_str) == Some("serve");
 
-    // The tenant set this working directory serves (plan T1.2). With no
-    // `tenants/` directory that is one tenant called `local` built from
-    // `config.toml` alone, which is this process exactly as it was; the
-    // overlays are refused by name here rather than at the first turn.
+    // The bots `config.toml` configures (single-company plan, S3). With no
+    // `[[bots]]` that is one bot called `local` built from `config.toml`
+    // alone, which is this process exactly as it was; a bot that will not
+    // load is refused by name here rather than at the first turn.
     //
     // Read before the flags because `token` is a subcommand of the *set*
     // rather than of a session, and flag parsing would otherwise refuse its
     // arguments before the set had been looked at.
-    let set = tenant::load_set(&cfg_text, std::path::Path::new("."), DEFAULT_TENANT)
-        .unwrap_or_else(|e| {
-            eprintln!("{e}");
-            std::process::exit(1);
-        });
+    refuse_legacy_tenants();
+    let set = tenant::load_bots(&cfg_text, std::path::Path::new(".")).unwrap_or_else(|e| {
+        eprintln!("{e}");
+        std::process::exit(1);
+    });
 
     // `ns-app token <tenant>`: a credential for one of this working
     // directory's companies, printed and nothing else. Here rather than in

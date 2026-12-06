@@ -14,24 +14,14 @@ use std::sync::Arc;
 /// resolved to, or the message to print and stop on.
 ///
 /// Two refusals, and neither is a fallback. More than one tenant is a shard,
-/// which is `ns-app serve`; the terminal is one
-/// person at one company. *None* is a `tenants/` directory
-/// holding no overlay at all — a `README.md` in there, or the overlays moved
-/// aside for a moment — and running it under the base config would put a
-/// company's traffic on the shared persona and the shared store, which is
-/// exactly what a missing overlay is already refused for
-/// (`TenantError::Missing`). An operator who wants the base config deletes
-/// the directory; one who left it empty by accident is told so.
+/// which is `ns-app serve`; the terminal is one person at one company. *None*
+/// cannot come out of `tenant::load_bots`, which always yields at least the
+/// bot `local`, and is refused rather than indexed into.
 pub(crate) fn one_tenant(
     mut set: Vec<tenant::TenantConfig>,
 ) -> Result<tenant::TenantConfig, String> {
     if set.is_empty() {
-        return Err(format!(
-            "{}/ holds no overlay — a tenant is its overlay, so an empty directory is refused \
-             rather than run on the base config. Remove the directory to serve config.toml \
-             alone.",
-            tenant::TENANT_DIR
-        ));
+        return Err("no bot is configured".to_string());
     }
     if set.len() > 1 {
         let ids: Vec<&str> = set.iter().map(|t| t.id.as_str()).collect();
@@ -311,67 +301,6 @@ mod tests {
     use crate::clients::trace_path;
     use crate::DEFAULT_TENANT;
 
-    /// Write a tenant set under a scratch root and hand back the root.
-    fn tenant_root(files: &[(&str, &str)]) -> tempfile::TempDir {
-        let dir = tempfile::tempdir().expect("tempdir");
-        std::fs::create_dir(dir.path().join(tenant::TENANT_DIR)).expect("tenants dir");
-        for (id, text) in files {
-            std::fs::write(
-                dir.path()
-                    .join(tenant::TENANT_DIR)
-                    .join(format!("{id}.toml")),
-                text,
-            )
-            .expect("overlay");
-        }
-        dir
-    }
-
-    /// R1. A `tenants/` directory holding no overlay — a `README.md` in
-    /// there, or the files moved aside for a moment — used to take the
-    /// vector's first element and abort the process on an index panic. It is
-    /// a refusal now, with the directory named, because running it on the
-    /// base config would put a company on the shared persona and the shared
-    /// store.
-    #[test]
-    fn an_empty_tenants_directory_does_not_panic() {
-        let root = tenant_root(&[]);
-        let set = tenant::load_set("", root.path(), DEFAULT_TENANT).expect("an empty set loads");
-        assert!(set.is_empty(), "the directory holds no overlay");
-        let err = match one_tenant(set) {
-            Err(e) => e,
-            Ok(t) => panic!("an empty tenants/ must be refused, not run as {:?}", t.id),
-        };
-        assert!(err.contains(tenant::TENANT_DIR), "{err}");
-
-        // And the two cases either side of it are unchanged: one tenant is
-        // that tenant, more than one is still refused for the terminal.
-        let root = tenant_root(&[("acme", "")]);
-        let set = tenant::load_set("", root.path(), DEFAULT_TENANT).expect("one overlay");
-        assert_eq!(one_tenant(set).expect("one tenant").id, "acme");
-
-        // Each names its own store, learned file and ledger, because a set
-        // that shares any of the three is refused before it gets here.
-        let root = tenant_root(&[
-            (
-                "acme",
-                "[store]\npath = \"ns-acme.sqlite\"\n\
-                 [evolution]\nlearned_path = \"l-acme.toml\"\nledger_path = \"g-acme.json\"\n",
-            ),
-            (
-                "beta",
-                "[store]\npath = \"ns-beta.sqlite\"\n\
-                 [evolution]\nlearned_path = \"l-beta.toml\"\nledger_path = \"g-beta.json\"\n",
-            ),
-        ]);
-        let set = tenant::load_set("", root.path(), DEFAULT_TENANT).expect("two overlays");
-        let err = match one_tenant(set) {
-            Err(e) => e,
-            Ok(_) => panic!("two tenants must be refused"),
-        };
-        assert!(err.contains("acme") && err.contains("beta"), "{err}");
-    }
-
     /// Chat-elements plan, CE-3, on the serve path: through the channel
     /// `serve` opens for a company, with the real hub behind it, a reply
     /// reaches the window whole: its elements and the company's labels, not
@@ -484,8 +413,8 @@ mod tests {
     /// the set was loaded put acme's prompts in `local.jsonl`.
     #[test]
     fn a_tenants_trace_is_named_for_the_tenant_not_the_default() {
-        let root = tenant_root(&[("acme", "")]);
-        let set = tenant::load_set("", root.path(), DEFAULT_TENANT).expect("one overlay");
+        let root = tempfile::tempdir().expect("tempdir");
+        let set = tenant::load_bots("[[bots]]\nid = \"acme\"\n", root.path()).expect("one overlay");
         let tenant = one_tenant(set).expect("one tenant");
         assert_ne!(tenant.id, DEFAULT_TENANT, "the overlay names it");
 

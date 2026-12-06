@@ -56,22 +56,31 @@ the page writes.
 
 ## 0.1 A company to try it with
 
-A company is a file in `tenants/`, named for the id it is addressed by. This
-is the whole of one:
+A bot is a `[[bots]]` entry in `config.toml`, named for the id it is addressed by. This is the whole
+of one:
 
 ```toml
-# tenants/acme.toml
-[persona]
-text = "You are Acme's support assistant. Be brief and concrete."
-
-[store]
-path = "ns-acme.sqlite"          # its own database; isolation is the filesystem's
+# config.toml
+[[bots]]
+id = "acme"                      # letters, digits, - and _; unique ignoring case
+persona_text = "You are Acme's support assistant. Be brief and concrete."
+# persona = "support-brief"      # or a file from personas/; persona_text beats it
+# flow = "booking"               # a flow from flows/
+# modules = ["orders"]           # replaces [library] modules ([] means none)
 
 [auth]
 signing_key_envs = ["NS_SIGNING_KEY_ACME"]   # named, never held in the file
 ```
 
-and beside it, in `config.toml`, the two ways in the process opens:
+A field a bot leaves out takes the value `config.toml` has (`[persona] text`, `[library]`). Every
+bot shares the rest of the file: one `[store]`, one `[llm]`, one `[auth]`. Each bot learns into its
+own files, `learned.<id>.toml` and `evolution-ledger.<id>.json` beside the `[evolution]` paths. With
+no `[[bots]]` the process is one bot called `local`, built from `config.toml` alone.
+
+A `tenants/` folder is no longer read: `ns-app serve`, the terminal, `token` and `evolve` stop and
+name it. Move each company into a `[[bots]]` entry, then rename or remove the folder.
+
+and in the same `config.toml`, the two ways in the process opens:
 
 ```toml
 [serve]
@@ -341,14 +350,14 @@ origins = ["https://shop.example"]   # or ["*"]
 seen_path = "ns-webhooks-seen.tsv"
 whatsapp_verify_token_env = "NS_WA_VERIFY_TOKEN"
 
-[auth]                        # per company, in tenants/<id>.toml
+[auth]                        # shared by every [[bots]] entry
 signing_key_envs = ["NS_SIGNING_KEY_ACME"]
 iat_floor = 0
 ```
 
-`[serve]`, `[http]` and `[models]` are process-owned: a tenant overlay that
-sets one is refused by name at startup, because one port belongs to the
-process however many companies arrive on it.
+`[serve]`, `[http]` and `[models]` belong to the process, and a `[[bots]]` entry cannot set them
+(or any other shared section): an unknown key in a bot is refused by name at startup, because one
+port belongs to the process however many bots arrive on it.
 
 ## 7. What is deliberately not here
 

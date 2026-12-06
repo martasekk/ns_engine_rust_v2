@@ -1066,34 +1066,22 @@ mod tests {
         listen: SocketAddr,
         ids: &[&str],
     ) -> Vec<TenantConfig> {
-        std::fs::create_dir_all(root.join(crate::tenant::TENANT_DIR)).expect("tenants dir");
-        let base = format!(
+        // One shared store, and learned and ledger paths each bot derives its own from, all
+        // under `root`.
+        let mut base = format!(
             "[llm]\nprovider = \"ollama\"\n\
              [serve]\nlisten = {:?}\n\
-             [evolution]\nlearned_path = {:?}\n",
+             [store]\npath = {:?}\n\
+             [evolution]\nlearned_path = {:?}\nledger_path = {:?}\n",
             listen.to_string(),
-            root.join("learned.toml").display().to_string()
+            root.join("ns.sqlite").display().to_string(),
+            root.join("learned.toml").display().to_string(),
+            root.join("ledger.json").display().to_string()
         );
         for id in ids {
-            // A store, a learned file and a ledger of this tenant's own:
-            // guard G1 refuses a set that shares any of the three, and the
-            // base names one of each.
-            std::fs::write(
-                root.join(crate::tenant::TENANT_DIR)
-                    .join(format!("{id}.toml")),
-                format!(
-                    "[store]\npath = {:?}\n\
-                     [evolution]\nlearned_path = {:?}\nledger_path = {:?}\n",
-                    root.join(format!("ns-{id}.sqlite")).display().to_string(),
-                    root.join(format!("learned-{id}.toml"))
-                        .display()
-                        .to_string(),
-                    root.join(format!("ledger-{id}.json")).display().to_string()
-                ),
-            )
-            .expect("overlay");
+            base.push_str(&format!("[[bots]]\nid = {id:?}\n"));
         }
-        crate::tenant::load_set(&base, root, "local").expect("the fixture tenants")
+        crate::tenant::load_bots(&base, root).expect("the fixture tenants")
     }
 
     /// A tenant set where each named company has a WhatsApp account on the
@@ -1500,58 +1488,49 @@ mod tests {
         assert!(!idle_pass_allowed(Some(60), false));
     }
 
-    /// Two companies, one base config, one process: each engine is built
-    /// from its own overlay, so each gets its own persona, its own HTTP tool
-    /// and its own store file (plan T1.2, D4). The base's own persona and
-    /// store reach neither.
+    /// Two bots, one config, one process: each engine is built from its own
+    /// `[[bots]]` entry, so each gets its own persona and its own HTTP tool,
+    /// and both share `[store]` (single-company plan, S3). The base's own
+    /// persona reaches neither.
     #[tokio::test]
     async fn factory_builds_two_tenants_with_different_personas_and_tools() {
         let root = tempfile::tempdir().expect("tempdir");
-        std::fs::create_dir(root.path().join(crate::tenant::TENANT_DIR)).expect("tenants dir");
         let store = |id: &str| root.path().join(format!("ns-{id}.sqlite"));
         // Ollama is the local provider: a key resolves without one being
         // exported, so nothing here reaches for a network or a secret.
-        let base = format!(
+        let mut base = format!(
             "[llm]\nprovider = \"ollama\"\n\
              [persona]\ntext = \"the shared persona\"\n\
              [store]\npath = {:?}\n\
-             [evolution]\nlearned_path = {:?}\n",
+             [evolution]\nlearned_path = {:?}\nledger_path = {:?}\n",
             store("base").display().to_string(),
-            root.path().join("learned.toml").display().to_string()
+            root.path().join("learned.toml").display().to_string(),
+            root.path().join("ledger.json").display().to_string()
         );
+        // S3: each bot's own tool comes from a module it names; inline components are shared.
+        let modules = root.path().join(crate::tenant::MODULE_DIR);
+        std::fs::create_dir(&modules).expect("modules dir");
         for (id, persona, tool) in [
             ("acme", "acme's persona", "acme_orders"),
             ("beta", "beta's persona", "beta_tickets"),
         ] {
-            let overlay = format!(
-                "[persona]\ntext = {persona:?}\n\
-                 [store]\npath = {:?}\n\
-                 [evolution]\nlearned_path = {:?}\nledger_path = {:?}\n\
-                 [[http_component]]\nname = {tool:?}\n\
-                 description = \"one company's own tool\"\n\
-                 url = \"https://example.invalid/{tool}\"\n\
-                 side_effect = \"Pure\"\n\
-                 args_schema = {{ type = \"object\" }}\n",
-                store(id).display().to_string(),
-                root.path()
-                    .join(format!("learned-{id}.toml"))
-                    .display()
-                    .to_string(),
-                root.path()
-                    .join(format!("ledger-{id}.json"))
-                    .display()
-                    .to_string()
-            );
             std::fs::write(
-                root.path()
-                    .join(crate::tenant::TENANT_DIR)
-                    .join(format!("{id}.toml")),
-                overlay,
+                modules.join(format!("{id}.toml")),
+                format!(
+                    "[[http_component]]\nname = {tool:?}\n\
+                     description = \"one company's own tool\"\n\
+                     url = \"https://example.invalid/{tool}\"\n\
+                     side_effect = \"Pure\"\n\
+                     args_schema = {{ type = \"object\" }}\n"
+                ),
             )
-            .expect("overlay");
+            .expect("module");
+            base.push_str(&format!(
+                "[[bots]]\nid = {id:?}\npersona_text = {persona:?}\nmodules = [{id:?}]\n"
+            ));
         }
 
-        let set = crate::tenant::load_set(&base, root.path(), "local").expect("two tenants");
+        let set = crate::tenant::load_bots(&base, root.path()).expect("two tenants");
         assert_eq!(set.len(), 2);
         for t in &set {
             let tools = build_tools(&t.app, nscore::SchemaProfile::Full)
@@ -1580,12 +1559,8 @@ mod tests {
             // no other. The channel now returned alongside is a handle to the
             // channel, not to the engine, so the count is still one.
             assert_eq!(Arc::strong_count(&built.engine), 1);
-            assert!(store(&t.id).exists(), "{} has its own store", t.id);
+            assert!(store("base").exists(), "both bots share [store]");
         }
-        assert!(
-            !store("base").exists(),
-            "the base store path belongs to no tenant once overlays name their own"
-        );
     }
 
     /// The tool each fixture tenant owns, by tenant id.
@@ -1661,20 +1636,20 @@ mod tests {
     /// A config whose `[datastore]` names `key_env` and points at `url`, read
     /// the way startup reads it: through the tenant loader.
     fn with_datastore(root: &std::path::Path, id: &str, key_env: &str, url: &str) -> AppConfig {
-        let tenants = root.join(crate::tenant::TENANT_DIR);
-        std::fs::create_dir_all(&tenants).expect("tenants dir");
-        std::fs::write(
-            tenants.join(format!("{id}.toml")),
-            format!(
-                "[datastore]\nurl = {url:?}\nkey_env = {key_env:?}\nindex_prefix = {id:?}\n\
-                 [datastore.source]\nkind = \"prestashop\"\nurl = \"https://www.shop.example\"\n\
-                 key_env = {SHOP_KEY:?}\ncurrency = \"CZK\"\n\
-                 page_url = \"https://www.shop.example\"\n"
-            ),
-        )
-        .expect("overlay");
-        let mut set = crate::tenant::load_set("", root, "local").expect("loads");
+        let mut set =
+            crate::tenant::load_bots(&datastore_config(id, key_env, url), root).expect("loads");
         set.remove(0).app
+    }
+
+    /// A config with that `[datastore]`, on the index prefix `id`, and one bot `id`.
+    fn datastore_config(id: &str, key_env: &str, url: &str) -> String {
+        format!(
+            "[datastore]\nurl = {url:?}\nkey_env = {key_env:?}\nindex_prefix = {id:?}\n\
+             [datastore.source]\nkind = \"prestashop\"\nurl = \"https://www.shop.example\"\n\
+             key_env = {SHOP_KEY:?}\ncurrency = \"CZK\"\n\
+             page_url = \"https://www.shop.example\"\n\
+             [[bots]]\nid = {id:?}\n"
+        )
     }
 
     fn tool_names(tools: &[Arc<dyn Tool>]) -> Vec<String> {
@@ -1687,17 +1662,12 @@ mod tests {
     #[test]
     fn serve_refuses_a_company_whose_catalogue_keys_are_missing_before_the_bind() {
         let root = tempfile::tempdir().expect("tempdir");
-        with_datastore(root.path(), "acme", "ACME_SEARCH", "http://127.0.0.1:1");
-        std::fs::write(
-            root.path()
-                .join(crate::tenant::TENANT_DIR)
-                .join("beta.toml"),
-            // Its own files, so it does not clash with acme's defaults.
-            "[store]\npath = \"beta.sqlite\"\n\
-             [evolution]\nlearned_path = \"beta-learned.toml\"\nledger_path = \"beta-ledger.jsonl\"\n",
-        )
-        .expect("a company without a catalogue");
-        let set = crate::tenant::load_set("", root.path(), "local").expect("loads");
+        // S3: one config, its catalogue shared by both bots; acme is listed first.
+        let config = format!(
+            "{}[[bots]]\nid = \"beta\"\n",
+            datastore_config("acme", "ACME_SEARCH", "http://127.0.0.1:1")
+        );
+        let set = crate::tenant::load_bots(&config, root.path()).expect("loads");
         assert_eq!(set.len(), 2);
         let env = root.path().join(".env");
         let with = |names: &'static [&'static str]| {
@@ -1721,7 +1691,7 @@ mod tests {
         assert!(shard_datastore_keys(&set, &with(&["ACME_SEARCH", SHOP_KEY])).is_ok());
 
         let plain = tempfile::tempdir().expect("tempdir");
-        let alone = crate::tenant::load_set("", plain.path(), "local").expect("loads");
+        let alone = crate::tenant::load_bots("", plain.path()).expect("loads");
         assert!(shard_datastore_keys(&alone, &with(&[])).is_ok());
     }
 

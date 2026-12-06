@@ -85,6 +85,39 @@ pub struct AppConfig {
     /// `resolved_flow`. `None` means no catalogue tools.
     #[serde(skip)]
     pub datastore: Option<nsdatastore::DatastoreConfig>,
+    /// `[[bots]]` — the bots this one company runs, each a voice and a flow over the shared
+    /// sections (single-company plan, S3). Empty means one bot, `local`, built from this file
+    /// alone. Resolved by `tenant::load_bots`.
+    #[serde(default)]
+    pub bots: Vec<BotSection>,
+}
+
+/// One `[[bots]]` entry: what one bot sets for itself. A field left out takes this file's value
+/// (`[library]`, `[persona] text`); `modules`, when given, replaces `[library] modules`.
+///
+/// `deny_unknown_fields`, so a bot cannot carry a shared section (`[store]`, `[llm]`, `[auth]`, …)
+/// that would then be silently ignored.
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BotSection {
+    /// `[A-Za-z0-9_-]{1,64}`, unique ignoring ASCII case: it names the bot's learned and ledger
+    /// files.
+    pub id: String,
+    /// `personas/<name>.md`, in place of `[library] persona`.
+    #[serde(default)]
+    pub persona: Option<String>,
+    /// The bot's own persona text. Beats its `persona`.
+    #[serde(default)]
+    pub persona_text: Option<String>,
+    /// `flows/<name>/` in the shared library, in place of `[library] flow`.
+    #[serde(default)]
+    pub flow: Option<String>,
+    /// In place of `[library] rest_flow`; read only by the admin test chat.
+    #[serde(default)]
+    pub rest_flow: Option<String>,
+    /// Replaces `[library] modules` (`[]` means none).
+    #[serde(default)]
+    pub modules: Option<Vec<String>>,
 }
 
 /// The startup line for a catalogue behind the router: the chat tier carries

@@ -128,7 +128,7 @@ path = "ns.sqlite"
 # The shared library, for a deployment hosting more than one company.
 # `personas/<name>.md` is prose; `modules/<name>.toml` is a file of
 # [[http_component]] entries — the same TOML you would otherwise paste into
-# every overlay. Both directories sit beside `tenants/`.
+# every [[bots]] entry. Both directories sit beside config.toml.
 #
 # A company names what it uses instead of holding a copy, so a correction to
 # one persona reaches everybody using it rather than the one file somebody
@@ -149,6 +149,36 @@ path = "ns.sqlite"
 # persona = "support-brief"
 # modules = ["orders", "stock"]
 # flow = "booking"
+
+# The bots this company runs, each a voice and a flow over everything else in
+# this file. A field a bot leaves out takes this file's value: `persona` falls
+# back to [library] persona, `persona_text` to [persona] text, `flow` and
+# `rest_flow` to [library]. `modules`, when given, replaces [library] modules
+# ([] means none). A bot that sets either persona field decides its persona,
+# and its `persona_text` beats its `persona`. Inline [[http_component]]
+# entries are shared by every bot.
+#
+# A bot cannot set a shared section ([store], [llm], [auth], ...): an unknown
+# key is refused at startup. `id` is letters, digits, - and _, at most 64,
+# unique ignoring case; each bot learns into learned.<id>.toml and
+# evolution-ledger.<id>.json beside the [evolution] paths. With no [[bots]],
+# the process is one bot called `local`, built from this file alone, with the
+# [evolution] paths as written.
+#
+# A tenants/ folder is no longer read: serve, the terminal, `token` and
+# `evolve` stop and name it until its companies are moved here.
+# [[bots]]
+# id = "sales"
+# persona = "sales-voice"
+# modules = ["orders", "checkout"]
+# flow = "checkout"
+#
+# [[bots]]
+# id = "returns"
+# persona_text = "You handle returns only."
+# modules = ["orders"]
+# flow = "returns"
+# rest_flow = "triage"
 
 # Which of this company's modules a group of its people may reach.
 #
