@@ -96,13 +96,6 @@ pub(crate) enum StartupError {
     SharedAuthManyTenants {
         tenants: Vec<String>,
     },
-    /// Plan B9: a message naming a company this shard does not host. The
-    /// identity layer refuses an unknown tenant before a queue can exist, so
-    /// this is the second answer to the same question: a name with no config
-    /// behind it is refused, never built from the base config.
-    UnknownTenant {
-        tenant: String,
-    },
     /// The listener would not bind.
     Serve(String),
     /// Assembly is a gate: a missing slot, a duplicated one, two tools
@@ -163,12 +156,6 @@ impl std::fmt::Display for StartupError {
                  company - set auth = \"jwt\" to serve more than one.",
                 tenants.len(),
                 tenants.join(", ")
-            ),
-            Self::UnknownTenant { tenant } => write!(
-                f,
-                "tenant {tenant:?} is not configured in {}/: a message for a company this shard \
-                 does not host is refused, not built from the base config.",
-                crate::tenant::TENANT_DIR
             ),
             Self::Serve(e) => write!(f, "serve: {e}"),
             Self::Harness(e) => write!(f, "ns-harness: cannot assemble the harness: {e}"),
@@ -394,7 +381,7 @@ pub(crate) async fn check_serve_address(cfg: &ServeSection) -> Result<(), Startu
 ///
 /// `Engine::run` consumes the engine, and `config`/`parts` are the engine's
 /// own, so an `Arc<Engine>` can be neither run nor asked for its channel or
-/// its slot count. A registry holding one engine per company needs all
+/// its slot count. `serve`, holding one engine per company, needs all
 /// three, and the factory is where all three are already in hand, so it
 /// hands them back rather than the engine exporting its internals for two
 /// scalars (plan B2). The caller builds `Dispatcher::new(engine, channel,
@@ -738,10 +725,8 @@ pub(crate) fn datastore_secrets() -> Result<nsdatastore::Secrets, StartupError> 
 
 /// DS-7 review, finding 2: every company's datastore keys (the search key and
 /// the key the live check reads the shop with), read while the ports are
-/// still free. `serve` builds a company's engine at its first message, so
-/// without this a missing key would quarantine that company then, and its
-/// customer would get no reply; refused here instead, naming the company and
-/// the variable, as `shard_platforms` does for WhatsApp. Sends nothing.
+/// still free, so a missing key is refused naming the company and the
+/// variable, as `shard_platforms` does for WhatsApp. Sends nothing.
 pub(crate) fn shard_datastore_keys(
     set: &[TenantConfig],
     secrets: &nsdatastore::Secrets,
@@ -1229,8 +1214,8 @@ mod tests {
         assert!(err.contains("NS_TEST_WA_VERIFY_UNSET"), "{err}");
     }
 
-    /// One company's side of a listener the caller has bound: what a
-    /// registry hands each engine, and what `Mode::Serve` takes. The queue
+    /// One company's side of a listener the caller has bound: what `serve`
+    /// hands each engine, and what `Mode::Serve` takes. The queue
     /// only exists once somebody has spoken for that company, so the
     /// fixture speaks - a hello and one line, exactly as a client would.
     async fn tenant_channel_of(listener: &nschannel_tcp::TcpChannel) -> Arc<dyn Channel> {
@@ -1426,7 +1411,7 @@ mod tests {
     /// caller drives the engine through a handle it keeps, instead of
     /// taking the engine back out of its `Arc` first - the unwrap that
     /// panicked the moment a second handle existed, which is exactly what
-    /// the tenant registry will hold.
+    /// `serve` holds.
     ///
     /// The clone held across the whole run is the proof.
     #[tokio::test]
@@ -1471,7 +1456,7 @@ mod tests {
         );
         assert_eq!(built.worker_slots, 3, "this tenant's own slot count");
 
-        // The handle the caller keeps - a registry keeps one per company.
+        // The handle the caller keeps - `serve` keeps one per company.
         let held = built.engine.clone();
         nsengine::dispatch::Dispatcher::new(built.engine, built.channel, built.worker_slots)
             .run()
