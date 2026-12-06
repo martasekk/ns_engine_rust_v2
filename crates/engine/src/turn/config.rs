@@ -39,12 +39,6 @@ pub struct EngineConfig {
     /// instead of answering. Logged only, the reply is sent as written. Off
     /// in replay and probes, where recorded doubles stand in for the model.
     pub reply_grounding_check: bool,
-    /// M12 T1.2: whether a flagged draft is regenerated, split out of
-    /// `reply_grounding_check` so the observation and the billed second call
-    /// can be decided apart. On by default, which is today's behaviour;
-    /// `main.rs` turns it off under `Capability::Strong`, where the draft
-    /// is still flagged and still logged but stands as written.
-    pub reply_regenerate: bool,
     /// M13 T3.1: let one call do both — run the action *and* speak the text
     /// it came with, instead of the text becoming rationale and the turn
     /// buying a second call to say what it just did. Off by default, and
@@ -273,7 +267,6 @@ impl Default for EngineConfig {
             caps: nscore::Caps::default(),
             facts_in_context: 10,
             reply_grounding_check: true,
-            reply_regenerate: true,
             act_and_answer: false,
             max_echo_ratio: 0.6,
             scope_for: std::sync::Arc::new(|_| "global".to_string()),

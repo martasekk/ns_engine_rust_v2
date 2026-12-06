@@ -617,8 +617,7 @@ impl Channel for NullChannel {
 /// (`facts_in_context` 10, `relevant_max` 5, `pinned_prefixes` `user.`), with
 /// the arm's router. Hybrid recall is off on the lexical arms and is
 /// `[recall] hybrid` of [`LocalConfig::shipped`] on the hybrid one, as
-/// `factory.rs` sets `recall_hybrid: cfg.recall.hybrid`. `reply_regenerate`
-/// is off as `factory.rs` sets it for every deployment.
+/// `factory.rs` sets `recall_hybrid: cfg.recall.hybrid`.
 fn engine_config(arm: Arm) -> EngineConfig {
     EngineConfig {
         router: Some(arm.router()),
@@ -626,7 +625,6 @@ fn engine_config(arm: Arm) -> EngineConfig {
             Arm::Routed | Arm::Task => false,
             Arm::Hybrid => LocalConfig::shipped().recall.hybrid,
         },
-        reply_regenerate: false,
         ..EngineConfig::default()
     }
 }
@@ -3757,7 +3755,6 @@ text = "What is my password?"
             mem.activation_half_life_days
         );
         assert_eq!(hybrid.recall_top_k, mem.recall_top_k);
-        assert!(!hybrid.reply_regenerate);
         let forced = Arm::Hybrid.router().route(&nsengine::router::RouteInput {
             user_text: "Dobrý den.",
             pending_confirmation: false,
@@ -5521,7 +5518,6 @@ args_schema = { type = "object", properties = { product = { type = "string" } },
             b.set_consolidator(Box::new(NoopConsolidator));
             let cfg = EngineConfig {
                 scope_for: Arc::new(|_| LIVE_SCOPE.to_string()),
-                reply_regenerate: false,
                 ..EngineConfig::default()
             };
             Ok(Arc::new(Engine::new(

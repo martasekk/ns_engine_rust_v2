@@ -595,13 +595,6 @@ pub(crate) async fn build_engine(
         caps: cfg.memory.caps(),
         facts_in_context: cfg.memory.facts_in_context,
         reply_grounding_check: cfg.memory.reply_grounding_check,
-        // A flagged draft is logged and stands as written. This was the
-        // `Strong` half of a capability knob that no longer exists
-        // (2026-09-14): every deployment is now the strong one, and the
-        // second call the weak setting bought was a rewrite by the same
-        // model that had just been told what it got wrong.
-        reply_regenerate: false,
-
         // M13 T3.1: and the third branch, act *and* answer, likewise.
         act_and_answer: cfg.llm.act_and_answer,
         max_echo_ratio: cfg.memory.max_echo_ratio,
