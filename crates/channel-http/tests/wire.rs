@@ -555,10 +555,9 @@ async fn a_turn_that_outlasts_the_wait_is_a_504_and_keeps_running() {
     let (status, body) = timeout(T, posting).await.expect("in time").expect("joined");
     assert_eq!(status, 504, "{body}");
     assert!(body.contains(&incoming.session.0), "{body}");
-    // And the turn's answer still has somewhere to go.
-    acme.send(&incoming.session, "late but here")
-        .await
-        .expect("send");
+    // The caller let go of the session with the 504, so the turn's late
+    // answer reaches no window: it is in the log, and the send says so.
+    assert!(acme.send(&incoming.session, "late but here").await.is_err());
 }
 
 #[tokio::test]

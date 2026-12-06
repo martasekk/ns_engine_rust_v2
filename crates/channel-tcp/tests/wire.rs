@@ -459,8 +459,9 @@ async fn a_reply_to_a_departed_session_is_dropped_without_panic() {
     drop(c);
     // Let the connection task see the EOF and release the session.
     tokio::time::sleep(Duration::from_millis(100)).await;
-    local.send(&sid("gone"), "too late").await.unwrap();
-    local.send(&sid("never"), "nobody").await.unwrap();
+    // Reported as reaching nobody rather than passed off as sent.
+    assert!(local.send(&sid("gone"), "too late").await.is_err());
+    assert!(local.send(&sid("never"), "nobody").await.is_err());
 }
 
 /// (e) `bind` refuses an empty token and a non-loopback address unless
@@ -589,7 +590,9 @@ async fn a_stalled_connection_does_not_delay_the_other_holder_of_its_session() {
     let bulk = "x".repeat(8 * 1024);
     timeout(T, async {
         for _ in 0..FLOOD {
-            local.send(&sid("s"), &bulk).await.unwrap();
+            // Once both windows are full a send reports that nobody took
+            // it; what this test is about is that it returns at once.
+            let _ = local.send(&sid("s"), &bulk).await;
         }
     })
     .await
@@ -655,7 +658,10 @@ async fn a_client_cannot_choose_its_session_id() {
 
     // And the session it claimed is not one it holds: a reply meant for the
     // victim does not reach the impostor.
-    acme.send(&sid("acme/web/victim"), "private").await.unwrap();
+    assert!(
+        acme.send(&sid("acme/web/victim"), "private").await.is_err(),
+        "nobody holds the claimed session"
+    );
     assert!(c.quiet().await, "no reply for the claimed session arrived");
     acme.send(&sid("acme/web/u1"), "yours").await.unwrap();
     assert_eq!(
