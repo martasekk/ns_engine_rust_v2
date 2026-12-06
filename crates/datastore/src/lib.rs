@@ -35,7 +35,7 @@ mod transport;
 
 pub use config::{
     append_env, config_dir, env_file, DatastoreConfig, EnvName, IndexNames, InfoIndex,
-    LiveStockConfig, Secrets, SourceConfig, SourceKind, TenantId, TimeOfDay, ENV_FILE, TENANT_DIR,
+    LiveStockConfig, Secrets, SourceConfig, SourceKind, TimeOfDay, ENV_FILE,
 };
 pub use contract::{
     Availability, Currency, InfoDoc, InfoId, InfoKind, Money, Product, ProductId, Quantity,

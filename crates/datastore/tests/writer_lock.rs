@@ -11,6 +11,7 @@ use std::process::{Command, Output};
 const CONFIG: &str = r#"
 [datastore]
 url = "http://127.0.0.1:9"
+index_prefix = "acme"
 import_key_env = "NSDS_LOCKTEST_IMPORT"
 key_env = "NSDS_LOCKTEST_SEARCH"
 
@@ -25,7 +26,7 @@ page_url = "https://www.shop.example"
 fn binary(args: &[&str], config: &Path) -> Output {
     Command::new(env!("CARGO_BIN_EXE_ns-datastore"))
         .args(args)
-        .args(["--tenant", "acme", "--config"])
+        .arg("--config")
         .arg(config)
         .env_remove("NSDS_LOCKTEST_IMPORT")
         .env_remove("NSDS_LOCKTEST_SEARCH")

@@ -2360,9 +2360,8 @@ mod tests {
                 format!("{}\n", l.strip_prefix(' ').unwrap_or(l))
             })
             .collect();
-        let tenant = nsdatastore::TenantId::parse("repasovnik").expect("an id");
-        let ds = nsdatastore::DatastoreConfig::from_texts(&section, None, &tenant)
-            .expect("the example section checks");
+        let ds =
+            nsdatastore::DatastoreConfig::from_text(&section).expect("the example section checks");
         assert_eq!(ds.index_prefix.as_str(), "repasovnik");
         let nsdatastore::SourceConfig::PrestaShop(source) = &ds.source;
         assert_eq!(source.order_lines(), nsdatastore::OrderLines::On);

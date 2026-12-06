@@ -287,14 +287,10 @@ recall_sessions = 3
 # A company's searchable catalogue: its products and its public information
 # in a Meilisearch index, filled by the importer (`ns-datastore`, which reads
 # this same section) and searched by search_products, get_product and
-# search_info. Absent means none of the three is registered. Per tenant and
-# overlayable: `tenants/<id>.toml` lays its own [datastore] over this one, and
-# the index names start with `index_prefix`, the tenant id unless set. With a
-# `tenants/` folder, do not set `index_prefix` here: every company that leaves
-# it out would share it, and two companies on one prefix are refused at
-# startup. Put [datastore] in `tenants/<id>.toml` instead. With no `tenants/`
-# folder the tenant id is `local`, so set `index_prefix` to the tenant the
-# importer was run with (`ns-datastore ... --tenant repasovnik`). Keys are
+# search_info. Absent means none of the three is registered. The index names
+# start with `index_prefix`, `local` unless set; the importer
+# (`ns-datastore ... --config config.toml`) and the chatbot read the same
+# value, so set it once here. Keys are
 # named by variable, read from the environment and then `.env`; a key set
 # nowhere stops startup naming the variable. At startup one empty search of
 # the products index, with the search key, checks the service, the key and
@@ -305,7 +301,7 @@ recall_sessions = 3
 # url = "http://127.0.0.1:7700"
 # key_env = "NS_DATASTORE_KEY"                # default; the chatbot's search-only key
 # import_key_env = "NS_DATASTORE_IMPORT_KEY"  # default; read by the importer only
-# index_prefix = "repasovnik"                 # default: the tenant id
+# index_prefix = "repasovnik"                 # default: "local"
 # info = true                                 # default; search_info's index
 # keep_sold_days = 7                          # default; sold items still found, marked sold
 # quick_every = "1m"                          # default; importer: what changed

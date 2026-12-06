@@ -421,27 +421,57 @@ pub(crate) fn load_base(
 }
 
 /// DS-7: the company's `[datastore]`, read by `crates/datastore`'s own code
-/// (plan Q12) from the base text and the overlay's, so the importer and the
-/// chatbot lay one over the other by the same rule. `None` when neither file
-/// has the section. The company id is the default index prefix, so it is
-/// checked as one, but only for a company that has the section.
+/// (plan Q12) from the base text and the overlay's, laid one over the other by
+/// [`datastore_of`]. `None` when neither file has the section.
 fn resolve_datastore(
     base_text: &str,
     overlay_text: Option<&str>,
     id: &str,
 ) -> Result<Option<nsdatastore::DatastoreConfig>, TenantError> {
-    let fail = |e: nsdatastore::DatastoreError| TenantError::Datastore {
-        tenant: id.to_string(),
-        detail: e.to_string(),
-    };
     let has_section =
         |text: &str| toml::from_str::<toml::Table>(text).is_ok_and(|t| t.contains_key("datastore"));
     if !has_section(base_text) && !overlay_text.is_some_and(has_section) {
         return Ok(None);
     }
-    let tenant = nsdatastore::TenantId::parse(id).map_err(fail)?;
-    nsdatastore::DatastoreConfig::from_texts_if_present(base_text, overlay_text, &tenant)
-        .map_err(fail)
+    datastore_of(base_text, overlay_text, id)
+}
+
+/// The `[datastore]` of the base text with the overlay's laid over it by
+/// [`merge`], read by `crates/datastore`'s own code. `None` when neither text
+/// has the section. `index_prefix` defaults to `local` for every company.
+/// A failure names the company `id`.
+pub(crate) fn datastore_of(
+    base: &str,
+    overlay: Option<&str>,
+    id: &str,
+) -> Result<Option<nsdatastore::DatastoreConfig>, TenantError> {
+    let fail = |detail: String| TenantError::Datastore {
+        tenant: id.to_string(),
+        detail,
+    };
+    let section_of = |text: &str, what: &str| -> Result<Option<toml::Value>, TenantError> {
+        let mut whole: toml::Table = toml::from_str(text)
+            .map_err(|e: toml::de::Error| fail(format!("{what}: {}", e.message())))?;
+        Ok(whole.remove("datastore"))
+    };
+    let mut merged = section_of(base, "config")?;
+    let over = match overlay {
+        Some(text) => section_of(text, "tenant overlay")?,
+        None => None,
+    };
+    if let Some(over) = over {
+        match &mut merged {
+            Some(slot) => merge(slot, over),
+            None => merged = Some(over),
+        }
+    }
+    let Some(section) = merged else {
+        return Ok(None);
+    };
+    let mut whole = toml::Table::new();
+    whole.insert("datastore".to_string(), section);
+    let text = toml::to_string(&whole).map_err(|e| fail(e.to_string()))?;
+    nsdatastore::DatastoreConfig::from_text_if_present(&text).map_err(|e| fail(e.to_string()))
 }
 
 /// Turns the names in `[library]` into the things they name.
@@ -1637,9 +1667,9 @@ mod tests {
         assert_eq!(acme.url, "http://127.0.0.1:7700");
         let nsdatastore::SourceConfig::PrestaShop(source) = &acme.source;
         assert_eq!(source.order_lines(), nsdatastore::OrderLines::On);
-        // A company with nothing to say about it gets the base's, on its own prefix.
+        // A company with nothing to say about it gets the base's, on the default prefix.
         let beta = set[1].app.datastore.as_ref().expect("beta's");
-        assert_eq!(beta.index_prefix.as_str(), "beta");
+        assert_eq!(beta.index_prefix.as_str(), "local");
         assert_eq!(beta.keep_sold_days, 7);
     }
 
@@ -1659,7 +1689,7 @@ mod tests {
                 .datastore
                 .as_ref()
                 .map(|d| d.index_prefix.as_str()),
-            Some("acme")
+            Some("local")
         );
         assert!(set[1].app.datastore.is_none());
     }
@@ -1683,7 +1713,7 @@ mod tests {
 
     /// Review of DS-7, finding 1: a prefix set in the base is every
     /// company's, so two companies would search one catalogue. Refused,
-    /// naming both and the prefix; the same two on their own prefixes load.
+    /// naming both and the prefix.
     #[test]
     fn two_companies_on_one_index_prefix_are_refused_naming_both() {
         let own = |id: &str| {
@@ -1708,15 +1738,6 @@ mod tests {
         assert!(err.contains("\"beta\""), "{err}");
         assert!(err.contains("\"repasovnik\""), "{err}");
         assert!(err.contains("index_prefix"), "{err}");
-
-        // Each on its own prefix (the tenant id, by default): loads.
-        let set = load_set(&format!("{BASE}{DATASTORE}"), root.path(), "local").expect("loads");
-        let prefixes: Vec<&str> = set
-            .iter()
-            .filter_map(|t| t.app.datastore.as_ref())
-            .map(|d| d.index_prefix.as_str())
-            .collect();
-        assert_eq!(prefixes, ["acme", "beta"]);
     }
 
     #[test]

@@ -933,8 +933,7 @@ page_url = "https://www.shop.example"
 "#;
 
 fn section() -> crate::config::DatastoreConfig {
-    let tenant = crate::config::TenantId::parse("acme").unwrap();
-    crate::config::DatastoreConfig::from_texts(SECTION, None, &tenant).unwrap()
+    crate::config::DatastoreConfig::from_text(SECTION).unwrap()
 }
 
 #[tokio::test]

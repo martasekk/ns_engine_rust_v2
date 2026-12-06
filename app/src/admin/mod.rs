@@ -962,8 +962,7 @@ fn resolved_datastore(
     overlay_text: Option<&str>,
     id: &str,
 ) -> Option<nsdatastore::DatastoreConfig> {
-    let tenant = nsdatastore::TenantId::parse(id).ok()?;
-    nsdatastore::DatastoreConfig::from_texts_if_present(base_text, overlay_text, &tenant)
+    crate::tenant::datastore_of(base_text, overlay_text, id)
         .ok()
         .flatten()
 }
@@ -2586,11 +2585,8 @@ page_url = "https://www.shop.example"
         .await;
         assert_eq!(refused.status, 400);
         let said = String::from_utf8_lossy(&refused.body);
-        let tenant = nsdatastore::TenantId::parse(crate::DEFAULT_TENANT).expect("an id");
-        let runtime = nsdatastore::DatastoreConfig::from_texts(
+        let runtime = nsdatastore::DatastoreConfig::from_text(
             "[datastore]\nurl = \"http://127.0.0.1:7700\"\n",
-            None,
-            &tenant,
         )
         .expect_err("half a section does not check")
         .to_string();
@@ -2652,9 +2648,7 @@ page_url = "https://www.shop.example"
             !text.contains("live_stock"),
             "an empty optional table: {text}"
         );
-        let tenant = nsdatastore::TenantId::parse(crate::DEFAULT_TENANT).expect("an id");
-        let ds = nsdatastore::DatastoreConfig::from_texts(&text, None, &tenant)
-            .expect("the section checks");
+        let ds = nsdatastore::DatastoreConfig::from_text(&text).expect("the section checks");
         assert_eq!(ds.url, "http://127.0.0.1:7700");
         let cfg = AppConfig::parse(&text).expect("parses");
         assert!(!cfg.router.enabled, "{text}");

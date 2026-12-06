@@ -1666,7 +1666,7 @@ mod tests {
         std::fs::write(
             tenants.join(format!("{id}.toml")),
             format!(
-                "[datastore]\nurl = {url:?}\nkey_env = {key_env:?}\n\
+                "[datastore]\nurl = {url:?}\nkey_env = {key_env:?}\nindex_prefix = {id:?}\n\
                  [datastore.source]\nkind = \"prestashop\"\nurl = \"https://www.shop.example\"\n\
                  key_env = {SHOP_KEY:?}\ncurrency = \"CZK\"\n\
                  page_url = \"https://www.shop.example\"\n"
