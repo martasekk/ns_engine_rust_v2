@@ -1,16 +1,18 @@
-//! One inbound queue per company, and the stream that names the companies
-//! nobody is draining.
+//! One inbound queue per company.
 //!
-//! Nothing outside this module reaches the queue map: a company's messages
-//! are put in through [`Hub::sender_for`], taken out through [`take_parked`],
-//! and announced through [`Hub::wake`].
+//! Nothing outside this module reaches the queue map: a company's queue is
+//! made by [`Hub::open`], which hands its receiving end to the one
+//! [`TenantChannel`] that drains it, and messages go in through
+//! [`Hub::sender_for`].
 
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 
 use nscore::Incoming;
 use tokio::sync::mpsc;
 
 use crate::hub::Hub;
+use crate::tenant::TenantChannel;
 
 /// Messages waiting for one company's engine, across every way in to that
 /// company. Full means those reading tasks stop reading until it drains —
@@ -18,72 +20,86 @@ use crate::hub::Hub;
 /// another's queue.
 pub const INBOUND_DEPTH: usize = 64;
 
-/// One company's queue. `parked` holds the receiving end while no engine
-/// has it: a company's first message creates the queue and parks it there,
-/// [`Hub::tenant_channel`] takes it out, and the tenant channel's drop puts
-/// it back, so a company that is evicted and then spoken to again finds its
-/// messages where it left them.
+/// One company's queue, as the hub keeps it: the sending end. The receiving
+/// end belongs to the company's [`TenantChannel`] from the moment the queue
+/// is opened, so once that channel is dropped every send fails and
+/// [`Hub::hand_over`] reports the caller finished with.
 pub(crate) struct Queue {
     pub(crate) tx: mpsc::Sender<Incoming>,
-    pub(crate) parked: Option<mpsc::Receiver<Incoming>>,
-    /// A wake for this company is outstanding and nobody has taken the
-    /// receiver since. It is what keeps the wake stream to one name per
-    /// company however many messages arrive.
-    pub(crate) woken: bool,
-}
-
-/// Takes a company's parked receiver, if its queue exists and nobody holds
-/// it already. Taking it consumes the outstanding wake: whoever holds the
-/// receiver sees the messages itself and needs no telling.
-pub(crate) fn take_parked(hub: &Hub, tenant: &str) -> Option<mpsc::Receiver<Incoming>> {
-    let mut queues = hub.queues();
-    let queue = queues.get_mut(tenant)?;
-    let rx = queue.parked.take()?;
-    queue.woken = false;
-    Some(rx)
 }
 
 impl Hub {
-    /// The sender for this company's queue, creating the queue if this is
-    /// the first message that company has ever sent. Look it up per message
-    /// and never hold it: a caller blocked on a full queue is then blocked
-    /// on that company's queue as it stands now, so a flood delays that
-    /// company's own callers and nothing else, and a queue whose engine has
-    /// just been evicted and rebuilt is picked up without the caller
-    /// noticing. It is a map lookup and a clone under an uncontended lock,
-    /// against a turn that takes seconds.
+    /// Makes this company's queue and returns the channel its engine drains
+    /// it through. Call it once per company, before any way in serves.
     ///
-    /// `None` once the hub is shut down: nothing would read what went in.
-    pub fn sender_for(&self, tenant: &str) -> Option<mpsc::Sender<Incoming>> {
+    /// `None` when the hub is shut down, or when this company's queue was
+    /// already opened: a company has one engine, and two drains of one queue
+    /// would split its conversation in half.
+    pub fn open(&self, tenant: &str) -> Option<Arc<TenantChannel>> {
         let mut queues = self.queues();
         // Under the lock, as the shutdown clears the map under it too: a
-        // queue created after that clear would be one nothing will ever
-        // drain.
+        // queue made after that clear would be one nothing will ever fill.
+        if self.closed.load(Ordering::SeqCst) || queues.contains_key(tenant) {
+            return None;
+        }
+        let (tx, rx) = mpsc::channel(INBOUND_DEPTH);
+        queues.insert(tenant.to_string(), Queue { tx });
+        drop(queues);
+        Some(Arc::new(TenantChannel::new(self.me(), rx)))
+    }
+
+    /// The sender for this company's queue. Look it up per message and
+    /// never hold it: a caller blocked on a full queue is then blocked on
+    /// that company's queue as it stands now, so a flood delays that
+    /// company's own callers and nothing else. It is a map lookup and a
+    /// clone under an uncontended lock, against a turn that takes seconds.
+    ///
+    /// `None` once the hub is shut down, or when no queue was
+    /// [opened](Self::open) for this company: either way nothing would read
+    /// what went in.
+    pub fn sender_for(&self, tenant: &str) -> Option<mpsc::Sender<Incoming>> {
+        let queues = self.queues();
         if self.closed.load(Ordering::SeqCst) {
             return None;
         }
-        let tx = queues
-            .entry(tenant.to_string())
-            .or_insert_with(|| {
-                let (tx, rx) = mpsc::channel(INBOUND_DEPTH);
-                Queue {
-                    tx,
-                    parked: Some(rx),
-                    woken: false,
-                }
-            })
-            .tx
-            .clone();
-        // Nobody holds this company's receiver: a cold company, or one whose
-        // engine was evicted. Say so once.
-        self.wake(&mut queues, tenant);
-        Some(tx)
+        queues.get(tenant).map(|queue| queue.tx.clone())
     }
 }
 
-/// The free function the hub's own tests call, so they need no ingress to
-/// reach a company's queue.
 #[cfg(test)]
-pub(crate) fn sender_for(hub: &Hub, tenant: &str) -> Option<mpsc::Sender<Incoming>> {
-    hub.sender_for(tenant)
+mod tests {
+    use nscore::{Channel, SessionId};
+
+    use crate::hub::Hub;
+
+    /// A company's queue exists because it was opened, once, and nowhere
+    /// else: a second open, or a sender for a company never opened, is
+    /// nothing, and after the shutdown nothing can be opened.
+    #[tokio::test]
+    async fn a_queue_is_opened_once_and_only_by_open() {
+        let hub = Hub::new();
+        let _ingress = hub.ingress();
+        assert!(
+            hub.sender_for("acme").is_none(),
+            "no queue for a company nobody opened"
+        );
+        let acme = hub.open("acme").expect("an open hub opens a queue");
+        assert!(hub.open("acme").is_none(), "one engine per queue");
+
+        let tx = hub.sender_for("acme").expect("the opened queue");
+        let session = SessionId("acme/tcp/alice".into());
+        assert!(
+            hub.hand_over(&tx, nscore::Incoming::text(session.clone(), "hi".into()))
+                .await
+        );
+        let got = tokio::time::timeout(std::time::Duration::from_secs(5), acme.recv())
+            .await
+            .expect("in time")
+            .expect("the message arrives");
+        assert_eq!(got.session, session);
+        assert_eq!(got.text, "hi");
+
+        hub.shutdown();
+        assert!(hub.open("globex").is_none(), "nothing opens after shutdown");
+    }
 }

@@ -116,8 +116,10 @@ impl Hub {
 }
 
 /// One reply to every window holding its session, whichever company asked
-/// for it and whichever way in each window came.
-pub(crate) fn deliver(hub: &Hub, session: &SessionId, out: Arc<Outgoing>) {
+/// for it and whichever way in each window came. Returns how many windows
+/// took it: zero means nobody will see this reply, which the caller reports
+/// rather than this function guessing what that costs.
+pub(crate) fn deliver(hub: &Hub, session: &SessionId, out: Arc<Outgoing>) -> usize {
     // Cloned out from under the lock: the lock is a std one, and what
     // follows is per window.
     let holders: Vec<mpsc::Sender<Arc<Outgoing>>> = hub
@@ -130,24 +132,29 @@ pub(crate) fn deliver(hub: &Hub, session: &SessionId, out: Arc<Outgoing>) {
             "hub: no window holds session {}; the reply is in the log only",
             session.0
         );
-        return;
+        return 0;
     }
     // One queue per window, and `try_send` on each: a peer that has stopped
     // reading loses this reply and delays neither `send` nor the other
     // windows on its session.
+    let mut took = 0;
     for tx in holders {
-        if let Err(e) = tx.try_send(out.clone()) {
-            let why = match e {
-                TrySendError::Full(_) => "has stopped reading",
-                TrySendError::Closed(_) => "has gone",
-            };
-            eprintln!(
-                "hub: a window holding session {} {why}; the reply is in the log only \
+        match tx.try_send(out.clone()) {
+            Ok(()) => took += 1,
+            Err(e) => {
+                let why = match e {
+                    TrySendError::Full(_) => "has stopped reading",
+                    TrySendError::Closed(_) => "has gone",
+                };
+                eprintln!(
+                    "hub: a window holding session {} {why}; the reply is in the log only \
                  for that window",
-                session.0
-            );
+                    session.0
+                );
+            }
         }
     }
+    took
 }
 
 #[cfg(test)]

@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use nschannel_hub::{Hub, Ingress, TenantChannel};
+use nschannel_hub::{Hub, Ingress};
 use nsidentity::{Hello, IdentityResolver, SharedTokenResolver};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -49,7 +49,7 @@ struct Listen {
 
 /// The listener itself: one socket, and the hub behind it. Dropping it
 /// closes this way in, and — when it is the last one open — shuts the hub
-/// down, so every [`TenantChannel`] reports closed once its own queue has
+/// down, so every [`TenantChannel`](crate::TenantChannel) reports closed once its own queue has
 /// drained.
 pub struct TcpChannel {
     local_addr: SocketAddr,
@@ -158,21 +158,10 @@ impl TcpChannel {
         self.local_addr
     }
 
-    /// The hub this socket feeds. A shard hands it to the registry and to
-    /// every other way in it opens.
+    /// The hub this socket feeds. A shard opens each company's queue on it
+    /// and hands it to every other way in it opens.
     pub fn hub(&self) -> &Arc<Hub> {
         self.ingress.hub()
-    }
-
-    /// One company's side of the hub. Delegated, and kept here because it is
-    /// what every caller of this crate already asks a listener for.
-    pub fn tenant_channel(&self, tenant: &str) -> Option<Arc<TenantChannel>> {
-        self.hub().tenant_channel(tenant)
-    }
-
-    /// The next company with messages and no engine draining them.
-    pub async fn next_active_tenant(&self) -> Option<String> {
-        self.hub().next_active_tenant().await
     }
 }
 
@@ -359,7 +348,9 @@ async fn connection(listen: &Listen, stream: TcpStream, peer: SocketAddr) {
         // Looked up now rather than at the hello, so this waits on the
         // queue this company has at this moment and holds up nobody else.
         let Some(tx) = listen.hub.sender_for(&tenant) else {
-            // The hub has gone; nothing would read this.
+            // The hub has gone, or this company has no queue (in production
+            // the resolver only yields companies opened at startup); either
+            // way nothing would read this.
             break;
         };
         if !listen.hub.hand_over(&tx, incoming).await {

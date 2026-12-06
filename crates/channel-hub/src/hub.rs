@@ -1,8 +1,7 @@
 //! The state every way in shares, and the one thing that ends them all.
 //!
 //! A field here belongs to the module that owns what it holds: the sink map
-//! to [`crate::outbound`], the queues and the wake stream to
-//! [`crate::queues`]. This file is where they sit together, where a poisoned
+//! to [`crate::outbound`], the queues to [`crate::queues`]. This file is where they sit together, where a poisoned
 //! lock is recovered from rather than propagated, and where the shutdown is
 //! counted — because with two ingresses on one hub, "the listener was
 //! dropped" is no longer a sentence about one socket.
@@ -13,11 +12,10 @@ use std::sync::{Arc, Mutex as StdMutex};
 
 use nscore::{Incoming, SessionId};
 use tokio::sync::futures::Notified;
-use tokio::sync::{mpsc, Mutex, Notify};
+use tokio::sync::{mpsc, Notify};
 
 use crate::outbound::Sink;
 use crate::queues::Queue;
-use crate::tenant::TenantChannel;
 
 /// One process's meeting point: every company's queue, every session's
 /// windows, and the shutdown all of them observe.
@@ -28,22 +26,9 @@ pub struct Hub {
     /// Which sinks hold each session, and the way to write to each. A
     /// session with no holder has no entry at all.
     pub(crate) sinks: StdMutex<HashMap<SessionId, Vec<Sink>>>,
-    /// One queue per company, created by that company's first message and
-    /// cleared by the shutdown.
+    /// One queue per company, made by [`Hub::open`] at startup and cleared
+    /// by the shutdown.
     pub(crate) queues: StdMutex<HashMap<String, Queue>>,
-    /// Companies with messages and no engine draining them. Unbounded is
-    /// safe because it holds names, not messages: an ingress refuses a
-    /// company its resolver does not know, so no queue can exist for one,
-    /// and `woken` allows each configured company at most one name in
-    /// flight. The bound is therefore the startup-validated set.
-    ///
-    /// In a slot, and never cloned, because dropping it is what ends the
-    /// registry's loop: the shutdown takes it, the receiver drains what it
-    /// holds and then yields `None`, which is the shard's "no more
-    /// companies will speak" and the only way that loop ends by itself.
-    wake: StdMutex<Option<mpsc::UnboundedSender<String>>>,
-    /// The other end of it, held by whoever runs the registry.
-    wake_rx: Mutex<mpsc::UnboundedReceiver<String>>,
     /// Numbers sinks, so a window that goes removes its own entry and
     /// leaves the others holding the same session alone.
     next_sink: AtomicU64,
@@ -61,18 +46,15 @@ pub struct Hub {
 
 impl Hub {
     pub fn new() -> Arc<Hub> {
-        let (wake, wake_rx) = mpsc::unbounded_channel();
         // Cyclic because two of the things a hub hands out hold it: a tenant
-        // channel, which parks its receiver back on drop, and a sink handle,
-        // which removes its own entry. Keeping the reference here rather
-        // than asking every caller for `&Arc<Self>` is what lets the
-        // registry name the hub behind a `dyn` trait.
+        // channel, which delivers replies through the sink map, and a sink
+        // handle, which removes its own entry. Keeping the reference here
+        // rather than asking every caller for `&Arc<Self>` keeps `open` and
+        // `attach` callable on a plain `&Hub`.
         Arc::new_cyclic(|me| Hub {
             me: me.clone(),
             sinks: StdMutex::new(HashMap::new()),
             queues: StdMutex::new(HashMap::new()),
-            wake: StdMutex::new(Some(wake)),
-            wake_rx: Mutex::new(wake_rx),
             next_sink: AtomicU64::new(0),
             ingresses: AtomicUsize::new(0),
             closed: AtomicBool::new(false),
@@ -97,35 +79,6 @@ impl Hub {
             .expect("the hub outlives what it hands out")
     }
 
-    /// One company's side of the hub: the channel its engine drains, fed by
-    /// every ingress that resolved a caller into that company.
-    ///
-    /// `None` when the company has never spoken (no queue yet) or when
-    /// somebody already holds its receiver — a company has one engine, and
-    /// two drains of one queue would split its conversation in half.
-    /// Dropping the returned channel parks the receiver again, so the
-    /// registry must drop it **before** it unregisters the company:
-    /// reversed, a resolve racing the teardown finds the queue still there
-    /// with no receiver in it and hands back nothing.
-    pub fn tenant_channel(&self, tenant: &str) -> Option<Arc<TenantChannel>> {
-        let inbound = crate::queues::take_parked(self, tenant)?;
-        Some(Arc::new(TenantChannel::new(
-            tenant.to_string(),
-            self.me(),
-            inbound,
-        )))
-    }
-
-    /// The next company with messages and no engine draining them: a
-    /// company speaking for the first time, or one whose engine was evicted
-    /// and has been spoken to again. Each is named once until its receiver
-    /// is taken, so a flood is one wake and not a thousand.
-    ///
-    /// `None` only once the hub is shut down and the wake stream with it.
-    pub async fn next_active_tenant(&self) -> Option<String> {
-        self.wake_rx.lock().await.recv().await
-    }
-
     /// True once every ingress has gone, or once [`shutdown`](Self::shutdown)
     /// was called. Read *after* registering on [`notified`](Self::notified)
     /// and before any await that could otherwise park for ever.
@@ -140,7 +93,7 @@ impl Hub {
         self.shutdown.notified()
     }
 
-    /// Ends the hub: no new queue can be created, every tenant channel
+    /// Ends the hub: no queue can be opened or fed any more, every tenant channel
     /// reports closed once it has drained what it already had, and every
     /// task parked on [`notified`](Self::notified) wakes.
     ///
@@ -149,35 +102,13 @@ impl Hub {
     /// still open.
     pub fn shutdown(&self) {
         let mut queues = self.queues();
-        // Under the queues lock, because `sender_for` checks the flag under
-        // it too: a queue created after this clear would be one nothing will
-        // ever drain.
+        // Under the queues lock, because `open` and `sender_for` check the
+        // flag under it too: a queue opened after this clear would be one
+        // nothing will ever fill.
         self.closed.store(true, Ordering::SeqCst);
         queues.clear();
-        // The wake stream ends here, and it is the only copy of the sender:
-        // whoever is parked on `next_active_tenant` gets `None`, which is
-        // how the registry's loop learns the shard is over.
-        let sender = self.wake.lock().unwrap_or_else(|p| p.into_inner()).take();
         drop(queues);
-        drop(sender);
         self.shutdown.notify_waiters();
-    }
-
-    /// Says a company has messages nobody is draining, at most once until
-    /// somebody takes its receiver. The caller holds the queues lock, which
-    /// is what makes "at most once" true.
-    pub(crate) fn wake(&self, queues: &mut HashMap<String, Queue>, tenant: &str) {
-        let Some(queue) = queues.get_mut(tenant) else {
-            return;
-        };
-        if queue.parked.is_some() && !queue.woken {
-            queue.woken = true;
-            // Gone means the hub is shut down, and so is everything that
-            // would have drained this.
-            if let Some(wake) = self.wake.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
-                let _ = wake.send(tenant.to_string());
-            }
-        }
     }
 
     /// The sink map, whatever a panic elsewhere left behind. A panic while
@@ -203,9 +134,9 @@ impl Hub {
 
     /// Hands one message to its company's queue, waiting while that queue is
     /// full — backpressure on that company's own callers, never a drop.
-    /// False when the caller is finished with: the queue has gone, or the
-    /// hub is shutting down, which must not wait on a company nobody is
-    /// draining.
+    /// False when the caller is finished with: the queue or the channel
+    /// draining it has gone, or the hub is shutting down, which must not
+    /// wait on a company nobody is draining.
     pub async fn hand_over(&self, tx: &mpsc::Sender<Incoming>, incoming: Incoming) -> bool {
         let mut shutdown = Box::pin(self.notified());
         shutdown.as_mut().enable();
@@ -265,10 +196,6 @@ mod tests {
         assert!(!hub.is_closed(), "one way in left is still a way in");
         drop(webhook);
         assert!(hub.is_closed(), "none left is the shutdown");
-        assert!(
-            hub.next_active_tenant().await.is_none(),
-            "and the wake stream ends with it"
-        );
     }
 
     /// One ingress behaves exactly as the single listener always did.
@@ -276,11 +203,12 @@ mod tests {
     async fn one_ingress_dropped_is_the_shutdown() {
         let hub = Hub::new();
         let only = hub.ingress();
-        assert!(crate::queues::sender_for(&hub, "acme").is_some());
+        let _acme = hub.open("acme").expect("an open hub opens a queue");
+        assert!(hub.sender_for("acme").is_some());
         drop(only);
         assert!(hub.is_closed());
         assert!(
-            crate::queues::sender_for(&hub, "acme").is_none(),
+            hub.sender_for("acme").is_none(),
             "no queue may be created after the clear"
         );
     }

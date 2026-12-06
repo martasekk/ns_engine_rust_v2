@@ -173,22 +173,19 @@ async fn serve_answers_a_tcp_client_through_the_dispatcher() {
         .unwrap();
     let addr = listener.local_addr();
 
-    // The client speaks first, as one does to a cold company: its hello and
-    // its line create the company's queue, and the wake is what says so.
-    // The engine is then built on that company's own channel, the channel
-    // `serve` opens for it at startup.
+    // The company's queue is opened first, as `serve` opens it at startup
+    // (`local` is the company a shared-token listener speaks for). The
+    // client then speaks before the engine exists: its line waits in the
+    // queue, and the engine is built on that company's own channel.
+    let channel = listener
+        .hub()
+        .open("local")
+        .expect("an open hub opens a company once");
     let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
     let (r, mut w) = stream.into_split();
     w.write_all(b"{\"token\":\"t0k\",\"session\":\"s1\"}\n{\"text\":\"hi\"}\n")
         .await
         .unwrap();
-    let tenant = listener
-        .next_active_tenant()
-        .await
-        .expect("a woken company");
-    let channel = listener
-        .tenant_channel(&tenant)
-        .expect("a woken company has its receiver parked");
 
     let mut b = HarnessBuilder::new();
     b.set_emitter(Box::new(ScriptedEmitter::new(vec![])));
@@ -293,9 +290,18 @@ async fn one_process_serves_two_tenants_with_different_personas_over_one_port() 
     .unwrap();
     let addr = listener.local_addr();
 
-    // Both clients speak before either engine exists: the listener queues
-    // each company's message, and the engines are built after, as `serve`
-    // builds them after binding its listeners.
+    // Each company's queue is opened first, as `serve` opens them at
+    // startup. Both clients then speak before either engine exists: the
+    // listener queues each company's message, and the engines are built
+    // after.
+    let mut opened = Vec::new();
+    for tenant in ["acme", "globex"] {
+        let channel = listener
+            .hub()
+            .open(tenant)
+            .expect("an open hub opens each company once");
+        opened.push((tenant.to_string(), channel));
+    }
     let mut clients = Vec::new();
     for token in ["acme-token", "globex-token"] {
         let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
@@ -308,20 +314,10 @@ async fn one_process_serves_two_tenants_with_different_personas_over_one_port() 
         clients.push((BufReader::new(r), w));
     }
 
-    // A company that has spoken and has nobody draining it gets an engine of
-    // its own, found through the hub's wake stream (`serve` builds every
-    // engine at startup instead).
+    // Each company gets an engine of its own, on its own opened channel.
     let mut stores = std::collections::HashMap::new();
     let mut runs = Vec::new();
-    for _ in 0..2 {
-        let tenant = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            listener.next_active_tenant(),
-        )
-        .await
-        .expect("a company speaks")
-        .expect("the listener is up");
-        let channel = listener.tenant_channel(&tenant).expect("its own queue");
+    for (tenant, channel) in opened {
         let store =
             Arc::new(SqliteStore::open(&dir.path().join(format!("{tenant}.sqlite"))).unwrap());
         let mut b = HarnessBuilder::new();

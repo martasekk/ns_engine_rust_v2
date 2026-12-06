@@ -23,23 +23,25 @@
 //!    for.
 //! 3. Per message: [`Hub::sender_for`] the company, then
 //!    [`Hub::hand_over`]. A full queue waits, which is backpressure on that
-//!    company's own callers and on nobody else's.
+//!    company's own callers and on nobody else's. `None` from `sender_for`
+//!    means the hub is closed or that company has no queue: either way there
+//!    is no engine to take the message.
 //! 4. Around every other await: [`Hub::is_closed`] and [`Hub::notified`], in
 //!    that order, so a shutdown is never missed by a task parked on a read.
 //!
-//! # What the registry does with it
+//! # What the binary does with it
 //!
-//! [`Hub::next_active_tenant`] names a company with messages and no engine
-//! draining them, and [`Hub::tenant_channel`] hands over that company's
-//! queue exactly once. Both were `TcpChannel`'s before there was a second
-//! way in, and the app's `TenantSource` still names them.
+//! At startup, before any way in serves, [`Hub::open`] each configured company:
+//! that creates the company's queue and hands back the one [`TenantChannel`]
+//! its engine drains. A queue exists only because it was opened, so a message
+//! for a company nobody opened has nowhere to go and is refused at the edge.
 //!
 //! # Map
 //!
 //! | module       | what it owns                                        |
 //! |--------------|-----------------------------------------------------|
 //! | [`hub`]      | the shared state, the ingress count and the shutdown |
-//! | [`queues`]   | one inbound queue per company, and the wake stream   |
+//! | [`queues`]   | one inbound queue per company                        |
 //! | [`outbound`] | which sinks hold a session, and delivery             |
 //! | [`tenant`]   | one company's side of the hub                        |
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // shortcut: lint debt, removed crate by crate in Phase 1
