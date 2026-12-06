@@ -93,23 +93,21 @@ pub fn now_secs() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::jwt::{Hs256Verifier, TenantAuth};
+    use crate::jwt::{Hs256Verifier, SigningKeys};
     use crate::vocabulary::TokenVerifier;
-    use std::collections::HashMap;
+    use std::collections::BTreeSet;
 
     const NOW: u64 = 1_700_000_000;
     const KEY: &[u8] = b"acme-signing-key";
 
     fn verifier() -> Hs256Verifier {
         Hs256Verifier::with_clock(
-            HashMap::from([(
-                "acme".to_string(),
-                TenantAuth {
-                    current: KEY.to_vec(),
-                    previous: None,
-                    iat_floor: 0,
-                },
-            )]),
+            SigningKeys {
+                current: KEY.to_vec(),
+                previous: None,
+                iat_floor: 0,
+            },
+            BTreeSet::from(["acme".to_string()]),
             Box::new(|| NOW),
         )
     }

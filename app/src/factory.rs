@@ -14,8 +14,8 @@ use crate::tenant::BotConfig;
 use nscore::{Channel, HarnessBuilder, SessionId, Tool};
 use nsengine::store::NoopConsolidator;
 use nsengine::turn::{Engine, EngineConfig};
-use nsidentity::{Hello, Hs256Verifier, IdentityResolver, SharedTokenResolver, TenantAuth};
-use std::collections::HashMap;
+use nsidentity::{Hello, Hs256Verifier, IdentityResolver, SharedTokenResolver, SigningKeys};
+use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -169,13 +169,13 @@ impl std::error::Error for StartupError {}
 /// The resolver the listener decides identity with, for every bot this
 /// process serves (plan A6; S3: one key set).
 ///
-/// Only bots with `web = true` can be named by a client. Under JWT the key
-/// table has one row per web bot, each built from the one shared `[auth]`,
-/// and a token's `iss` names the bot; a token naming a bot without a row is
-/// refused as an unknown tenant. Shared auth is one token that names one
-/// bot, so it serves exactly one web bot and refuses more, naming them. With
-/// no web bot at all the table is empty in either mode and no key is read:
-/// every client is refused, and WhatsApp is the only way in.
+/// Only bots with `web = true` can be named by a client. Under JWT one key
+/// set, read from the one shared `[auth]`, verifies every token, and a
+/// token's `iss` names the bot; a well-signed token naming a bot that is not
+/// in the web list is refused as an unknown bot. Shared auth is one token
+/// that names one bot, so it serves exactly one web bot and refuses more,
+/// naming them. With no web bot at all, in either mode, the verifier refuses
+/// every token and no key is read: WhatsApp is the only way in.
 pub(crate) fn serve_resolver(
     set: &[BotConfig],
 ) -> Result<Arc<dyn IdentityResolver<Hello>>, StartupError> {
@@ -186,7 +186,7 @@ pub(crate) fn serve_resolver(
     let cfg = &first.app;
     let web: Vec<&BotConfig> = set.iter().filter(|t| t.web).collect();
     let Some(only) = web.first() else {
-        return Ok(Arc::new(Hs256Verifier::new(HashMap::new())));
+        return Ok(Arc::new(Hs256Verifier::refusing_all()));
     };
     match cfg.serve.auth {
         AuthMode::Shared if web.len() > 1 => Err(StartupError::SharedAuthManyBots {
@@ -208,19 +208,18 @@ pub(crate) fn serve_resolver(
                 .map(|t| t.id.as_str())
                 .collect::<Vec<_>>()
                 .join(", ");
-            let mut table = HashMap::new();
-            for bot in &web {
-                // `TenantAuth` is not `Clone`, so each row reads `[auth]` again.
-                table.insert(bot.id.clone(), tenant_auth(cfg, &names)?);
-            }
-            Ok(Arc::new(Hs256Verifier::new(table)))
+            let bots: BTreeSet<String> = web.iter().map(|t| t.id.clone()).collect();
+            Ok(Arc::new(Hs256Verifier::new(
+                signing_keys(cfg, &names)?,
+                bots,
+            )))
         }
     }
 }
 
 /// The signing material of the one shared `[auth]`, or the refusal that
 /// names what is missing and the bots (`bots`) that needed it.
-pub(crate) fn tenant_auth(cfg: &AppConfig, bots: &str) -> Result<TenantAuth, StartupError> {
+pub(crate) fn signing_keys(cfg: &AppConfig, bots: &str) -> Result<SigningKeys, StartupError> {
     if cfg.auth.signing_key_envs.is_empty() {
         return Err(StartupError::MissingSigningKeys {
             bots: bots.to_string(),
@@ -241,7 +240,7 @@ pub(crate) fn tenant_auth(cfg: &AppConfig, bots: &str) -> Result<TenantAuth, Sta
             env: "[auth] signing_key_envs".to_string(),
         });
     };
-    Ok(TenantAuth {
+    Ok(SigningKeys {
         current,
         previous: keys.next(),
         iat_floor: cfg.auth.iat_floor,
@@ -1294,11 +1293,11 @@ mod tests {
         std::env::remove_var("NS_TEST_B9_SHARED_TOKEN");
     }
 
-    /// S3: one key set. Every web bot has a row built from the one `[auth]`,
-    /// and a token whose `iss` names a bot with `web = false` finds no row and
-    /// is refused, however well it is signed.
+    /// S3, S4b-1: one key set. A token whose `iss` names a bot with
+    /// `web = false` is not in the web list and is refused, however well it
+    /// is signed.
     #[tokio::test]
-    async fn a_web_disabled_bot_has_no_key_row_so_its_token_is_refused() {
+    async fn a_token_naming_a_web_disabled_bot_is_refused() {
         let root = tempfile::tempdir().expect("tempdir");
         let addr: SocketAddr = "127.0.0.1:7381".parse().expect("a literal address");
         let mut set = serve_fixture(root.path(), addr, &["sales", "returns"]);
@@ -1332,16 +1331,58 @@ mod tests {
         assert!(
             matches!(
                 resolver.resolve(hello("returns")).await,
-                Err(nsidentity::Denied::UnknownTenant { .. })
+                Err(nsidentity::Denied::UnknownBot { .. })
             ),
-            "a token naming a web = false bot must find no key row"
+            "a token naming a web = false bot must be refused"
         );
 
-        // No web bot at all: an empty table, and no key is read.
+        // No web bot at all: a verifier that refuses all, and no key is read.
         std::env::remove_var("NS_TEST_S3C_SIGNING_KEY");
         set[0].web = false;
         let resolver = serve_resolver(&set).expect("an empty verifier, with no key read");
         assert!(resolver.resolve(hello("sales")).await.is_err());
+    }
+
+    /// S4b-1: the one `[auth]` key set verifies a token for every web bot,
+    /// whichever bot it names, while a closed bot's token is refused as an
+    /// unknown bot and a token signed with any other key as a bad signature.
+    #[tokio::test]
+    async fn one_key_set_verifies_every_web_bots_token_and_refuses_a_closed_bots() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let addr: SocketAddr = "127.0.0.1:7382".parse().expect("a literal address");
+        let mut set = serve_fixture(root.path(), addr, &["sales", "returns", "billing"]);
+        // A variable no other test touches, so this cannot race one.
+        std::env::set_var("NS_TEST_S4B_SIGNING_KEY", "the company key");
+        for bot in &mut set {
+            bot.app.serve.auth = AuthMode::Jwt;
+            bot.app.auth.signing_key_envs = vec!["NS_TEST_S4B_SIGNING_KEY".into()];
+        }
+        set[2].web = false;
+        let resolver = serve_resolver(&set).expect("the verifier");
+        std::env::remove_var("NS_TEST_S4B_SIGNING_KEY");
+        let hello = |key: &[u8], bot: &str| Hello {
+            token: nsidentity::mint_hs256(key, bot, "u1", nsidentity::now_secs(), 600)
+                .expect("a token"),
+            session: None,
+        };
+        for bot in ["sales", "returns"] {
+            let id = resolver
+                .resolve(hello(b"the company key", bot))
+                .await
+                .expect("a web bot's token is accepted");
+            assert_eq!(id.bot, bot);
+            assert_eq!(id.session.0, format!("{bot}/web/u1"));
+        }
+        let closed = resolver.resolve(hello(b"the company key", "billing")).await;
+        assert!(
+            matches!(closed, Err(nsidentity::Denied::UnknownBot { ref bot }) if bot == "billing"),
+            "{closed:?}"
+        );
+        let forged = resolver.resolve(hello(b"another key", "sales")).await;
+        assert!(
+            matches!(forged, Err(nsidentity::Denied::BadSignature { .. })),
+            "{forged:?}"
+        );
     }
 
     /// S3: each number a bot lists reaches that bot, with the shared

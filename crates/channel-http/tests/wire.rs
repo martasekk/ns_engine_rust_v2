@@ -19,7 +19,7 @@ use nschannel_http::whatsapp::{Account, WhatsApp};
 use nschannel_http::{HttpChannel, HttpConfig, Origins, PlatformEndpoint, SeenIds};
 use nschannel_hub::{BotChannel, Hub};
 use nscore::{Channel, Incoming};
-use nsidentity::{hmac_sha256, Hello, Hs256Verifier, IdentityResolver, TenantAuth};
+use nsidentity::{hmac_sha256, Hello, Hs256Verifier, IdentityResolver, SigningKeys};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
@@ -30,8 +30,8 @@ use tokio::time::timeout;
 const T: Duration = Duration::from_secs(5);
 const QUIET: Duration = Duration::from_millis(250);
 const NOW_SECS: u64 = 1_700_000_000;
+/// The company's one signing key, whichever bot a token names.
 const ACME: &[u8] = b"acme-signing-key";
-const BETA: &[u8] = b"beta-signing-key";
 
 fn b64u(bytes: &[u8]) -> String {
     URL_SAFE_NO_PAD.encode(bytes)
@@ -52,21 +52,16 @@ fn token(key: &[u8], iss: &str, sub: &str) -> String {
     format!("{signed}.{}", b64u(&hmac_sha256(key, signed.as_bytes())))
 }
 
-fn verifier(tenants: &[(&str, &[u8])]) -> Arc<dyn IdentityResolver<Hello>> {
-    let table = tenants
-        .iter()
-        .map(|(name, key)| {
-            (
-                name.to_string(),
-                TenantAuth {
-                    current: key.to_vec(),
-                    previous: None,
-                    iat_floor: 0,
-                },
-            )
-        })
-        .collect();
-    Arc::new(Hs256Verifier::with_clock(table, Box::new(|| NOW_SECS)))
+/// A resolver that verifies tokens signed with the one company key, for the
+/// bots named.
+fn verifier(key: &[u8], bots: &[&str]) -> Arc<dyn IdentityResolver<Hello>> {
+    let keys = SigningKeys {
+        current: key.to_vec(),
+        previous: None,
+        iat_floor: 0,
+    };
+    let bots = bots.iter().map(|b| b.to_string()).collect();
+    Arc::new(Hs256Verifier::with_clock(keys, bots, Box::new(|| NOW_SECS)))
 }
 
 fn config() -> HttpConfig {
@@ -105,7 +100,7 @@ async fn bound_with(
     let http = HttpChannel::bind_on(
         hub.clone(),
         cfg,
-        verifier(&[("acme", ACME), ("beta", BETA)]),
+        verifier(ACME, &["acme", "beta"]),
         platforms,
     )
     .await
@@ -333,20 +328,15 @@ async fn a_web_chat_window_holds_a_session_and_hears_its_reply() {
 async fn a_reply_reaches_a_web_window_and_a_desktop_socket_at_once() {
     let hub = Hub::new();
     let acme = open(&hub, "acme");
-    let http = HttpChannel::bind_on(
-        hub.clone(),
-        config(),
-        verifier(&[("acme", ACME)]),
-        Vec::new(),
-    )
-    .await
-    .expect("bind http");
+    let http = HttpChannel::bind_on(hub.clone(), config(), verifier(ACME, &["acme"]), Vec::new())
+        .await
+        .expect("bind http");
     // The same hub, a second way in: the socket `ns-app serve` has always
     // listened on.
     let tcp = nschannel_tcp::TcpChannel::bind_on(
         hub.clone(),
         "127.0.0.1:0",
-        verifier(&[("acme", ACME)]),
+        verifier(ACME, &["acme"]),
         8,
         false,
         Duration::from_secs(2),
@@ -420,8 +410,8 @@ async fn a_window_with_a_token_for_another_company_never_reaches_it() {
     let (http, _hub, opened) = bound(Vec::new()).await;
     let mut window = WebClient::open(http.local_addr(), None).await;
     // A valid token — for beta — while the window claims to be acme's by
-    // asking for an acme session. The issuer is what decides.
-    window.hello(&token(BETA, "beta", "u1")).await;
+    // asking for an acme session. The bot the token names is what decides.
+    window.hello(&token(ACME, "beta", "u1")).await;
     window.say("hello").await;
 
     let got = bot_recv(&opened.beta).await;
@@ -791,18 +781,13 @@ async fn a_hook_for_a_platform_this_shard_does_not_serve_is_a_404() {
 async fn the_shard_stays_up_while_any_way_in_is_open() {
     let hub = Hub::new();
     let acme = open(&hub, "acme");
-    let http = HttpChannel::bind_on(
-        hub.clone(),
-        config(),
-        verifier(&[("acme", ACME)]),
-        Vec::new(),
-    )
-    .await
-    .expect("bind http");
+    let http = HttpChannel::bind_on(hub.clone(), config(), verifier(ACME, &["acme"]), Vec::new())
+        .await
+        .expect("bind http");
     let tcp = nschannel_tcp::TcpChannel::bind_on(
         hub.clone(),
         "127.0.0.1:0",
-        verifier(&[("acme", ACME)]),
+        verifier(ACME, &["acme"]),
         8,
         false,
         Duration::from_secs(2),

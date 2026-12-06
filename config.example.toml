@@ -174,7 +174,7 @@ path = "ns.sqlite"
 # `whatsapp_numbers` lists the Meta phone_number_ids a bot answers, with the
 # one [whatsapp] section's secrets; a number belongs to one bot, and with
 # [[bots]] `[whatsapp] phone_number_id` is left out. `web = false` (default
-# true) gives a bot no row in the serve key table, so no web or TCP token can
+# true) leaves a bot out of serve's web list, so no web or TCP token can
 # name it. One [auth] key set serves every web bot; a token's `iss` is the bot
 # id. With no [[bots]], phone_number_id is the number of `local`.
 #

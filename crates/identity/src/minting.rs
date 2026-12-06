@@ -4,13 +4,13 @@
 //! Both the verifier's tests and the resolvers' tests need the same forged
 //! credentials, so the helpers live once here rather than once per module.
 
-use std::collections::HashMap;
+use std::collections::BTreeSet;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 
 use crate::hmac::hmac_sha256;
-use crate::jwt::{Hs256Verifier, TenantAuth};
+use crate::jwt::{Hs256Verifier, SigningKeys};
 
 pub(crate) const NOW_SECS: u64 = 1_700_000_000;
 pub(crate) const KEY: &[u8] = b"current-signing-key";
@@ -40,15 +40,17 @@ pub(crate) fn good_token(key: &[u8]) -> String {
     )
 }
 
-pub(crate) fn verifier(auth: TenantAuth) -> Hs256Verifier {
+/// The one key set, serving the one bot `acme`.
+pub(crate) fn verifier(keys: SigningKeys) -> Hs256Verifier {
     Hs256Verifier::with_clock(
-        HashMap::from([("acme".to_string(), auth)]),
+        keys,
+        BTreeSet::from(["acme".to_string()]),
         Box::new(|| NOW_SECS),
     )
 }
 
-pub(crate) fn acme(previous: Option<Vec<u8>>, iat_floor: u64) -> TenantAuth {
-    TenantAuth {
+pub(crate) fn acme(previous: Option<Vec<u8>>, iat_floor: u64) -> SigningKeys {
+    SigningKeys {
         current: KEY.to_vec(),
         previous,
         iat_floor,

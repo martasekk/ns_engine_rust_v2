@@ -261,11 +261,7 @@ async fn one_process_serves_two_tenants_with_different_personas_over_one_port() 
             let tenant = match hello.token.as_str() {
                 "acme-token" => "acme",
                 "globex-token" => "globex",
-                _ => {
-                    return Err(Denied::UnknownTenant {
-                        tenant: hello.token,
-                    })
-                }
+                _ => return Err(Denied::UnknownBot { bot: hello.token }),
             };
             Ok(Identity {
                 bot: tenant.to_string(),

@@ -10,7 +10,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use nschannel_tcp::{BindError, BotChannel, TcpChannel, HELLO_MAX, INBOUND_DEPTH};
 use nscore::{Channel, ChannelError, Incoming, SessionId};
-use nsidentity::{hmac_sha256, Hello, Hs256Verifier, IdentityResolver, TenantAuth};
+use nsidentity::{hmac_sha256, Hello, Hs256Verifier, IdentityResolver, SigningKeys};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
@@ -114,27 +114,21 @@ fn token(key: &[u8], iss: &str, sub: &str) -> String {
     format!("{signed}.{}", b64u(&hmac_sha256(key, signed.as_bytes())))
 }
 
-/// A resolver that verifies tokens, one signing key per named tenant.
-fn verifier(tenants: &[(&str, &[u8])]) -> Arc<dyn IdentityResolver<Hello>> {
-    let table = tenants
-        .iter()
-        .map(|(name, key)| {
-            (
-                name.to_string(),
-                TenantAuth {
-                    current: key.to_vec(),
-                    previous: None,
-                    iat_floor: 0,
-                },
-            )
-        })
-        .collect();
-    Arc::new(Hs256Verifier::with_clock(table, Box::new(|| NOW_SECS)))
+/// A resolver that verifies tokens signed with the one company key, for the
+/// bots named.
+fn verifier(key: &[u8], bots: &[&str]) -> Arc<dyn IdentityResolver<Hello>> {
+    let keys = SigningKeys {
+        current: key.to_vec(),
+        previous: None,
+        iat_floor: 0,
+    };
+    let bots = bots.iter().map(|b| b.to_string()).collect();
+    Arc::new(Hs256Verifier::with_clock(keys, bots, Box::new(|| NOW_SECS)))
 }
 
-/// A listener whose clients must present a token of tenant `acme`.
+/// A listener whose clients must present a token naming bot `acme`.
 async fn bound_jwt(key: &[u8]) -> Arc<TcpChannel> {
-    TcpChannel::bind("127.0.0.1:0", verifier(&[("acme", key)]), 8, false)
+    TcpChannel::bind("127.0.0.1:0", verifier(key, &["acme"]), 8, false)
         .await
         .expect("bind loopback")
 }
@@ -149,19 +143,14 @@ fn sid(s: &str) -> SessionId {
     SessionId(s.into())
 }
 
+/// The company's one signing key, whichever bot a token names.
 const ACME: &[u8] = b"acme-signing-key";
-const BETA: &[u8] = b"beta-signing-key";
 
-/// A listener two companies present tokens to.
+/// A listener two bots' clients present tokens to.
 async fn bound_two() -> Arc<TcpChannel> {
-    TcpChannel::bind(
-        "127.0.0.1:0",
-        verifier(&[("acme", ACME), ("beta", BETA)]),
-        8,
-        false,
-    )
-    .await
-    .expect("bind loopback")
+    TcpChannel::bind("127.0.0.1:0", verifier(ACME, &["acme", "beta"]), 8, false)
+        .await
+        .expect("bind loopback")
 }
 
 /// What `serve` does at startup for each company: open its queue, before
@@ -216,7 +205,7 @@ async fn one_tenants_flood_does_not_delay_another() {
     });
 
     let mut beta_client = Client::connect(ch.local_addr()).await;
-    beta_client.hello(&token(BETA, "beta", "u1"), "").await;
+    beta_client.hello(&token(ACME, "beta", "u1"), "").await;
     beta_client.say("from beta").await;
 
     let incoming = bot_recv(&beta).await;
@@ -316,7 +305,7 @@ async fn dropping_the_listener_closes_every_tenant_channel_after_it_drains() {
     a.hello(&token(ACME, "acme", "u1"), "").await;
     a.say("from acme").await;
     let mut b = Client::connect(ch.local_addr()).await;
-    b.hello(&token(BETA, "beta", "u1"), "").await;
+    b.hello(&token(ACME, "beta", "u1"), "").await;
     b.say("from beta").await;
 
     wait_queued(&ch, "acme").await;
@@ -492,7 +481,7 @@ async fn bind_refuses_an_empty_token_and_a_non_loopback_address_unless_allowed()
     );
 
     // With a resolver that does prove something, `allow_remote` binds it.
-    let ch = TcpChannel::bind("0.0.0.0:0", verifier(&[]), 2, true)
+    let ch = TcpChannel::bind("0.0.0.0:0", verifier(ACME, &[]), 2, true)
         .await
         .expect("allow_remote binds it");
     assert!(!ch.local_addr().ip().is_loopback());
@@ -703,42 +692,36 @@ async fn a_jwt_hello_derives_its_session_and_ignores_the_clients_session_field()
     assert!(other.quiet().await, "u2 did not receive u1's reply");
 }
 
-/// (A4) One tenant's key is not another's: a token signed by the wrong
-/// tenant's key is closed, and two tenants' subjects land on session ids
-/// that cannot collide.
+/// (A4, S4b-1) A token reaches only the bot it names: one signed with a key
+/// that is not the company's is closed, and two bots' subjects land on
+/// session ids that cannot collide.
 #[tokio::test]
-async fn a_token_for_one_tenant_cannot_reach_another() {
-    const ACME: &[u8] = b"acme-signing-key";
-    const OTHER: &[u8] = b"other-signing-key";
-    let ch = TcpChannel::bind(
-        "127.0.0.1:0",
-        verifier(&[("acme", ACME), ("other", OTHER)]),
-        8,
-        false,
-    )
-    .await
-    .expect("bind loopback");
+async fn a_token_reaches_only_the_bot_it_names() {
+    const NOT_OURS: &[u8] = b"other-signing-key";
+    let ch = TcpChannel::bind("127.0.0.1:0", verifier(ACME, &["acme", "other"]), 8, false)
+        .await
+        .expect("bind loopback");
     let acme_tenant = open(&ch, "acme");
     let other_tenant = open(&ch, "other");
 
-    // Tenant `other`'s key, claiming to be tenant `acme`.
+    // A key that is not the company's, naming bot `acme`.
     let mut forged = Client::connect(ch.local_addr()).await;
     forged
-        .hello(&token(OTHER, "acme", "u1"), "acme/web/u1")
+        .hello(&token(NOT_OURS, "acme", "u1"), "acme/web/u1")
         .await;
     forged.say("must never arrive").await;
     assert_eq!(forged.read().await, None, "closed, nothing sent");
     assert!(nothing_received(&acme_tenant).await);
     assert!(nothing_received(&other_tenant).await);
 
-    // The same subject name under each tenant is two distinct sessions.
+    // The same subject name under each bot is two distinct sessions.
     let mut a = Client::connect(ch.local_addr()).await;
     a.hello(&token(ACME, "acme", "u1"), "").await;
     a.say("from acme").await;
     assert_eq!(bot_recv(&acme_tenant).await.session, sid("acme/web/u1"));
 
     let mut b = Client::connect(ch.local_addr()).await;
-    b.hello(&token(OTHER, "other", "u1"), "").await;
+    b.hello(&token(ACME, "other", "u1"), "").await;
     b.say("from other").await;
     assert_eq!(bot_recv(&other_tenant).await.session, sid("other/web/u1"));
 

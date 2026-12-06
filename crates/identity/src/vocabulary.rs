@@ -22,7 +22,7 @@ pub struct Identity {
 pub enum Trust {
     /// Nobody proved anything: loopback development, or a shared token.
     Anonymous,
-    /// A credential signed by the tenant's own key checked out.
+    /// A credential signed by the company's key checked out.
     Verified,
 }
 
@@ -41,7 +41,7 @@ pub struct Claims {
 ///
 /// These variants exist to say precisely what went wrong *in a log line*. A
 /// caller must never echo one to a client, nor render one into a wire error:
-/// telling an attacker whether the tenant is unknown, the signature wrong or
+/// telling an attacker whether the bot is unknown, the signature wrong or
 /// the token merely stale hands them an oracle. Log the `Denied` and send back
 /// one flat refusal.
 #[derive(Debug, thiserror::Error)]
@@ -50,13 +50,13 @@ pub enum Denied {
     Malformed(&'static str),
     #[error("unsupported algorithm {alg:?}: only HS256 is accepted")]
     UnsupportedAlgorithm { alg: String },
-    #[error("no signing key configured for tenant {tenant:?}")]
-    UnknownTenant { tenant: String },
-    #[error("signature matches no active key of tenant {tenant:?}")]
-    BadSignature { tenant: String },
+    #[error("token names bot {bot:?}, which is not served here")]
+    UnknownBot { bot: String },
+    #[error("signature matches no active signing key (token names bot {bot:?})")]
+    BadSignature { bot: String },
     #[error("expired at {exp}, now {now} (unix seconds)")]
     Expired { exp: u64, now: u64 },
-    #[error("issued at {iat}, before tenant floor {floor} (unix seconds)")]
+    #[error("issued at {iat}, before the revocation floor {floor} (unix seconds)")]
     IssuedBeforeFloor { iat: u64, floor: u64 },
     #[error("issued at {iat}, ahead of now {now} by more than {skew}s (unix seconds)")]
     IssuedInTheFuture { iat: u64, now: u64, skew: u64 },

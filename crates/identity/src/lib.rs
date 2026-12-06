@@ -37,7 +37,7 @@ mod minting;
 // name below is still `nsidentity::X`.
 pub use hmac::hmac_sha256;
 pub use issue::{mint_hs256, now_secs, CannotMint};
-pub use jwt::{Hs256Verifier, TenantAuth, MAX_CLOCK_SKEW_SECS, MAX_LIFETIME_SECS};
+pub use jwt::{Hs256Verifier, SigningKeys, MAX_CLOCK_SKEW_SECS, MAX_LIFETIME_SECS};
 pub use resolvers::SharedTokenResolver;
 pub use vocabulary::{
     session_id, valid_claim, Claims, Denied, Hello, Identity, IdentityResolver, TokenVerifier,

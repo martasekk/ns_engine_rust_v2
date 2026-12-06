@@ -99,7 +99,7 @@ pub(crate) struct BotConfig {
     pub(crate) app: AppConfig,
     /// The WhatsApp numbers this bot answers, with `app.whatsapp`'s secrets.
     pub(crate) whatsapp_numbers: Vec<String>,
-    /// Whether the serve key table has a row for this bot, so a web or TCP token may name it.
+    /// Whether serve's web list holds this bot, so a web or TCP token may name it.
     pub(crate) web: bool,
 }
 

@@ -517,7 +517,7 @@ pub(crate) fn mint_token(
         )
     })?;
     if !bot.web {
-        // `serve` gives this bot no key row, so the token would be refused
+        // `serve` leaves this bot out of its web list, so the token would be refused
         // as an unknown bot at the first line.
         return Err(format!(
             "bot {id:?} has web = false: serve accepts no token for it, so none is minted — \
@@ -536,7 +536,7 @@ pub(crate) fn mint_token(
     // The *current* key, which is the one tokens are signed with; a second
     // name in `signing_key_envs` is the key being rotated out, still
     // accepted but no longer minted with.
-    let auth = factory::tenant_auth(&bot.app, &bot.id).map_err(|e| e.to_string())?;
+    let auth = factory::signing_keys(&bot.app, &bot.id).map_err(|e| e.to_string())?;
     nsidentity::mint_hs256(
         &auth.current,
         &bot.id,
@@ -657,7 +657,7 @@ mod tests {
         );
     }
 
-    /// S3: a bot with `web = false` has no key row in `serve`, so a token for
+    /// S3: a bot with `web = false` is not in `serve`'s web list, so a token for
     /// it could never be used; none is minted. A web bot beside it still gets
     /// one.
     #[test]
