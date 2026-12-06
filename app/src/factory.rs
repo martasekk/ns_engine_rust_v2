@@ -171,7 +171,7 @@ impl std::error::Error for StartupError {}
 ///
 /// Only bots with `web = true` can be named by a client. Under JWT one key
 /// set, read from the one shared `[auth]`, verifies every token, and a
-/// token's `iss` names the bot; a well-signed token naming a bot that is not
+/// token's `bot` claim names the bot; a well-signed token naming a bot that is not
 /// in the web list is refused as an unknown bot. Shared auth is one token
 /// that names one bot, so it serves exactly one web bot and refuses more,
 /// naming them. With no web bot at all, in either mode, the verifier refuses
@@ -1293,7 +1293,7 @@ mod tests {
         std::env::remove_var("NS_TEST_B9_SHARED_TOKEN");
     }
 
-    /// S3, S4b-1: one key set. A token whose `iss` names a bot with
+    /// S3, S4b-1: one key set. A token whose `bot` claim names a bot with
     /// `web = false` is not in the web list and is refused, however well it
     /// is signed.
     #[tokio::test]

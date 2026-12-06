@@ -472,7 +472,7 @@ fn render_dump(events: &[nscore::Event]) -> String {
         .join("\n")
 }
 
-/// `ns-app token <tenant> [--subject ID] [--minutes N]` → the token, on
+/// `ns-app token <bot> [--subject ID] [--minutes N]` → the token, on
 /// stdout, and nothing else on it.
 ///
 /// In production a company's own back end mints these, at the moment it
@@ -487,7 +487,7 @@ pub(crate) fn mint_token(
     set: &[crate::tenant::BotConfig],
     args: &[String],
 ) -> Result<String, String> {
-    let usage = "usage: ns-app token <tenant> [--subject ID] [--minutes N]";
+    let usage = "usage: ns-app token <bot> [--subject ID] [--minutes N]";
     let Some(id) = args.first() else {
         return Err(usage.to_string());
     };

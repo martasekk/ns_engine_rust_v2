@@ -100,11 +100,11 @@ fn b64u(bytes: &[u8]) -> String {
 }
 
 /// A token this tenant's own backend would have minted.
-fn token(key: &[u8], iss: &str, sub: &str) -> String {
+fn token(key: &[u8], bot: &str, sub: &str) -> String {
     let header = b64u(br#"{"alg":"HS256","typ":"JWT"}"#);
     let payload = b64u(
         format!(
-            r#"{{"iss":"{iss}","sub":"{sub}","iat":{},"exp":{}}}"#,
+            r#"{{"bot":"{bot}","sub":"{sub}","iat":{},"exp":{}}}"#,
             NOW_SECS - 60,
             NOW_SECS + 600
         )

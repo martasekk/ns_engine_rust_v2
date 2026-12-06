@@ -35,13 +35,13 @@ pub enum CannotMint {
 
 /// An HS256 token for one user of one company.
 ///
-/// `tenant` becomes `iss` and the first segment of the session id; `subject`
+/// `bot` becomes the `bot` claim and the first segment of the session id; `subject`
 /// becomes `sub` and the last. The subject must be opaque — never an email
 /// address or a phone number — because it is what the session id is built
 /// from, and the session id is the fact scope key and goes in the log.
 pub fn mint_hs256(
     key: &[u8],
-    tenant: &str,
+    bot: &str,
     subject: &str,
     issued_at: u64,
     lifetime_secs: u64,
@@ -51,9 +51,9 @@ pub fn mint_hs256(
     }
     // The same charset the verifier insists on, refused here so the mistake
     // is named where it was made. A '/' is the one that matters: the session
-    // id is `<iss>/<channel>/<sub>`, and a subject holding a separator could
+    // id is `<bot>/<channel>/<sub>`, and a subject holding a separator could
     // name another user's conversation.
-    for (what, value) in [("tenant", tenant), ("subject", subject)] {
+    for (what, value) in [("bot", bot), ("subject", subject)] {
         if !valid_claim(value) {
             return Err(CannotMint::BadClaim {
                 what,
@@ -69,7 +69,7 @@ pub fn mint_hs256(
     }
     let header = br#"{"alg":"HS256","typ":"JWT"}"#;
     let claims = format!(
-        r#"{{"iss":"{tenant}","sub":"{subject}","iat":{issued_at},"exp":{}}}"#,
+        r#"{{"bot":"{bot}","sub":"{subject}","iat":{issued_at},"exp":{}}}"#,
         issued_at.saturating_add(lifetime_secs)
     );
     let signed = format!(
@@ -118,7 +118,7 @@ mod tests {
     fn what_is_minted_here_is_what_the_verifier_accepts() {
         let token = mint_hs256(KEY, "acme", "u1", NOW - 10, 600).expect("mints");
         let claims = verifier().verify(&token).expect("verifies");
-        assert_eq!(claims.iss, "acme");
+        assert_eq!(claims.bot, "acme");
         assert_eq!(claims.sub, "u1");
         assert_eq!(claims.exp - claims.iat, 600);
     }
@@ -149,7 +149,7 @@ mod tests {
         }
         let err = mint_hs256(KEY, "acme corp", "u1", NOW, 600).expect_err("refused");
         assert!(
-            matches!(err, CannotMint::BadClaim { what: "tenant", .. }),
+            matches!(err, CannotMint::BadClaim { what: "bot", .. }),
             "{err:?}"
         );
     }

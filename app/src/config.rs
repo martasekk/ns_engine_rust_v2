@@ -728,7 +728,7 @@ where
 }
 
 /// [auth] — the signing material `auth = "jwt"` verifies against: one key
-/// set for every web bot (S3), a token's `iss` naming the bot it reaches.
+/// set for every web bot (S3), a token's `bot` claim naming the bot it reaches.
 ///
 /// The keys themselves are never in the file, for the reason no other
 /// credential here is: `signing_key_envs` names the variables they are read

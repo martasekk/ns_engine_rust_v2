@@ -26,10 +26,14 @@ pub enum Trust {
     Verified,
 }
 
-/// The registered JWT claims this harness reads. `iss` is the tenant.
+/// The JWT claims this harness reads. `bot` names the bot the token reaches.
+///
+/// No `iss`: one key set per process already proves who issued the token.
+/// Unknown fields are not denied, so a token that also carries `iss` parses
+/// and the `iss` is ignored; one without `bot` does not parse.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Claims {
-    pub iss: String,
+    pub bot: String,
     pub sub: String,
     /// Issued at, unix seconds.
     pub iat: u64,
@@ -108,9 +112,9 @@ pub struct Hello {
 ///
 /// `/` is the namespace separator, which is exactly why [`valid_claim`] refuses
 /// a claim containing one: a `sub` of `"b/web/c"` would otherwise let a token
-/// for tenant `a` name the session of any subject it liked.
-pub fn session_id(iss: &str, sub: &str) -> SessionId {
-    SessionId(format!("{iss}/web/{sub}"))
+/// for bot `a` name the session of any subject it liked.
+pub fn session_id(bot: &str, sub: &str) -> SessionId {
+    SessionId(format!("{bot}/web/{sub}"))
 }
 
 /// `[A-Za-z0-9_.:-]{1,64}`, the charset a claim may use to become part of a

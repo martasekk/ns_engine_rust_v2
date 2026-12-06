@@ -28,8 +28,8 @@ pub(crate) fn mint(key: &[u8], header: &str, payload: &str) -> String {
     format!("{signed}.{}", b64u(&sig))
 }
 
-pub(crate) fn claims_json(iss: &str, sub: &str, iat: u64, exp: u64) -> String {
-    format!(r#"{{"iss":"{iss}","sub":"{sub}","iat":{iat},"exp":{exp}}}"#)
+pub(crate) fn claims_json(bot: &str, sub: &str, iat: u64, exp: u64) -> String {
+    format!(r#"{{"bot":"{bot}","sub":"{sub}","iat":{iat},"exp":{exp}}}"#)
 }
 
 pub(crate) fn good_token(key: &[u8]) -> String {

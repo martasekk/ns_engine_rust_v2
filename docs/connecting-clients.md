@@ -83,7 +83,7 @@ every session. `ns-app evolve --bot <id>` runs one bot's pass by hand (default: 
 no `[[bots]]` the process is one bot called `local`, built from `config.toml` alone.
 
 One `[auth]` is one key set: under `auth = "jwt"` every bot is verified against the same keys, and a
-token's `iss` names the bot it talks to. A bot with `web = false` has no row in that table, so no
+token's `bot` claim names the bot it talks to. A bot with `web = false` is not in serve's web list, so no
 web or TCP token reaches it (and `ns-app token` will not mint one); it is reached only by its
 WhatsApp numbers. Under `auth = "shared"` exactly one bot may be a web bot.
 
@@ -145,7 +145,7 @@ library serves both and changing transport is changing how you connect.
 
 **The session is the server's to decide, never the client's to claim.** Under
 `auth = "jwt"` the session id is derived from the credential
-(`<bot>/<channel>/<subject>`, the bot being the token's `iss`) and the `session` field is ignored. A client
+(`<bot>/<channel>/<subject>`, the bot being the token's `bot` claim) and the `session` field is ignored. A client
 cannot name itself into somebody else's conversation, and a second window
 presenting the same credential *joins* the conversation rather than
 displacing the first.
@@ -217,10 +217,10 @@ A complete page, with the reconnect and the close codes handled, is
 to be read and thrown away rather than served from here.
 
 **Where the token comes from.** The company's own back end mints it: an
-HS256 JWT signed with the key `[auth] signing_key_envs` names (one key set for every bot), `iss`
+HS256 JWT signed with the key `[auth] signing_key_envs` names (one key set for every bot), `bot`
 the id of the bot it talks to, `sub`
 an opaque per-user subject (never an email address or a phone number), with
-`iat` and `exp` set. The browser never holds the signing key. Close codes:
+`iat` and `exp` set. An `iss` claim is ignored, and a token without `bot` is refused. The browser never holds the signing key. Close codes:
 `4001` the hello was not accepted, `1009` a frame or message past its bound,
 `1001` the shard is shutting down.
 

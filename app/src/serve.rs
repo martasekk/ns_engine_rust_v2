@@ -91,8 +91,8 @@ pub(crate) async fn serve_shard(mut set: Vec<tenant::BotConfig>, max_requests: O
         e.exit()
     }
     // Which resolver the listener decides identity with is the whole of
-    // `[serve] auth`, over every web bot: one key set, and a token's `iss`
-    // names the bot it reaches; a `web = false` bot has no row. A missing
+    // `[serve] auth`, over every web bot: one key set, and a token's `bot`
+    // claim names the bot it reaches; a `web = false` bot is not in the list. A missing
     // token, an unnamed signing key, or one shared token asked to stand for
     // several web bots is refused before the socket.
     let auth = match factory::serve_resolver(&set) {

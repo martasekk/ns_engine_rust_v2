@@ -30,8 +30,8 @@ origins = ["https://shop.example"]   # browsers allowed to open a window; ["*"] 
 seen_path = "ns-webhooks-seen.tsv"   # platform message ids already answered, so a retry is not a second turn
 whatsapp_verify_token_env = "NS_WA_VERIFY_TOKEN"
 
-# The company's signing keys, one set for every web bot; a token's `iss`
-# names the bot it reaches. Two names mean a rotation is in progress.
+# The company's signing keys, one set for every web bot; a token's `bot`
+# claim names the bot it reaches. Two names mean a rotation is in progress.
 [auth]
 signing_key_envs = ["NS_SIGNING_KEY_ACME"]
 iat_floor = 0

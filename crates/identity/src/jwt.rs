@@ -120,13 +120,13 @@ impl TokenVerifier for Hs256Verifier {
 
         let claims: Claims =
             serde_json::from_slice(&b64url(p, Segment::Payload)?).map_err(|_| {
-                Denied::Malformed("payload is not a JSON object with iss, sub, iat and exp")
+                Denied::Malformed("payload is not a JSON object with bot, sub, iat and exp")
             })?;
         let signature = b64url(s, Segment::Signature)?;
 
         let Some(keys) = &self.keys else {
             return Err(Denied::UnknownBot {
-                bot: claims.iss.clone(),
+                bot: claims.bot.clone(),
             });
         };
         // The signature first, over the one key set and before the claimed
@@ -141,20 +141,20 @@ impl TokenVerifier for Hs256Verifier {
         }
         if !matched {
             return Err(Denied::BadSignature {
-                bot: claims.iss.clone(),
+                bot: claims.bot.clone(),
             });
         }
 
         // Only now, with the signature good, are the claims worth reading. A
         // `/` in either would escape its segment of the session id.
-        if !valid_claim(&claims.iss) || !valid_claim(&claims.sub) {
+        if !valid_claim(&claims.bot) || !valid_claim(&claims.sub) {
             return Err(Denied::Malformed(
-                "iss and sub must each match [A-Za-z0-9_.:-]{1,64}",
+                "bot and sub must each match [A-Za-z0-9_.:-]{1,64}",
             ));
         }
-        if !self.bots.contains(&claims.iss) {
+        if !self.bots.contains(&claims.bot) {
             return Err(Denied::UnknownBot {
-                bot: claims.iss.clone(),
+                bot: claims.bot.clone(),
             });
         }
         let now = (self.clock)();
@@ -452,6 +452,59 @@ mod tests {
             matches!(err, Denied::UnknownBot { ref bot } if bot == "acme"),
             "{err:?}"
         );
+    }
+
+    /// A token minted before S4 names its bot in `iss` and carries no `bot`
+    /// claim. However well signed, it does not parse.
+    #[test]
+    fn a_token_without_a_bot_claim_is_refused() {
+        let v = verifier(acme(None, 0));
+        let token = mint(
+            KEY,
+            r#"{"alg":"HS256","typ":"JWT"}"#,
+            &format!(
+                r#"{{"iss":"acme","sub":"u1","iat":{},"exp":{}}}"#,
+                NOW_SECS - 60,
+                NOW_SECS + 600
+            ),
+        );
+        let err = v.verify(&token).unwrap_err();
+        assert!(matches!(err, Denied::Malformed(_)), "{err:?}");
+    }
+
+    /// The bot claim is the session id's first segment, so a separator in it
+    /// would escape that segment. Refused even with the right key.
+    #[test]
+    fn a_bot_claim_holding_a_separator_is_refused() {
+        let v = verifier(acme(None, 0));
+        for bot in ["acme/web/u2", "acme/", "../acme", "ac me", ""] {
+            let token = mint(
+                KEY,
+                r#"{"alg":"HS256","typ":"JWT"}"#,
+                &claims_json(bot, "u1", NOW_SECS - 60, NOW_SECS + 600),
+            );
+            let err = v.verify(&token).unwrap_err();
+            assert!(matches!(err, Denied::Malformed(_)), "{bot:?}: {err:?}");
+        }
+    }
+
+    /// `iss` is neither read nor required: a token that also carries one,
+    /// naming another bot, reaches the bot its `bot` claim names.
+    #[test]
+    fn an_iss_claim_is_ignored() {
+        let v = verifier(acme(None, 0));
+        let token = mint(
+            KEY,
+            r#"{"alg":"HS256","typ":"JWT"}"#,
+            &format!(
+                r#"{{"iss":"other","bot":"acme","sub":"u1","iat":{},"exp":{}}}"#,
+                NOW_SECS - 60,
+                NOW_SECS + 600
+            ),
+        );
+        let claims = v.verify(&token).unwrap();
+        assert_eq!(claims.bot, "acme");
+        assert_eq!(claims.sub, "u1");
     }
 
     #[test]

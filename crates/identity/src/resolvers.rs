@@ -16,8 +16,8 @@ impl IdentityResolver<Hello> for Hs256Verifier {
     async fn resolve(&self, arrival: Hello) -> Result<Identity, Denied> {
         let claims = self.verify(&arrival.token)?;
         Ok(Identity {
-            session: session_id(&claims.iss, &claims.sub),
-            bot: claims.iss,
+            session: session_id(&claims.bot, &claims.sub),
+            bot: claims.bot,
             trust: Trust::Verified,
         })
     }
