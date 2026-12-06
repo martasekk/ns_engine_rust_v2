@@ -1748,6 +1748,16 @@ pub struct EvolutionSection {
     pub embed_backfill_batch: usize,
     #[serde(default = "default_embed_backfill_batches")]
     pub embed_backfill_batches: usize,
+    /// Single-company plan S3: the start of the session ids this bot's pass learns from
+    /// (`"sales/"`). Never read from the file: `tenant::load_bots` sets it when two or more bots
+    /// share the store, and leaves it `None` (every session) for one bot.
+    #[serde(skip)]
+    pub session_prefix: Option<String>,
+    /// Whether this bot's pass also runs the store-wide steps (fact fitness, consolidation,
+    /// digests, the embeddings backfill). Never read from the file: `tenant::load_bots` keeps it
+    /// on for the first bot only, so the work runs once per store.
+    #[serde(skip_deserializing, default = "default_true")]
+    pub store_wide: bool,
 }
 
 /// 0.6: a reply more than half of which is one lifted run is a copy, not
@@ -1795,6 +1805,8 @@ impl Default for EvolutionSection {
             reask_jaccard: default_reask_jaccard(),
             embed_backfill_batch: default_embed_backfill_batch(),
             embed_backfill_batches: default_embed_backfill_batches(),
+            session_prefix: None,
+            store_wide: true,
         }
     }
 }
@@ -1844,6 +1856,10 @@ impl EvolutionSection {
             // `[evolution]`.
             flow: None,
             labels: nscore::chat::Labels::default(),
+            // S3: which bot's sessions this pass learns from, and whether it is the one that
+            // runs the store-wide steps; both set by `tenant::load_bots`.
+            session_prefix: self.session_prefix.clone(),
+            store_wide: self.store_wide,
         }
     }
     /// Driver B interval; None when disabled or set to 0.

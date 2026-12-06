@@ -80,17 +80,13 @@ async fn main() {
 
     // A `tenants/` folder stops everything that runs the config (single-company plan, S3): serve,
     // the terminal, `token` and `evolve`. Not `admin` above, whose company pages still edit it, and
-    // not the read-only one-shot subcommands. `evolve` is refused here, before `run_oneshot`
-    // runs it; the rest below.
+    // not the read-only one-shot subcommands. Refused below, before the bots are loaded.
     let refuse_legacy_tenants = || {
         if let Err(e) = tenant::refuse_legacy_tenants(std::path::Path::new(".")) {
             eprintln!("{e}");
             std::process::exit(1);
         }
     };
-    if args.get(1).map(String::as_str) == Some("evolve") {
-        refuse_legacy_tenants();
-    }
 
     // Every subcommand that answers out of a local log or a local config
     // and then stops. The live session below is what is left when none of
@@ -118,6 +114,24 @@ async fn main() {
         eprintln!("{e}");
         std::process::exit(1);
     });
+
+    // `ns-app evolve [--bot ID] [--dry-run] [--spend]`: the idle pass by hand, for one bot (S3):
+    // the one `--bot` names, or the first, picked as the terminal picks it.
+    if args.get(1).map(String::as_str) == Some("evolve") {
+        let (bot, flags) = cli::take_bot_flag(&args[2..]).unwrap_or_else(|e| {
+            eprintln!("{e}");
+            std::process::exit(2);
+        });
+        let mut bot = serve::pick_bot(set, bot.as_deref()).unwrap_or_else(|e| {
+            eprintln!("{e}");
+            std::process::exit(1);
+        });
+        // The same swap the terminal gets: NS_PROVIDER=ollama ns-app evolve.
+        bot.app
+            .llm
+            .apply_overrides(env_override("NS_PROVIDER"), env_override("NS_MODEL"));
+        std::process::exit(cli::evolve(&bot, &flags, schema_profile).await);
+    }
 
     // `ns-app token <tenant>`: a credential for one of this working
     // directory's companies, printed and nothing else. Here rather than in

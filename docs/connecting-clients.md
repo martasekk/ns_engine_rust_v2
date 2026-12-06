@@ -75,6 +75,11 @@ signing_key_envs = ["NS_SIGNING_KEY_ACME"]   # named, never held in the file
 A field a bot leaves out takes the value `config.toml` has (`[persona] text`, `[library]`). Every
 bot shares the rest of the file: one `[store]`, one `[llm]`, one `[auth]`. Each bot learns into its
 own files, `learned.<id>.toml` and `evolution-ledger.<id>.json` beside the `[evolution]` paths. With
+two or more bots each bot learns only from its own sessions, the ones whose id starts with `<id>/`,
+and the first bot alone runs the upkeep of the shared store (fact fitness counted over every
+session, fact consolidation, session digests, the embeddings backfill). Terminal and shared-auth
+sessions carry no bot id yet, so with two or more bots no bot learns from them; one bot learns from
+every session. `ns-app evolve --bot <id>` runs one bot's pass by hand (default: the first). With
 no `[[bots]]` the process is one bot called `local`, built from `config.toml` alone.
 
 One `[auth]` is one key set: under `auth = "jwt"` every bot is verified against the same keys, and a

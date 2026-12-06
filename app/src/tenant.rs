@@ -349,8 +349,14 @@ pub(crate) fn load_bots(base_text: &str, root: &Path) -> Result<Vec<TenantConfig
     // One read of the shared catalogue: it is the same section for every bot.
     let datastore = resolve_datastore(base_text, None, &bots[0].id)?;
     let base_keeps_its_persona = writes_its_own_persona(base_text);
+    // S3 per-bot learning: with two or more bots each learns from its own sessions, which start
+    // with its id (`sales/web/...`). One bot keeps every session, because terminal sessions
+    // (`cli`) and shared-auth ids carry no bot id.
+    // shortcut: with two or more bots, terminal and shared-auth sessions are mined by no bot;
+    // S4 gives them a bot id.
+    let filter_by_bot = bots.len() > 1;
     let mut set = Vec::with_capacity(bots.len());
-    for bot in bots {
+    for (i, bot) in bots.into_iter().enumerate() {
         // `AppConfig` is not `Clone`, so each bot parses the file again.
         // Its `bots` stays the full list, so a reader can tell a listed bot from the implicit one.
         let mut app = AppConfig::parse(base_text).map_err(TenantError::Base)?;
@@ -382,6 +388,10 @@ pub(crate) fn load_bots(base_text: &str, root: &Path) -> Result<Vec<TenantConfig
         let (learned, ledger) = bot_paths(&app.evolution, &bot.id);
         app.evolution.learned_path = learned;
         app.evolution.ledger_path = ledger;
+        app.evolution.session_prefix = filter_by_bot.then(|| format!("{}/", bot.id));
+        // The store is shared, so its own upkeep (fact fitness, consolidation, digests, the
+        // embeddings backfill) runs in one bot's pass: the first.
+        app.evolution.store_wide = i == 0;
         resolve_library(&mut app, keep_inline, root, &bot.id)?;
         app.datastore = datastore.clone();
         set.push(TenantConfig {
@@ -466,7 +476,8 @@ fn check_bot_numbers(
 /// no webhook in silence, as a missing `phone_number_id` was before S3.
 fn unanswered_whatsapp() -> TenantError {
     TenantError::Base(
-        "[whatsapp] is set but no number is: give phone_number_id, or with [[bots]] list each          number under its bot as whatsapp_numbers"
+        "[whatsapp] is set but no number is: give phone_number_id, or with [[bots]] list each \
+         number under its bot as whatsapp_numbers"
             .to_string(),
     )
 }
@@ -1999,6 +2010,56 @@ mod tests {
                 "ledger.sales".into()
             ),
             "one listed bot is derived too; a dot in a folder is not the extension"
+        );
+    }
+
+    /// S3d: a single bot, listed or the implicit `local`, learns from every session, because
+    /// terminal and shared-auth session ids carry no bot id; with two each keeps to its own.
+    #[test]
+    fn one_bot_has_no_session_prefix() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let prefix = |b: &TenantConfig| {
+            b.app
+                .evolution
+                .pass_config(false, &b.app.memory, &b.app.models)
+                .session_prefix
+        };
+        let local = load_bots(BASE, dir.path()).expect("loads");
+        assert_eq!(prefix(&local[0]), None);
+
+        let one = format!("{BASE}[[bots]]\nid = \"sales\"\n");
+        let bots = load_bots(&one, dir.path()).expect("loads");
+        assert_eq!(prefix(&bots[0]), None);
+
+        let two = format!("{BASE}[[bots]]\nid = \"sales\"\n[[bots]]\nid = \"returns\"\n");
+        let bots = load_bots(&two, dir.path()).expect("loads");
+        assert_eq!(prefix(&bots[0]), Some("sales/".to_string()));
+        assert_eq!(prefix(&bots[1]), Some("returns/".to_string()));
+    }
+
+    /// S3d: the store's own upkeep runs in one pass per store, the first bot's.
+    #[test]
+    fn only_the_first_bot_runs_the_store_wide_steps() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wide = |b: &TenantConfig| {
+            b.app
+                .evolution
+                .pass_config(false, &b.app.memory, &b.app.models)
+                .store_wide
+        };
+        let local = load_bots(BASE, dir.path()).expect("loads");
+        assert!(wide(&local[0]));
+
+        let one = format!("{BASE}[[bots]]\nid = \"sales\"\n");
+        assert!(wide(&load_bots(&one, dir.path()).expect("loads")[0]));
+
+        let three = format!(
+            "{BASE}[[bots]]\nid = \"sales\"\n[[bots]]\nid = \"returns\"\n[[bots]]\nid = \"hr\"\n"
+        );
+        let bots = load_bots(&three, dir.path()).expect("loads");
+        assert_eq!(
+            bots.iter().map(wide).collect::<Vec<_>>(),
+            vec![true, false, false]
         );
     }
 }

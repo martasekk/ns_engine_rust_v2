@@ -11,8 +11,8 @@ use crate::symbolic::{propose_patches, verify_patch_with, Recorded};
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use nscore::{
-    ActionSpec, Consolidator, EventLog, Fact, LearnedRules, MemoryStore, Provenance, StoreError,
-    Timestamp,
+    ActionSpec, Consolidator, EventLog, Fact, LearnedRules, MemoryStore, Provenance, SessionId,
+    StoreError, Timestamp,
 };
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -95,6 +95,15 @@ pub struct PassConfig {
     /// them. A recording with no element replays as before, with no flow.
     pub flow: Option<Arc<nscore::flow::FlowDef>>,
     pub labels: nscore::chat::Labels,
+    /// Single-company plan S3: the bot this pass learns for, as the start of its session ids
+    /// (`"sales/"`). Only those sessions are mined, graded and replayed, so one bot's pass never
+    /// learns from another bot's conversations. `None` is every session, as before bots.
+    pub session_prefix: Option<String>,
+    /// Whether this pass also runs the steps that belong to the whole store rather than to one
+    /// bot: the fact-fitness write (counted over every session), fact consolidation, the session
+    /// digests and the embeddings backfill. With several bots on one store exactly one of them
+    /// sets this, so the work runs once and one bot cannot demote facts on its sessions alone.
+    pub store_wide: bool,
 }
 
 impl Default for PassConfig {
@@ -118,6 +127,8 @@ impl Default for PassConfig {
             embed_backfill_batches: 16,
             flow: None,
             labels: nscore::chat::Labels::default(),
+            session_prefix: None,
+            store_wide: true,
         }
     }
 }
@@ -747,8 +758,20 @@ impl EvolutionPass {
         let now = (self.clock)();
 
         // 3. Load and chain-verify sessions; a broken chain is not evidence.
+        //
+        // S3: only this bot's own sessions, picked by id before anything is
+        // loaded. The rest are read again at 4c, and only by the store-wide
+        // pass, for the one number that belongs to every bot: fact fitness.
+        let prefix = self.cfg.session_prefix.as_deref();
         let mut sessions: Vec<Recorded> = Vec::new();
+        let mut others: Vec<SessionId> = Vec::new();
         for sid in store.sessions().await? {
+            if prefix.is_some_and(|p| !sid.0.starts_with(p)) {
+                if self.cfg.store_wide {
+                    others.push(sid);
+                }
+                continue;
+            }
             let events = store.load(&sid).await?;
             if EventLog::from_events(sid.clone(), events.clone())
                 .verify_chain()
@@ -820,8 +843,9 @@ impl EvolutionPass {
         // and silent on a store with no encoder — `backfill_embeddings`
         // returns 0 without dialling anything.
         //
-        // A dry run writes nothing anywhere else and writes nothing here.
-        if !self.cfg.dry_run {
+        // A dry run writes nothing anywhere else and writes nothing here. The
+        // rows are the whole store's, so only the store-wide pass embeds them.
+        if !self.cfg.dry_run && self.cfg.store_wide {
             let batch = self.cfg.embed_backfill_batch;
             // A full last batch is how "there may be more" presents itself
             // without a second query: the store selects `limit` rows and
@@ -889,6 +913,29 @@ impl EvolutionPass {
         // numbers are *derived and set*, never incremented — running this
         // twice over one log produces one answer.
         report.fitness = crate::fitness::derive(store, &sessions, &authoritative).await?;
+        // S3: a note is this bot's own, so its numbers come from this bot's
+        // sessions, above. A fact is shared by every bot on the store, so the
+        // store-wide pass counts it over every session: the other bots'
+        // sessions are loaded behind this bot's own, counted, and dropped
+        // again before anything below replays `sessions`.
+        if !others.is_empty() {
+            let own = sessions.len();
+            for sid in others {
+                let events = store.load(&sid).await?;
+                // A broken chain is not evidence here either. Not counted in
+                // `skipped_broken`: the bot that owns the session reports it.
+                if EventLog::from_events(sid.clone(), events.clone())
+                    .verify_chain()
+                    .is_ok()
+                {
+                    sessions.push((sid, events));
+                }
+            }
+            report.fitness.facts = crate::fitness::derive(store, &sessions, &authoritative)
+                .await?
+                .facts;
+            sessions.truncate(own);
+        }
         for note in &base.notes {
             report
                 .fitness
@@ -897,10 +944,14 @@ impl EvolutionPass {
             report.fitness.notes.entry(note.hash.clone()).or_default();
         }
         if !self.cfg.dry_run {
-            for (scope, key, exposures, credits) in &report.fitness.facts {
-                store
-                    .set_fact_fitness(scope, key, *exposures, *credits)
-                    .await?;
+            // Only the store-wide pass writes fact numbers: a bot that counted
+            // its own sessions alone would overwrite them with smaller ones.
+            if self.cfg.store_wide {
+                for (scope, key, exposures, credits) in &report.fitness.facts {
+                    store
+                        .set_fact_fitness(scope, key, *exposures, *credits)
+                        .await?;
+                }
             }
             ledger.fitness = report.fitness.notes.clone();
         }
@@ -978,37 +1029,40 @@ impl EvolutionPass {
         }
 
         // 6b. Fact consolidation (M6 §6.4): decay, safety purge, duplicate
-        //     keys. Deterministic; dry run only counts.
-        report.consolidation = crate::consolidate::consolidate_facts(
-            store,
-            crate::consolidate::ConsolidateConfig {
-                stale_ms: self.cfg.fact_stale_days.saturating_mul(86_400_000),
-                dry_run: self.cfg.dry_run,
-                fitness_min_exposures: self.cfg.fitness_min_exposures,
-                fitness_demote: self.cfg.fitness_demote,
-                pinned_prefixes: self.cfg.pinned_prefixes.clone(),
-                fitness: report
-                    .fitness
-                    .facts
-                    .iter()
-                    .map(|(s, k, e, c)| ((s.clone(), k.clone()), (*e, *c)))
-                    .collect(),
-            },
-            Timestamp(now),
-        )
-        .await?;
+        //     keys. Deterministic; dry run only counts. The facts are the
+        //     whole store's, so only the store-wide pass (S3) runs it.
+        if self.cfg.store_wide {
+            report.consolidation = crate::consolidate::consolidate_facts(
+                store,
+                crate::consolidate::ConsolidateConfig {
+                    stale_ms: self.cfg.fact_stale_days.saturating_mul(86_400_000),
+                    dry_run: self.cfg.dry_run,
+                    fitness_min_exposures: self.cfg.fitness_min_exposures,
+                    fitness_demote: self.cfg.fitness_demote,
+                    pinned_prefixes: self.cfg.pinned_prefixes.clone(),
+                    fitness: report
+                        .fitness
+                        .facts
+                        .iter()
+                        .map(|(s, k, e, c)| ((s.clone(), k.clone()), (*e, *c)))
+                        .collect(),
+                },
+                Timestamp(now),
+            )
+            .await?;
 
-        // 6c. Session digests (M7 Phase 4): the last rolling summary of each
-        //     session, copied into a searchable table so recall can reach
-        //     across sessions. No model call — the summary was already paid
-        //     for while the session ran.
-        report.consolidation.digests = crate::consolidate::write_session_digests(
-            store,
-            &self.cfg.digest_scope,
-            self.cfg.dry_run,
-            Timestamp(now),
-        )
-        .await?;
+            // 6c. Session digests (M7 Phase 4): the last rolling summary of each
+            //     session, copied into a searchable table so recall can reach
+            //     across sessions. No model call — the summary was already paid
+            //     for while the session ran. Every session's, so store-wide too.
+            report.consolidation.digests = crate::consolidate::write_session_digests(
+                store,
+                &self.cfg.digest_scope,
+                self.cfg.dry_run,
+                Timestamp(now),
+            )
+            .await?;
+        }
 
         // 7. Notes lane (only with a live probe and a proposer).
         //
@@ -2327,6 +2381,225 @@ mod tests {
         assert!(
             printed.contains("requests spent: judge 2, proposer 1, probes 3, total 6"),
             "{printed}"
+        );
+    }
+
+    /// S3: one bot's pass over one session id prefix, with or without the
+    /// store-wide steps.
+    fn bot_pass(dir: &std::path::Path, prefix: &str, store_wide: bool) -> EvolutionPass {
+        EvolutionPass::new(
+            Arc::new(arc_swap::ArcSwap::from_pointee(LearnedRules::default())),
+            vec![EchoTool::new().spec().clone()],
+            dir.join("learned.toml"),
+            dir.join("ledger.json"),
+            PassConfig {
+                session_prefix: Some(prefix.into()),
+                store_wide,
+                ..Default::default()
+            },
+        )
+        .with_clock(Box::new(|| 123))
+    }
+
+    /// One turn that showed `shop.promo` and `note`, graded good by the
+    /// symbolic scorer (so the pass reads the grade back and asks nobody),
+    /// with a rolling summary for the digests step to copy.
+    async fn exposing_session(store: &dyn MemoryStore, name: &str, note: &str) {
+        let sid = SessionId(name.into());
+        let mut log = EventLog::new(sid.clone());
+        log.append(
+            1,
+            Timestamp(1),
+            EventKind::UserSaid {
+                text: "what is the promo".into(),
+            },
+        );
+        log.append(
+            1,
+            Timestamp(1),
+            EventKind::ModelCall {
+                usage: usage(),
+                manifest: Box::new(ContextManifest {
+                    fact_keys: vec!["shop.promo".into()],
+                    note_hashes: vec![note.into()],
+                    ..Default::default()
+                }),
+            },
+        );
+        log.append(
+            1,
+            Timestamp(1),
+            EventKind::Graded {
+                turn: 1,
+                grade: Grade {
+                    ok: true,
+                    issues: vec![],
+                },
+                by: "symbolic".into(),
+                revision: "r1".into(),
+            },
+        );
+        log.append(
+            1,
+            Timestamp(1),
+            EventKind::Summarized {
+                summary: SessionSummary {
+                    through_turn: 1,
+                    topic: "the promo".into(),
+                    established: vec![],
+                    open: vec![],
+                    trust: Trust::User,
+                    rebuilt_from: 1,
+                },
+            },
+        );
+        store.append(&sid, log.events()).await.unwrap();
+    }
+
+    async fn promo_fact(store: &dyn MemoryStore) {
+        store
+            .put_fact(Fact {
+                key: "shop.promo".into(),
+                value: serde_json::json!("x"),
+                valid_from: Timestamp(1),
+                last_validated: Timestamp(1),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_prefixed_pass_mines_only_its_own_sessions() {
+        let store = Arc::new(InMemoryStore::new());
+        // The typo is the support bot's; the sales bot's session is clean.
+        record_into(store.clone(), "support/web/u1", vec![typo()]).await;
+        record_into(store.clone(), "sales/web/u1", vec![good()]).await;
+
+        let sales_dir = tempfile::tempdir().unwrap();
+        let sales = bot_pass(sales_dir.path(), "sales/", true)
+            .run_report(&*store)
+            .await
+            .unwrap();
+        assert_eq!(sales.sessions, 1, "{sales}");
+        assert_eq!(sales.signatures.get("IllegalNearTool"), None, "{sales}");
+        assert!(sales.candidates.is_empty(), "{sales}");
+        assert!(!sales.written);
+
+        let support_dir = tempfile::tempdir().unwrap();
+        let support = bot_pass(support_dir.path(), "support/", false)
+            .run_report(&*store)
+            .await
+            .unwrap();
+        assert_eq!(support.sessions, 1, "{support}");
+        assert_eq!(
+            support.signatures.get("IllegalNearTool"),
+            Some(&1),
+            "{support}"
+        );
+        assert!(support.written, "the support bot learns its own fix");
+        let rules = crate::files::load_rules(&support_dir.path().join("learned.toml")).unwrap();
+        assert_eq!(rules.alias("eko"), Some("echo"));
+    }
+
+    #[tokio::test]
+    async fn a_pass_that_is_not_store_wide_writes_no_fitness_or_digests() {
+        let enc = Arc::new(FlatEncoder(Default::default()));
+        let sqlite_dir = tempfile::tempdir().unwrap();
+        let store = nsmemory_sqlite::SqliteStore::open(&sqlite_dir.path().join("p.sqlite"))
+            .unwrap()
+            .with_encoder(enc.clone());
+        promo_fact(&store).await;
+        exposing_session(&store, "sales/web/u1", "n1").await;
+        // Writing the fixture may embed on its own; only the pass is measured.
+        let dialled_before = enc.0.load(std::sync::atomic::Ordering::Relaxed);
+
+        let dir = tempfile::tempdir().unwrap();
+        let report = bot_pass(dir.path(), "sales/", false)
+            .run_report(&store)
+            .await
+            .unwrap();
+        assert_eq!(report.sessions, 1, "{report}");
+        let stored = store.facts("global", "shop").await.unwrap();
+        assert_eq!(
+            stored
+                .iter()
+                .map(|f| (f.exposures, f.credits))
+                .collect::<Vec<_>>(),
+            vec![(0, 0)],
+            "no fact numbers written"
+        );
+        assert_eq!(report.consolidation.digests, 0, "{report}");
+        assert_eq!(report.embedded, 0, "{report}");
+        assert_eq!(
+            enc.0.load(std::sync::atomic::Ordering::Relaxed),
+            dialled_before,
+            "the backfill never dialled the encoder"
+        );
+        // The bot's own note numbers still reach its ledger.
+        assert_eq!(
+            Ledger::load(&dir.path().join("ledger.json"))
+                .unwrap()
+                .fitness
+                .get("n1")
+                .copied(),
+            Some(crate::fitness::NoteFitness {
+                exposures: 1,
+                credits: 1
+            })
+        );
+
+        // The same session under the store-wide bot does all three.
+        let wide_dir = tempfile::tempdir().unwrap();
+        let wide = bot_pass(wide_dir.path(), "sales/", true)
+            .run_report(&store)
+            .await
+            .unwrap();
+        assert_eq!(wide.consolidation.digests, 1, "{wide}");
+        assert!(wide.embedded > 0, "{wide}");
+        let stored = store.facts("global", "shop").await.unwrap();
+        assert_eq!(
+            stored
+                .iter()
+                .map(|f| (f.exposures, f.credits))
+                .collect::<Vec<_>>(),
+            vec![(1, 1)]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_store_wide_prefixed_pass_counts_fact_fitness_over_every_session() {
+        let store = Arc::new(InMemoryStore::new());
+        promo_fact(&*store).await;
+        exposing_session(&*store, "sales/web/u1", "n1").await;
+        exposing_session(&*store, "support/web/u1", "n1").await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let report = bot_pass(dir.path(), "sales/", true)
+            .run_report(&*store)
+            .await
+            .unwrap();
+        assert_eq!(report.sessions, 1, "only its own session is mined");
+        // The fact is every bot's: both sessions count.
+        assert_eq!(
+            report.fitness.facts,
+            vec![("global".into(), "shop.promo".into(), 2, 2)]
+        );
+        let stored = store.facts("global", "shop").await.unwrap();
+        assert_eq!(
+            stored
+                .iter()
+                .map(|f| (f.exposures, f.credits))
+                .collect::<Vec<_>>(),
+            vec![(2, 2)]
+        );
+        // The note is this bot's: only its own session counts.
+        assert_eq!(
+            report.fitness.notes.get("n1").copied(),
+            Some(crate::fitness::NoteFitness {
+                exposures: 1,
+                credits: 1
+            })
         );
     }
 }

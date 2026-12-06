@@ -161,9 +161,15 @@ path = "ns.sqlite"
 # A bot cannot set a shared section ([store], [llm], [auth], ...): an unknown
 # key is refused at startup. `id` is letters, digits, - and _, at most 64,
 # unique ignoring case; each bot learns into learned.<id>.toml and
-# evolution-ledger.<id>.json beside the [evolution] paths. With no [[bots]],
-# the process is one bot called `local`, built from this file alone, with the
-# [evolution] paths as written.
+# evolution-ledger.<id>.json beside the [evolution] paths (learned.toml
+# becomes learned.sales.toml). With two or more bots each bot learns only
+# from its own sessions (ids starting `<id>/`), and the first bot also runs the
+# store-wide upkeep: fact fitness over every session, fact consolidation,
+# session digests, the embeddings backfill. For now terminal and shared-auth
+# sessions carry no bot id, so with two or more bots no bot learns from them;
+# with one bot it learns from every session. With no [[bots]], the process is
+# one bot called `local`, built from this file alone, with the [evolution]
+# paths as written.
 #
 # `whatsapp_numbers` lists the Meta phone_number_ids a bot answers, with the
 # one [whatsapp] section's secrets; a number belongs to one bot, and with
@@ -202,7 +208,8 @@ path = "ns.sqlite"
 # readonly = ["stock"]
 
 # Evolution pass (self-improvement, spec 2026-09-02). Both drivers:
-#   batch:  ns-app evolve [--dry-run]      (cron-friendly; audit via git diff learned.toml)
+#   batch:  ns-app evolve [--bot ID] [--dry-run]   (cron-friendly; audit via git diff learned.toml;
+#           --bot picks one [[bots]] entry, default the first)
 #   idle:   after idle_after_secs of silence while running (0 = off)
 [evolution]
 enabled = true

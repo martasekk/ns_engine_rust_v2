@@ -273,45 +273,55 @@ pub(crate) async fn run_oneshot(
         std::process::exit(code);
     }
 
-    // `ns-app evolve [--dry-run]`: driver A (spec M5 §5). The symbolic lane
-    // needs no key; without one the notes lane is skipped with a warning.
-    if args.get(1).map(String::as_str) == Some("evolve") {
-        let (dry_run, spend) = match parse_evolve_args(&args[2..]) {
-            Ok(flags) => flags,
-            Err(e) => {
-                eprintln!("{e}");
-                std::process::exit(2);
-            }
-        };
-        if dry_run && !spend {
-            eprintln!(
-                "dry run: the judge, the note proposer and the probes are skipped \
-                 (add --spend to buy them)."
-            );
-        }
-        let rules = factory::load_rules(cfg).unwrap_or_else(|e| e.exit());
-        let tools = factory::build_tools(cfg, schema_profile)
-            .await
-            .unwrap_or_else(|e| e.exit());
-        let emitter = factory::role(cfg, Role::Emitter).unwrap_or_else(|e| e.exit());
-        // `ns-app evolve` is the idle pass run by hand, in the terminal: one
-        // tenant on one box, so NS_TRACE is the file it names (plan B7).
-        let pass = factory::build_pass(cfg, rules, &tools, &emitter, dry_run, spend, None);
-        // M8 T3.1: `evolve` is the idle pass run by hand, and the embeddings
-        // backfill is one of its steps — so this store needs the encoder the
-        // running harness's does, or `ns-app evolve` would be the one place
-        // the backfill never happens.
-        let store = models::store(cfg).unwrap_or_else(|e| e.exit());
-        match pass.run_report(&store).await {
-            Ok(report) => println!("{report}"),
-            Err(e) => {
-                eprintln!("evolve: {e}");
-                std::process::exit(1);
-            }
-        }
-        return true;
-    }
     false
+}
+
+/// `ns-app evolve [--bot ID] [--dry-run] [--spend]`: driver A (spec M5 §5), the idle pass run by
+/// hand for one bot, into that bot's learned and ledger files and over its own sessions (S3).
+/// `args` are the flags after `evolve` with `--bot` already taken out. The symbolic lane needs no
+/// key; without one the notes lane is skipped with a warning. Returns the exit code.
+pub(crate) async fn evolve(
+    bot: &crate::tenant::TenantConfig,
+    args: &[String],
+    schema_profile: nscore::SchemaProfile,
+) -> i32 {
+    let cfg = &bot.app;
+    let (dry_run, spend) = match parse_evolve_args(args) {
+        Ok(flags) => flags,
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
+    };
+    if dry_run && !spend {
+        eprintln!(
+            "dry run: the judge, the note proposer and the probes are skipped \
+             (add --spend to buy them)."
+        );
+    }
+    let rules = factory::load_rules(cfg).unwrap_or_else(|e| e.exit());
+    let tools = factory::build_tools(cfg, schema_profile)
+        .await
+        .unwrap_or_else(|e| e.exit());
+    let emitter = factory::role(cfg, Role::Emitter).unwrap_or_else(|e| e.exit());
+    // `ns-app evolve` is the idle pass run by hand, in the terminal: one
+    // bot on one box, so NS_TRACE is the file it names (plan B7).
+    let pass = factory::build_pass(cfg, rules, &tools, &emitter, dry_run, spend, None);
+    // M8 T3.1: `evolve` is the idle pass run by hand, and the embeddings
+    // backfill is one of its steps — so this store needs the encoder the
+    // running harness's does, or `ns-app evolve` would be the one place
+    // the backfill never happens.
+    let store = models::store(cfg).unwrap_or_else(|e| e.exit());
+    match pass.run_report(&store).await {
+        Ok(report) => {
+            println!("{report}");
+            0
+        }
+        Err(e) => {
+            eprintln!("evolve: {e}");
+            1
+        }
+    }
 }
 
 /// `ns-app providers`: the presets, which keys are present, which one this
