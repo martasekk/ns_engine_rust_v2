@@ -502,7 +502,6 @@ mod tests {
     #[test]
     fn context_material_covers_every_rendered_block_and_the_persona() {
         let ctx = ReplyContext {
-            usage: None,
             persona: "You are Tomáš, a sales assistant.".into(),
             facts: vec![nscore::Fact {
                 key: "user.city".into(),
@@ -534,8 +533,6 @@ mod tests {
             obligations: vec![],
             turn_trace: "Proposed(respond_directly)".into(),
             guidance: vec!["Mention Praha when relevant.".into()],
-            do_not_state: vec![],
-            do_not_repeat: vec![],
         };
         let m = Material::from_context(&ctx);
         let reply = "Hi Jana, Tomáš here. Brno gets 7 Widgetron units to Karlova 12; Praha too. Not 99 to Ostrava.";
@@ -552,7 +549,6 @@ mod tests {
         .into();
         view.previous = Some((serde_json::json!("Martin"), nscore::Timestamp(1)));
         let ctx = ReplyContext {
-            usage: None,
             persona: String::new(),
             facts: vec![view],
             summary: None,
@@ -562,8 +558,6 @@ mod tests {
             obligations: vec![],
             turn_trace: String::new(),
             guidance: vec![],
-            do_not_state: vec![],
-            do_not_repeat: vec![],
         };
         let m = Material::from_context(&ctx);
         assert_eq!(

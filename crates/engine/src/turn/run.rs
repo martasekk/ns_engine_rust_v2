@@ -980,7 +980,6 @@ impl Engine {
                         user_text: &user_text,
                         rules: &rules,
                         turn,
-                        usage: &usage,
                         hybrid_facts: self.cfg.recall_hybrid && tier != nscore::Tier::Chat,
                         pre_draft,
                     },
