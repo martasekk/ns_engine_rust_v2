@@ -1149,11 +1149,6 @@ impl Harness {
             // M9 T0.4. `None` on every existing run, so the suite's numbers
             // are the ones they have always been.
             ablate: self.run.ablate,
-            // M9 T3.3. The store is where the prior is applied; these two
-            // are the config mirror, so a fixture that reads the engine's
-            // configuration sees the weight the arm is actually running at.
-            activation_weight: self.run.activation_weight,
-            activation_half_life_days: ACTIVATION_HALF_LIFE,
             // M10 T5.4. `false` on every existing run, so the ten abilities
             // and the thirty fixtures keep the numbers they have.
             obligation_check: self.run.obligation_check,

@@ -253,9 +253,7 @@ pub(crate) fn store(
             detail: e.to_string(),
         })?
         // M9 T3.1/T3.2. The composition root is where the `[memory]` knobs
-        // meet the store; `EngineConfig` carries the same two numbers for
-        // anything that reads the config as one object. Both default to
-        // today's ranking.
+        // meet the store, the only place they are applied.
         .with_activation(
             cfg.memory.activation_weight,
             cfg.memory.activation_half_life_days,

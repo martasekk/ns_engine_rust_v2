@@ -538,7 +538,7 @@ pub async fn run_paraphrase(activation: f32, facts: bool) -> i32 {
     let k = nsengine::turn::EngineConfig::default().recall_top_k;
     // M9 T3.3: the same half-life the shipped config defaults to, so a
     // sweep over `--activation` measures the knob and not a second one.
-    let half_life = nsengine::turn::EngineConfig::default().activation_half_life_days;
+    let half_life = crate::config::MemorySection::default().activation_half_life_days;
     let mut reports = Vec::new();
 
     let memory = nsengine::store::InMemoryStore::new().with_activation(activation, half_life);
@@ -638,7 +638,7 @@ async fn run_paraphrase_facts(activation: f32) -> i32 {
     use nstestkit::paraphrase;
 
     let k = nsengine::turn::EngineConfig::default().recall_top_k;
-    let half_life = nsengine::turn::EngineConfig::default().activation_half_life_days;
+    let half_life = crate::config::MemorySection::default().activation_half_life_days;
     let mut reports = Vec::new();
 
     // A throwaway database, never `ns.sqlite`: this arm *writes facts*, and a
