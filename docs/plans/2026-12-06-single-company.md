@@ -53,8 +53,9 @@ branch, passes `node scripts/verify.mjs`, and starts only after the owner approv
   each with its own persona and flows, all sharing one company and one store.
 - **What a bot is (owner, later on 6 Dec):** "a company could have one bot solely for selling and one only for customer
   returns, separate programs". So a bot is a separate program with its own job, persona, flows and tools, not a flow
-  inside one bot. **Still open** (section 7, question 0): one process per bot, or several bots in one process.
-  Sections 3 to 6 describe the second; the first is simpler (see question 0).
+  inside one bot.
+- **Several bots in one process (owner, later on 6 Dec):** the bots "may share some items, mainly probably customer
+  info", so they run in one process over one store, as sections 3 to 6 describe.
 - **No compatibility with today's data:** the program is still in testing. Stored sessions, facts, minted tokens and
   datastore indexes may be dropped and rebuilt, so no `company_id` key is kept for old ids.
 
@@ -90,6 +91,12 @@ routing key stays, renamed from tenant to bot, and the shared slot cap stays.
   - Web and TCP: a `bot` claim in the token (`iss` becomes the company's one issuer).
   - WhatsApp: the `phone_number_id` the message came in on.
   - Session ids become `{bot}/{channel}/{subject}`.
+- **Customer info is shared across bots.** Facts are scoped by customer, not by bot. Today `serve` scopes facts by
+  the whole session id (`factory.rs:587-591`). The new scope drops the bot segment, giving `{channel}/{subject}`.
+  - What the returns bot learns about a customer (name, address, order number), the sales bot sees on its next turn
+    with that customer.
+  - Each bot keeps its own conversation history, because events stay per session.
+  - Linking one person across channels (their web login and their WhatsApp number) is not in this plan.
 - **`serve`** builds every bot's engine at startup over one shared `Arc<SqliteStore>`, and runs one `Dispatcher` per bot
   on its hub queue, all behind one `ShardSlots`.
 - **The terminal** runs one bot, picked with `--bot <id>`; the first bot is the default.
@@ -106,7 +113,7 @@ merges.
 | S1 | `serve` builds every configured engine at startup and runs one `Dispatcher` per engine under one `ShardSlots`; delete `registry/` (lazy build, eviction, quarantine, shard-fatal classification), `tenant_builder` and `UnknownTenant`. Still reads `tenants/` for now | app | about -1,700 |
 | S2 | The hub's queues are made at startup, one per key, with no wake stream and no park on drop (`TenantChannel`'s `Drop`, `take_parked`, `next_active_tenant` go). **Fix the lost-reply blindness here (critique A#1):** `deliver` returns how many windows took the reply, and an undelivered reply is reported instead of `Ok(())`. `Dispatcher` takes its channel from the engine instead of being handed a second copy | channel-hub, channel-tcp, channel-http, engine, app | about -250 |
 | S3 | Config: `[[bots]]` in `config.toml` replaces the `tenants/` overlays; one store, one datastore index, one key set. Delete `load_set`'s overlay merge, `PROCESS_OWNED`, `check_private_paths`, `check_index_prefixes`, the datastore overlay and `--tenant`, `shard_resolver` and `shard_datastore_keys`; `shard_platforms` maps numbers to bots | app, datastore | about -900 |
-| S4 | Rename tenant to bot through identity (`Identity.bot`, the `bot` claim, one issuer) and the channels; session ids become `{bot}/{channel}/{subject}`; `ns-app token <bot>` | identity, channel-tcp, channel-http, app | about -100 |
+| S4 | Rename tenant to bot through identity (`Identity.bot`, the `bot` claim, one issuer) and the channels; session ids become `{bot}/{channel}/{subject}`; facts are scoped by `{channel}/{subject}`, so customer info is shared across bots; `ns-app token <bot>` | identity, channel-tcp, channel-http, app | about -100 |
 | S5 | Admin UI: the company list becomes a bot list; company settings are shown once | app (Rust and JS) | about -300 (not measured) |
 
 **Effect on other plans:**
@@ -141,12 +148,8 @@ merges.
 
 ## 7. Questions for the owner
 
-0. **Do the bots need to share anything at runtime?** Examples: one customer memory, one WhatsApp number (Meta sends
-   every number of one app to one webhook), one admin page.
-   - **If not, run one bot per process** (each with its own `config.toml`, port and store). That is the simplest
-     code: there is no bot key at all, the hub gets one queue, `ShardSlots` goes, and `[[bots]]` is not needed.
-   - **If so,** several bots in one process, as in sections 3 to 6.
-
+0. ~~Do the bots share anything at runtime?~~ Answered 6 Dec: yes, mainly customer info, so several bots in one
+   process.
 1. **What may differ per bot?** Proposed:
    - per bot: persona, flows, `rest_flow`, module or tool set, channel bindings;
    - shared: store, models, datastore, keys.
@@ -159,6 +162,6 @@ merges.
 | Step | State | Commit | Note |
 |---|---|---|---|
 | Research | done 6 Dec | | one read-only agent; it stopped at its turn limit, so section 6's "not yet inventoried" items stay open |
-| Owner decisions | done 6 Dec | | bots are (b) and (c); old data need not survive |
+| Owner decisions | done 6 Dec | | bots are (b) and (c), separate programs such as sales and returns; old data need not survive; one process, customer info shared |
 | Owner approval of S1 | waiting | | section 7 |
 | S1-S5 | not started | | |

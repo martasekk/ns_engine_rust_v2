@@ -214,7 +214,7 @@ merges:
   in its report;
 - it gets its own `check-deps` rule.
 
-### 4.1 Phase 8, first slice: turn-loop dead code (approved and built 6 Dec, except P8.5)
+### 4.1 Phase 8, first slice: turn-loop dead code (approved and built 6 Dec)
 
 From a critique of the turn loop on 6 Dec: the `how` skill (`.claude/skills/how/`), three critics (Opus, Fable,
 Sonnet). Every item was re-grepped over `crates/` and `app/` before it was listed here. Branch `turn-loop-cleanup`.
@@ -236,9 +236,13 @@ No behaviour changes, no on-disk format changes, no new public items.
 - P8.1 `c0f7554`, P8.2 `c0df14c`, P8.3 `39134db`, P8.4 `d138424`, P8.6 `11450cd`, P8.7 `861ce42`. Each commit was
   checked with `cargo check` or `clippy` and the tests of the crates it touches; `verify` ran once on the branch tip.
 - P8.4 also corrected a stale testkit comment (`eval.rs`, the abstention fixture).
-- **P8.5 is on hold.** Removing the two engine fields also removes four assertions this table did not list. They are
-  in `app/src/recall_eval.rs`, in `the_eval_engine_matches_the_shipped_defaults` and the hybrid-arm check: they
-  compare `EngineConfig`'s activation values with `MemorySection`'s. The owner decides.
+- **P8.5 was held, then built:** `1021b7f`.
+  - Removing the two engine fields also removed four assertions this table did not list: in
+    `app/src/recall_eval.rs`, in `the_eval_engine_matches_the_shipped_defaults` and the hybrid-arm check. They
+    compared `EngineConfig`'s activation values with `MemorySection`'s. The owner approved their removal the same day.
+  - A third reader the critique missed, `recall_eval.rs::probe`, now reads `MemorySection::default()`, the same 0.5
+    and 7.0.
+  - `verify` passed on `1021b7f`: 1,688 tests, 65 s.
 
 Kept out of this slice, for the owner:
 - `EventKind::Corrected` is read in engine and evolution but written by nothing outside tests. Removing a serde
