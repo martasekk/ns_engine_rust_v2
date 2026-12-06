@@ -29,8 +29,8 @@ impl Engine {
         &self.cfg.labels
     }
 
-    /// One turn: its reply text and the elements the engine offers under it (chat-elements plan).
-    /// Nothing offers an element yet (CE-2), so the elements are always empty.
+    /// One turn: its reply text and the elements the engine offers under it (chat-elements plan):
+    /// at most one, chosen near the end of the turn, and none unless `chat_elements` is on.
     pub async fn run_turn_full(
         &self,
         incoming: Incoming,

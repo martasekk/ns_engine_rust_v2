@@ -1,15 +1,15 @@
 //! In-turn symbolic grounding interceptor (M6 spec §4.5): the provenance
-//! idea applied to the reply model's output. A draft reply that states a
-//! number, a quoted string or a proper name that appears nowhere in what
-//! the model was shown is flagged, logged, and regenerated once with the
-//! offending spans named. No model is involved in the check.
+//! idea applied to the drafted reply. A draft that states a number, a
+//! quoted string or a proper name that appears nowhere in what the model
+//! was shown is flagged and logged; the draft is still sent as written.
+//! No model is involved in the check.
 //!
 //! The 2026 audit of tool-using agents (findings §6) cut fabricated tool
 //! results by up to 24 points with a runtime interceptor of this shape.
 use nscore::ReplyContext;
 
-/// Every block `CloudReplier` renders *except* the user's own message, in the
-/// replier's own rendering — a superseded value shown as "(was …)" is
+/// Every reference block of the reply context *except* the user's own
+/// message, rendered the way the model was shown it — a superseded value shown as "(was …)" is
 /// legitimate material (seen live: "Your name was Martin." flagged against a
 /// bare `key: value`). One function so the two interceptors can never drift
 /// from each other or from the prompt.
@@ -192,7 +192,7 @@ impl Material {
         Self { text, names }
     }
 
-    /// Exactly the blocks `CloudReplier` renders, plus the persona.
+    /// Exactly the reference blocks of the reply context, plus the persona.
     pub fn from_context(ctx: &ReplyContext) -> Self {
         let mut parts: Vec<String> = reference_parts(ctx)
             .into_iter()

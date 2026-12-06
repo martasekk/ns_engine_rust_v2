@@ -34,10 +34,10 @@ pub struct EngineConfig {
     pub caps: nscore::Caps,
     /// M6 §6.5: standing facts shown to both models per turn.
     pub facts_in_context: usize,
-    /// M6 §4.5: flag and regenerate (once) a reply that states numbers,
-    /// quotes or names absent from everything the model was shown — or that
-    /// copies its own prompt instead of answering. Off in replay and probes,
-    /// where recorded doubles stand in for the replier.
+    /// M6 §4.5: log a reply that states numbers, quotes or names absent from
+    /// everything the model was shown — or that copies its own prompt
+    /// instead of answering. Logged only, the reply is sent as written. Off
+    /// in replay and probes, where recorded doubles stand in for the model.
     pub reply_grounding_check: bool,
     /// M12 T1.2: whether a flagged draft is regenerated, split out of
     /// `reply_grounding_check` so the observation and the billed second call
@@ -90,10 +90,9 @@ pub struct EngineConfig {
     /// user message. 0 renders no block at all.
     pub obligations_max: usize,
     /// M9 T2.1: check the drafted reply against this turn's `answer:`
-    /// obligations and regenerate once if one went unaddressed. Off until
-    /// T0.4's ablation arm has priced the block — the extraction over-fires
-    /// on cs+en mixed text, and the cost of a false positive is a second
-    /// billed call.
+    /// obligations and log a `ReplyFlagged` if one went unaddressed; the
+    /// reply is sent as written. Off by default: the extraction over-fires
+    /// on cs+en mixed text.
     pub obligation_check: bool,
     /// M9 T2.2: guidance notes rendered into either context, at most. The
     /// tail is dropped and reported; file order is the priority order.

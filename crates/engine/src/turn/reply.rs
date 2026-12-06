@@ -11,11 +11,11 @@ use nscore::{EventKind, EventLog, ReplyContext};
 
 pub const FALLBACK_REPLY: &str = "Sorry, I couldn't complete that.";
 
-/// What the turn hands the replier.
+/// What the turn hands `generate_reply`.
 ///
 /// Eight arguments before this, which is past the point where a call site
 /// says what it is passing. The one thing that is *not* here is the log: the
-/// replier appends to it, so it stays a separate `&mut`.
+/// checks append to it, so it stays a separate `&mut`.
 pub(super) struct Draft<'a> {
     pub scope: &'a str,
     pub user_text: &'a str,
@@ -28,22 +28,17 @@ pub(super) struct Draft<'a> {
     /// (M11 T1.1 follow-up). Passed in rather than re-derived: the tier is
     /// the caller's, and it may have been upgraded mid-turn.
     pub hybrid_facts: bool,
-    /// M12 T4.3: the answer the emitter call already produced. `Some` skips
-    /// the replier and its `ModelCall` — the turn costs one request — and
-    /// then runs the identical echo, grounding, obligation and citation
-    /// block on the text, because an emitted answer is a draft like any
-    /// other and is not owed a lighter check.
+    /// M12 T4.3: the answer the emitter call already produced, which is the
+    /// reply. `None` falls back to `FALLBACK_REPLY` with a `ReplyFailed`.
     pub pre_draft: Option<String>,
 }
 
 impl Engine {
-    /// Draft the user-facing reply from the trace of what happened.
+    /// The user-facing reply: the emitter's own drafted answer, checked.
     ///
-    /// Was the tail of a match arm inside `run_turn`, which left the most
-    /// expensive phase of the turn as the one with no name. It is a phase:
-    /// it selects facts, fits a budget, calls a model, and may call it a
-    /// second time when the grounding check fires — the only place besides
-    /// the emitter loop that spends a request.
+    /// It selects facts (bumping their `uses`) and, with
+    /// `reply_grounding_check` on, runs the echo, grounding, obligation and
+    /// citation checks. The checks only log; no model is called here.
     pub(super) async fn generate_reply(&self, d: Draft<'_>, log: &mut EventLog) -> String {
         let Draft {
             scope,
@@ -224,9 +219,7 @@ impl Engine {
 
     /// M9 T4.2: record which reference parts the *final* reply drew on.
     ///
-    /// The final draft, not the first: a flagged draft was regenerated, and
-    /// what the discarded one quoted is not what the user was told. Written
-    /// only when something was cited — an empty list is not a fact about the
+    /// The draft the user was sent. Written only when something was cited — an empty list is not a fact about the
     /// turn, and the join downstream reads absence as "nothing cited".
     pub(super) fn record_cited(
         log: &mut EventLog,

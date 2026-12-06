@@ -65,22 +65,24 @@ pub enum EventKind {
     Replied {
         text: String,
     },
-    /// The reply model failed after `Settled { Generate }`; the fallback
-    /// `Replied` follows. Infrastructure, not behavior: replay ignores it
-    /// (the recorded reply is replayed as if it had succeeded).
+    /// The turn settled on `Generate` holding no drafted answer (there has
+    /// been no second reply model since 2026-09-14, so this is the only way
+    /// it fails); the fallback `Replied` follows. Infrastructure, not
+    /// behavior: replay ignores it (the recorded reply is replayed as if it
+    /// had succeeded).
     ReplyFailed {
         detail: String,
     },
-    /// The grounding interceptor (M6 §4.5) found `spans` in a first draft
-    /// that nothing in the reply context supports; the reply was generated
-    /// once more with them named. Infrastructure: replay ignores it.
+    /// The grounding check (M6 §4.5) found `spans` in the draft that nothing
+    /// in the reply context supports. Logged only: the draft is sent as
+    /// written. Infrastructure: replay ignores it.
     ReplyFlagged {
         draft: String,
         spans: Vec<String>,
     },
-    /// The echo interceptor found that a first draft was `ratio` lifted out
-    /// of its own prompt — `span` is the longest copied run — and the reply
-    /// was generated once more with it named. The mirror of `ReplyFlagged`:
+    /// The echo check found that the draft was `ratio` lifted out of its own
+    /// prompt — `span` is the longest copied run. Logged only: the draft is
+    /// sent as written. The mirror of `ReplyFlagged`:
     /// that one catches invention, this one catches copying, and only the
     /// pair of them bounds a reply on both sides. Infrastructure: replay
     /// ignores it.
