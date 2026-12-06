@@ -1,6 +1,6 @@
 # S3 spec: `[[bots]]` replaces `tenants/` (single-company plan, step S3)
 
-State: **draft, waiting for the owner**. Base `main` 3a82056. Line numbers are from HEAD. Read-only research: nothing
+State: **approved by the owner as written, 6 Dec** (section 0's five decisions and section 6's test list). Base `main` 3a82056. Line numbers are from HEAD. Read-only research: nothing
 compiled or run. Packages: `ns-app`, `ns-datastore`, `ns-evolution`.
 
 ## 0. Owner decisions this spec asks for
