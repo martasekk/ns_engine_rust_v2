@@ -925,14 +925,18 @@ with it in v1.58.0, which the docs did not confirm. Needs an embedding provider 
 
 - **Q1.** Answered: repasovnik.cz, through its PrestaShop API.
 - **Q2.** Answered by D9 to D11: exact quantities, a live check, sold items kept 7 days. Is 7 days right?
-- **Q3.** Which model provider replaces Ollama for the DS-8 manual run?
+- **Q3.** Which model provider replaces Ollama for the DS-8 manual run? **Answered by the owner 7 Dec:** OpenRouter with
+  `anthropic/claude-haiku-5.5`, what the local `config.toml` already sets.
 - **Q4.** If DS-9 is needed: which embedding provider, hosted or local?
 - **Q5.** Should the staff list also sit in the persona text for small companies, so that it needs no lookup?
 - **Q6.** May the importer query the live shop this often, and is there a quieter hour for the full sync? The
   numbers: a quick sync every minute is two to four requests of about 0.1 s each; every 5 minutes it also lists
   the stock (0.3 to 10 s, about half of the calls above 4 s); a comparison every 30 minutes is one listing of 5 to 56 s
   of request time (it was every 3 minutes before the rework); a full sync is 11
-  requests and about 6 minutes. The shop's own job runs at 04:30.
+  requests and about 6 minutes. The shop's own job runs at 04:30. **Answered by the owner 7 Dec:** a lighter load than the
+  defaults: the deployment's `[datastore]` sets `quick_every = "5m"` and `compare_every = "1h"`; the full sync
+  stays at `01:00` UTC. The defaults in `crates/datastore` (1 minute, 30 minutes) are unchanged, so other shops keep
+  them; the stock listing (`source.stock_list_every`) is left as configured.
 - **Q7.** Is the price a customer sees the same for everyone, or does it depend on a customer group or country?
   DS-1: the API's price equals the page's for a visitor who is not logged in, 11 of 11.
 - **Q8.** **Answered 2026-11-26.** The page takes every count from `stock_availables`, which the key now reads:

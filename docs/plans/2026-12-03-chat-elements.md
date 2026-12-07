@@ -490,7 +490,10 @@ WhatsApp's fallback (`cta_url` per product, or text). Not before DS-8's real-ind
   chose to add them through the editor in CE-4
 - [x] CE-3 (hub, web chat, socket; 4 Dec)
 - [x] CE-4 (test chat, editor, Bot tab; live check 4 Dec). Four findings (Log, 4 Dec): 1 fixed 4 Dec (C-D8
-  amended); 2 to 4 wait for the owner, and the production switch stays off until then
+  amended); 2 to 4 approved by the owner 7 Dec with the options the Log gives (2: no resume offer on the turn a
+  Continue answered; 3: a press's readable form names what it answers, e.g. "Not now (order status)"; 4: a note
+  line on form turns names the form's fields). To build as CE-4b, with its own short plan; the production switch
+  stays off until they are built and live-checked
 - [ ] CE-5 (WhatsApp). CE-0 not needed (C-D2 (a)); CE-6 later, with its own approval
 
 ## Log
