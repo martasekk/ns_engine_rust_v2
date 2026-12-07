@@ -221,6 +221,24 @@ pub(super) fn details_offer(turn: u32, flow: &FlowDef, missing: &[String]) -> Op
     })
 }
 
+/// The note line for a form under this reply (CE-4b, finding 4): the fields' labels in the form's
+/// order, so the model asks for them together. Channel-neutral: it says the details are asked for
+/// together, not that a form is drawn. `None` unless the offer is a form with fields (one choice
+/// detail needs no line: the model asks for that one anyway).
+pub(super) fn form_line(offer: &Offer) -> Option<String> {
+    let Shape::Form { fields } = &offer.element.shape else {
+        return None;
+    };
+    if fields.is_empty() {
+        return None;
+    }
+    let labels: Vec<&str> = fields.iter().map(|f| f.label.as_str()).collect();
+    Some(format!(
+        "Under this reply the customer is asked for these together: {}. In this reply ask for them together in one short sentence, not one at a time.",
+        labels.join(", ")
+    ))
+}
+
 /// Whether a details offer is still answerable: it is its flow's latest (the fold keeps no other),
 /// its flow is on or the live pause, and that flow still waits for one of the roles it asks for.
 fn details_live(offer: &Offer, at: &DetailsAt<'_>) -> bool {

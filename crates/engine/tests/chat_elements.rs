@@ -1864,3 +1864,129 @@ async fn a_spelling_variant_of_a_detail_key_is_checked_and_stored_under_the_slot
         serde_json::json!("jana@example.com")
     );
 }
+
+/// The form line of a note (CE-4b, finding 4), if the guidance has one.
+fn form_line(guidance: &[String]) -> Option<&String> {
+    guidance
+        .iter()
+        .find(|l| l.contains("asked for these together"))
+}
+
+fn form_labels(element: &Element) -> Vec<String> {
+    match &element.shape {
+        Shape::Form { fields } => fields.iter().map(|f| f.label.clone()).collect(),
+        other => panic!("not a form: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_form_turn_tells_the_model_what_the_form_asks_for() {
+    let chat = Form::new(form_flow("returns"));
+    let (first, seen) = chat
+        .turn(
+            Incoming::text(chat.sid.clone(), "I want to send something back".into()),
+            &[],
+        )
+        .await;
+    assert!(is_form(&first, "1-1"), "{:?}", first.elements);
+    let guidance = &seen.last().unwrap().1;
+    let line = form_line(guidance).unwrap_or_else(|| panic!("no form line: {guidance:?}"));
+    assert!(
+        line.lines().any(|l| l
+            == "Under this reply the customer is asked for these together: Order number, Email. \
+                In this reply ask for them together in one short sentence, not one at a time."),
+        "{line}"
+    );
+
+    let (quiet, seen) = chat
+        .turn(Incoming::text(chat.sid.clone(), "hmm".into()), &[])
+        .await;
+    assert!(quiet.elements.is_empty(), "{:?}", quiet.elements);
+    assert!(form_line(&seen.last().unwrap().1).is_none());
+}
+
+#[tokio::test]
+async fn the_form_line_follows_a_detail_stored_in_the_turn() {
+    let chat = Form::new(form_flow("returns"));
+    let (reply, seen) = chat
+        .turn(
+            Incoming::text(chat.sid.clone(), "it is order ZR-1001".into()),
+            &[(
+                "remember_fact",
+                serde_json::json!({"key": "order.number", "value": "ZR-1001"}),
+            )],
+        )
+        .await;
+    assert_eq!(reply.elements.len(), 1);
+    let labels = form_labels(&reply.elements[0]);
+    assert_eq!(labels, ["Email"]);
+    let guidance = &seen.last().unwrap().1;
+    let line = form_line(guidance).unwrap_or_else(|| panic!("no form line: {guidance:?}"));
+    assert!(
+        line.contains(&format!("together: {}.", labels.join(", "))),
+        "{line}"
+    );
+}
+
+#[tokio::test]
+async fn a_single_choice_detail_and_a_switch_off_get_no_form_line() {
+    let chat = Form::new(choice_flow());
+    let (reply, seen) = chat
+        .turn(
+            Incoming::text(chat.sid.clone(), "I want to send something back".into()),
+            &[],
+        )
+        .await;
+    assert!(matches!(reply.elements[0].shape, Shape::Choices { .. }));
+    assert!(form_line(&seen.last().unwrap().1).is_none());
+
+    let off = Paused {
+        flows: Arc::new(FlowSet::new(vec![form_flow("travel"), city_flow("weather")]).unwrap()),
+        ..Paused::new(false)
+    };
+    let (reply, lines) = off
+        .turn_seen(
+            Incoming::text(off.sid.clone(), "I want to book a trip".into()),
+            Some("travel"),
+        )
+        .await;
+    assert!(reply.elements.is_empty());
+    assert!(form_line(&lines).is_none(), "{lines:?}");
+}
+
+#[tokio::test]
+async fn a_nudge_turn_has_no_form_line_and_a_continue_turn_names_the_resumed_form() {
+    let chat = Paused {
+        flows: Arc::new(FlowSet::new(vec![form_flow("travel"), city_flow("weather")]).unwrap()),
+        ..Paused::new(true)
+    };
+    let (first, lines) = chat
+        .turn_seen(
+            Incoming::text(chat.sid.clone(), "I want to book a trip".into()),
+            Some("travel"),
+        )
+        .await;
+    assert!(is_form(&first, "1-1"), "{:?}", first.elements);
+    assert!(form_line(&lines).is_some(), "{lines:?}");
+
+    let (side, lines) = chat
+        .turn_seen(
+            Incoming::text(chat.sid.clone(), "and the weather?".into()),
+            Some("weather"),
+        )
+        .await;
+    assert_eq!(side.elements, vec![resume_pair("2-1")]);
+    assert!(
+        lines.iter().any(|l| l.contains("was in the middle of")),
+        "{lines:?}"
+    );
+    assert!(form_line(&lines).is_none(), "{lines:?}");
+
+    let (back, lines) = chat
+        .turn_seen(press(&chat.sid, "2-1", "continue", "Continue"), None)
+        .await;
+    assert!(is_form(&back, "3-1"), "{:?}", back.elements);
+    let line = form_line(&lines).unwrap_or_else(|| panic!("no form line: {lines:?}"));
+    assert!(line.contains("together: Order number, Email."), "{line}");
+    assert!(!lines.iter().any(|l| l.contains("was in the middle of")));
+}
