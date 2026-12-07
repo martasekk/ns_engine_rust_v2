@@ -111,11 +111,19 @@ pub(super) fn route(admin: &super::Admin, request: &Request) -> Option<Response>
                 let off =
                     flowlib::load(root, id, None).is_ok_and(|f| f.is_some_and(|f| f.disabled));
                 if super::default_flow(&config, Some(bot)).is_none() && !off {
+                    // A default set since the check above stays, and the reply says nothing,
+                    // as for a second flow.
                     let said = match admin.make_default(bot, id) {
-                        Ok(()) => format!("{id} is now {bot}'s default flow, the one ns-app runs"),
-                        Err(e) => format!("saved, but not made {bot}'s default: {e}"),
+                        Ok(super::Defaulted::Made) => Some(format!(
+                            "{id} is now {bot}'s default flow, the one ns-app runs"
+                        )),
+                        Ok(super::Defaulted::Kept(_)) => None,
+                        Err(e) => Some(format!("saved, but not made {bot}'s default: {e}")),
                     };
-                    if let Ok(mut body) = serde_json::from_slice::<serde_json::Value>(&saved.body) {
+                    if let (Some(said), Ok(mut body)) = (
+                        said,
+                        serde_json::from_slice::<serde_json::Value>(&saved.body),
+                    ) {
                         body["default"] = serde_json::json!(said);
                         saved = Response::json(200, &body);
                     }
@@ -1070,6 +1078,37 @@ mod tests {
         assert!(json_of(&r)["default"].is_null(), "{}", json_of(&r));
         let cfg = crate::config::AppConfig::parse(&config(dir.path())).expect("loads");
         assert_eq!(cfg.bots[0].flow.as_deref(), Some("one"));
+    }
+
+    /// S5o, S5 review 2: a first flow that cannot be made the default (config.toml would no
+    /// longer start with it named) is still saved, and the reply says why it is not the default.
+    #[tokio::test]
+    async fn a_first_flow_that_cannot_be_made_default_is_saved_and_says_why() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[llm]\nprovider = \"nosuch\"\n[[bots]]\nid = \"acme\"\n",
+        )
+        .expect("config.toml");
+        let before = config(dir.path());
+        let a = admin(dir.path());
+        let r = call(
+            &a,
+            "POST",
+            "/api/flows/one?bot=acme",
+            &with_edges("one", 1, json!([])),
+        )
+        .await;
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+        let said = json_of(&r)["default"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            said.contains("saved, but not made acme's default"),
+            "{said}"
+        );
+        assert_eq!(config(dir.path()), before, "config.toml is not touched");
     }
 
     /// S5o: the list names the default, the bot's own or the one it inherits from config.toml.

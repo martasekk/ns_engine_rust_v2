@@ -705,14 +705,23 @@ impl Admin {
 
     /// S5o: writes `flow = "<flow>"` into the bot's entry, under the save lock and through the
     /// load check, as a save of that key from the page would.
-    fn make_default(&self, bot: &str, flow: &str) -> Result<(), String> {
+    ///
+    /// S5 review 2: whether the bot has a default is read again here, under the lock. The caller
+    /// looked before taking it, so a default saved in between (from the Bot tab, or by another
+    /// first save) is kept rather than overwritten.
+    fn make_default(&self, bot: &str, flow: &str) -> Result<Defaulted, String> {
         let _saving = self.save_lock();
         let path = self.config_path();
         let mut doc = document::read(&path).map_err(|e| e.to_string())?;
+        let now = AppConfig::parse(&doc.to_string()).map_err(|e| format!("config.toml: {e}"))?;
+        if let Some(kept) = default_flow(&now, Some(bot)) {
+            return Ok(Defaulted::Kept(kept));
+        }
         document::set_bot(&mut doc, bot, "flow", Setting::Text(flow.to_string()))
             .map_err(|e| e.to_string())?;
         self.would_start(&doc)?;
-        document::write(&path, &doc).map_err(|e| e.to_string())
+        document::write(&path, &doc).map_err(|e| e.to_string())?;
+        Ok(Defaulted::Made)
     }
 
     /// S5m: removes one `[[bots]]` entry. Its files stay on disk, listed in the reply, and adding
@@ -877,6 +886,15 @@ fn config_toml(root: &Path) -> AppConfig {
     AppConfig::parse(&text).unwrap_or_default()
 }
 
+/// What a first save's [`Admin::make_default`] did (S5o).
+#[derive(Debug, PartialEq)]
+enum Defaulted {
+    /// The flow saved is now the bot's default.
+    Made,
+    /// The bot had a default by the time the lock was taken; it stays.
+    Kept(String),
+}
+
 /// The flow a bot runs (S5o): its own `flow`, else config.toml's `[library] flow`; for the shared
 /// library (no bot), config.toml's. None when neither names one.
 fn default_flow(config: &AppConfig, bot: Option<&str>) -> Option<String> {
@@ -891,6 +909,11 @@ fn default_flow(config: &AppConfig, bot: Option<&str>) -> Option<String> {
 /// ns-app runs none of them; or a default that is switched off, so ns-app runs no flow. Never a
 /// refusal: what is in a folder does not stop startup.
 fn flow_warning(root: &Path, config: &AppConfig, bot: &str) -> Option<String> {
+    // S5 review 2: an id written by hand that is no usable name never becomes a path; the loader
+    // refuses that config.toml, and the row says so.
+    if !crate::bots::valid_library_name(bot) {
+        return None;
+    }
     let own = crate::bots::bot_flow_root(root, bot);
     match default_flow(config, Some(bot)) {
         None => {
@@ -917,7 +940,7 @@ fn flow_warning(root: &Path, config: &AppConfig, bot: &str) -> Option<String> {
 
 /// How many flows a bot keeps in its folder while it has no default (S5o), for its row.
 fn flows_without_default(root: &Path, config: &AppConfig, bot: &str) -> usize {
-    if default_flow(config, Some(bot)).is_some() {
+    if default_flow(config, Some(bot)).is_some() || !crate::bots::valid_library_name(bot) {
         return 0;
     }
     crate::flowlib::list(&crate::bots::bot_flow_root(root, bot)).map_or(0, |f| f.len())
@@ -927,14 +950,18 @@ fn flows_without_default(root: &Path, config: &AppConfig, bot: &str) -> usize {
 /// they are there, and always its conversations, kept in the one store under `<id>/`. Adding the
 /// id again picks all of it up.
 fn left_by_bot(root: &Path, base: &AppConfig, id: &str) -> Vec<String> {
-    let (learned, ledger) = crate::bots::bot_paths(&base.evolution, id);
-    let mut left: Vec<String> = [learned, ledger]
-        .into_iter()
-        .filter(|p| root.join(p).exists())
-        .collect();
-    let own = crate::bots::bot_flow_root(root, id);
-    if own.exists() {
-        left.push(format!("{}/{}/", crate::bots::BOT_DIR, id));
+    let mut left = Vec::new();
+    // S5 review 2: an id written by hand that is no usable name never becomes a path.
+    if crate::bots::valid_library_name(id) {
+        let (learned, ledger) = crate::bots::bot_paths(&base.evolution, id);
+        left.extend(
+            [learned, ledger]
+                .into_iter()
+                .filter(|p| root.join(p).exists()),
+        );
+        if crate::bots::bot_flow_root(root, id).exists() {
+            left.push(format!("{}/{}/", crate::bots::BOT_DIR, id));
+        }
     }
     left.push(format!(
         "its conversations under {id}/, in {}",
@@ -1984,6 +2011,61 @@ mod tests {
             body_text(&refused)
         );
         assert_eq!(config_of(dir.path()), before);
+    }
+
+    /// S5 review 2: the last bot answering two or more WhatsApp numbers cannot go, since
+    /// `[whatsapp] phone_number_id` holds one; the refusal says how many, and nothing changes.
+    #[tokio::test]
+    async fn the_last_bot_with_two_numbers_cannot_be_removed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[llm]\nprovider = \"ollama\"\n[whatsapp]\naccess_token_env = \"WA_TOKEN\"\n\
+             app_secret_env = \"WA_SECRET\"\nsession_salt_env = \"WA_SALT\"\n\n\
+             [[bots]]\nid = \"sales\"\nwhatsapp_numbers = [\"1111\", \"2222\"]\n",
+        )
+        .expect("the config");
+        let admin = admin(dir.path());
+        let before = config_of(dir.path());
+        let refused = post(&admin, "/api/bot/remove", r#"{"id":"sales"}"#).await;
+        assert_eq!(refused.status, 400);
+        let said = body_text(&refused);
+        assert!(said.contains("2 WhatsApp numbers"), "{said}");
+        assert_eq!(config_of(dir.path()), before);
+    }
+
+    /// S5 review 2: a default written between a first save's look and its lock (from the Bot
+    /// tab, or by another first save) is kept: `make_default` reads it again under the lock.
+    #[test]
+    fn a_default_set_since_the_first_save_looked_is_kept() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[llm]\nprovider = \"ollama\"\n[[bots]]\nid = \"sales\"\nflow = \"from_the_bot_tab\"\n",
+        )
+        .expect("the config");
+        let admin = admin(dir.path());
+        let before = config_of(dir.path());
+        assert_eq!(
+            admin.make_default("sales", "first_saved"),
+            Ok(Defaulted::Kept("from_the_bot_tab".to_string()))
+        );
+        assert_eq!(config_of(dir.path()), before);
+    }
+
+    /// S5 review 2: an id written into config.toml by hand that is no usable name (`../x`) is
+    /// never joined into a path by the row and removal helpers, even where the folder it would
+    /// reach exists.
+    #[test]
+    fn an_unusable_hand_written_id_never_becomes_a_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join("x")).expect("the folder it would reach");
+        let config = AppConfig::default();
+        let left = left_by_bot(dir.path(), &config, "../x");
+        assert_eq!(left.len(), 1, "only the conversations line: {left:?}");
+        assert!(left[0].starts_with("its conversations"), "{left:?}");
+        assert_eq!(flow_warning(dir.path(), &config, "../x"), None);
+        assert_eq!(flows_without_default(dir.path(), &config, "../x"), 0);
     }
 
     /// S5m: a bot no entry lists cannot be removed; nothing changes.

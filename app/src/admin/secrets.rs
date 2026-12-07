@@ -393,10 +393,14 @@ mod tests {
         assert!(!json.contains("minted-early"), "a value reached the page");
     }
 
-    /// S5g: a key's save replaces `.env` in one rename, as `document::write` replaces config.toml,
-    /// and never removes it first: one that fails before the rename leaves the old file as it was.
+    /// S5g: a key's save replaces `.env` by a rename over the old file, as `document::write`
+    /// replaces config.toml, and one that fails before its temporary is written leaves the old
+    /// file as it was. (Not proven here: that the old file is never removed before the rename;
+    /// that rests on `write` and the comment at its rename.)
+    /// S5 review 2: renamed from `a_key_write_never_leaves_the_env_file_missing`, which it cannot
+    /// catch.
     #[test]
-    fn a_key_write_never_leaves_the_env_file_missing() {
+    fn a_key_write_replaces_env_and_an_early_failure_keeps_the_old_one() {
         let dir = tempfile::tempdir().expect("tempdir");
         set(dir.path(), "S5G_WRITE_TEST_KEY", "first").expect("the first write");
         set(dir.path(), "S5G_WRITE_TEST_KEY", "second").expect("a write over an existing file");

@@ -5370,7 +5370,7 @@ answers = [["odesláno"], ["PPL"]]
         let base = live_bot(LIVE_BASE, plain.path(), None, &env).unwrap();
         assert_eq!(base.app.persona.text, "the base persona");
 
-        // S3: the bot's own settings are a `[[bots]]` entry now, not a `bots/` overlay.
+        // S3: the bot's own settings are a `[[bots]]` entry now, not a `tenants/` overlay.
         let shop_text =
             format!("{LIVE_BASE}[[bots]]\nid = \"shop\"\npersona_text = \"the shop persona\"\n");
         let shop = live_root(&shop_text);

@@ -164,7 +164,7 @@ path = "ns.sqlite"
 # key is refused at startup. `model` ("model-id" or "provider:model-id")
 # replaces [llm.emitter] model for that bot only; a prefix naming another
 # provider brings its endpoint and key variable and drops the emitter's
-# reasoning, sampling and max_tokens. The summarizer follows it unless
+# reasoning, sampling, thinking and max_tokens. The summarizer follows it unless
 # [llm.summarizer] model is set; NS_MODEL overrides every bot. The store's
 # hosted encoder and the judge stay on this file's [llm]. `id` is letters, digits, - and _, at most 64,
 # unique ignoring case; each bot learns into learned.<id>.toml and

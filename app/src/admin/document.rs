@@ -123,10 +123,12 @@ pub(crate) fn set(doc: &mut DocumentMut, path: &str, value: Setting) -> Result<(
 }
 
 /// config.toml's `[[bots]]` tables, or `None` when there are none yet. An inline `bots = [..]`
-/// is refused rather than rewritten (S5l).
+/// is refused rather than rewritten (S5l). An empty one, `bots = []`, is no bots, as the loader
+/// reads it (S5 review 2): the first bot added replaces it.
 fn bots_mut(doc: &mut DocumentMut) -> Result<Option<&mut ArrayOfTables>, EditError> {
     match doc.get_mut("bots") {
         None => Ok(None),
+        Some(item) if item.as_array().is_some_and(toml_edit::Array::is_empty) => Ok(None),
         Some(item) => item
             .as_array_of_tables_mut()
             .map(Some)
@@ -543,13 +545,15 @@ url = \"http://127.0.0.1:7700\"   # the index service
         assert_eq!(doc.to_string(), PLACEHOLDER);
     }
 
-    /// S5g: a save replaces config.toml in one rename and never removes it first, so no moment
-    /// of the save leaves the file gone for good: one that fails before the rename leaves the old
-    /// file exactly as it was, and one that succeeds replaces it (on Windows too) and leaves no
-    /// temporary behind. (Not claimed: that a reader opening the file during the rename always
-    /// finds it; on Windows a rename that replaces is not atomic for readers.)
+    /// S5g: a save replaces config.toml by a rename over the old file (on Windows too) and leaves
+    /// no temporary behind, and one that fails before its temporary is written leaves the old
+    /// file exactly as it was. (Not proven here: that the old file is never removed before the
+    /// rename. No failure this test can cause falls between the two, so that rests on `write`
+    /// and the comment at its rename. Nor that a reader opening the file during the rename
+    /// always finds it; on Windows a rename that replaces is not atomic for readers.)
+    /// S5 review 2: renamed from `a_write_never_leaves_the_file_missing`, which it cannot catch.
     #[test]
-    fn a_write_never_leaves_the_file_missing() {
+    fn a_write_replaces_the_file_and_an_early_failure_keeps_the_old_one() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("config.toml");
         let doc = |n: usize| -> DocumentMut {
@@ -660,6 +664,22 @@ modules = [\"orders\"]
         assert!(err.to_string().contains("[[bots]]"), "{err}");
         assert!(add_bot(&mut d, "more").is_err());
         assert_eq!(d.to_string(), text);
+    }
+
+    /// S5 review 2: `bots = []` is no bots, so the first bot added replaces it rather than being
+    /// refused as an inline array.
+    #[test]
+    fn an_empty_inline_bots_array_is_no_bots_and_the_first_add_replaces_it() {
+        let mut d = doc("bots = []\n\n# The house model.\n[llm]\nprovider = \"ollama\"\n");
+        let err = set_bot(&mut d, "sales", "model", Setting::Text("m".into())).expect_err("none");
+        assert!(err.to_string().contains("sales"), "{err}");
+        add_bot(&mut d, "sales").expect("added");
+        let text = d.to_string();
+        let cfg = crate::config::AppConfig::parse(&text).expect("loads");
+        assert_eq!(cfg.bots.len(), 1, "{text}");
+        assert_eq!(cfg.bots[0].id, "sales", "{text}");
+        assert!(text.contains("# The house model."), "{text}");
+        assert_eq!(bot_ids(&d), ["sales"]);
     }
 
     /// S5l: a key of a bot no entry lists is refused, naming the id.

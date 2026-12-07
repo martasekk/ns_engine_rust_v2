@@ -211,7 +211,7 @@ pub(crate) async fn serve_shard(mut set: Vec<bots::BotConfig>, max_requests: Opt
     }
     let ids: Vec<&str> = set.iter().map(|b| b.id.as_str()).collect();
     println!(
-        "serving {} on {addr} — one session per connection, facts scoped per session  ·  \
+        "serving {} on {addr} — one session per connection, facts kept per customer and shared by the bots  ·  \
          `ns-app providers` lists the backends",
         ids.join(", ")
     );
