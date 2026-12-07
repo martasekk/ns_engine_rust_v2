@@ -13,9 +13,9 @@
 use crate::config::{AppConfig, EvolutionSection};
 use std::path::Path;
 
-/// Where the company overlays are, relative to the working directory. The runtime only looks
-/// for the folder, to refuse it ([`refuse_legacy_tenants`]).
-// shortcut: company overlays only ns-app admin still reads; the runtime refuses tenants/ since S3, S5 deletes them.
+/// Where the company overlays are, relative to the working directory. Only `ns-app admin` reads
+/// them; nothing that runs the config looks for the folder.
+// shortcut: company overlays only ns-app admin still reads; S5h deletes them.
 // Kept for the admin alone: PROCESS_OWNED, holds, load_one, load_overlay, company_config,
 // company_flow_root, resolve_own_flows, overlay, names_a_library_persona, and the overlay
 // argument of resolve_datastore and datastore_of.
@@ -178,9 +178,6 @@ pub(crate) enum TenantError {
     /// A `[[bots]]` entry that cannot be one: an id that is not a file name, or one that equals
     /// another bot's ignoring case.
     Bot { bot: String, detail: String },
-    /// A `tenants/` folder beside the config. Nothing reads it since S3, and ignoring it silently
-    /// would serve `local` where the operator expected their companies.
-    LegacyTenants { path: String },
 }
 
 impl std::fmt::Display for TenantError {
@@ -236,11 +233,6 @@ impl std::fmt::Display for TenantError {
             ),
             Self::Datastore { tenant, detail } => write!(f, "tenant {tenant:?}: {detail}"),
             Self::Bot { bot, detail } => write!(f, "bot {bot:?}: {detail}"),
-            Self::LegacyTenants { path } => write!(
-                f,
-                "{path}: tenants/ is no longer read: move each company into [[bots]] in \
-                 config.toml (docs/connecting-clients.md), then rename or remove tenants/"
-            ),
         }
     }
 }
@@ -303,8 +295,7 @@ pub(crate) fn load_overlay(
 /// bot that sets either persona field decides its persona, `persona_text` beating `persona`. Each
 /// listed bot gets its own learned and ledger files, `<stem>.<id>.<ext>` of `[evolution]`'s.
 ///
-/// `tenants/` is not looked at: the callers that run the config call
-/// [`refuse_legacy_tenants`] first, and the admin, which still edits it, does not.
+/// `tenants/` is not looked at.
 pub(crate) fn load_bots(base_text: &str, root: &Path) -> Result<Vec<BotConfig>, TenantError> {
     let mut base = AppConfig::parse(base_text).map_err(TenantError::Base)?;
     let bots = std::mem::take(&mut base.bots);
@@ -502,19 +493,6 @@ fn with_bot_id(path: &str, id: &str) -> String {
         }
         _ => format!("{path}.{id}"),
     }
-}
-
-/// Refuses a `tenants/` folder beside the config. Called by everything that runs the config
-/// (serve, the terminal, `token`, `evolve`, `eval-recall --live`) and not by `ns-app admin`, whose
-/// company pages still edit it until S5.
-pub(crate) fn refuse_legacy_tenants(root: &Path) -> Result<(), TenantError> {
-    let dir = root.join(TENANT_DIR);
-    if dir.is_dir() {
-        return Err(TenantError::LegacyTenants {
-            path: dir.display().to_string(),
-        });
-    }
-    Ok(())
 }
 
 /// DS-7: the company's `[datastore]`, read by `crates/datastore`'s own code
@@ -1702,29 +1680,6 @@ mod tests {
             .expect("refused");
         assert!(err.contains("acme"), "{err}");
         assert!(err.contains("datastore.source.kind"), "{err}");
-    }
-
-    /// S3: a `tenants/` folder stops serve, the terminal, `token` and `evolve`, naming the folder
-    /// and saying what to do; with none there, nothing is refused.
-    #[test]
-    fn a_tenants_folder_stops_startup_naming_it() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        refuse_legacy_tenants(dir.path()).expect("no tenants/ is no refusal");
-        std::fs::create_dir(dir.path().join(TENANT_DIR)).expect("tenants dir");
-        let err = refuse_legacy_tenants(dir.path())
-            .err()
-            .map(|e| e.to_string())
-            .expect("refused");
-        assert!(
-            err.contains(&dir.path().join(TENANT_DIR).display().to_string()),
-            "{err}"
-        );
-        assert!(err.contains("[[bots]]"), "{err}");
-        assert!(err.contains("docs/connecting-clients.md"), "{err}");
-        assert!(err.contains("rename or remove tenants/"), "{err}");
-        // `load_bots` itself does not look: the admin saves config.toml beside the folder.
-        let bots = load_bots(BASE, dir.path()).expect("loads beside tenants/");
-        assert_eq!(bots.len(), 1);
     }
 
     /// S3: a bot that leaves a field out takes config.toml's value; `modules` replaces the base's

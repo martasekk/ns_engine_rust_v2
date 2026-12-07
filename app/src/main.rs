@@ -91,14 +91,6 @@ async fn main() {
     // at the points that differ: the channel, the fact scope, the banner.
     let serve = args.get(1).map(String::as_str) == Some("serve");
 
-    // A `tenants/` folder stops everything that runs the config (single-company plan, S3): serve,
-    // the terminal, `token` and `evolve`. Not `admin` above, whose company pages still edit it, and
-    // not the read-only one-shot subcommands above.
-    if let Err(e) = tenant::refuse_legacy_tenants(std::path::Path::new(".")) {
-        eprintln!("{e}");
-        std::process::exit(1);
-    }
-
     // The bots `config.toml` configures (single-company plan, S3). With no
     // `[[bots]]` that is one bot called `local` built from `config.toml`
     // alone, which is this process exactly as it was; a bot that will not

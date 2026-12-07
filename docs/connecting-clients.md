@@ -99,9 +99,6 @@ token's `bot` claim names the bot it talks to. A bot with `web = false` is not i
 web or TCP token reaches it (and `ns-app token` will not mint one); it is reached only by its
 WhatsApp numbers. Under `auth = "shared"` exactly one bot may be a web bot.
 
-A `tenants/` folder is no longer read: `ns-app serve`, the terminal, `token` and `evolve` stop and
-name it. Move each company into a `[[bots]]` entry, then rename or remove the folder.
-
 and in the same `config.toml`, the two ways in the process opens:
 
 ```toml

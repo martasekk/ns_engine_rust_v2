@@ -139,9 +139,8 @@ any save that would not load — so a mistake is a message on screen rather
 than a process that will not start. The bots a company runs are `[[bots]]`
 entries in `config.toml`, edited by hand for now (`config.example.toml`,
 `docs/connecting-clients.md`). The page's company pages still edit
-`tenants/*.toml`, which `ns-app serve` and the terminal no longer read: they
-stop and name a `tenants/` folder until its companies are moved into
-`[[bots]]`.
+`tenants/*.toml`, which nothing that runs the config reads; a `tenants/`
+folder is ignored.
 
 The page links to a second one, **Flows**: an editor for the flows kept in
 `flows/<id>/<version>.json` beside the config. A flow narrows which of a

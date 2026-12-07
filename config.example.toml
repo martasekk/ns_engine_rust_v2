@@ -178,9 +178,6 @@ path = "ns.sqlite"
 # true) leaves a bot out of serve's web list, so no web or TCP token can
 # name it. One [auth] key set serves every web bot; a token's `bot` claim is the
 # bot id (an `iss` claim is ignored). With no [[bots]], phone_number_id is the number of `local`.
-#
-# A tenants/ folder is no longer read: serve, the terminal, `token` and
-# `evolve` stop and name it until its companies are moved here.
 # [[bots]]
 # id = "sales"
 # persona = "sales-voice"
