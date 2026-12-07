@@ -1834,8 +1834,10 @@ impl EvolutionSection {
             spend: false,
             fact_stale_days,
             // The CLI maps every session to one scope (M6 §15), so digests
-            // are written under it. A multi-user channel replaces this with
-            // the same mapping `scope_for` applies.
+            // are written under it. Serve reads digests under each turn's fact
+            // scope, so it finds none of these.
+            // shortcut: serve has no cross-session digest recall; upgrade by
+            // passing a scope mapping to `write_session_digests` (ns-evolution).
             digest_scope: "global".into(),
             evaluate: nsevolution::evaluate::EvaluateConfig {
                 reask_jaccard: self.reask_jaccard,

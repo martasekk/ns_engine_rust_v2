@@ -195,8 +195,13 @@ async fn serve_answers_a_tcp_client_through_the_dispatcher() {
     let e = Engine::with_clock(
         b.build().unwrap(),
         EngineConfig {
-            // As `serve` configures it: each session its own fact scope.
-            scope_for: Arc::new(|sid| sid.0.clone()),
+            // As `serve` configures it (`factory::fact_scope`): each customer its own fact
+            // scope, the session id without its bot.
+            scope_for: Arc::new(|sid| {
+                sid.0
+                    .split_once('/')
+                    .map_or(sid.0.clone(), |(_bot, rest)| rest.to_string())
+            }),
             max_echo_ratio: 1.1,
             ..EngineConfig::default()
         },
@@ -332,8 +337,13 @@ async fn one_process_serves_two_tenants_with_different_personas_over_one_port() 
         let engine = Arc::new(Engine::with_clock(
             b.build().unwrap(),
             EngineConfig {
-                // As `serve` configures it: each session its own fact scope.
-                scope_for: Arc::new(|sid| sid.0.clone()),
+                // As `serve` configures it (`factory::fact_scope`): each customer its own fact
+                // scope, the session id without its bot.
+                scope_for: Arc::new(|sid| {
+                    sid.0
+                        .split_once('/')
+                        .map_or(sid.0.clone(), |(_bot, rest)| rest.to_string())
+                }),
                 max_echo_ratio: 1.1,
                 ..EngineConfig::default()
             },

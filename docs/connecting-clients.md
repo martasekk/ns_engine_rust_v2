@@ -84,6 +84,14 @@ raw id) are mined by no bot. The terminal's `--session` (or `NS_SESSION`) names 
 segment, so the default terminal session of bot `local` is `local/cli/cli`. `ns-app evolve --bot <id>` runs one bot's pass by hand (default: the first). With
 no `[[bots]]` the process is one bot called `local`, built from `config.toml` alone.
 
+**What bots share about a customer.** Under `serve`, a fact is stored under the session id without
+its bot (`sales/web/u1` keeps its facts under `web/u1`), so every bot reads what another learned
+about the same customer on the same channel: the returns bot finds the order number the sales bot
+was told. Conversations stay apart: each bot's log, rolling summary and active flow belong to its
+own session. The channel is part of the scope, so a web user and a WhatsApp customer never share
+facts, nor do two customers. Session digests are still written under `global`, which serve never
+reads, so serve has no recall of earlier conversations yet.
+
 One `[auth]` is one key set: under `auth = "jwt"` every bot is verified against the same keys, and a
 token's `bot` claim names the bot it talks to. A bot with `web = false` is not in serve's web list, so no
 web or TCP token reaches it (and `ns-app token` will not mint one); it is reached only by its

@@ -584,11 +584,11 @@ pub(crate) async fn build_engine(
     // M6 §6.6: the fact scope. The CLI is single-user, so every session
     // shares `global`. `serve` is a multi-user channel, and a global scope
     // there is a leak — what one client tells the engine would surface as a
-    // standing fact in every other client's context — so each session is
-    // its own scope. (§6.6 named the Telegram target; the TCP channel is the
-    // same shape.)
+    // standing fact in every other client's context — so each customer is
+    // its own scope: the session id without its bot (S4d), so every bot
+    // reads what another learned about the same customer on the same channel.
     let scope_for: Arc<dyn Fn(&SessionId) -> String + Send + Sync> = if serve {
-        Arc::new(|sid| sid.0.clone())
+        Arc::new(|sid| fact_scope(sid).to_string())
     } else {
         Arc::new(|_| "global".to_string())
     };
@@ -1063,6 +1063,16 @@ pub(crate) fn build_pass(
                 .with_lane_sinks(lane_sinks)
         }
     }
+}
+
+/// The fact scope of a serve session: its id after the first `/`, which is the
+/// bot (`sales/web/u1` → `web/u1`), so the bots of one company share what they
+/// learn about one customer. The channel stays in the scope, so a WhatsApp customer
+/// and a web user never share facts. An id with no `/` is its own scope.
+fn fact_scope(sid: &SessionId) -> &str {
+    sid.0
+        .split_once('/')
+        .map_or(sid.0.as_str(), |(_bot, rest)| rest)
 }
 
 #[cfg(test)]
@@ -1976,5 +1986,51 @@ mod tests {
         assert_eq!(cfg.datastore_router_note(), None);
         let plain = AppConfig::default();
         assert_eq!(plain.datastore_router_note(), None);
+    }
+
+    /// S4d: the fact scope is the session id without its bot, so the channel and the customer
+    /// stay in it; an id with no bot segment is its own scope.
+    #[test]
+    fn fact_scope_drops_the_bot_segment() {
+        let scope = |id: &str| fact_scope(&SessionId(id.into())).to_string();
+        assert_eq!(scope("sales/web/u1"), "web/u1");
+        assert_eq!(scope("returns/web/u1"), "web/u1");
+        assert_eq!(scope("local/shared/a/b"), "shared/a/b");
+        assert_eq!(scope("sales/whatsapp/k3"), "whatsapp/k3");
+        assert_eq!(scope("try-x"), "try-x");
+    }
+
+    /// S4d: in one store, what the sales bot learns about a customer the returns bot reads for
+    /// the same customer on the same channel; another customer, or the same subject on another
+    /// channel, reads nothing.
+    #[tokio::test]
+    async fn a_fact_one_bot_writes_is_read_by_another_for_the_same_customer() {
+        use nscore::{Fact, MemoryStore};
+        let root = tempfile::tempdir().expect("tempdir");
+        let store = nsmemory_sqlite::SqliteStore::open(&root.path().join("ns.sqlite"))
+            .expect("the store opens");
+        let scope = |id: &str| fact_scope(&SessionId(id.into())).to_string();
+        store
+            .put_fact(Fact {
+                key: "order.number".into(),
+                value: serde_json::json!("A-1042"),
+                scope: scope("sales/web/u1"),
+                ..Fact::default()
+            })
+            .await
+            .expect("the sales bot's write");
+
+        let read = store
+            .facts(&scope("returns/web/u1"), "")
+            .await
+            .expect("the returns bot's read");
+        assert_eq!(read.len(), 1, "the returns bot sees the sales bot's fact");
+        assert_eq!(read[0].key, "order.number");
+        assert_eq!(read[0].value, serde_json::json!("A-1042"));
+
+        for other in ["returns/web/u2", "returns/whatsapp/u1", "returns/shared/u1"] {
+            let read = store.facts(&scope(other), "").await.expect("a read");
+            assert!(read.is_empty(), "{other} must not see u1's web fact");
+        }
     }
 }
