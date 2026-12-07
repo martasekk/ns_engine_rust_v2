@@ -125,24 +125,26 @@ text = "You are a helpful, concise assistant."
 [store]
 path = "ns.sqlite"
 
-# The shared library, for a deployment hosting more than one company.
+# The shared library, for a deployment running more than one bot.
 # `personas/<name>.md` is prose; `modules/<name>.toml` is a file of
 # [[http_component]] entries — the same TOML you would otherwise paste into
 # every [[bots]] entry. Both directories sit beside config.toml.
 #
-# A company names what it uses instead of holding a copy, so a correction to
+# A bot names what it uses instead of holding a copy, so a correction to
 # one persona reaches everybody using it rather than the one file somebody
 # remembered to edit. A name that is not in the library is refused at
-# startup, naming the file it should have been: a company that silently ran
+# startup, naming the file it should have been: a bot that silently ran
 # without the persona it asked for would just look like a bad model.
 #
-# A company that writes its own [persona] text gets that, and the reference
-# is left unused. Modules *add* to whatever the company defines for itself.
+# A config that writes its own [persona] text gets that, and the reference
+# is left unused. Modules *add* to whatever this file defines inline.
 #
 # `flow` names a directory `flows/<id>/` beside them, holding one JSON file per
-# version. A flow narrows which of the company's tools the model is offered
-# and names the details it has to collect. The highest version is loaded at
-# startup, and a missing or invalid one stops startup with the company named.
+# version; a listed bot's own flows in `bots/<id>/flows/` are looked in first.
+# A flow narrows which of the bot's tools the model is offered and names the
+# details it has to collect. The highest version is loaded at startup, and a
+# missing or invalid one stops startup with the bot named. A switched-off flow
+# is never run, even when named.
 # The Flows page of `ns-app admin` edits them; docs/flows-spec.md is the
 # reference.
 # [library]
@@ -150,7 +152,7 @@ path = "ns.sqlite"
 # modules = ["orders", "stock"]
 # flow = "booking"
 
-# The bots this company runs, each a voice and a flow over everything else in
+# The bots this deployment runs, each a voice and a flow over everything else in
 # this file. A field a bot leaves out takes this file's value: `persona` falls
 # back to [library] persona, `persona_text` to [persona] text, `flow` and
 # `rest_flow` to [library]. `modules`, when given, replaces [library] modules
@@ -200,13 +202,13 @@ path = "ns.sqlite"
 # web = false
 # whatsapp_numbers = ["2222"]
 
-# Which of this company's modules a group of its people may reach.
+# Which of the modules a group of your people may reach.
 #
-# STORED AND NOT ENFORCED. Nothing reads this yet. The multi-tenant plan's
-# Phase 8 owns the enforcement, where a group reaches a session through the
+# STORED AND NOT ENFORCED. Nothing reads this yet. Phase 8 of the old
+# connection plan owns the enforcement, where a group reaches a session through the
 # token's `grants` claim; the hard part is that tools are registered once at
 # assembly, so a per-session subset needs a filter the turn loop does not
-# have. Until then every person at a company reaches every tool it has.
+# have. Until then every person reaches every tool a bot has.
 # [groups]
 # agents = ["orders", "stock"]
 # readonly = ["stock"]
@@ -335,7 +337,7 @@ recall_sessions = 3
 # embed_model = "mongodb/voyage-4-lite"
 # rerank_model = "mongodb/rerank-2.5-lite"
 
-# A company's searchable catalogue: its products and its public information
+# The searchable catalogue every bot searches: your products and public information
 # in a Meilisearch index, filled by the importer (`ns-datastore`, which reads
 # this same section) and searched by search_products, get_product and
 # search_info. Absent means none of the three is registered. The index names

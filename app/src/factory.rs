@@ -1,6 +1,6 @@
-//! One tenant's config in, one `Engine` out.
+//! One bot's config in, one `Engine` out.
 //!
-//! Multi-tenant plan D2: everything that varies per company is already a
+//! Plan D2: everything that varies per bot is already a
 //! field of `EngineConfig` or a slot of `HarnessParts`, so the factory is
 //! not a design — it is the assembly that used to be inlined in `main`,
 //! lifted out unchanged so a second caller can run it. The only difference
@@ -30,7 +30,7 @@ pub(crate) enum Mode {
     Cli { session: String },
     /// `ns-app serve`: the caller's already-bound channel and the address it
     /// landed on, a fact scope per session. The listener belongs to the
-    /// caller because one socket feeds every company in the process, and a
+    /// caller because one socket feeds every bot in the process, and a
     /// factory that bound one for itself could only ever build one engine
     /// (plan A1). The store is the caller's for the same reason: every bot
     /// in the process writes to one `[store]`, opened once (S3).
@@ -41,7 +41,7 @@ pub(crate) enum Mode {
     },
 }
 
-/// A startup the tenant refused, with the text `main` used to print before
+/// A startup the bot refused, with the text `main` used to print before
 /// exiting on it. Every variant is exit code 1; `code` exists so a caller
 /// never has to remember that.
 #[derive(Debug)]
@@ -303,7 +303,7 @@ pub(crate) fn shard_platforms(
     )])
 }
 
-/// The company's one WhatsApp account, from the shared `[whatsapp]` secrets
+/// The bot's one WhatsApp account, from the shared `[whatsapp]` secrets
 /// (`set[0]`'s copy: every bot parses the same config.toml), and each number a
 /// bot lists, routed to that bot. `None` when no bot lists a number.
 fn whatsapp_account(
@@ -396,7 +396,7 @@ pub(crate) async fn check_serve_address(cfg: &ServeSection) -> Result<(), Startu
 ///
 /// `Engine::run` consumes the engine, and `config`/`parts` are the engine's
 /// own, so an `Arc<Engine>` can be neither run nor asked for its channel or
-/// its slot count. `serve`, holding one engine per company, needs all
+/// its slot count. `serve`, holding one engine per bot, needs all
 /// three, and the factory is where all three are already in hand, so it
 /// hands them back rather than the engine exporting its internals for two
 /// scalars (plan B2). The caller builds `Dispatcher::new(engine, channel,
@@ -437,8 +437,8 @@ pub(crate) async fn build_engine(
         } => (Some((channel, addr)), String::new(), Some(store)),
     };
     let serve = tcp.is_some();
-    // Plan B7: which company's file this engine's clients trace into. The
-    // terminal is `None` — one tenant on one box, where NS_TRACE names the
+    // Plan B7: which bot's file this engine's clients trace into. The
+    // terminal is `None` — one bot on one box, where NS_TRACE names the
     // file itself and always has.
     let trace_bot: Option<&str> = serve.then_some(bot.id.as_str());
 
@@ -645,13 +645,14 @@ pub(crate) async fn build_engine(
         // M12 T6.1: no ceiling unless this run asked for one.
         max_requests,
         flow: cfg.resolved_flow.clone().map(Arc::new),
-        // A company runs at most one flow, and no classifier, in production: switching runs only in
+        // A bot runs at most one flow, and no classifier, in production: switching runs only in
         // the flow editor's test chat until hosted Jev is cleared for customer text (flow-switching
-        // plan, D4 and D5).
+        // plan, D4 and D5). Turning `flows` on also turns on hand-offs, and a hand-off's `forget`
+        // clears facts by customer scope, so for every bot of the deployment (S5r).
         flows: None,
         flow_classifier: None,
         flow_min_confidence: nsengine::turn::EngineConfig::default().flow_min_confidence,
-        // Chat-elements plan: the company's `[chat]` switch and labels. Off by default (C-D10); a
+        // Chat-elements plan: the bot's `[chat]` switch and labels. Off by default (C-D10); a
         // channel that draws only text gets the numbered fallback, which a typed number answers.
         chat_elements: cfg.chat.elements,
         labels: cfg.chat.labels.clone(),
@@ -751,9 +752,9 @@ pub(crate) fn check_datastore_keys(
     Ok(())
 }
 
-/// DS-7: the three catalogue tools of one company's `[datastore]`, over
+/// DS-7: the three catalogue tools of one bot's `[datastore]`, over
 /// `transport`. A key set nowhere is a startup error naming its variable, as
-/// for a model role. The probe is one search for no hits on the company's
+/// for a model role. The probe is one search for no hits on the bot's
 /// products index with the search key (3 s at most), so it also catches a key
 /// the service refuses and a prefix with no index behind it. One that fails is
 /// a warning and the tools stay registered, as for the desktop: it may be
@@ -941,8 +942,8 @@ pub(crate) fn build_pass(
     emitter: &RoleTarget,
     dry_run: bool,
     spend: bool,
-    // Plan B7: the company whose trace file the pass's own paid lanes append
-    // to. `None` is the terminal and `ns-app evolve`, which are one tenant.
+    // Plan B7: the bot whose trace file the pass's own paid lanes append
+    // to. `None` is the terminal and `ns-app evolve`, which are one bot.
     trace_bot: Option<&str>,
 ) -> nsevolution::pass::EvolutionPass {
     let specs: Vec<nscore::ActionSpec> = tools.iter().map(|t| t.spec().clone()).collect();
@@ -1063,7 +1064,7 @@ pub(crate) fn build_pass(
             let factory_key = key.clone();
             let factory_model = model.clone();
             let factory_sink = probe_sink.clone();
-            // The factory outlives this call, so the tenant it traces under
+            // The factory outlives this call, so the bot it traces under
             // is owned rather than borrowed from the config.
             let factory_trace = trace_bot.map(str::to_string);
             let emitter_factory: nsevolution::notes::EmitterFactory = Arc::new(move || {
@@ -1110,7 +1111,7 @@ fn scope_mapping(serve: bool) -> Arc<dyn Fn(&SessionId) -> String + Send + Sync>
 }
 
 /// The fact scope of a serve session: its id after the first `/`, which is the
-/// bot (`sales/web/u1` → `web/u1`), so the bots of one company share what they
+/// bot (`sales/web/u1` → `web/u1`), so the bots of one deployment share what they
 /// learn about one customer. The channel stays in the scope, so a WhatsApp customer
 /// and a web user never share facts. An id with no `/` is its own scope.
 pub(crate) fn fact_scope(sid: &SessionId) -> &str {
@@ -1123,7 +1124,7 @@ pub(crate) fn fact_scope(sid: &SessionId) -> &str {
 mod tests {
     use super::*;
 
-    /// A fixture tenant set whose base config reaches nothing: the local
+    /// A fixture bot set whose base config reaches nothing: the local
     /// provider resolves a key without one being exported, and every path it
     /// writes to lives under `root`. `listen` is the address the caller has
     /// already bound, which is the whole point of the serve tests below.
@@ -1143,13 +1144,13 @@ mod tests {
         for id in ids {
             base.push_str(&format!("[[bots]]\nid = {id:?}\n"));
         }
-        crate::bots::load_bots(&base, root).expect("the fixture tenants")
+        crate::bots::load_bots(&base, root).expect("the fixture bots")
     }
 
-    /// A tenant set where each named company has a WhatsApp account on the
+    /// A bot set where each named bot has a WhatsApp account on the
     /// number given, with its secrets in env vars named after it.
     /// Every environment variable is named for `scope` as well as for the
-    /// company, because the environment is the process's and these tests run
+    /// bot, because the environment is the process's and these tests run
     /// beside each other: one that unsets a variable to prove a refusal would
     /// otherwise unset it under another test that is mid-assertion.
     fn whatsapp_fixture(
@@ -1167,16 +1168,16 @@ mod tests {
         std::env::set_var(format!("NS_TEST_WA_TOKEN_{up}"), "a-graph-token");
         std::env::set_var(format!("NS_TEST_WA_SECRET_{up}"), "an-app-secret");
         std::env::set_var(format!("NS_TEST_WA_SALT_{up}"), "a-salt");
-        for (tenant, (id, number)) in set.iter_mut().zip(accounts) {
-            assert_eq!(&tenant.id, id, "the fixture keeps the order it was given");
-            tenant.app.whatsapp = Some(crate::config::WhatsAppSection {
+        for (bot, (id, number)) in set.iter_mut().zip(accounts) {
+            assert_eq!(&bot.id, id, "the fixture keeps the order it was given");
+            bot.app.whatsapp = Some(crate::config::WhatsAppSection {
                 phone_number_id: String::new(),
                 access_token_env: format!("NS_TEST_WA_TOKEN_{up}"),
                 app_secret_env: format!("NS_TEST_WA_SECRET_{up}"),
                 session_salt_env: format!("NS_TEST_WA_SALT_{up}"),
                 graph_version: "v21.0".into(),
             });
-            tenant.whatsapp_numbers = vec![(*number).to_string()];
+            bot.whatsapp_numbers = vec![(*number).to_string()];
         }
         set
     }
@@ -1193,8 +1194,8 @@ mod tests {
         }
     }
 
-    /// A company with no `[whatsapp]` is simply not reachable that way, and
-    /// a shard of such companies opens no webhook endpoint at all.
+    /// A bot with no `[whatsapp]` is simply not reachable that way, and
+    /// a shard of such bots opens no webhook endpoint at all.
     #[test]
     fn a_set_with_no_platform_account_serves_no_webhooks() {
         let root = tempfile::tempdir().expect("tempdir");
@@ -1206,14 +1207,14 @@ mod tests {
     }
 
     #[test]
-    fn two_tenants_claiming_one_whatsapp_number_are_refused_naming_both() {
+    fn two_bots_claiming_one_whatsapp_number_are_refused_naming_both() {
         let root = tempfile::tempdir().expect("tempdir");
         // A copy-pasted `[[bots]]` entry, which is the likeliest way one
         // bot's customers ever reach another's engine.
         let set = whatsapp_fixture(root.path(), "dup", &[("acme", "111"), ("globex", "111")]);
         let err = match shard_platforms(&set, &http_with_verify("NS_TEST_WA_VERIFY_DUP")) {
             Err(e) => e.to_string(),
-            Ok(_) => panic!("two companies on one business number must be refused"),
+            Ok(_) => panic!("two bots on one business number must be refused"),
         };
         assert!(err.contains("acme"), "{err}");
         assert!(err.contains("globex"), "{err}");
@@ -1226,7 +1227,7 @@ mod tests {
                 .expect("two accounts, one endpoint")
                 .len(),
             1,
-            "one endpoint serves every company on the platform"
+            "one endpoint serves every bot on the platform"
         );
     }
 
@@ -1268,20 +1269,20 @@ mod tests {
         assert!(err.contains("NS_TEST_WA_VERIFY_UNSET"), "{err}");
     }
 
-    /// One company's side of a listener the caller has bound: what `serve`
+    /// One bot's side of a listener the caller has bound: what `serve`
     /// hands each engine, and what `Mode::Serve` takes. Opened on the
-    /// listener's hub as `serve` opens each company at startup; `local` is
-    /// the company a shared-token listener speaks for.
+    /// listener's hub as `serve` opens each bot at startup; `local` is
+    /// the bot a shared-token listener speaks for.
     async fn bot_channel_of(listener: &nschannel_tcp::TcpChannel) -> Arc<dyn Channel> {
         listener
             .hub()
             .open("local")
-            .expect("an open hub opens a company once")
+            .expect("an open hub opens a bot once")
     }
 
     /// Plan A6. `auth = "jwt"` and nothing to verify against is a process
     /// that could only ever refuse every client, so it is refused at
-    /// startup instead — with the tenant and the variable named, in both
+    /// startup instead — with the bot and the variable named, in both
     /// shapes the mistake takes: no variable named at all, and one named
     /// that is not exported.
     #[test]
@@ -1312,7 +1313,7 @@ mod tests {
 
         // Exported, and the resolver builds.
         std::env::set_var("NS_TEST_A6_SIGNING_KEY", "a signing key");
-        serve_resolver(&set).expect("the tenant's verifier");
+        serve_resolver(&set).expect("the bot's verifier");
         std::env::remove_var("NS_TEST_A6_SIGNING_KEY");
     }
 
@@ -1322,7 +1323,7 @@ mod tests {
     /// web bot beside a WhatsApp-only bot (`web = false`) builds, since only
     /// the web bot can be named by a client; and one bot alone is unchanged.
     #[test]
-    fn shared_auth_cannot_serve_more_than_one_tenant() {
+    fn shared_auth_cannot_serve_more_than_one_web_bot() {
         let root = tempfile::tempdir().expect("tempdir");
         let addr: SocketAddr = "127.0.0.1:7380".parse().expect("a literal address");
         let mut set = serve_fixture(root.path(), addr, &["acme", "globex"]);
@@ -1408,7 +1409,7 @@ mod tests {
         let addr: SocketAddr = "127.0.0.1:7382".parse().expect("a literal address");
         let mut set = serve_fixture(root.path(), addr, &["sales", "returns", "billing"]);
         // A variable no other test touches, so this cannot race one.
-        std::env::set_var("NS_TEST_S4B_SIGNING_KEY", "the company key");
+        std::env::set_var("NS_TEST_S4B_SIGNING_KEY", "the bot key");
         for bot in &mut set {
             bot.app.serve.auth = AuthMode::Jwt;
             bot.app.auth.signing_key_envs = vec!["NS_TEST_S4B_SIGNING_KEY".into()];
@@ -1423,13 +1424,13 @@ mod tests {
         };
         for bot in ["sales", "returns"] {
             let id = resolver
-                .resolve(hello(b"the company key", bot))
+                .resolve(hello(b"the bot key", bot))
                 .await
                 .expect("a web bot's token is accepted");
             assert_eq!(id.bot, bot);
             assert_eq!(id.session.0, format!("{bot}/web/u1"));
         }
-        let closed = resolver.resolve(hello(b"the company key", "billing")).await;
+        let closed = resolver.resolve(hello(b"the bot key", "billing")).await;
         assert!(
             matches!(closed, Err(nsidentity::Denied::UnknownBot { ref bot }) if bot == "billing"),
             "{closed:?}"
@@ -1601,7 +1602,7 @@ mod tests {
             None,
         )
         .await
-        .expect("the tenant's engine");
+        .expect("the bot's engine");
 
         assert_eq!(Arc::strong_count(&built.engine), 1);
         assert!(
@@ -1639,7 +1640,7 @@ mod tests {
         let mut set = serve_fixture(root.path(), addr, &["acme"]);
         // Not either default, so a hard-coded slot count cannot pass for it.
         // Both knobs, because which one a build reads is its mode's (B6) and
-        // what is asserted below is that the tenant's own number comes back.
+        // what is asserted below is that the bot's own number comes back.
         set[0].app.engine.worker_slots = 3;
         set[0].app.engine.serve_worker_slots = 3;
         let channel: Arc<dyn Channel> = Arc::new(ClosedChannel);
@@ -1654,15 +1655,15 @@ mod tests {
             None,
         )
         .await
-        .expect("the tenant's engine");
+        .expect("the bot's engine");
 
         assert!(
             Arc::ptr_eq(&built.channel, &channel),
             "the dispatcher must read the very channel the engine was built on"
         );
-        assert_eq!(built.worker_slots, 3, "this tenant's own slot count");
+        assert_eq!(built.worker_slots, 3, "this bot's own slot count");
 
-        // The handle the caller keeps - `serve` keeps one per company.
+        // The handle the caller keeps - `serve` keeps one per bot.
         let held = built.engine.clone();
         nsengine::dispatch::Dispatcher::new(built.engine, built.channel, built.worker_slots)
             .run()
@@ -1675,10 +1676,10 @@ mod tests {
         );
     }
 
-    /// Why the bind moved out: one engine per company, in one process. The
+    /// Why the bind moved out: one engine per bot, in one process. The
     /// factory binding for itself would reach for the same socket a second
     /// time and fail with `StartupError::Serve`, so the fixture points both
-    /// tenants at the address the caller has already taken.
+    /// bots at the address the caller has already taken.
     #[tokio::test]
     async fn build_engine_no_longer_binds_a_socket() {
         let root = tempfile::tempdir().expect("tempdir");
@@ -1690,9 +1691,9 @@ mod tests {
         let set = serve_fixture(root.path(), addr, &["acme", "beta"]);
         assert_eq!(set.len(), 2);
 
-        for tenant in &set {
+        for bot in &set {
             build_engine(
-                tenant,
+                bot,
                 Mode::Serve {
                     channel: channel.clone(),
                     addr,
@@ -1701,7 +1702,7 @@ mod tests {
                 None,
             )
             .await
-            .unwrap_or_else(|e| panic!("{} could not be built: {e}", tenant.id));
+            .unwrap_or_else(|e| panic!("{} could not be built: {e}", bot.id));
         }
     }
 
@@ -1720,10 +1721,10 @@ mod tests {
 
     /// Two bots, one config, one process: each engine is built from its own
     /// `[[bots]]` entry, so each gets its own persona and its own HTTP tool,
-    /// and both share `[store]` (single-company plan, S3). The base's own
+    /// and both share `[store]` (S3). The base's own
     /// persona reaches neither.
     #[tokio::test]
-    async fn factory_builds_two_tenants_with_different_personas_and_tools() {
+    async fn factory_builds_two_bots_with_different_personas_and_tools() {
         let root = tempfile::tempdir().expect("tempdir");
         let store = |id: &str| root.path().join(format!("ns-{id}.sqlite"));
         // Ollama is the local provider: a key resolves without one being
@@ -1748,7 +1749,7 @@ mod tests {
                 modules.join(format!("{id}.toml")),
                 format!(
                     "[[http_component]]\nname = {tool:?}\n\
-                     description = \"one company's own tool\"\n\
+                     description = \"one bot's own tool\"\n\
                      url = \"https://example.invalid/{tool}\"\n\
                      side_effect = \"Pure\"\n\
                      args_schema = {{ type = \"object\" }}\n"
@@ -1760,14 +1761,14 @@ mod tests {
             ));
         }
 
-        let set = crate::bots::load_bots(&base, root.path()).expect("two tenants");
+        let set = crate::bots::load_bots(&base, root.path()).expect("two bots");
         assert_eq!(set.len(), 2);
         for t in &set {
             let tools = build_tools(&t.app, nscore::SchemaProfile::Full)
                 .await
-                .expect("the tenant's tools");
+                .expect("the bot's tools");
             let names: Vec<&str> = tools.iter().map(|x| x.spec().name.as_str()).collect();
-            // Its own tool, and not the other company's.
+            // Its own tool, and not the other bot's.
             assert!(
                 names.contains(&format!("{}_{}", t.id, tool_suffix(&t.id)).as_str()),
                 "{names:?}"
@@ -1783,7 +1784,7 @@ mod tests {
                 None,
             )
             .await
-            .expect("the tenant's engine");
+            .expect("the bot's engine");
             // The engine is built and holds the only handle there is; what is
             // observable from here is that it opened the shared store. The
             // channel now returned alongside is a handle to the
@@ -1793,7 +1794,7 @@ mod tests {
         }
     }
 
-    /// The tool each fixture tenant owns, by tenant id.
+    /// The tool each fixture bot owns, by bot id.
     fn tool_suffix(id: &str) -> &'static str {
         match id {
             "acme" => "orders",
@@ -1864,7 +1865,7 @@ mod tests {
     const SHOP_KEY: &str = "NS_TEST_SHOP_KEY_2026_12_01";
 
     /// A config whose `[datastore]` names `key_env` and points at `url`, read
-    /// the way startup reads it: through the tenant loader.
+    /// the way startup reads it: through the bot loader.
     fn with_datastore(root: &std::path::Path, id: &str, key_env: &str, url: &str) -> AppConfig {
         let mut set =
             crate::bots::load_bots(&datastore_config(id, key_env, url), root).expect("loads");
@@ -1890,7 +1891,7 @@ mod tests {
     /// bind, naming the variable, and a config without `[datastore]` needs
     /// none. S3: one `[datastore]` serves every bot, so it is checked once.
     #[test]
-    fn serve_refuses_a_company_whose_catalogue_keys_are_missing_before_the_bind() {
+    fn serve_refuses_a_bot_whose_catalogue_keys_are_missing_before_the_bind() {
         let root = tempfile::tempdir().expect("tempdir");
         // S3: one config, its catalogue shared by both bots; acme is listed first.
         let config = format!(
@@ -1972,7 +1973,7 @@ mod tests {
     /// The tools read the indexes `[datastore] index_prefix` names (the
     /// fixture sets it to the bot's id).
     #[tokio::test]
-    async fn the_catalogue_tools_search_the_tenants_own_indexes() {
+    async fn the_catalogue_tools_search_the_bot_s_indexes() {
         let root = tempfile::tempdir().expect("tempdir");
         let cfg = with_datastore(root.path(), "acme", "ACME_SEARCH", "http://127.0.0.1:1");
         let ds = cfg.datastore.as_ref().expect("read");
@@ -2007,7 +2008,7 @@ mod tests {
             .await
             .expect("an empty answer");
         let sent = transport.sent();
-        // The startup probe: a search for no hits, on the tenant's own index.
+        // The startup probe: a search for no hits, on the bot's own index.
         assert_eq!(
             sent[0].body,
             Some(serde_json::json!({ "q": "", "limit": 0 }))

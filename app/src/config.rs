@@ -10,7 +10,7 @@ pub struct AppConfig {
     pub store: StoreSection,
     #[serde(default, rename = "http_component")]
     pub http_components: Vec<nscomponents_std::http_tool::HttpToolConfig>,
-    /// [library] — the shared persona and modules this company uses, each
+    /// [library] — the shared persona and modules a bot uses unless its entry names its own, each
     /// named rather than copied. Resolved against `personas/` and
     /// `modules/` beside `config.toml` when the bots are loaded.
     #[serde(default)]
@@ -18,11 +18,11 @@ pub struct AppConfig {
     /// [templates] table: id = "text with {placeholders}".
     #[serde(default)]
     pub templates: std::collections::HashMap<String, String>,
-    /// [groups] table: name = ["module", …] — which of this company's
+    /// [groups] table: name = ["module", …] — which of this bot's
     /// modules a group of its people may reach.
     ///
     /// **Stored and not enforced.** Nothing reads this to filter anything
-    /// yet; the multi-tenant plan's Phase 8 owns the enforcement, where a
+    /// yet; the old plan's Phase 8 owns the enforcement, where a
     /// group reaches a session through the token's `grants` claim. The hard
     /// part is named there and is not solved here: tools are registered once
     /// at assembly, so a per-session subset needs a filter the turn loop
@@ -57,9 +57,8 @@ pub struct AppConfig {
     /// var holds its token.
     #[serde(default)]
     pub serve: ServeSection,
-    /// [auth] — this company's signing material for `auth = "jwt"` (plan
-    /// A6). Deliberately *not* process-owned: the listener is the process's,
-    /// but the keys that say who a caller is are the company's.
+    /// [auth] — the signing material for `auth = "jwt"` (plan A6): one key set for every web
+    /// bot, a token's `bot` claim naming the bot (S4b).
     #[serde(default)]
     pub auth: AuthSection,
     /// [http] — the second way in: a browser's chat window, a request from a
@@ -67,34 +66,34 @@ pub struct AppConfig {
     /// means the process serves the socket alone and exactly as before.
     #[serde(default)]
     pub http: HttpSection,
-    /// [whatsapp] — this company's WhatsApp business account, if it has one:
+    /// [whatsapp] — the one WhatsApp business account, if there is one:
     /// one set of secrets for every bot, each bot listing the numbers it
     /// answers (`[[bots]] whatsapp_numbers`, S3). The endpoint they all
     /// arrive on is the process's and lives in `[http]`.
     #[serde(default)]
     pub whatsapp: Option<WhatsAppSection>,
     /// [chat] — buttons, choice lists and forms in replies (chat-elements plan). The switch and the
-    /// words are the company's.
+    /// words are every bot's.
     #[serde(default)]
     pub chat: ChatSection,
     /// The flow `[library] flow` names, loaded and validated by `bots::resolve_library`. Never read
     /// from the file itself.
     #[serde(skip)]
     pub resolved_flow: Option<nscore::flow::FlowDef>,
-    /// `[datastore]` — this company's searchable catalogue (public datastore
+    /// `[datastore]` — the searchable catalogue every bot searches (public datastore
     /// plan, DS-7). Read by `nsdatastore::DatastoreConfig` and never by serde
     /// here, so the importer and the chatbot cannot read one section two ways
     /// (Q12); filled in by `bots::load_bots`, like
     /// `resolved_flow`. `None` means no catalogue tools.
     #[serde(skip)]
     pub datastore: Option<nsdatastore::DatastoreConfig>,
-    /// `[[bots]]` — the bots this one company runs, each a voice and a flow over the shared
-    /// sections (single-company plan, S3). Empty means one bot, `local`, built from this file
+    /// `[[bots]]` — the bots this one deployment runs, each a voice and a flow over the shared
+    /// sections (S3). Empty means one bot, `local`, built from this file
     /// alone. Resolved by `bots::load_bots`.
     #[serde(default)]
     pub bots: Vec<BotSection>,
     /// config.toml's `[llm]`, kept when a bot's own `model` replaced the emitter's in `llm`
-    /// (single-company plan, S5b). Never read from the file: `bots::load_bots` fills it. Read
+    /// (S5b). Never read from the file: `bots::load_bots` fills it. Read
     /// through [`AppConfig::shared_llm`] by what serves every bot on one account: the store's
     /// hosted encoder and the judge.
     #[serde(skip)]
@@ -157,8 +156,8 @@ pub(crate) const DATASTORE_ROUTER_NOTE: &str =
 /// for anything that is not a raw socket.
 ///
 /// Process-owned in its entirety, for the reason `[serve] listen` is: one
-/// port belongs to the process however many companies arrive on it, and a
-/// company that could move it could take another company's callers.
+/// port belongs to the process however many bots arrive on it, and a
+/// bot that could move it could take another bot's callers.
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
 pub struct HttpSection {
     /// `host:port`, or empty for "do not open it at all" — which is the
@@ -224,14 +223,14 @@ impl HttpSection {
     }
 }
 
-/// [whatsapp] — one company's WhatsApp business account.
+/// [whatsapp] — the one WhatsApp business account every bot's numbers use.
 ///
 /// Every secret is named rather than held, exactly as the provider keys and
 /// the serve token are: a repository is not where an access token lives.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 pub struct WhatsAppSection {
     /// Meta's id for the business number. What a delivery is routed to this
-    /// company by, and the only thing in the payload that says so. Left out
+    /// bot by, and the only thing in the payload that says so. Left out
     /// when `[[bots]]` exists: each bot lists its own `whatsapp_numbers`.
     #[serde(default)]
     pub phone_number_id: String,
@@ -240,8 +239,8 @@ pub struct WhatsAppSection {
     /// The env var holding the app secret deliveries are signed with.
     pub app_secret_env: String,
     /// The env var holding the salt customer ids are hashed under, so a
-    /// phone number never becomes a session id. Per company, so the same
-    /// person at two companies is two unrelated subjects.
+    /// phone number never becomes a session id. One for the account, so one
+    /// customer is one subject on every bot's number (S4e).
     pub session_salt_env: String,
     /// The Graph API version replies go to.
     #[serde(default = "default_graph_version")]
@@ -721,11 +720,11 @@ pub enum AuthMode {
     Jwt,
 }
 
-/// `[chat]`: whether this company's replies may carry elements, and the engine's own words on them.
+/// `[chat]`: whether this bot's replies may carry elements, and the engine's own words on them.
 ///
 /// `elements` is off by default (C-D10): off, the engine offers nothing and reads every answer as
 /// text, so the log stays readable by a binary from before the elements existed. The labels are
-/// checked as they are read, so a label over 20 characters stops the company at load, whichever
+/// checked as they are read, so a label over 20 characters stops the bot at load, whichever
 /// way its config arrives (the base file, an overlay, a settings-page save).
 #[derive(Debug, Clone, PartialEq, Eq, Default, serde::Deserialize)]
 pub struct ChatSection {
@@ -761,7 +760,7 @@ pub struct AuthSection {
     #[serde(default)]
     pub signing_key_envs: Vec<String>,
     /// Tokens issued before this Unix second are refused however well
-    /// signed: this company's way of revoking everything minted up to a
+    /// signed: the way to revoke everything minted up to a
     /// breach. 0 means no floor.
     #[serde(default)]
     pub iat_floor: u64,
@@ -1650,7 +1649,7 @@ impl EngineSection {
         }
     }
 
-    /// How many turns one tenant runs at once, for the mode being built:
+    /// How many turns one bot runs at once, for the mode being built:
     /// `serve_worker_slots` when serving, `worker_slots` in the terminal
     /// (plan B6). Which key the error names is which key was read.
     pub fn slots_for(&self, serve: bool) -> Result<usize, String> {
@@ -1663,7 +1662,7 @@ impl EngineSection {
         }
     }
 
-    /// The process's ceiling across every tenant. `ShardSlots` floors a 0 at
+    /// The process's ceiling across every bot. `ShardSlots` floors a 0 at
     /// 1 rather than parking every turn forever; refusing it here means an
     /// operator who typed one is told, instead of running one turn at a time
     /// across the whole shard and wondering why.
@@ -1681,7 +1680,7 @@ pub struct PersonaSection {
     pub text: String,
 }
 
-/// [library] — what this company uses out of the shared library, by name.
+/// [library] — what this bot uses out of the shared library, by name.
 ///
 /// Files, referenced rather than copied. Copying the text into each bot
 /// would let two bots meant to share a persona drift apart silently,
@@ -1695,20 +1694,20 @@ pub struct PersonaSection {
 #[derive(Debug, Default, serde::Deserialize)]
 pub struct LibrarySection {
     /// `personas/<name>.md`. Ignored, and reported as overridden, when this
-    /// company writes its own `[persona] text`.
+    /// bot writes its own `[persona] text`.
     #[serde(default)]
     pub persona: Option<String>,
     /// `modules/<name>.toml`, each a file of `[[http_component]]` entries.
-    /// These *add* to whatever the company defines inline: "this company
-    /// also has X" is the normal case, and "this company has none of the
+    /// These *add* to whatever the bot defines inline: "this bot
+    /// also has X" is the normal case, and "this bot has none of the
     /// shared ones" is not.
     #[serde(default)]
     pub modules: Vec<String>,
     /// `flows/<name>/`, the highest version. Narrows which tools the emitter is offered and names the
-    /// details still to collect (docs/flows-spec.md). One per company.
+    /// details still to collect (docs/flows-spec.md). One per bot.
     #[serde(default)]
     pub flow: Option<String>,
-    /// One of the company's own flows, where the conversation sits when no other flow is on (flow
+    /// One of the bot's own flows, where the conversation sits when no other flow is on (flow
     /// handoffs plan, H-D8). Empty: the general bot. Read by the Flows tab's test chat only: `ns-app`
     /// runs at most one flow, so there is nothing to rest between (H-D7).
     #[serde(default)]
@@ -1767,7 +1766,7 @@ pub struct EvolutionSection {
     pub embed_backfill_batch: usize,
     #[serde(default = "default_embed_backfill_batches")]
     pub embed_backfill_batches: usize,
-    /// Single-company plan S3: the start of the session ids this bot's pass learns from
+    /// S3: the start of the session ids this bot's pass learns from
     /// (`"sales/"`). Never read from the file: `bots::load_bots` sets it for every bot, one
     /// alone included (S4: every session id starts with its bot). `None` mines every session.
     #[serde(skip)]
@@ -1873,7 +1872,7 @@ impl EvolutionSection {
             pinned_prefixes: memory.pinned_prefixes.clone(),
             embed_backfill_batch: self.embed_backfill_batch,
             embed_backfill_batches: self.embed_backfill_batches,
-            // `build_pass` sets the company's flow and `[chat]` labels, which live outside
+            // `build_pass` sets the bot's flow and `[chat]` labels, which live outside
             // `[evolution]`.
             flow: None,
             labels: nscore::chat::Labels::default(),
@@ -1991,7 +1990,7 @@ impl AppConfig {
         }
     }
 
-    /// DS-7: the one line startup prints when this company has a catalogue
+    /// DS-7: the one line startup prints when this bot has a catalogue
     /// and the router is on. A warning, not a refusal: the router has its
     /// own plan (`2026-11-26-classifier-router.md`), and until it lands the
     /// operator chooses between the router and search on every turn.
@@ -2071,7 +2070,7 @@ mod tests {
     }
 
     /// Chat-elements plan, C-D4 and C-D10: no `[chat]` means elements off and English labels; a
-    /// company's own labels are read, the ones it leaves out stay English, and a label over 20
+    /// bot's own labels are read, the ones it leaves out stay English, and a label over 20
     /// characters (or an empty one) stops the config at load, naming the label.
     #[test]
     fn chat_elements_default_off_and_labels_are_checked_at_load() {
@@ -2786,7 +2785,7 @@ mod tests {
             "serve must overlap turns by default, got {slots}"
         );
         assert_eq!(slots, 4);
-        // And the ceiling every tenant in the process shares.
+        // And the ceiling every bot in the process shares.
         assert_eq!(cfg.engine.shard_worker_slots().unwrap(), 16);
         let cfg = AppConfig::parse(&engine_toml("serve_worker_slots = 9")).unwrap();
         assert_eq!(cfg.engine.slots_for(true).unwrap(), 9);

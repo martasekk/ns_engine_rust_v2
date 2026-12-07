@@ -482,10 +482,10 @@ fn render_dump(events: &[nscore::Event]) -> String {
 /// `ns-app token <bot> [--subject ID] [--minutes N]` → the token, on
 /// stdout, and nothing else on it.
 ///
-/// In production a company's own back end mints these, at the moment it
+/// In production the site's own back end mints these, at the moment it
 /// knows which of *its* users is on the page, and this subcommand does not
 /// exist in that path. What it is for is the step before that exists: a test
-/// company, a staging environment, a demo, someone holding the chat window
+/// deployment, a staging environment, a demo, someone holding the chat window
 /// open to see whether any of this works.
 ///
 /// Nothing but the token is printed, so `TOKEN=$(ns-app token acme)` is the

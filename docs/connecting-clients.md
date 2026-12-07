@@ -1,8 +1,8 @@
 # Connecting things to the engine
 
-One `ns-app serve` process hosts many companies, and each company can be
+One `ns-app serve` process hosts all your bots, and each bot can be
 reached four ways at once. A customer with a browser tab open, the same
-customer's desktop app, and that customer messaging the company on WhatsApp
+customer's desktop app, and that customer messaging you on WhatsApp
 are **one conversation** — the engine is handed the same session id for all
 of them and has no field with which to ask which was which.
 
@@ -27,10 +27,11 @@ Everything below can be done in a form instead:
 ns-app admin          # prints a loopback link carrying a one-time token
 ```
 
-Three tabs. **Process** is what the whole shard shares — provider, models,
-the two listen addresses. **Companies** adds one and edits its persona, its
-database and its keys. **Credentials** is every variable your configuration
-names, whether each has a value, and a box to give it one.
+Five tabs. **Flows** edits the flows, the shared library's or one bot's, with a test chat.
+**Bot** lists the bots (add, rename, remove) and edits config.toml's model and persona and each
+bot's own. **Connectors** is the socket, the web chat endpoint, WhatsApp, product data and the
+pointer. **Keys** is every variable your configuration names, whether each has a value, and a box
+to give it one. **Advanced** is serving, credentials, recall and the local model service.
 
 Two rules it keeps, and they are the reason it is worth having rather than a
 generic TOML editor:
@@ -54,7 +55,7 @@ itself, so restart it to pick them up.
 The rest of this section is the same setup done by hand, which is also what
 the page writes.
 
-## 0.1 A company to try it with
+## 0.1 A bot to try it with
 
 A bot is a `[[bots]]` entry in `config.toml`, named for the id it is addressed by. This is the whole
 of one:
@@ -96,8 +97,11 @@ about the same customer on the same channel: the returns bot finds the order num
 was told. Conversations stay apart: each bot's log, rolling summary and active flow belong to its
 own session. The channel is part of the scope, so a web user and a WhatsApp customer never share
 facts, nor do two customers. Forgetting is shared too: when one bot forgets a fact about a
-customer (the model's `forget_fact`, or a flow hand-off with `forget`), the other bots no longer
-see it either. Session digests are still written under `global`, which serve never
+customer, the other bots no longer see it either. The model's `forget_fact` soft-deletes one key;
+`forget_all`, after the customer confirms, hard-deletes every fact stored for that customer, for
+every bot, while each bot's own conversation log still holds what it was told. A flow hand-off's
+`forget` does not run under `serve` yet: serve runs one flow per bot, and a hand-off needs a set of
+two or more. Session digests are still written under `global`, which serve never
 reads, so serve has no recall of earlier conversations yet.
 
 One `[auth]` is one key set: under `auth = "jwt"` every bot is verified against the same keys, and a
@@ -125,9 +129,9 @@ ns-app serve
 TOKEN=$(ns-app token acme --subject martin)
 ```
 
-Every company's engine is built when `ns-app serve` starts, so a config
+Every bot's engine is built when `ns-app serve` starts, so a config
 mistake stops the start rather than a customer's first message. Its sessions are `acme/web/martin`
-and the like — the company is the first segment, so two companies cannot
+and the like — the bot is the first segment, so two bots' sessions cannot
 collide, and a token for one cannot name a session of the other.
 
 To see it: serve the example page and open it against the endpoint.
@@ -170,7 +174,7 @@ so an anonymous client never lands in a verified `web` or `whatsapp` conversatio
 A refused hello is closed with nothing explained — a caller that failed it
 learns only that it failed. The log line says which refusal it was.
 
-### Buttons, lists and forms (a company with `[chat] elements = true`)
+### Buttons, lists and forms (with `[chat] elements = true`)
 
 A reply may carry `elements` under its text: a choice to press, or a form
 of typed fields. The field is left out when a reply has none, so a client
@@ -199,7 +203,7 @@ other shape is a malformed frame, ignored like one. The server checks every
 answer against what it offered and is still open: one it will not take (too
 late, an option it did not offer, a field it did not ask for) is read as the
 `text` beside it. Draw every label with `textContent` or `value`, never as
-HTML: labels come from the company's flow files.
+HTML: labels come from the bot's flow files.
 
 ## 2. A desktop app, or anything with a socket
 
@@ -233,7 +237,7 @@ A complete page, with the reconnect and the close codes handled, is
 `crates/channel-http/examples/web-chat.html` — about two hundred lines, elements included, meant
 to be read and thrown away rather than served from here.
 
-**Where the token comes from.** The company's own back end mints it: an
+**Where the token comes from.** Your own back end mints it: an
 HS256 JWT signed with the key `[auth] signing_key_envs` names (one key set for every bot), `bot`
 the id of the bot it talks to, `sub`
 an opaque per-user subject (never an email address or a phone number), with
@@ -241,7 +245,7 @@ an opaque per-user subject (never an email address or a phone number), with
 `4001` the hello was not accepted, `1009` a frame or message past its bound,
 `1001` the shard is shutting down.
 
-Before that back end exists — a test company, a staging box, someone wanting
+Before that back end exists — a test bot, a staging box, someone wanting
 to see whether any of this works — `ns-app` will mint one:
 
 ```sh
@@ -254,7 +258,7 @@ It reads the *current* signing key from the variable
 `web = false`, which `serve` accepts no token for, a process running
 `auth = "shared"`, which verifies no token, and a subject the session id
 cannot be made of. It is not part of the production path: there,
-the company mints its own, in its own service, at the moment it knows which
+your site mints its own, in its own service, at the moment it knows which
 of *its* users is on the page.
 
 **Cross-origin.** `[http] origins` lists the browser origins allowed to open
@@ -299,7 +303,7 @@ seconds later. Three things follow, and each is handled at the edge:
 1. **The sender's id is not a credential.** Anyone can write a phone number
    into a JSON body. What is verified is the HMAC-SHA256 over the **raw**
    bytes — before the body is parsed, because a body that has been through a
-   JSON round trip will not hash. It is made with the company's one app
+   JSON round trip will not hash. It is made with the account's one app
    secret. The bot is then taken from the business number id *inside that
    verified payload*, never from a header, a query
    parameter or anything the sender chose.
@@ -309,7 +313,7 @@ seconds later. Three things follow, and each is handled at the edge:
    `[http] seen_path`, so a redelivery after a restart is still a redelivery.
    A batch is sorted by platform timestamp before anything is enqueued.
 3. **There is no socket to reply on.** The way back is a task holding a hub
-   sink and calling the platform's API with the company's own access token,
+   sink and calling the platform's API with the account's access token,
    retried three times and then logged.
 
 ### WhatsApp, end to end
@@ -351,7 +355,7 @@ list is refused at startup, naming both.
 
 **A phone number never becomes a session id.** The subject is
 `HMAC(the account's salt, customer id)`, so the id the engine sees, stores
-facts under and writes into its log is opaque. The company has one salt, so a customer
+facts under and writes into its log is opaque. The account has one salt, so a customer
 writing to the sales number and to the returns number is one subject, and the two bots
 share that customer's facts. The number itself exists only in the
 reply path, in memory, while the conversation is live.
@@ -366,7 +370,7 @@ needs the template API before it is built.
 ### Another platform
 
 One `impl Platform` is the whole of it: `accept` (verify over raw bytes, then
-read the messages and the company out of the verified payload), `reply` (the
+read the messages and the bot out of the verified payload), `reply` (the
 API call), and optionally `verification` for a platform that does a
 challenge handshake first. `crates/channel-http/src/whatsapp.rs` is the
 worked example; the trait is in `platform.rs`. A new adapter needs no change

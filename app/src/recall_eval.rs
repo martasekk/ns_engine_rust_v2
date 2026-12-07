@@ -2592,13 +2592,13 @@ async fn run_live_inner(args: &LiveArgs) -> Result<(), LiveError> {
     live_bot(&text, &root, None, &env)?;
     let fixture = parse_fixture(SHIPPED_FIXTURE).map_err(RunError::from)?;
     let spent = record_live(&fixture, args.first, &args.out, |db: PathBuf| {
-        let tenant = live_bot(&text, &root, Some(&db), &env);
+        let bot = live_bot(&text, &root, Some(&db), &env);
         async move {
-            let tenant = tenant?;
+            let bot = bot?;
             let mode = crate::factory::Mode::Cli {
                 session: SESSION.into(),
             };
-            crate::factory::build_engine(&tenant, mode, Some(LIVE_REQUEST_CAP))
+            crate::factory::build_engine(&bot, mode, Some(LIVE_REQUEST_CAP))
                 .await
                 .map(|built| built.engine)
                 .map_err(|e| LiveError::Startup(e.to_string()))
@@ -2714,19 +2714,17 @@ fn live_bot(
             ids.join(", ")
         )));
     }
-    let mut tenant =
-        crate::serve::pick_bot(set, None).map_err(|e| LiveError::Bot(e.to_string()))?;
-    if tenant.app.bots.is_empty() && tenant.id == crate::DEFAULT_BOT {
-        tenant.id = LIVE_BOT.to_string();
+    let mut bot = crate::serve::pick_bot(set, None).map_err(|e| LiveError::Bot(e.to_string()))?;
+    if bot.app.bots.is_empty() && bot.id == crate::DEFAULT_BOT {
+        bot.id = LIVE_BOT.to_string();
     }
-    tenant
-        .app
+    bot.app
         .apply_llm_overrides(env.provider.clone(), env.model.clone());
-    refuse_for_live(&tenant.app, env)?;
+    refuse_for_live(&bot.app, env)?;
     if let Some(db) = db {
-        tenant.app.store.path = db.display().to_string();
+        bot.app.store.path = db.display().to_string();
     }
-    Ok(tenant)
+    Ok(bot)
 }
 
 /// A person's verdict on a reply, from the verdicts file.
@@ -5362,25 +5360,25 @@ answers = [["odesláno"], ["PPL"]]
 
     /// `--live` resolves the config as the terminal does: a bot's own
     /// settings win over the base (a `[[bots]]` entry since S3, a
-    /// `tenants/<id>.toml` overlay before), the store moves to the
+    /// `bots/<id>.toml` overlay before), the store moves to the
     /// question's file, and two bots are refused as the terminal refuses
     /// them.
     #[test]
-    fn live_tenant_applies_the_tenant_overlay() {
+    fn live_bot_applies_the_bot_s_own_settings() {
         let env = LiveEnv::default();
         let plain = live_root(LIVE_BASE);
         let base = live_bot(LIVE_BASE, plain.path(), None, &env).unwrap();
         assert_eq!(base.app.persona.text, "the base persona");
 
-        // S3: the company's own settings are a `[[bots]]` entry now, not a `tenants/` overlay.
+        // S3: the bot's own settings are a `[[bots]]` entry now, not a `bots/` overlay.
         let shop_text =
             format!("{LIVE_BASE}[[bots]]\nid = \"shop\"\npersona_text = \"the shop persona\"\n");
         let shop = live_root(&shop_text);
         let db = shop.path().join("q-live.sqlite");
-        let tenant = live_bot(&shop_text, shop.path(), Some(&db), &env).unwrap();
-        assert_eq!(tenant.id, "shop");
-        assert_eq!(tenant.app.persona.text, "the shop persona");
-        assert_eq!(tenant.app.store.path, db.display().to_string());
+        let bot = live_bot(&shop_text, shop.path(), Some(&db), &env).unwrap();
+        assert_eq!(bot.id, "shop");
+        assert_eq!(bot.app.persona.text, "the shop persona");
+        assert_eq!(bot.app.store.path, db.display().to_string());
 
         let two_text = format!("{LIVE_BASE}[[bots]]\nid = \"one\"\n[[bots]]\nid = \"two\"\n");
         let two = live_root(&two_text);

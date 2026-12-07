@@ -961,7 +961,15 @@ async fn reset(admin: &super::Admin, bytes: &[u8]) -> Result<serde_json::Value, 
 
 async fn shop(admin: &super::Admin, bytes: &[u8]) -> Result<serde_json::Value, TryError> {
     let id = chat_id(&body(bytes)?)?;
-    Ok(admin.chats.chat(&id).await.shop.snapshot())
+    let mut snapshot = admin.chats.chat(&id).await.shop.snapshot();
+    // The made-up shop's own name, under the word the page uses for it (S5r). "company" is the key
+    // the library crate's sample shop writes (`components-std`), outside this app's wording.
+    if let Some(map) = snapshot.as_object_mut() {
+        if let Some(name) = map.remove("company") {
+            map.insert("shop".to_string(), name);
+        }
+    }
+    Ok(snapshot)
 }
 
 /// What the bot map draws around the flows (flow-editor plan, section 8): the tools a test chat

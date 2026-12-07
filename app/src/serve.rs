@@ -39,7 +39,7 @@ pub(crate) fn pick_bot(
 }
 
 /// `ns-app serve`: one listener, and every configured engine built before the
-/// first message (single-company plan, step S1).
+/// first message (step S1).
 ///
 /// Every engine this process runs is named in its config, so each is built
 /// at startup: a config mistake stops the start instead of a customer's first
@@ -98,13 +98,13 @@ pub(crate) async fn serve_shard(mut set: Vec<bots::BotConfig>, max_requests: Opt
         Ok(auth) => auth,
         Err(e) => e.exit(),
     };
-    // Every way in meets at one hub: a company's queue is filled by its
+    // Every way in meets at one hub: a bot's queue is filled by its
     // sockets, its browser windows and its platform webhooks alike, and its
     // engine drains that one queue rather than one per transport. It is also
     // the shutdown — the last way in closed, not the first.
     let hub = nschannel_hub::Hub::new();
     // The platforms this shard answers webhooks for, read while the ports
-    // are still free: a company whose WhatsApp secrets are missing is a
+    // are still free: a bot whose WhatsApp secrets are missing is a
     // named refusal here rather than one that fails every delivery Meta
     // sends it.
     let platforms = match factory::shard_platforms(&set, &process.app.http) {
@@ -133,8 +133,8 @@ pub(crate) async fn serve_shard(mut set: Vec<bots::BotConfig>, max_requests: Opt
         Ok(store) => Arc::new(store),
         Err(e) => e.exit(),
     };
-    // Every company's queue before either way in serves: an ingress refuses
-    // a message for a company with no queue, so a queue opened after the
+    // Every bot's queue before either way in serves: an ingress refuses
+    // a message for a bot with no queue, so a queue opened after the
     // bind would turn away whoever spoke first.
     let mut channels = Vec::with_capacity(set.len());
     for bot in &set {
@@ -145,8 +145,8 @@ pub(crate) async fn serve_shard(mut set: Vec<bots::BotConfig>, max_requests: Opt
         channels.push(channel);
     }
     // One socket serves the whole process, so the bind is the caller's and
-    // not the factory's (plan A1): a shard building one engine per company
-    // would otherwise reach for the same address once per tenant.
+    // not the factory's (plan A1): a shard building one engine per bot
+    // would otherwise reach for the same address once per bot.
     let listener = match nschannel_tcp::TcpChannel::bind_on(
         hub.clone(),
         &serve_cfg.listen,
@@ -180,7 +180,7 @@ pub(crate) async fn serve_shard(mut set: Vec<bots::BotConfig>, max_requests: Opt
     };
     // Every engine now, while a mistake can still stop the start: a build that
     // fails here is a config error, refused by name. The listeners are already
-    // up, so a message sent meanwhile waits in its company's queue.
+    // up, so a message sent meanwhile waits in its bot's queue.
     let mut runs = tokio::task::JoinSet::new();
     for (bot, channel) in set.iter().zip(channels) {
         let built = match factory::build_engine(
@@ -221,9 +221,9 @@ pub(crate) async fn serve_shard(mut set: Vec<bots::BotConfig>, max_requests: Opt
     }
 }
 
-/// This company's queue in the hub, made at startup, and the channel its
+/// This bot's queue in the hub, made at startup, and the channel its
 /// engine drains it through. `None` once the hub is closed or when the
-/// company's queue was already opened.
+/// bot's queue was already opened.
 fn open_channel(hub: &nschannel_hub::Hub, bot: &str) -> Option<Arc<dyn nscore::Channel>> {
     let channel = hub.open(bot)?;
     Some(channel as Arc<dyn nscore::Channel>)
@@ -239,7 +239,7 @@ enum RunStop {
     ///
     /// Any of these ends the process. A capped engine left running would keep
     /// accepting messages it never answers, and its stuck connections would
-    /// use up `[serve] max_connections` for every company.
+    /// use up `[serve] max_connections` for every bot.
     Engine { bot: String, error: EngineError },
     /// A dispatcher task panicked or was cancelled.
     Task(tokio::task::JoinError),
@@ -312,11 +312,11 @@ mod tests {
     use crate::DEFAULT_BOT;
 
     /// Chat-elements plan, CE-3, on the serve path: through the channel
-    /// `serve` opens for a company, with the real hub behind it, a reply
-    /// reaches the window whole: its elements and the company's labels, not
+    /// `serve` opens for a bot, with the real hub behind it, a reply
+    /// reaches the window whole: its elements and the bot's labels, not
     /// the text fallback.
     #[tokio::test]
-    async fn a_companys_reply_reaches_the_window_with_its_elements() {
+    async fn a_bot_s_reply_reaches_the_window_with_its_elements() {
         use nscore::chat::{Choice, Element, ElementId, Labels, Reply, Shape};
         use nscore::{Incoming, SessionId};
         let hub = nschannel_hub::Hub::new();
@@ -443,14 +443,14 @@ mod tests {
     /// single bot `acme` writes `acme.jsonl`. Labelling it before the set
     /// was loaded put acme's prompts in `local.jsonl`.
     #[test]
-    fn a_tenants_trace_is_named_for_the_tenant_not_the_default() {
+    fn a_bot_s_trace_is_named_for_the_bot_not_the_default() {
         let root = tempfile::tempdir().expect("tempdir");
         let set = bots::load_bots("[[bots]]\nid = \"acme\"\n", root.path()).expect("one overlay");
-        let tenant = pick_bot(set, None).expect("one tenant");
-        assert_ne!(tenant.id, DEFAULT_BOT, "the overlay names it");
+        let bot = pick_bot(set, None).expect("one bot");
+        assert_ne!(bot.id, DEFAULT_BOT, "the overlay names it");
 
         let dir = root.path().join("trace");
-        let named = trace_path(&dir.to_string_lossy(), Some(&tenant.id)).expect("a trace path");
+        let named = trace_path(&dir.to_string_lossy(), Some(&bot.id)).expect("a trace path");
         assert!(named.ends_with("acme.jsonl"), "{named}");
         let defaulted =
             trace_path(&dir.to_string_lossy(), Some(DEFAULT_BOT)).expect("a trace path");

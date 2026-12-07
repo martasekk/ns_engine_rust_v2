@@ -2163,6 +2163,29 @@ mod tests {
         }
     }
 
+    /// S5r. No text the page is served says tenant or company: the shell and its three assets.
+    #[tokio::test]
+    async fn no_page_text_says_tenant_or_company() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let admin = admin(dir.path());
+        let mut texts = vec![("the shell".to_string(), SHELL.to_lowercase())];
+        for (name, _, _) in ASSETS {
+            let served = route(&admin, &request("GET", &format!("/ui/{name}"), None, "")).await;
+            assert_eq!(served.status, 200, "{name}");
+            texts.push((
+                name.to_string(),
+                String::from_utf8(served.body)
+                    .expect("UTF-8")
+                    .to_lowercase(),
+            ));
+        }
+        for (name, text) in texts {
+            for word in ["tenant", "compan"] {
+                assert!(!text.contains(word), "{name} says {word}");
+            }
+        }
+    }
+
     /// S5i. The settings page writes config.toml only: it reads no bot from the address or
     /// the state, sends none with a save, and offers no bot to add or switch to.
     #[test]

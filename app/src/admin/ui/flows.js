@@ -2806,7 +2806,7 @@ async function loadShop() {
     }
     box.appendChild(t);
   };
-  const head = document.createElement('div'); head.textContent = body.company; box.appendChild(head);
+  const head = document.createElement('div'); head.textContent = body.shop; box.appendChild(head);
   table(body.customers.map(c => [c.name, c.email]));
   table(body.orders.map(o => [o.number, o.email.split('@')[0], o.state.replace('_', ' ')]));
 }

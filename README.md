@@ -136,17 +136,17 @@ ns-app admin      # a settings page on loopback, with a one-time token
 Provider and models, the listen addresses, and the credentials the process
 needs. It edits `config.toml` in place with its comments intact, and refuses
 any save that would not load — so a mistake is a message on screen rather
-than a process that will not start. The bots a company runs are `[[bots]]`
-entries in `config.toml`, edited by hand for now (`config.example.toml`,
-`docs/connecting-clients.md`). The page's company pages still edit
-`tenants/*.toml`, which nothing that runs the config reads; a `tenants/`
-folder is ignored.
+than a process that will not start. The bots it runs are `[[bots]]` entries
+in `config.toml`: the Bot tab adds them, renames them (a display name; the id
+never changes), removes them, and edits each one's model, persona, modules,
+flows and WhatsApp numbers (`config.example.toml`, `docs/connecting-clients.md`).
 
 The page links to a second one, **Flows**: an editor for the flows kept in
-`flows/<id>/<version>.json` beside the config. A flow narrows which of a
-company's tools the model is offered and names the details it still has to
-collect. A company runs one by naming it — `[library] flow = "<id>"`, the
-"Flow" field on the settings page. A save is always a new version file, and
+`flows/<id>/<version>.json` beside the config, or a bot's own in
+`bots/<id>/flows/`. A flow narrows which of a bot's tools the model is offered
+and names the details it still has to collect. A bot runs the one it names, its
+default flow — `flow = "<id>"` in its entry, or `[library] flow` — marked in the
+editor, where "make default" changes it. A save is always a new version file, and
 `ns-app` picks it up at its next restart. `docs/flows-spec.md` is the
 reference.
 
@@ -158,7 +158,7 @@ only whether each variable is set.
 
 ## Connecting things to it
 
-`ns-app serve` hosts many companies in one process, and each can be reached
+`ns-app serve` hosts all your bots in one process, and each can be reached
 four ways at once — a raw socket, a browser's WebSocket, a one-shot HTTP
 request, and a platform's signed webhook:
 
