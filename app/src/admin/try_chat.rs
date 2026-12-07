@@ -319,13 +319,17 @@ fn flow_of(body: &serde_json::Value) -> Result<FlowDef, TryError> {
     }
 }
 
-fn session_of(chat: &str) -> SessionId {
-    SessionId(format!("try-{chat}"))
+/// A test chat's session for one bot (S5f, owner's answer 9): `{bot}/try/{chat}`, as every
+/// session id starts with its bot; the shared library's editor is the one bot `local`. So one
+/// made-up customer talking to two bots is two sessions, each with its own log and flow state.
+fn session_of(bot: Option<&str>, chat: &str) -> SessionId {
+    SessionId(format!("{}/try/{chat}", bot.unwrap_or(crate::DEFAULT_BOT)))
 }
 
-/// The fact scope of a chat: its session id, as `serve` scopes facts per session.
+/// The fact scope of a chat: serve's own rule, the session id without its bot (`try/{chat}`). So
+/// every bot of one chat reads what the customer told any of them, as serve's bots do.
 fn scope_of(session: &SessionId) -> String {
-    session.0.clone()
+    crate::factory::fact_scope(session).to_string()
 }
 
 fn now() -> Timestamp {
@@ -714,7 +718,7 @@ async fn turn(
     let chat = admin.chats.chat(&id).await;
     // tokio Mutex held across the turn's awaits on purpose: it serializes this one chat's turns.
     let _serial = chat.turn.lock().await;
-    let session = session_of(&id);
+    let session = session_of(bot, &id);
     let scope = scope_of(&session);
     let on_before = flow_on(chat.store.as_ref(), &session).await?;
     let before = run_state(chat.store.as_ref(), &scope, &set, on_before.as_deref()).await?;
@@ -906,7 +910,7 @@ async fn state(
     let chat = admin.chats.chat(&id).await;
     // tokio Mutex held across the store's awaits on purpose: a hand edit never lands mid-turn.
     let _serial = chat.turn.lock().await;
-    let session = session_of(&id);
+    let session = session_of(bot.map(|(b, _)| b), &id);
     let scope = scope_of(&session);
     if let Some(set) = body.get("set") {
         // A key some flow of the chat names: the panel shows the chips of whichever flow is on.
@@ -1049,6 +1053,165 @@ mod tests {
             Some("triage")
         );
         assert_eq!(rest_flow(dir.path(), None), None);
+    }
+
+    /// S5f: a test chat's session starts with its bot, as every session id does; the shared
+    /// library's editor is the one bot `local`. Its facts are scoped as serve scopes them.
+    #[test]
+    fn a_test_chat_session_starts_with_its_bot() {
+        assert_eq!(session_of(Some("sales"), "c1").0, "sales/try/c1");
+        assert_eq!(session_of(None, "c1").0, "local/try/c1");
+        assert_eq!(scope_of(&session_of(Some("sales"), "c1")), "try/c1");
+        assert_eq!(
+            scope_of(&session_of(Some("sales"), "c1")),
+            scope_of(&session_of(Some("returns"), "c1")),
+            "one chat, one customer, whichever bot"
+        );
+    }
+
+    /// S5f: two bots, `sales` and `returns`, with no flows of their own.
+    fn sales_and_returns(root: &Path) {
+        std::fs::write(
+            root.join("config.toml"),
+            "[[bots]]\nid = \"sales\"\n[[bots]]\nid = \"returns\"\n",
+        )
+        .unwrap();
+    }
+
+    /// The value of `role` in a state's slots.
+    fn slot(state: &serde_json::Value, role: &str) -> serde_json::Value {
+        state["slots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["role"] == role)
+            .unwrap()["value"]
+            .clone()
+    }
+
+    /// The flow's view of `chat` for `bot`, with nothing set.
+    async fn view(admin: &Arc<super::super::Admin>, bot: &str, chat: &str) -> serde_json::Value {
+        let response = post(
+            admin,
+            &format!("/api/try/state?bot={bot}"),
+            serde_json::json!({ "chat": chat, "flow": order_flow() }),
+        )
+        .await;
+        assert_eq!(
+            response.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&response.body)
+        );
+        json_of(&response)
+    }
+
+    /// S5f (owner's answer 9): what the customer told one bot, the other bot of the same chat
+    /// reads, as serve's bots do.
+    #[tokio::test]
+    async fn one_chat_s_bots_share_what_the_customer_told_one() {
+        let dir = tempfile::tempdir().unwrap();
+        sales_and_returns(dir.path());
+        let admin = admin(
+            dir.path(),
+            scripted(vec![remember(
+                "customer.email",
+                "jana.novakova@example.com",
+            )]),
+        );
+        let told = post(
+            &admin,
+            "/api/try/turn?bot=sales",
+            serde_json::json!({ "chat": "c1", "flow": order_flow(), "text": "I'm jana.novakova@example.com" }),
+        )
+        .await;
+        assert_eq!(told.status, 200, "{}", String::from_utf8_lossy(&told.body));
+        let returns = view(&admin, "returns", "c1").await;
+        assert_eq!(slot(&returns, "email"), "jana.novakova@example.com");
+    }
+
+    /// S5f: one chat, two bots, two logs: a turn with `sales` writes `sales/try/c1` and nothing
+    /// under `returns/try/c1`.
+    #[tokio::test]
+    async fn each_bot_keeps_its_own_log_in_one_chat() {
+        let dir = tempfile::tempdir().unwrap();
+        sales_and_returns(dir.path());
+        let admin = admin(
+            dir.path(),
+            scripted(vec![remember(
+                "customer.email",
+                "jana.novakova@example.com",
+            )]),
+        );
+        let told = post(
+            &admin,
+            "/api/try/turn?bot=sales",
+            serde_json::json!({ "chat": "c1", "flow": order_flow(), "text": "hello" }),
+        )
+        .await;
+        assert_eq!(told.status, 200, "{}", String::from_utf8_lossy(&told.body));
+        let chat = admin.chats.chat("c1").await;
+        let sales = chat
+            .store
+            .load(&session_of(Some("sales"), "c1"))
+            .await
+            .unwrap();
+        let returns = chat
+            .store
+            .load(&session_of(Some("returns"), "c1"))
+            .await
+            .unwrap();
+        assert!(!sales.is_empty(), "the turn is in sales's log");
+        assert!(returns.is_empty(), "and in nobody else's");
+    }
+
+    /// S5f: another chat id is another customer: it reads nothing of the first.
+    #[tokio::test]
+    async fn another_chat_reads_nothing_of_it() {
+        let dir = tempfile::tempdir().unwrap();
+        sales_and_returns(dir.path());
+        let admin = admin(dir.path(), scripted(vec![]));
+        set_by_hand_for(
+            &admin,
+            "sales",
+            "c1",
+            "customer.email",
+            "jana.novakova@example.com",
+        )
+        .await;
+        assert_eq!(
+            slot(&view(&admin, "returns", "c1").await, "email"),
+            "jana.novakova@example.com"
+        );
+        assert_eq!(
+            slot(&view(&admin, "returns", "c2").await, "email"),
+            serde_json::Value::Null
+        );
+        assert_eq!(
+            slot(&view(&admin, "sales", "c2").await, "email"),
+            serde_json::Value::Null
+        );
+    }
+
+    async fn set_by_hand_for(
+        admin: &Arc<super::super::Admin>,
+        bot: &str,
+        chat: &str,
+        key: &str,
+        value: &str,
+    ) {
+        let response = post(
+            admin,
+            &format!("/api/try/state?bot={bot}"),
+            serde_json::json!({ "chat": chat, "flow": order_flow(), "set": { "key": key, "value": value } }),
+        )
+        .await;
+        assert_eq!(
+            response.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&response.body)
+        );
     }
 
     fn admin(root: &Path, model: ModelFactory) -> Arc<super::super::Admin> {

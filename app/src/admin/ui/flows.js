@@ -2485,7 +2485,13 @@ function highlight(what) {
 let chatOpen = false;
 let tryState = null;          // the server's last view: slots, actions, offered, missing, note
 let chatBusy = false;
-const chatId = 'c' + Math.random().toString(36).slice(2, 10);
+// The made-up customer's chat id, kept for this browser tab (S5f): switching the bot reloads the
+// page, and the same customer then talks to the next bot, which reads what they told the last one.
+// "new chat" makes a new one.
+const CHAT_KEY = 'ns_try_chat';
+const newChatId = () => 'c' + Math.random().toString(36).slice(2, 10);
+let chatId = sessionStorage.getItem(CHAT_KEY) || newChatId();
+sessionStorage.setItem(CHAT_KEY, chatId);
 
 function toggleChat() {
   chatOpen = !chatOpen;
@@ -2724,6 +2730,8 @@ async function postTurn(text, answer) {
 
 async function resetChat() {
   await api('/api/try/reset', { method: 'POST', body: JSON.stringify({ chat: chatId }) });
+  chatId = newChatId();
+  sessionStorage.setItem(CHAT_KEY, chatId);
   $('log').innerHTML = '';
   liveElements = [];
   mapTurns = []; mapTurnIx = -1;

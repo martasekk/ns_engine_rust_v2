@@ -1113,7 +1113,7 @@ fn scope_mapping(serve: bool) -> Arc<dyn Fn(&SessionId) -> String + Send + Sync>
 /// bot (`sales/web/u1` → `web/u1`), so the bots of one company share what they
 /// learn about one customer. The channel stays in the scope, so a WhatsApp customer
 /// and a web user never share facts. An id with no `/` is its own scope.
-fn fact_scope(sid: &SessionId) -> &str {
+pub(crate) fn fact_scope(sid: &SessionId) -> &str {
     sid.0
         .split_once('/')
         .map_or(sid.0.as_str(), |(_bot, rest)| rest)
