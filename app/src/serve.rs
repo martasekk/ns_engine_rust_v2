@@ -66,8 +66,7 @@ pub(crate) async fn serve_shard(mut set: Vec<tenant::BotConfig>, max_requests: O
         }
         // The same swap the base config gets: NS_PROVIDER=ollama ns-app.
         bot.app
-            .llm
-            .apply_overrides(env_override("NS_PROVIDER"), env_override("NS_MODEL"));
+            .apply_llm_overrides(env_override("NS_PROVIDER"), env_override("NS_MODEL"));
     }
     // `[serve]` and the shard ceiling are read from the one `config.toml`
     // every bot parses, and a `[[bots]]` entry cannot set them, so any

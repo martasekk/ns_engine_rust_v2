@@ -177,7 +177,9 @@ pub fn remote_encoder(
     else {
         return Err("[recall] encoder is \"local\"".to_string());
     };
-    let target = cfg.llm.role(crate::config::Role::Emitter)?;
+    // S5b: config.toml's account, not a bot's own `model`: the store is shared, so one bot on
+    // another provider must not send every bot's embeddings there.
+    let target = cfg.shared_llm().role(crate::config::Role::Emitter)?;
     let api_key = target
         .key()
         .ok_or_else(|| format!("{} is not set", target.api_key_env))?;

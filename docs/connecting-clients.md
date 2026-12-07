@@ -67,13 +67,19 @@ persona_text = "You are Acme's support assistant. Be brief and concrete."
 # persona = "support-brief"      # or a file from personas/; persona_text beats it
 # flow = "booking"               # a flow from flows/
 # modules = ["orders"]           # replaces [library] modules ([] means none)
+# model = "mistral:mistral-small-latest"   # replaces [llm.emitter] model for this bot
 
 [auth]
 signing_key_envs = ["NS_SIGNING_KEY_ACME"]   # named, never held in the file
 ```
 
 A field a bot leaves out takes the value `config.toml` has (`[persona] text`, `[library]`). Every
-bot shares the rest of the file: one `[store]`, one `[llm]`, one `[auth]`. Each bot learns into its
+bot shares the rest of the file: one `[store]`, one `[llm]`, one `[auth]`. A bot's `model`
+(`"model-id"` or `"provider:model-id"`) replaces `[llm.emitter] model` for that bot only; a prefix
+naming another provider brings that provider's endpoint and key variable and drops the emitter's
+reasoning, sampling and token-cap settings. The summarizer follows it unless `[llm.summarizer]
+model` is set, and `NS_MODEL` still overrides every bot. The store's hosted encoder and the judge
+stay on `config.toml`'s `[llm]` whatever a bot names. Each bot learns into its
 own files, `learned.<id>.toml` and `evolution-ledger.<id>.json` beside the `[evolution]` paths. Every
 session id starts with its bot (`<id>/web/...`, `<id>/whatsapp/...`, `<id>/shared/...` for a
 shared-auth client, `<id>/cli/...` for the terminal), and each bot, one alone included, learns only

@@ -2721,8 +2721,7 @@ fn live_bot(
     }
     tenant
         .app
-        .llm
-        .apply_overrides(env.provider.clone(), env.model.clone());
+        .apply_llm_overrides(env.provider.clone(), env.model.clone());
     refuse_for_live(&tenant.app, env)?;
     if let Some(db) = db {
         tenant.app.store.path = db.display().to_string();

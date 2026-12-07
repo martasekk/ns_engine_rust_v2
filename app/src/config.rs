@@ -90,6 +90,12 @@ pub struct AppConfig {
     /// alone. Resolved by `tenant::load_bots`.
     #[serde(default)]
     pub bots: Vec<BotSection>,
+    /// config.toml's `[llm]`, kept when a bot's own `model` replaced the emitter's in `llm`
+    /// (single-company plan, S5b). Never read from the file: `tenant::load_bots` fills it. Read
+    /// through [`AppConfig::shared_llm`] by what serves every bot on one account: the store's
+    /// hosted encoder and the judge.
+    #[serde(skip)]
+    pub shared_llm: Option<LlmConfig>,
 }
 
 /// One `[[bots]]` entry: what one bot sets for itself. A field left out takes this file's value
@@ -125,6 +131,11 @@ pub struct BotSection {
     /// Whether a web or TCP token may name this bot. `false` for a bot reached only by WhatsApp.
     #[serde(default = "default_true")]
     pub web: bool,
+    /// `"model-id"` or `"provider:model-id"`, in place of `[llm.emitter] model` for this bot
+    /// only (S5b). Blank is no model. The summarizer follows it unless `[llm.summarizer] model`
+    /// is set; `NS_MODEL` still overrides it.
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 /// The startup line for a catalogue behind the router: the chat tier carries
@@ -1265,7 +1276,7 @@ impl Default for LlmConfig {
     }
 }
 
-#[derive(Debug, serde::Deserialize)]
+#[derive(Debug, serde::Deserialize, Clone)]
 pub struct LlmConfig {
     /// Named preset — `ns-app providers` lists them. Supplies base_url,
     /// api_key_env, a default model, the provider's rate limit and whether
@@ -1872,6 +1883,21 @@ impl EvolutionSection {
 }
 
 impl AppConfig {
+    /// config.toml's `[llm]`: the account every bot shares, whatever model a bot names for
+    /// itself (S5b). The store's hosted encoder and the judge read this, never `llm`.
+    pub fn shared_llm(&self) -> &LlmConfig {
+        self.shared_llm.as_ref().unwrap_or(&self.llm)
+    }
+
+    /// `NS_PROVIDER` / `NS_MODEL` over both `llm` and the shared `[llm]` kept beside it, so the
+    /// override reaches every bot and what they share alike.
+    pub fn apply_llm_overrides(&mut self, provider: Option<String>, model: Option<String>) {
+        if let Some(shared) = &mut self.shared_llm {
+            shared.apply_overrides(provider.clone(), model.clone());
+        }
+        self.llm.apply_overrides(provider, model);
+    }
+
     pub fn parse(toml_text: &str) -> Result<AppConfig, String> {
         let parsed: AppConfig = toml::from_str(toml_text).map_err(|e| e.to_string())?;
         parsed.refuse_retired_keys(toml_text)?;

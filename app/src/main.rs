@@ -117,8 +117,7 @@ async fn main() {
         });
         // The same swap the terminal gets: NS_PROVIDER=ollama ns-app evolve.
         bot.app
-            .llm
-            .apply_overrides(env_override("NS_PROVIDER"), env_override("NS_MODEL"));
+            .apply_llm_overrides(env_override("NS_PROVIDER"), env_override("NS_MODEL"));
         std::process::exit(cli::evolve(&bot, &flags, schema_profile).await);
     }
 
@@ -177,8 +176,7 @@ async fn main() {
     });
     // The same swap the base config gets: NS_PROVIDER=ollama ns-app.
     bot.app
-        .llm
-        .apply_overrides(env_override("NS_PROVIDER"), env_override("NS_MODEL"));
+        .apply_llm_overrides(env_override("NS_PROVIDER"), env_override("NS_MODEL"));
     let bot = bot;
     // S4: the terminal's session starts with its bot, as every session does.
     let mode = factory::Mode::Cli {

@@ -850,6 +850,29 @@ async fn connect_pointer(
     Ok(tools)
 }
 
+/// The endpoint and key the paid judge uses: config.toml's emitter account, whatever model this
+/// bot names for itself (S5b). A bot without its own `model` is that account already, so its
+/// emitter and key come back as they are. `None`, said on stderr, when the shared account does
+/// not resolve or has no key: the judge is skipped, the rest of the pass is not.
+fn judge_account(cfg: &AppConfig, emitter: &RoleTarget, key: &str) -> Option<(RoleTarget, String)> {
+    let Some(shared) = &cfg.shared_llm else {
+        return Some((emitter.clone(), key.to_string()));
+    };
+    match shared.role(Role::Emitter) {
+        Ok(target) => match target.key() {
+            Some(key) => Some((target, key)),
+            None => {
+                eprintln!("{} is not set — judge skipped.", target.api_key_env);
+                None
+            }
+        },
+        Err(e) => {
+            eprintln!("judge skipped: {e}");
+            None
+        }
+    }
+}
+
 /// Resolve a role, or refuse: an unknown provider or a missing model must
 /// not fall back silently to someone else's endpoint.
 pub(crate) fn role(cfg: &AppConfig, role: Role) -> Result<RoleTarget, StartupError> {
@@ -990,26 +1013,38 @@ pub(crate) fn build_pass(
             // M11 T1.3: the paid judge, and only when `[models] judge_model`
             // names one. `for_model` is the gate — `None` in, `None` out —
             // so an unset id cannot reach a request, and `pass` is handed
-            // back unchanged. It rides the emitter's endpoint, key and
-            // throttle because it is the same provider account; what makes
-            // it not a role is that it is added here, to the idle pass, and
-            // nowhere a turn can see it.
+            // back unchanged. It rides config.toml's emitter endpoint, key
+            // and throttle because it is the same provider account; what
+            // makes it not a role is that it is added here, to the idle
+            // pass, and nowhere a turn can see it. S5b: config.toml's, not a
+            // bot's own `model`, so one bot on another provider does not
+            // send every grade there.
             let mut pass = pass;
-            if let Some(judge) = nsevolution::client_eval::ClientEvaluator::for_model(
-                cfg.models.judge_model.as_deref(),
-                crate::client_for(emitter, transport.clone(), &key, trace_bot)
-                    .with_usage_sink(judge_sink.clone(), "judge"),
-                |c| nsevolution::client_eval::JudgeConfig {
-                    // Sonnet 5's shape, and harmless on anything else: no
-                    // sampling key at all, one short reasoning block, a
-                    // 1,024-token cap on a two-field answer.
-                    unsampled: true,
-                    structured_output: nsllm::provider::for_base_url(emitter.base_url_or_default())
+            let account = cfg
+                .models
+                .judge_model
+                .as_ref()
+                .and_then(|_| judge_account(cfg, emitter, &key));
+            let judge = account.and_then(|(judge_target, judge_key)| {
+                nsevolution::client_eval::ClientEvaluator::for_model(
+                    cfg.models.judge_model.as_deref(),
+                    crate::client_for(&judge_target, transport.clone(), &judge_key, trace_bot)
+                        .with_usage_sink(judge_sink.clone(), "judge"),
+                    |c| nsevolution::client_eval::JudgeConfig {
+                        // Sonnet 5's shape, and harmless on anything else: no
+                        // sampling key at all, one short reasoning block, a
+                        // 1,024-token cap on a two-field answer.
+                        unsampled: true,
+                        structured_output: nsllm::provider::for_base_url(
+                            judge_target.base_url_or_default(),
+                        )
                         .is_some_and(|p| p.structured_output),
-                    ..c
-                },
-                nsevolution::evaluate::SymbolicEvaluator { cfg: evaluate_cfg },
-            ) {
+                        ..c
+                    },
+                    nsevolution::evaluate::SymbolicEvaluator { cfg: evaluate_cfg },
+                )
+            });
+            if let Some(judge) = judge {
                 eprintln!(
                     "judge: {} grades up to {} turns per idle pass, κ-gated at {:.2}.",
                     cfg.models.judge_model.as_deref().unwrap_or_default(),
@@ -2057,5 +2092,28 @@ mod tests {
             let read = store.facts(&scope(other), "").await.expect("a read");
             assert!(read.is_empty(), "{other} must not see u1's web fact");
         }
+    }
+    /// S5b: the paid judge grades on config.toml's emitter account, not on the model a bot
+    /// names for itself; a bot without its own model hands its emitter and key over unchanged.
+    #[test]
+    fn the_judge_runs_on_shared_llm_not_the_bot_s_model() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let text = "[llm]\nprovider = \"ollama\"\n[llm.emitter]\nmodel = \"shop-model\"\n\
+                    [[bots]]\nid = \"returns\"\nmodel = \"mistral:mistral-small-latest\"\n\
+                    [[bots]]\nid = \"plain\"\n";
+        let bots = crate::tenant::load_bots(text, dir.path()).expect("loads");
+        let returns = role(&bots[0].app, Role::Emitter).expect("resolves");
+        assert_eq!(
+            returns.api_key_env, "MISTRAL_API_KEY",
+            "the bot itself runs on Mistral"
+        );
+        let (judge, key) =
+            judge_account(&bots[0].app, &returns, "mistral-key").expect("a local account");
+        assert_eq!(judge.base_url_or_default(), "http://localhost:11434");
+        assert_eq!(key, "local", "config.toml's key, not the bot's");
+        let plain = role(&bots[1].app, Role::Emitter).expect("resolves");
+        let (same, key) = judge_account(&bots[1].app, &plain, "its-key").expect("its own");
+        assert_eq!(same.model, plain.model);
+        assert_eq!(key, "its-key");
     }
 }

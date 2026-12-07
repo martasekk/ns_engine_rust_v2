@@ -287,6 +287,39 @@ pub(crate) fn load_overlay(
     })
 }
 
+/// A `[[bots]]` entry's `model` over config.toml's `[llm]` (single-company plan, S5b).
+///
+/// It replaces `[llm.emitter] model`, so the summarizer follows it unless `[llm.summarizer]`
+/// names its own. A `provider:` prefix naming another provider than config.toml's emitter
+/// resolves to also clears what belongs to the provider left behind, as `NS_PROVIDER` does: the
+/// emitter's `base_url`, `api_key_env` and shape, and the same of a summarizer that follows it.
+/// The prefix then picks the endpoint and the key variable.
+// shortcut: a bot's model keeps config.toml's emitter shape; upgrade when two bots need different shapes.
+pub(crate) fn apply_bot_model(llm: &mut crate::config::LlmConfig, model: &str) {
+    if let (Some(wanted), _) = nsllm::provider::split_model(model) {
+        let current = llm
+            .role(crate::config::Role::Emitter)
+            .ok()
+            .and_then(|t| nsllm::provider::for_base_url(t.base_url_or_default()));
+        if !matches!(current, Some(c) if c.name == wanted.name) {
+            let follows = llm.summarizer.model.is_none();
+            let mut roles = vec![&mut llm.emitter];
+            if follows {
+                roles.push(&mut llm.summarizer);
+            }
+            for s in roles {
+                s.base_url = None;
+                s.api_key_env = None;
+                s.reasoning = None;
+                s.max_tokens = None;
+                s.sampling = None;
+                s.thinking = None;
+            }
+        }
+    }
+    llm.emitter.model = Some(model.to_string());
+}
+
 /// Every bot `config.toml` configures (single-company plan, S3), in the order it lists them.
 ///
 /// No `[[bots]]`, or `bots = []`, is one bot `local` from the file alone, with today's
@@ -372,6 +405,17 @@ pub(crate) fn load_bots(base_text: &str, root: &Path) -> Result<Vec<BotConfig>, 
         }
         if let Some(modules) = bot.modules {
             app.library.modules = modules;
+        }
+        // S5b: the bot's own model; config.toml's `[llm]` is kept for what every bot shares.
+        if let Some(model) = bot
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+        {
+            let shared = app.llm.clone();
+            apply_bot_model(&mut app.llm, model);
+            app.shared_llm = Some(shared);
         }
         let (learned, ledger) = bot_paths(&app.evolution, &bot.id);
         app.evolution.learned_path = learned;
@@ -2015,5 +2059,170 @@ mod tests {
             bots.iter().map(wide).collect::<Vec<_>>(),
             vec![true, false, false]
         );
+    }
+
+    /// S5b: the shared sections without an `[llm]`, which each model test writes itself.
+    const MODEL_BASE: &str = "[store]\npath = \"ns.sqlite\"\n";
+
+    /// S5b: config.toml's `[llm]` with an emitter key variable and shape, and three bots: one on
+    /// its own model with the same provider, one on another provider, one with none.
+    fn bot_models(dir: &Path, extra: &str) -> Vec<BotConfig> {
+        let text = format!(
+            "{MODEL_BASE}[llm]\nprovider = \"openrouter\"\n\
+             [llm.emitter]\nmodel = \"shop/default\"\napi_key_env = \"SHOP_KEY\"\n\
+             reasoning = \"low\"\nmax_tokens = 900\n{extra}\
+             [[bots]]\nid = \"sales\"\nmodel = \"shop/sales\"\n\
+             [[bots]]\nid = \"returns\"\nmodel = \"mistral:mistral-small-latest\"\n\
+             [[bots]]\nid = \"plain\"\n"
+        );
+        load_bots(&text, dir).expect("loads")
+    }
+
+    fn emitter(bot: &BotConfig) -> crate::config::RoleTarget {
+        bot.app
+            .llm
+            .role(crate::config::Role::Emitter)
+            .expect("resolves")
+    }
+
+    /// S5b: a bot's `model` is its emitter's; a bot without one keeps config.toml's, and so does
+    /// a bot listed after one that set its own.
+    #[test]
+    fn a_bot_s_model_replaces_the_emitter_s_and_the_next_bot_keeps_config_toml_s() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bots = bot_models(dir.path(), "");
+        assert_eq!(emitter(&bots[0]).model, "shop/sales");
+        assert_eq!(
+            emitter(&bots[0]).api_key_env,
+            "SHOP_KEY",
+            "same provider, same key"
+        );
+        assert_eq!(bots[0].app.llm.emitter.reasoning.as_deref(), Some("low"));
+        assert_eq!(emitter(&bots[2]).model, "shop/default");
+        assert!(
+            bots[2].app.shared_llm.is_none(),
+            "no model of its own, nothing kept aside"
+        );
+    }
+
+    /// S5b: a `provider:` prefix brings that provider's endpoint and key variable, even with
+    /// `[llm.emitter] api_key_env` set in config.toml.
+    #[test]
+    fn a_prefixed_bot_model_brings_its_provider_s_endpoint_and_key() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bots = bot_models(dir.path(), "");
+        let returns = emitter(&bots[1]);
+        assert_eq!(returns.model, "mistral-small-latest");
+        assert_eq!(returns.base_url.as_deref(), Some("https://api.mistral.ai"));
+        assert_eq!(returns.api_key_env, "MISTRAL_API_KEY");
+    }
+
+    /// S5b: a bot that moves to another provider leaves config.toml's reasoning and token cap
+    /// behind, as `NS_PROVIDER` does; one that stays keeps them.
+    #[test]
+    fn a_bot_on_another_provider_drops_the_emitter_s_shape() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bots = bot_models(dir.path(), "");
+        assert_eq!(bots[1].app.llm.emitter.reasoning, None);
+        assert_eq!(bots[1].app.llm.emitter.max_tokens, None);
+        assert_eq!(bots[0].app.llm.emitter.max_tokens, Some(900));
+    }
+
+    /// S5b: what every bot shares stays on config.toml's account whatever a bot names: the
+    /// store's hosted encoder and the judge read `shared_llm()`. The first bot being the one on
+    /// another provider changes nothing, and neither does the order.
+    #[test]
+    fn a_bot_s_model_leaves_the_store_and_encoder_on_shared_llm() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let text = |first: &str, second: &str| {
+            format!(
+                "{MODEL_BASE}[llm]\nprovider = \"openrouter\"\n\
+                 [llm.emitter]\nmodel = \"shop/default\"\napi_key_env = \"SHOP_KEY\"\n\
+                 [recall]\nencoder = \"remote\"\nembed_model = \"shop/embed\"\n\
+                 rerank_model = \"shop/rerank\"\n\
+                 {first}{second}"
+            )
+        };
+        let mistral = "[[bots]]\nid = \"returns\"\nmodel = \"mistral:mistral-small-latest\"\n";
+        let plain = "[[bots]]\nid = \"plain\"\n";
+        for order in [text(mistral, plain), text(plain, mistral)] {
+            let bots = load_bots(&order, dir.path()).expect("loads");
+            for bot in &bots {
+                let shared = bot
+                    .app
+                    .shared_llm()
+                    .role(crate::config::Role::Emitter)
+                    .expect("resolves");
+                assert_eq!(shared.model, "shop/default", "{}", bot.id);
+                assert_eq!(shared.api_key_env, "SHOP_KEY", "{}", bot.id);
+                assert!(
+                    !shared.base_url_or_default().contains("mistral"),
+                    "{}: {}",
+                    bot.id,
+                    shared.base_url_or_default()
+                );
+                // The encoder itself asks for config.toml's key variable (unset here).
+                let refused = crate::models::remote_encoder(&bot.app)
+                    .err()
+                    .expect("no key in the test environment");
+                assert!(refused.contains("SHOP_KEY"), "{}: {refused}", bot.id);
+            }
+        }
+    }
+
+    /// S5b: the summarizer follows a bot's model, prefix included, unless config.toml names the
+    /// summarizer's own.
+    #[test]
+    fn the_summarizer_follows_a_bot_s_model_unless_config_names_one() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let summarizer = |bot: &BotConfig| {
+            bot.app
+                .llm
+                .role(crate::config::Role::Summarizer)
+                .expect("resolves")
+        };
+        let follows = bot_models(dir.path(), "");
+        assert_eq!(summarizer(&follows[0]).model, "shop/sales");
+        assert_eq!(summarizer(&follows[1]).model, "mistral-small-latest");
+        assert_eq!(summarizer(&follows[1]).api_key_env, "MISTRAL_API_KEY");
+        let own = bot_models(dir.path(), "[llm.summarizer]\nmodel = \"shop/summary\"\n");
+        // Every bot's summarizer is then config.toml's, the one on Mistral included.
+        let plain = summarizer(&own[2]);
+        for bot in &own {
+            assert_eq!(summarizer(bot).model, "shop/summary", "{}", bot.id);
+            assert_eq!(summarizer(bot).api_key_env, plain.api_key_env, "{}", bot.id);
+            assert_eq!(summarizer(bot).base_url, plain.base_url, "{}", bot.id);
+        }
+    }
+
+    /// S5b: a blank `model` is no model, as a blank `persona_text` is no text.
+    #[test]
+    fn a_blank_bot_model_is_no_model() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let text = format!(
+            "{MODEL_BASE}[llm]\nprovider = \"openrouter\"\n[llm.emitter]\nmodel = \"shop/default\"\n\
+             [[bots]]\nid = \"sales\"\nmodel = \"  \"\n"
+        );
+        let bots = load_bots(&text, dir.path()).expect("loads");
+        assert_eq!(emitter(&bots[0]).model, "shop/default");
+        assert!(bots[0].app.shared_llm.is_none());
+    }
+
+    /// S5b: `NS_MODEL` still overrides every bot, its own model included, and what they share.
+    #[test]
+    fn ns_model_still_overrides_every_bot() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut bots = bot_models(dir.path(), "");
+        for bot in &mut bots {
+            bot.app
+                .apply_llm_overrides(None, Some("ops/override".into()));
+            assert_eq!(emitter(bot).model, "ops/override", "{}", bot.id);
+            let shared = bot
+                .app
+                .shared_llm()
+                .role(crate::config::Role::Emitter)
+                .expect("resolves");
+            assert_eq!(shared.model, "ops/override", "{}", bot.id);
+        }
     }
 }
