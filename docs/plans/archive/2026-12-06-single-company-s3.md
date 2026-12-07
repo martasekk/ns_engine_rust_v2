@@ -1,5 +1,7 @@
 # S3 spec: `[[bots]]` replaces `tenants/` (single-company plan, step S3)
 
+**Archived 7 Dec:** built and merged into main; step state is in `../2026-12-06-single-company.md` §8.
+
 State: **built 6 Dec** in four commits (S3b-1 and S3b-2 landed as one; see the step table in `2026-12-06-single-company.md`). Approved by the owner as written, 6 Dec (section 0's five decisions and section 6's test list). Base `main` 3a82056. Line numbers are from HEAD. Read-only research: nothing
 compiled or run. Packages: `ns-app`, `ns-datastore`, `ns-evolution`.
 
