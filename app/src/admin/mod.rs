@@ -1093,6 +1093,31 @@ mod tests {
         assert!(!html.contains("<iframe"), "no editor in a frame");
     }
 
+    /// S5i. The settings page writes config.toml only: it reads no company from the address or
+    /// the state, sends none with a save, and offers no company to add or switch to.
+    #[test]
+    fn the_settings_script_reads_no_company() {
+        for gone in [
+            r#"get("company")"#,
+            "company:",
+            "state.companies",
+            "state.summaries",
+            "state.company",
+            "/api/company",
+            "switchCompany",
+            "tenants/",
+        ] {
+            assert!(
+                !SETTINGS_JS.contains(gone),
+                "settings.js still holds {gone}"
+            );
+        }
+        assert!(
+            SETTINGS_JS.contains(r#"api("/api/settings", { values })"#),
+            "a save sends its values alone"
+        );
+    }
+
     /// S5e. The shell offers "Shared library" beside the bots and picks none by itself, and
     /// neither the shell nor the served editor asks for a company any more.
     #[tokio::test]
