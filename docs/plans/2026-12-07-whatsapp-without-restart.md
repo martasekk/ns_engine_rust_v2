@@ -1,8 +1,9 @@
 # WhatsApp customers kept by their number, nothing they send lost, and WhatsApp changes without a restart
 
 State: **Drafted 7 Dec. Revised the same day to an independent review (section 8) and to the owner's answers to
-Q1-Q6 (section 0). The owner took every recommended answer to N1-N13 the same day (sections 0 and 6). Approved;
-not built.** Base: branch `s5-owner-answers` at `31dba09`. Line numbers are on that HEAD. Build after
+Q1-Q6 (section 0). The owner took every recommended answer to N1-N13 the same day (sections 0 and 6). Approved.
+Building on branch `whatsapp-without-restart` (from main at `9762c18`, after S5 merged), 7 Dec: D1 done; see the
+progress table in section 5.** Base: branch `s5-owner-answers` at `31dba09`. Line numbers are on that HEAD. Build after
 S5 is merged. Read-only research: nothing was compiled or run for this spec.
 
 Packages: `ns-app`, `crates/core`, `crates/memory-sqlite`, `crates/channel-http`, `crates/channel-hub`,
@@ -254,6 +255,12 @@ builder run does one step and stops there. Fast loop per step: `cargo check -p <
 | W3 | app, channel-http | What the files want, as plain data |
 | W4 | app | The watcher |
 | W5 | app, docs | The page's wording, the docs, the manual check |
+
+**Progress**
+
+| Step | State | Commit | Notes |
+|---|---|---|---|
+| D1 | done 7 Dec | see `git log` | `open` pins `synchronous = FULL` beside WAL; `append` writes a turn's events in one transaction (`tx.commit`, rolled back when dropped). New tests `a_store_opens_with_full_synchronous_writes` (a guard: it passes without the change, the pragma was already `FULL`) and `a_turn_s_events_are_saved_together_or_not_at_all` (by reading: before D1 the first two events of the batch stayed; not run against the old code). No existing test changed |
 
 ### D1 (`crates/memory-sqlite`): crash safety pinned, a turn saved whole
 

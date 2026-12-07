@@ -374,6 +374,10 @@ impl SqliteStore {
         let conn = Connection::open(path).map_err(io_err)?;
         conn.pragma_update(None, "journal_mode", "WAL")
             .map_err(io_err)?;
+        // WhatsApp plan D1: pinned, not left to SQLite's default. With WAL, `FULL` syncs the log
+        // at every commit, so a committed write survives a power cut, not only a crash.
+        conn.pragma_update(None, "synchronous", "FULL")
+            .map_err(io_err)?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS events (
                  session_id TEXT NOT NULL,
@@ -1162,8 +1166,12 @@ fn fts_query(query: &str) -> Option<String> {
 #[async_trait]
 impl MemoryStore for SqliteStore {
     async fn append(&self, session: &SessionId, events: &[Event]) -> Result<(), StoreError> {
-        let conn = self.conn.lock().await;
-        let max_id: Option<u64> = conn
+        let mut conn = self.conn.lock().await;
+        // WhatsApp plan D1: one transaction, so a turn's events are stored together or not at
+        // all; a crash or a failed insert never leaves half a turn. Dropped without a commit, it
+        // rolls back.
+        let tx = conn.transaction().map_err(io_err)?;
+        let max_id: Option<u64> = tx
             .query_row(
                 "SELECT MAX(id) FROM events WHERE session_id = ?1",
                 [&session.0],
@@ -1172,7 +1180,7 @@ impl MemoryStore for SqliteStore {
             .map_err(io_err)?;
         let floor = max_id.unwrap_or(0);
         for e in events.iter().filter(|e| e.id.0 > floor) {
-            conn.execute(
+            tx.execute(
                 "INSERT INTO events (session_id, id, parent, prev_hash, turn, at, kind_json)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 rusqlite::params![
@@ -1187,7 +1195,7 @@ impl MemoryStore for SqliteStore {
             )
             .map_err(io_err)?;
         }
-        Ok(())
+        tx.commit().map_err(io_err)
     }
 
     async fn load(&self, session: &SessionId) -> Result<Vec<Event>, StoreError> {
@@ -1896,6 +1904,37 @@ mod tests {
         // re-append the WHOLE log: event 1 must be skipped, event 2 stored
         store.append(&sid, log.events()).await.unwrap();
         assert_eq!(store.load(&sid).await.unwrap().len(), 2);
+    }
+
+    /// WhatsApp plan D1: a guard, not a fix. Both pragmas already read back as wanted before D1
+    /// (bundled SQLite's default `synchronous` is `FULL`); this keeps a later change from
+    /// lowering either without a failing test.
+    #[tokio::test]
+    async fn a_store_opens_with_full_synchronous_writes() {
+        let (_d, store) = tmp_store();
+        let conn = store.conn.lock().await;
+        let journal: String = conn
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
+        let synchronous: i64 = conn
+            .query_row("PRAGMA synchronous", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(journal.to_lowercase(), "wal");
+        assert_eq!(synchronous, 2, "2 is FULL");
+    }
+
+    /// WhatsApp plan D1: a batch whose third event repeats an id fails, and none of it is stored.
+    #[tokio::test]
+    async fn a_turn_s_events_are_saved_together_or_not_at_all() {
+        let (_d, store) = tmp_store();
+        let sid = SessionId("s".into());
+        let mut log = EventLog::new(sid.clone());
+        log.append(1, Timestamp(1), EventKind::UserSaid { text: "a".into() });
+        log.append(1, Timestamp(2), EventKind::Replied { text: "b".into() });
+        let mut batch = log.events().to_vec();
+        batch.push(batch[1].clone());
+        assert!(store.append(&sid, &batch).await.is_err());
+        assert_eq!(store.load(&sid).await.unwrap(), vec![]);
     }
 
     #[tokio::test]
