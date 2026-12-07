@@ -32,13 +32,13 @@ pub(crate) const SECRETS_FILE: &str = ".env";
 
 /// The path of a reference the admin makes itself, for a variable its own test chat reads (U-D4).
 /// Listed on the Keys tab, but no owner of the key: it makes nothing shared, and it does not stop a
-/// company from removing a key it names.
+/// bot from removing a key it names.
 pub(crate) const TEST_CHAT_PATH: &str = "the test chat (a fixed name, not a setting)";
 
 /// One place in the configuration that names a variable.
 ///
 /// The page needs the place and not just the name: a key is picked for a
-/// company on one tab and its consequences land on another, and a row that
+/// bot on one tab and its consequences land on another, and a row that
 /// said only "used somewhere" would leave an operator opening files to find
 /// out where.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -185,7 +185,7 @@ pub(crate) fn status(dir: &Path, wanted: &[Reference]) -> Vec<SecretStatus> {
 /// holds that nothing names yet.
 ///
 /// An unreferenced entry is listed rather than hidden because minting a key
-/// before the company that will use it is the normal order of work, and a
+/// before the bot that will use it is the normal order of work, and a
 /// key that vanished after being saved would read as a save that failed.
 ///
 /// Only the *file* is enumerated, never the environment. A page that listed
@@ -366,7 +366,7 @@ mod tests {
         std::env::remove_var("NS_TEST_ADMIN_KEY_F");
     }
 
-    /// A key minted before the company that will use it exists is the
+    /// A key minted before the bot that will use it exists is the
     /// normal order of work. The vault says so; `status` still does not,
     /// because the form only draws what the config names.
     #[test]

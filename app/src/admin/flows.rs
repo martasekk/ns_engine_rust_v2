@@ -1,5 +1,5 @@
 //! The operator's Flows page: list, read, check and save flows. A flow holds no code and no URLs,
-//! so the worst a bad save does is narrow one company's tools.
+//! so the worst a bad save does is narrow one bot's tools.
 
 use nschannel_http::http::{Request, Response};
 use nscore::flow::{FlowDef, FlowError, FlowSet, Guard, CLOSING, GENERAL, REST};
@@ -88,7 +88,7 @@ pub(super) fn route(admin: &super::Admin, request: &Request) -> Option<Response>
         return Some(Response::refused(404));
     }
     let id = segments[0];
-    if !crate::tenant::valid_library_name(id) {
+    if !crate::bots::valid_library_name(id) {
         return Some(super::bad_request(format!(
             "{id:?} is not a usable flow name: letters, digits, - and _ only"
         )));
@@ -247,11 +247,11 @@ fn save_flow(
     )
 }
 
-/// What is worth saying about the company's flows as a graph after a save (flow handoffs plan):
+/// What is worth saying about the bot's flows as a graph after a save (flow handoffs plan):
 /// `FlowSet::warnings` (an edge to a flow that is missing or switched off, a forget of a role the
 /// target lacks, a rest flow that is not there), and each edge of a cycle on which no edge forgets
 /// anything, since every flow on it will find the details it asked for still filled when the
-/// conversation comes round again. A company whose flows do not load says nothing here; the save
+/// conversation comes round again. A bot whose flows do not load says nothing here; the save
 /// itself already succeeded.
 fn graph_warnings(root: &std::path::Path, rest: Option<String>) -> Vec<String> {
     let Ok(listed) = flowlib::list(root) else {
@@ -342,7 +342,7 @@ fn delete_version(root: &std::path::Path, id: &str, n: &str) -> Response {
         return Response::json(
             409,
             &serde_json::json!({ "error": format!(
-                "version {version} is the only version of {id}; delete the flow's directory by hand if you mean to remove it, after taking it off every company that names it"
+                "version {version} is the only version of {id}; delete the flow's directory by hand if you mean to remove it, after taking it off every bot that names it"
             ) }),
         );
     }
@@ -498,7 +498,7 @@ pub(super) fn check_flow(body: &serde_json::Value) -> Report {
     }
     for action in &flow.actions {
         warnings.push(format!(
-            "action `{}` offers tool `{}`: the company must have a tool by that name (its own, a module's, or a built-in one), or nothing is offered",
+            "action `{}` offers tool `{}`: the bot must have a tool by that name (its own, a module's, or a built-in one), or nothing is offered",
             action.name, action.component
         ));
     }
@@ -633,7 +633,7 @@ mod tests {
             &"action `buy` waits for intent `purchase`: v2 has no intent classifier yet, so it is never offered".to_string()
         ));
         assert!(report.warnings.contains(
-            &"action `buy` offers tool `shop`: the company must have a tool by that name (its own, a module's, or a built-in one), or nothing is offered".to_string()
+            &"action `buy` offers tool `shop`: the bot must have a tool by that name (its own, a module's, or a built-in one), or nothing is offered".to_string()
         ));
         assert!(!report
             .warnings
@@ -927,7 +927,7 @@ mod tests {
     }
 
     /// Edges that go round with nothing forgotten draw a warning at the save; one that forgets on the
-    /// way back does not; an edge to a flow the company lacks is named.
+    /// way back does not; an edge to a flow the bot lacks is named.
     #[tokio::test]
     async fn a_loop_that_forgets_nothing_warns_at_the_save() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1043,7 +1043,7 @@ mod tests {
             .is_some_and(|s| s.contains("default")));
         let cfg = crate::config::AppConfig::parse(&config(dir.path())).expect("loads");
         assert_eq!(cfg.bots[0].flow.as_deref(), Some("one"));
-        crate::tenant::load_bots(&config(dir.path()), dir.path()).expect("and it runs");
+        crate::bots::load_bots(&config(dir.path()), dir.path()).expect("and it runs");
     }
 
     /// S5o: a second flow, or a bot that already has a default, moves nothing.

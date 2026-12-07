@@ -2703,8 +2703,8 @@ fn live_bot(
     root: &Path,
     db: Option<&Path>,
     env: &LiveEnv,
-) -> Result<crate::tenant::BotConfig, LiveError> {
-    let set = crate::tenant::load_bots(text, root).map_err(|e| LiveError::Bot(e.to_string()))?;
+) -> Result<crate::bots::BotConfig, LiveError> {
+    let set = crate::bots::load_bots(text, root).map_err(|e| LiveError::Bot(e.to_string()))?;
     // `--live` has no `--bot` flag, so more than one bot is refused rather than the first taken.
     if set.len() > 1 {
         let ids: Vec<&str> = set.iter().map(|t| t.id.as_str()).collect();
@@ -5465,7 +5465,7 @@ args_schema = { type = "object", properties = { product = { type = "string" } },
         // S3: a tool only one bot brings, through its own `modules`, is refused as well.
         let shop_text = format!("{LIVE_BASE}[[bots]]\nid = \"shop\"\nmodules = [\"stock\"]\n");
         let root = live_root(&shop_text);
-        let modules = root.path().join(crate::tenant::MODULE_DIR);
+        let modules = root.path().join(crate::bots::MODULE_DIR);
         std::fs::create_dir(&modules).unwrap();
         std::fs::write(modules.join("stock.toml"), tool).unwrap();
         assert!(matches!(

@@ -8,9 +8,9 @@
 //! exiting, and the caller decides (`serve` stops the start, naming the
 //! bot, while the port is still its own).
 
+use crate::bots::BotConfig;
 use crate::config::{AppConfig, AuthMode, Role, RoleTarget, ServeSection};
 use crate::env_override;
-use crate::tenant::BotConfig;
 use nscore::{Channel, HarnessBuilder, SessionId, Tool};
 use nsengine::store::NoopConsolidator;
 use nsengine::turn::{Engine, EngineConfig};
@@ -1143,7 +1143,7 @@ mod tests {
         for id in ids {
             base.push_str(&format!("[[bots]]\nid = {id:?}\n"));
         }
-        crate::tenant::load_bots(&base, root).expect("the fixture tenants")
+        crate::bots::load_bots(&base, root).expect("the fixture tenants")
     }
 
     /// A tenant set where each named company has a WhatsApp account on the
@@ -1156,7 +1156,7 @@ mod tests {
         root: &std::path::Path,
         scope: &str,
         accounts: &[(&str, &str)],
-    ) -> Vec<crate::tenant::BotConfig> {
+    ) -> Vec<crate::bots::BotConfig> {
         let addr: SocketAddr = "127.0.0.1:7399".parse().expect("a literal address");
         let ids: Vec<&str> = accounts.iter().map(|(id, _)| *id).collect();
         let mut set = serve_fixture(root, addr, &ids);
@@ -1460,7 +1460,7 @@ mod tests {
              [[bots]]\nid = \"sales\"\nwhatsapp_numbers = [\"1111\", \"3333\"]\n\
              [[bots]]\nid = \"returns\"\nweb = false\nwhatsapp_numbers = [\"2222\"]\n\
              [[bots]]\nid = \"site\"\n";
-        let set = crate::tenant::load_bots(config, root.path()).expect("loads");
+        let set = crate::bots::load_bots(config, root.path()).expect("loads");
         assert_eq!(set[0].whatsapp_numbers, ["1111", "3333"]);
         assert!(set[0].web && !set[1].web && set[2].web);
         let (_account, numbers) = whatsapp_account(&set)
@@ -1738,7 +1738,7 @@ mod tests {
             root.path().join("ledger.json").display().to_string()
         );
         // S3: each bot's own tool comes from a module it names; inline components are shared.
-        let modules = root.path().join(crate::tenant::MODULE_DIR);
+        let modules = root.path().join(crate::bots::MODULE_DIR);
         std::fs::create_dir(&modules).expect("modules dir");
         for (id, persona, tool) in [
             ("acme", "acme's persona", "acme_orders"),
@@ -1760,7 +1760,7 @@ mod tests {
             ));
         }
 
-        let set = crate::tenant::load_bots(&base, root.path()).expect("two tenants");
+        let set = crate::bots::load_bots(&base, root.path()).expect("two tenants");
         assert_eq!(set.len(), 2);
         for t in &set {
             let tools = build_tools(&t.app, nscore::SchemaProfile::Full)
@@ -1867,7 +1867,7 @@ mod tests {
     /// the way startup reads it: through the tenant loader.
     fn with_datastore(root: &std::path::Path, id: &str, key_env: &str, url: &str) -> AppConfig {
         let mut set =
-            crate::tenant::load_bots(&datastore_config(id, key_env, url), root).expect("loads");
+            crate::bots::load_bots(&datastore_config(id, key_env, url), root).expect("loads");
         set.remove(0).app
     }
 
@@ -1897,7 +1897,7 @@ mod tests {
             "{}[[bots]]\nid = \"beta\"\n",
             datastore_config("acme", "ACME_SEARCH", "http://127.0.0.1:1")
         );
-        let set = crate::tenant::load_bots(&config, root.path()).expect("loads");
+        let set = crate::bots::load_bots(&config, root.path()).expect("loads");
         assert_eq!(set.len(), 2);
         let env = root.path().join(".env");
         let with = |names: &'static [&'static str]| {
@@ -1920,7 +1920,7 @@ mod tests {
         assert!(check_datastore_keys(&set[0].app, &with(&["ACME_SEARCH", SHOP_KEY])).is_ok());
 
         let plain = tempfile::tempdir().expect("tempdir");
-        let alone = crate::tenant::load_bots("", plain.path()).expect("loads");
+        let alone = crate::bots::load_bots("", plain.path()).expect("loads");
         assert!(check_datastore_keys(&alone[0].app, &with(&[])).is_ok());
     }
 
@@ -2101,7 +2101,7 @@ mod tests {
         let text = "[llm]\nprovider = \"ollama\"\n[llm.emitter]\nmodel = \"shop-model\"\n\
                     [[bots]]\nid = \"returns\"\nmodel = \"mistral:mistral-small-latest\"\n\
                     [[bots]]\nid = \"plain\"\n";
-        let bots = crate::tenant::load_bots(text, dir.path()).expect("loads");
+        let bots = crate::bots::load_bots(text, dir.path()).expect("loads");
         let returns = role(&bots[0].app, Role::Emitter).expect("resolves");
         assert_eq!(
             returns.api_key_env, "MISTRAL_API_KEY",

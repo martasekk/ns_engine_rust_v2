@@ -57,7 +57,7 @@ pub(crate) enum EditError {
 }
 
 /// Reads a TOML file into an editable document. A file that is not there is
-/// an empty document: a company whose overlay has never been written is
+/// an empty document: a config.toml that has never been written is
 /// configured entirely by its defaults, and saving one field is how the
 /// file comes to exist.
 pub(crate) fn read(path: &Path) -> Result<DocumentMut, EditError> {
@@ -451,12 +451,12 @@ max_connections = 8
         );
     }
 
-    /// A company whose overlay has never been written is configured by its
+    /// A config.toml that has never been written is configured by its
     /// defaults; saving one field is how the file comes to exist.
     #[test]
     fn a_file_that_does_not_exist_is_an_empty_document_and_saving_creates_it() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("tenants").join("acme.toml");
+        let path = dir.path().join("deploy").join("config.toml");
         let mut doc = read(&path).expect("an absent file is empty, not an error");
         assert_eq!(doc.to_string(), "");
         set(

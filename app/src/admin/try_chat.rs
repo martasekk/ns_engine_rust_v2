@@ -8,9 +8,9 @@
 //! The flow is the one the page sends with each request, saved or not, so an edit can be tried before
 //! it is saved.
 //!
-//! Elements are on here whatever the company's `[chat] elements` says (chat-elements plan, C-D10):
+//! Elements are on here whatever the bot's `[chat] elements` says (chat-elements plan, C-D10):
 //! a reply's buttons and forms come back as `elements`, in the web chat's wire shape, and the page
-//! answers one with `answer`, as the web chat does. The labels are the company's.
+//! answers one with `answer`, as the web chat does. The labels are the bot's.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
@@ -30,9 +30,9 @@ use nsengine::turn::{Engine, EngineConfig};
 
 use crate::config::{AppConfig, Role};
 
-/// The sample company the model speaks for. Made up, like everything it can look up.
+/// The sample shop the model speaks for. Made up, like everything it can look up.
 const PERSONA: &str = "You are the customer-support assistant of Zrnko, a small online coffee shop in \
-Brno (a made-up company used for testing). You help customers with their orders and returns. Use the \
+Brno (a made-up bot used for testing). You help customers with their orders and returns. Use the \
 shop's tools to look things up; never invent an order, a status or a tracking number. Answer in the \
 language the customer writes in, briefly and kindly.";
 
@@ -59,7 +59,7 @@ pub(crate) struct Model {
     pub describe: String,
 }
 
-/// Builds the model from the config it is handed (the company's, or the base one).
+/// Builds the model from the config it is handed (the bot's, or the base one).
 type ModelFactory = Arc<dyn Fn(AppConfig) -> Result<Model, TryError> + Send + Sync>;
 
 /// The classifier a chat's turns are switched by, or `None` to keep a set of several flows general.
@@ -67,7 +67,7 @@ type ClassifierFactory = Arc<dyn Fn() -> Option<Arc<dyn TurnClassifier>> + Send 
 
 /// The variable the test chat's classifier key is read from; the Keys tab lists it (U-D4).
 // shortcut: the key variable is fixed to OPENROUTER_API_KEY, not configurable; make it a setting when
-// a company needs Jev on another key.
+// a bot needs Jev on another key.
 pub(crate) const JEV_KEY_ENV: &str = "OPENROUTER_API_KEY";
 
 /// Jev on OpenRouter's Decisions API, when `OPENROUTER_API_KEY` is set (FS-2 measured it). Read per
@@ -177,7 +177,7 @@ impl Chats {
     }
 }
 
-/// The company's rest flow (`[library] rest_flow`, flow handoffs plan H-D8), or `None`: the general
+/// The bot's rest flow (`[library] rest_flow`, flow handoffs plan H-D8), or `None`: the general
 /// bot. A config that does not read has none; the model's own read reports that error.
 pub(super) fn rest_flow(root: &Path, bot: Option<&str>) -> Option<String> {
     bot.and_then(|c| model_config(root, Some(c)).ok())
@@ -212,7 +212,7 @@ fn model_config(root: &Path, bot: Option<&str>) -> Result<AppConfig, TryError> {
     }
     if let Some(model) = model {
         let shared = cfg.llm.clone();
-        crate::tenant::apply_bot_model(&mut cfg.llm, &model);
+        crate::bots::apply_bot_model(&mut cfg.llm, &model);
         cfg.shared_llm = Some(shared);
     }
     Ok(cfg)
@@ -253,7 +253,7 @@ pub(super) async fn route(admin: &super::Admin, request: &Request) -> Option<Res
     if request.method != "POST" || !request.path().starts_with("/api/try/") {
         return None;
     }
-    // The company the editor is open for, refused here when it is not one (flow-switching plan, FS-1).
+    // The bot the editor is open for, refused here when it is not one (flow-switching plan, FS-1).
     let flow_root = match super::flow_root(admin, request) {
         Ok(root) => root,
         Err(refused) => return Some(refused),
@@ -446,11 +446,11 @@ fn engine_for(
         persona: PERSONA.to_string(),
         scope_for: Arc::new(scope_of),
         schema_profile: model.schema_profile,
-        // The company's set (or the open flow alone), switched by the classifier (FS-5, FS-6). Only
+        // The bot's set (or the open flow alone), switched by the classifier (FS-5, FS-6). Only
         // here, in the test chat, until hosted Jev is cleared for customer text (plan, D4).
         flows: Some(Arc::new(set.clone())),
         flow_classifier: classifier,
-        // On for the test chat itself, whatever the company's switch (C-D10).
+        // On for the test chat itself, whatever the bot's switch (C-D10).
         chat_elements: true,
         labels,
         ..EngineConfig::default()
@@ -795,9 +795,9 @@ async fn turn(
     }))
 }
 
-/// The flows a chat runs. In a company's editor, every flow the company has, with the one open in
+/// The flows a chat runs. In a bot's editor, every flow the bot has, with the one open in
 /// the editor (saved or not) in place of its saved version; flows switched off are left out, as at
-/// startup; and the company's rest flow, `rest`. In the shared library's editor, the open flow alone,
+/// startup; and the bot's rest flow, `rest`. In the shared library's editor, the open flow alone,
 /// on even when it is switched off, since trying it is the point.
 fn flows_for(
     bot: Option<(&str, &Path)>,
@@ -964,9 +964,9 @@ async fn shop(admin: &super::Admin, bytes: &[u8]) -> Result<serde_json::Value, T
     Ok(admin.chats.chat(&id).await.shop.snapshot())
 }
 
-/// What the company map draws around the flows (flow-editor plan, section 8): the tools a test chat
+/// What the bot map draws around the flows (flow-editor plan, section 8): the tools a test chat
 /// registers, the confidence a flow switch needs, in thousandths, whether a classifier is set, and
-/// the company's rest flow (flow handoffs plan; left out when it is the general bot).
+/// the bot's rest flow (flow handoffs plan; left out when it is the general bot).
 fn setup(admin: &super::Admin, bot: Option<&str>) -> serde_json::Value {
     let mut out = serde_json::json!({
         "tools": SAMPLE_TOOL_NAMES,
@@ -1015,9 +1015,9 @@ mod tests {
         })
     }
 
-    /// FS-1. The test chat runs on the company's model: the base config with the company's overlay.
+    /// FS-1. The test chat runs on the bot's model: config.toml with the bot's own model.
     #[test]
-    fn the_test_chat_model_is_the_company_s() {
+    fn the_test_chat_model_is_the_bot_s() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("config.toml"),
@@ -1025,8 +1025,8 @@ mod tests {
              [[bots]]\nid = \"acme\"\nmodel = \"acme-model\"\n",
         )
         .unwrap();
-        let model_of = |company: Option<&str>| {
-            let cfg = model_config(dir.path(), company).expect("a config");
+        let model_of = |bot: Option<&str>| {
+            let cfg = model_config(dir.path(), bot).expect("a config");
             cfg.llm.role(Role::Emitter).expect("an emitter").model
         };
         assert_eq!(model_of(Some("acme")), "acme-model");
@@ -1415,7 +1415,7 @@ mod tests {
     }
 
     /// CE-4. A waiting flow with inputs comes back with its form in the wire shape, whatever the
-    /// company's switch; the form's answer fills both details with no model extraction, and the
+    /// bot's switch; the form's answer fills both details with no model extraction, and the
     /// step list names the offer and the answer.
     #[tokio::test]
     async fn the_test_chat_returns_a_form_and_takes_its_answer() {
@@ -1633,7 +1633,7 @@ mod tests {
         assert_eq!(out["customers"].as_array().unwrap().len(), 4);
         assert_eq!(out["orders"].as_array().unwrap().len(), 6);
     }
-    // ---- FS-6: a company's chat runs its whole flow set ----
+    // ---- FS-6: a bot's chat runs its whole flow set ----
 
     /// A classifier that gives the same answer every time, in thousandths per option.
     struct Says(std::collections::BTreeMap<String, nscore::Permille>);
@@ -1660,10 +1660,10 @@ mod tests {
         Arc::new(move || Some(says.clone()))
     }
 
-    /// A company `acme` whose folder holds every sample flow.
-    fn company_with_samples(root: &Path) {
+    /// A bot `acme` whose folder holds every sample flow.
+    fn acme_with_samples(root: &Path) {
         std::fs::write(root.join("config.toml"), "[[bots]]\nid = \"acme\"\n").unwrap();
-        let own = crate::tenant::bot_flow_root(root, "acme");
+        let own = crate::bots::bot_flow_root(root, "acme");
         for (_, text) in SAMPLE_FLOWS {
             crate::flowlib::put(&own, &serde_json::from_str(text).unwrap()).unwrap();
         }
@@ -1678,12 +1678,12 @@ mod tests {
         })
     }
 
-    /// The company map's frame: the chat's tools, the engine's switch threshold, and whether a
-    /// classifier is set; refused, as every test-chat endpoint is, for a company that is not one.
+    /// The bot map's frame: the chat's tools, the engine's switch threshold, and whether a
+    /// classifier is set; refused, as every test-chat endpoint is, for a bot that is not one.
     #[tokio::test]
     async fn setup_names_the_chat_tools_the_threshold_and_the_classifier() {
         let dir = tempfile::tempdir().unwrap();
-        company_with_samples(dir.path());
+        acme_with_samples(dir.path());
         let with = admin_with(dir.path(), always(0, 0, 1000));
         let out = json_of(&post(&with, "/api/try/setup?bot=acme", serde_json::json!({})).await);
         assert_eq!(
@@ -1723,7 +1723,7 @@ mod tests {
     #[tokio::test]
     async fn a_paused_flow_is_shown_and_its_return_is_marked_resumed() {
         let dir = tempfile::tempdir().unwrap();
-        company_with_samples(dir.path());
+        acme_with_samples(dir.path());
         let p = |v: u16| nscore::Permille::new(v).unwrap();
         let answer = |id: &str| {
             nscore::Classification::new(std::collections::BTreeMap::from([(
@@ -1778,9 +1778,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_company_chat_runs_its_whole_set_and_shows_the_switch() {
+    async fn a_bot_chat_runs_its_whole_set_and_shows_the_switch() {
         let dir = tempfile::tempdir().unwrap();
-        company_with_samples(dir.path());
+        acme_with_samples(dir.path());
         let admin = admin_with(dir.path(), always(0, 0, 1000));
         // The editor has order_status open; the classifier sends the customer to returns.
         let response = post(
@@ -1822,9 +1822,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn without_a_classifier_a_company_chat_stays_general() {
+    async fn without_a_classifier_a_bot_chat_stays_general() {
         let dir = tempfile::tempdir().unwrap();
-        company_with_samples(dir.path());
+        acme_with_samples(dir.path());
         let admin = admin_with(dir.path(), Arc::new(|| None));
         let response = post(
             &admin,
@@ -1881,7 +1881,7 @@ mod tests {
         assert_eq!(out["after"]["on"], "order_status");
     }
 
-    // ---- flow handoffs (FH-3): edges and the rest node in the company test chat ----
+    // ---- flow handoffs (FH-3): edges and the rest node in the bot test chat ----
 
     /// A model that plays one list of proposals per turn, in order, then nothing.
     fn scripted_turns(turns: Vec<Vec<Proposal>>) -> ModelFactory {
@@ -1937,15 +1937,15 @@ mod tests {
         })
     }
 
-    /// Company `acme` resting on `lookup`: `lookup` finds the customer, then hands off to `orders`;
+    /// Bot `acme` resting on `lookup`: `lookup` finds the customer, then hands off to `orders`;
     /// `orders` checks an order, then goes back to `lookup`, forgetting the email. Returns `lookup`.
-    fn company_with_a_loop(root: &Path) -> serde_json::Value {
+    fn acme_with_a_loop(root: &Path) -> serde_json::Value {
         std::fs::write(
             root.join("config.toml"),
             "[[bots]]\nid = \"acme\"\nrest_flow = \"lookup\"\n",
         )
         .unwrap();
-        let own = crate::tenant::bot_flow_root(root, "acme");
+        let own = crate::bots::bot_flow_root(root, "acme");
         let lookup = edge_flow(
             "lookup",
             serde_json::json!({ "email": "customer.email" }),
@@ -2007,11 +2007,11 @@ mod tests {
         json_of(&response)
     }
 
-    /// The company's rest flow is on from the first turn, with no classifier; setup names it.
+    /// The bot's rest flow is on from the first turn, with no classifier; setup names it.
     #[tokio::test]
-    async fn the_company_rest_flow_is_on_at_the_first_turn() {
+    async fn the_bot_s_rest_flow_is_on_at_the_first_turn() {
         let dir = tempfile::tempdir().unwrap();
-        let lookup = company_with_a_loop(dir.path());
+        let lookup = acme_with_a_loop(dir.path());
         let admin = Arc::new(super::super::Admin {
             root: dir.path().to_path_buf(),
             token: "the-token".into(),
@@ -2041,7 +2041,7 @@ mod tests {
     #[tokio::test]
     async fn an_edge_hands_off_and_a_back_edge_clears_a_detail() {
         let dir = tempfile::tempdir().unwrap();
-        let lookup = company_with_a_loop(dir.path());
+        let lookup = acme_with_a_loop(dir.path());
         let email = "jana.novakova@example.com";
         let admin = Arc::new(super::super::Admin {
             root: dir.path().to_path_buf(),
@@ -2126,7 +2126,7 @@ mod tests {
             ("ZR-1001", Some("exchange"), "triage"),
         ] {
             let dir = tempfile::tempdir().unwrap();
-            company_with_samples(dir.path());
+            acme_with_samples(dir.path());
             std::fs::write(
                 dir.path().join("config.toml"),
                 "[[bots]]\nid = \"acme\"\nrest_flow = \"triage\"\n",

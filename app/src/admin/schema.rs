@@ -35,7 +35,7 @@ pub(crate) enum Kind {
     /// [`Kind::Choice`] with its fixed list.
     PersonaRef,
     /// Names of modules in the shared library. Several, and they add to
-    /// whatever the company defines inline rather than replacing it.
+    /// whatever the bot defines inline rather than replacing it.
     ModuleRefs,
 }
 
@@ -329,7 +329,7 @@ pub(crate) const SECTIONS: &[Section] = &[
         title: "Persona",
         note: "What the agent is, in its own words; every turn carries it. Either a shared \
                persona from the library, named rather than copied so a correction reaches \
-               every company using it, or text of its own.",
+               every bot using it, or text of its own.",
         fields: &[
             field(
                 "library.persona",
@@ -352,13 +352,13 @@ pub(crate) const SECTIONS: &[Section] = &[
         tab: Tab::Bot,
         shown: Shown::NoBots,
         title: "Modules",
-        note: "Shared files of tools in modules/. They add to whatever the company defines \
-               for itself: this company also has X, rather than only X.",
+        note: "Shared files of tools in modules/. They add to whatever the bot defines \
+               for itself: this bot also has X, rather than only X.",
         fields: &[field(
             "library.modules",
             "Shared modules",
             Kind::ModuleRefs,
-            "Editing one below changes it for every company that names it, and says which.",
+            "Editing one below changes it for every bot that names it, and says which.",
             "none",
         )],
     },
@@ -425,7 +425,7 @@ pub(crate) const SECTIONS: &[Section] = &[
         shown: Shown::Always,
         title: "The socket",
         note: "One JSON object per line: what a desktop app or a script connects to. The \
-               process's, shared by every company: there is one socket.",
+               process's, shared by every bot: there is one socket.",
         fields: &[
             field(
                 "serve.listen",
@@ -464,7 +464,7 @@ pub(crate) const SECTIONS: &[Section] = &[
         shown: Shown::Always,
         title: "Web chat",
         note: "The HTTP endpoint: web chat windows, one-shot requests, and every platform \
-               webhook. The process's, shared by every company. Leave the address empty and \
+               webhook. The process's, shared by every bot. Leave the address empty and \
                it is never opened.",
         fields: &[
             field(
@@ -510,15 +510,15 @@ pub(crate) const SECTIONS: &[Section] = &[
         tab: Tab::Connectors,
         shown: Shown::Always,
         title: "WhatsApp: the account",
-        note: "Fill this in only for a company reachable on WhatsApp. The account is the \
-               company's; the endpoint deliveries arrive on is the process's (below).",
+        note: "Fill this in only when a bot is reachable on WhatsApp. The one account every \
+               bot's numbers use; the endpoint deliveries arrive on is below.",
         fields: &[
             field(
                 "whatsapp.phone_number_id",
                 "Business phone number id",
                 Kind::Text,
                 "Meta's id for the business number. The only thing in a delivery that \
-                 says which company it is for, and it is inside the signed payload.",
+                 says which bot it is for, and it is inside the signed payload.",
                 "unset",
             ),
             field(
@@ -540,8 +540,8 @@ pub(crate) const SECTIONS: &[Section] = &[
                 "Session salt variable",
                 Kind::EnvName,
                 "The variable holding the salt customer ids are hashed under, so a phone \
-                 number never becomes a session id. Per company, so the same person at \
-                 two companies is two unrelated subjects.",
+                 number never becomes a session id. One for the account, so one customer \
+                 is one subject on every bot's number.",
                 "unset",
             ),
         ],
@@ -550,7 +550,7 @@ pub(crate) const SECTIONS: &[Section] = &[
         tab: Tab::Connectors,
         shown: Shown::Always,
         title: "WhatsApp: the endpoint",
-        note: "The process's, shared by every company: deliveries for all of them arrive on \
+        note: "The process's, shared by every bot: deliveries for all of them arrive on \
                the one HTTP endpoint.",
         fields: &[
             field(
@@ -573,7 +573,7 @@ pub(crate) const SECTIONS: &[Section] = &[
         ],
     },
     // `[datastore]` and `[router]` are config.toml's: every bot reads its one `[datastore]` (S3,
-    // `tenant::datastore_of`).
+    // `bots::datastore_of`).
     Section {
         tab: Tab::Connectors,
         shown: Shown::Always,
@@ -608,9 +608,8 @@ pub(crate) const SECTIONS: &[Section] = &[
                 "datastore.index_prefix",
                 "Index prefix",
                 Kind::Text,
-                "What every index name of this company starts with. Two companies on one \
-                 prefix are refused at startup.",
-                "the company id",
+                "What every index name starts with.",
+                "local",
             ),
             field(
                 "datastore.info",
@@ -727,7 +726,7 @@ pub(crate) const SECTIONS: &[Section] = &[
             ),
         ],
     },
-    // `[pointer]` is the company's: each company's tools are built from its own config.
+    // `[pointer]` is config.toml's: every bot's tools are built from it.
     Section {
         tab: Tab::Connectors,
         shown: Shown::Always,
@@ -807,24 +806,24 @@ pub(crate) const SECTIONS: &[Section] = &[
         tab: Tab::Advanced,
         shown: Shown::Always,
         title: "Serving",
-        note: "config.toml. How callers prove who they are is the process's, for every \
-               company; the other two are defaults a company file may override by hand.",
+        note: "config.toml's, for every bot: how callers prove who they are, how many \
+               turns run at once, and how much of a conversation rides verbatim.",
         fields: &[
             choice(
                 "serve.auth",
                 "How a client proves who it is",
                 &["shared", "jwt"],
                 "`shared` is one token for everyone and proves nothing, so it is refused \
-                 off loopback and `ns-app serve` refuses more than one company under it. \
-                 `jwt` is a signed token per person, verified against each company's own \
+                 off loopback and `ns-app serve` refuses more than one bot under it. \
+                 `jwt` is a signed token per person, verified against each bot's own \
                  signing keys.",
                 "shared",
             ),
             field(
                 "engine.serve_worker_slots",
-                "Turns at once, per company",
+                "Turns at once, per bot",
                 Kind::Number,
-                "Under `ns-app serve`, how many of one company's conversations may be \
+                "Under `ns-app serve`, how many of one bot's conversations may be \
                  mid-turn together. What a slot overlaps is waiting, so more of them is \
                  close to free.",
                 "4",
@@ -856,7 +855,8 @@ pub(crate) const SECTIONS: &[Section] = &[
         tab: Tab::Advanced,
         shown: Shown::Always,
         title: "Credentials",
-        note: "Read only under `jwt`. A company signs its own tokens. Two variables mean a \
+        note: "Read only under `jwt`. Every bot's tokens are signed with these; a token's bot \
+               claim names the bot. Two variables mean a \
                rotation is in progress: the first is what tokens are signed with now, the \
                second the key it replaced, still accepted until everything minted under it \
                expires.",
@@ -872,7 +872,7 @@ pub(crate) const SECTIONS: &[Section] = &[
                 "auth.iat_floor",
                 "Refuse tokens issued before (unix seconds)",
                 Kind::Number,
-                "This company's way of revoking everything minted up to a breach, without \
+                "The way to revoke everything minted up to a breach, without \
                  a revocation list. 0 means no floor.",
                 "0",
             ),
@@ -882,9 +882,8 @@ pub(crate) const SECTIONS: &[Section] = &[
         tab: Tab::Advanced,
         shown: Shown::NoBots,
         title: "Shared flow",
-        note: "The older way to run one flow from the shared flows/. A company's own flows \
-               (the Flows tab) replace it, and startup refuses a company that has both. \
-               With no company it is the only way the process runs a flow.",
+        note: "The flow config.toml runs, from the shared flows/: with no [[bots]] listed, the \
+               one bot's flow.",
         fields: &[field(
             "library.flow",
             "Flow",
@@ -953,7 +952,7 @@ pub(crate) const SECTIONS: &[Section] = &[
         tab: Tab::Advanced,
         shown: Shown::Always,
         title: "Local model service",
-        note: "config.toml's: the one model service this machine runs, for every company.",
+        note: "config.toml's: the one model service this machine runs, for every bot.",
         fields: &[
             field(
                 "models.enabled",
@@ -988,7 +987,7 @@ pub(crate) const SECTIONS: &[Section] = &[
             "library.rest_flow",
             "Rest flow",
             Kind::Text,
-            "One of this company's own flows: where the conversation sits when no other \
+            "One of this bot's own flows: where the conversation sits when no other \
              flow is on, and where a flow's edge to \"rest\" leads. Empty: the general bot.",
             "the general bot",
         )],
@@ -1067,7 +1066,7 @@ pub(crate) fn variables_named(base: &AppConfig) -> Vec<Reference> {
             continue;
         };
         let mut llm = base.llm.clone();
-        crate::tenant::apply_bot_model(&mut llm, model);
+        crate::bots::apply_bot_model(&mut llm, model);
         if let Ok(target) = llm.role(crate::config::Role::Emitter) {
             if !target.local && Some(&target.api_key_env) != shared_key.as_ref() {
                 note(
@@ -1294,7 +1293,7 @@ mod tests {
         assert_eq!(auth.choices, &["shared", "jwt"]);
     }
 
-    /// With no company, config.toml's WhatsApp account is the one in use, and its keys are named.
+    /// config.toml's WhatsApp account is the one in use, and its keys are named.
     #[test]
     fn the_process_s_own_whatsapp_keys_are_named() {
         let base = AppConfig::parse(

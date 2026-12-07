@@ -46,7 +46,7 @@ async function api(path, opts = {}) {
   return { status: res.status, body: await res.json().catch(() => null) };
 }
 
-// The server's rule for a name in flows/ (tenant.rs, valid_library_name). Said by the page before a
+// The server's rule for a name in flows/ (bots.rs, valid_library_name). Said by the page before a
 // request is made: in the address a name is percent-encoded, and the server's refusal shows it that
 // way ("bad%20id").
 const usableName = id => /^[A-Za-z0-9_-]{1,64}$/.test(id);

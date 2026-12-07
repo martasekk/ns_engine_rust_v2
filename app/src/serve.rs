@@ -5,7 +5,7 @@
 //! the terminal's choice of one bot ([`pick_bot`]).
 
 use crate::clients::check_trace_dir;
-use crate::{env_override, factory, tenant};
+use crate::{bots, env_override, factory};
 use nsengine::dispatch::{Dispatcher, TurnFailure};
 use nsengine::turn::EngineError;
 use std::sync::Arc;
@@ -16,12 +16,12 @@ use std::sync::Arc;
 ///
 /// An unknown id is refused, listing the ids, rather than falling back to the
 /// first: the operator asked for a bot that is not there. *None* cannot come
-/// out of `tenant::load_bots`, which always yields at least the bot `local`,
+/// out of `bots::load_bots`, which always yields at least the bot `local`,
 /// and is refused rather than indexed into.
 pub(crate) fn pick_bot(
-    set: Vec<tenant::BotConfig>,
+    set: Vec<bots::BotConfig>,
     wanted: Option<&str>,
-) -> Result<tenant::BotConfig, tenant::TenantError> {
+) -> Result<bots::BotConfig, bots::BotError> {
     let ids: Vec<String> = set.iter().map(|t| t.id.clone()).collect();
     // `load_bots` always yields at least the bot `local`, so an empty set
     // only reaches here as "no such bot".
@@ -29,7 +29,7 @@ pub(crate) fn pick_bot(
         Some(wanted) => set.into_iter().find(|t| t.id == wanted),
         None => set.into_iter().next(),
     };
-    found.ok_or_else(|| tenant::TenantError::Bot {
+    found.ok_or_else(|| bots::BotError::Bot {
         bot: wanted.unwrap_or_default().to_string(),
         detail: format!(
             "--bot names no configured bot - config.toml configures: {}",
@@ -48,9 +48,9 @@ pub(crate) fn pick_bot(
 /// also owns everything a mistake should be loud about while the port is
 /// still free - the trace directory, the ceiling, the listen address, the key
 /// table - and the socket itself, which is one for the whole process.
-pub(crate) async fn serve_shard(mut set: Vec<tenant::BotConfig>, max_requests: Option<u32>) {
+pub(crate) async fn serve_shard(mut set: Vec<bots::BotConfig>, max_requests: Option<u32>) {
     if set.is_empty() {
-        // `tenant::load_bots` always yields at least the bot `local`; refused
+        // `bots::load_bots` always yields at least the bot `local`; refused
         // rather than indexed into.
         eprintln!("no bot is configured");
         std::process::exit(1);
@@ -424,7 +424,7 @@ mod tests {
     fn pick_bot_defaults_to_the_first_and_refuses_an_unknown_id() {
         let root = tempfile::tempdir().expect("tempdir");
         let text = "[[bots]]\nid = \"sales\"\n[[bots]]\nid = \"returns\"\n";
-        let set = || tenant::load_bots(text, root.path()).expect("two bots");
+        let set = || bots::load_bots(text, root.path()).expect("two bots");
         assert_eq!(pick_bot(set(), None).expect("the first").id, "sales");
         assert_eq!(
             pick_bot(set(), Some("returns")).expect("the named one").id,
@@ -445,7 +445,7 @@ mod tests {
     #[test]
     fn a_tenants_trace_is_named_for_the_tenant_not_the_default() {
         let root = tempfile::tempdir().expect("tempdir");
-        let set = tenant::load_bots("[[bots]]\nid = \"acme\"\n", root.path()).expect("one overlay");
+        let set = bots::load_bots("[[bots]]\nid = \"acme\"\n", root.path()).expect("one overlay");
         let tenant = pick_bot(set, None).expect("one tenant");
         assert_ne!(tenant.id, DEFAULT_BOT, "the overlay names it");
 

@@ -1,5 +1,5 @@
-//! The bots one company runs: `config.toml`, with each `[[bots]]` entry's own fields laid over
-//! it (single-company plan, S3), and the shared library (`personas/`, `modules/`, `flows/`) the
+//! The bots one deployment runs: `config.toml`, with each `[[bots]]` entry's own fields laid over
+//! it (S3), and the shared library (`personas/`, `modules/`, `flows/`) the
 //! names in it point at.
 //!
 //! Refusal is by name, at load. Assembly is already a gate (`HarnessBuilder::build` refuses a
@@ -36,7 +36,7 @@ pub(crate) fn bot_flow_root(root: &Path, id: &str) -> std::path::PathBuf {
 /// `deny_unknown_fields` because the failure it prevents is silent: a file
 /// spelling the table `[[http_components]]`, or holding something else
 /// entirely, would otherwise parse as a module with nothing in it, and the
-/// company that named it would simply not have the tools it was sold.
+/// bot that named it would simply not have the tools it was sold.
 #[derive(Debug, Default, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ModuleFile {
@@ -49,7 +49,7 @@ struct ModuleFile {
 /// The charset is the whole of the check, and it is the only thing standing
 /// between `[library] persona = "…"` and an arbitrary file: the name is
 /// joined onto `personas/` and read, so a value carrying `..` or a separator
-/// would put a file from anywhere on the box into every prompt this company
+/// would put a file from anywhere on the box into every prompt this bot
 /// sends. Letters, digits, dashes and underscores leave no way to say it.
 pub(crate) fn valid_library_name(name: &str) -> bool {
     !name.is_empty()
@@ -70,19 +70,19 @@ pub(crate) struct BotConfig {
     pub(crate) web: bool,
 }
 
-/// A tenant set that refused itself, with the tenant and the file named.
+/// A bot set that refused itself, with the bot and the file named.
 #[derive(Debug)]
-pub(crate) enum TenantError {
-    /// The shared `config.toml` does not parse. No tenant is loadable.
+pub(crate) enum BotError {
+    /// The shared `config.toml` does not parse. No bot is loadable.
     Base(String),
-    /// H5. The overlay names a persona or a module the library does not
-    /// hold. Refused here rather than started without it: a company whose
+    /// H5. The config names a persona or a module the library does not
+    /// hold. Refused here rather than started without it: a bot whose
     /// persona silently failed to load would answer in the base's voice,
-    /// and a company missing a module would say it cannot do the thing it
+    /// and a bot missing a module would say it cannot do the thing it
     /// was bought for — both of which look like the model having a bad day
     /// rather than a file being absent.
     MissingFromLibrary {
-        tenant: String,
+        bot: String,
         /// "persona", "module" or "flow", for the message.
         kind: &'static str,
         name: String,
@@ -91,14 +91,14 @@ pub(crate) enum TenantError {
     },
     /// A module file is there and is not a set of components.
     MalformedModule {
-        tenant: String,
+        bot: String,
         name: String,
         path: String,
         detail: String,
     },
-    /// A flow the company names that does not load or does not validate.
+    /// A flow the bot names that does not load or does not validate.
     MalformedFlow {
-        tenant: String,
+        bot: String,
         name: String,
         detail: String,
     },
@@ -106,72 +106,70 @@ pub(crate) enum TenantError {
     /// is joined onto a directory, because the join is what would turn
     /// `../../secrets` into a file read.
     BadLibraryName {
-        tenant: String,
+        bot: String,
         kind: &'static str,
         name: String,
     },
-    /// Two modules this company named define the same tool. Dropping one
+    /// Two modules this bot named define the same tool. Dropping one
     /// silently would leave an operator who had just added a module looking
     /// at a tool that still calls the old endpoint.
     ModuleToolClash {
-        tenant: String,
+        bot: String,
         tool: String,
         a: String,
         b: String,
     },
-    /// DS-7: the company's `[datastore]` section, read by
+    /// DS-7: the bot's `[datastore]` section, read by
     /// `nsdatastore::DatastoreConfig`, does not check: an unknown `kind`, a
     /// missing `[datastore.source]`, a bad address or duration.
-    Datastore { tenant: String, detail: String },
+    Datastore { bot: String, detail: String },
     /// A `[[bots]]` entry that cannot be one: an id that is not a file name, or one that equals
     /// another bot's ignoring case.
     Bot { bot: String, detail: String },
 }
 
-impl std::fmt::Display for TenantError {
+impl std::fmt::Display for BotError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Base(e) => write!(f, "config.toml: {e}"),
             Self::MissingFromLibrary {
-                tenant,
+                bot,
                 kind,
                 name,
                 path,
             } => write!(
                 f,
-                "tenant {tenant:?}: {kind} {name:?} is not in the library — it should be \
+                "bot {bot:?}: {kind} {name:?} is not in the library — it should be \
                  {path}. A named {kind} that is not there is refused rather than skipped."
             ),
             Self::MalformedModule {
-                tenant,
+                bot,
                 name,
                 path,
                 detail,
-            } => write!(f, "tenant {tenant:?}: module {name:?}: {path}: {detail}"),
-            Self::MalformedFlow {
-                tenant,
-                name,
-                detail,
-            } => write!(f, "tenant {tenant:?}: flow {name:?}: {detail}"),
-            Self::BadLibraryName { tenant, kind, name } => write!(
+            } => write!(f, "bot {bot:?}: module {name:?}: {path}: {detail}"),
+            Self::MalformedFlow { bot, name, detail } => {
+                write!(f, "bot {bot:?}: flow {name:?}: {detail}")
+            }
+            Self::BadLibraryName { bot, kind, name } => write!(
                 f,
-                "tenant {tenant:?}: {name:?} is not usable as a {kind} name — letters, \
+                "bot {bot:?}: {name:?} is not usable as a {kind} name — letters, \
                  digits, dashes and underscores, because it names a file."
             ),
-            Self::ModuleToolClash { tenant, tool, a, b } => write!(
+            Self::ModuleToolClash { bot, tool, a, b } => write!(
                 f,
-                "tenant {tenant:?}: modules {a:?} and {b:?} both define the tool {tool:?} — \
+                "bot {bot:?}: modules {a:?} and {b:?} both define the tool {tool:?} — \
                  one would silently win, so neither is loaded."
             ),
-            Self::Datastore { tenant, detail } => write!(f, "tenant {tenant:?}: {detail}"),
+            Self::Datastore { bot, detail } => write!(f, "bot {bot:?}: {detail}"),
             Self::Bot { bot, detail } => write!(f, "bot {bot:?}: {detail}"),
         }
     }
 }
 
-impl std::error::Error for TenantError {}
+impl std::error::Error for BotError {}
 
-/// A `[[bots]]` entry's `model` over config.toml's `[llm]` (single-company plan, S5b).
+/// A `[[bots]]` entry's `model` over config.toml's `[llm]` (S5b).
 ///
 /// It replaces `[llm.emitter] model`, so the summarizer follows it unless `[llm.summarizer]`
 /// names its own. A `provider:` prefix naming another provider than config.toml's emitter
@@ -204,15 +202,15 @@ pub(crate) fn apply_bot_model(llm: &mut crate::config::LlmConfig, model: &str) {
     llm.emitter.model = Some(model.to_string());
 }
 
-/// Every bot `config.toml` configures (single-company plan, S3), in the order it lists them.
+/// Every bot `config.toml` configures (S3), in the order it lists them.
 ///
 /// No `[[bots]]`, or `bots = []`, is one bot `local` from the file alone, with today's
 /// `[evolution]` paths. Otherwise each `[[bots]]` entry is the file with that bot's own fields laid
 /// over it: a field left out takes the file's value, `modules` replaces `[library] modules`, and a
 /// bot that sets either persona field decides its persona, `persona_text` beating `persona`. Each
 /// listed bot gets its own learned and ledger files, `<stem>.<id>.<ext>` of `[evolution]`'s.
-pub(crate) fn load_bots(base_text: &str, root: &Path) -> Result<Vec<BotConfig>, TenantError> {
-    let mut base = AppConfig::parse(base_text).map_err(TenantError::Base)?;
+pub(crate) fn load_bots(base_text: &str, root: &Path) -> Result<Vec<BotConfig>, BotError> {
+    let mut base = AppConfig::parse(base_text).map_err(BotError::Base)?;
     let bots = std::mem::take(&mut base.bots);
     if bots.is_empty() {
         let id = crate::DEFAULT_BOT;
@@ -234,7 +232,7 @@ pub(crate) fn load_bots(base_text: &str, root: &Path) -> Result<Vec<BotConfig>, 
     check_bot_numbers(&base, &bots)?;
     for (i, bot) in bots.iter().enumerate() {
         if !valid_library_name(&bot.id) {
-            return Err(TenantError::Bot {
+            return Err(BotError::Bot {
                 bot: bot.id.clone(),
                 detail: "an id is letters, digits, dashes and underscores, 1 to 64 of them, \
                          because it names the bot's learned and ledger files"
@@ -245,7 +243,7 @@ pub(crate) fn load_bots(base_text: &str, root: &Path) -> Result<Vec<BotConfig>, 
             .iter()
             .find(|b| b.id.eq_ignore_ascii_case(&bot.id))
         {
-            return Err(TenantError::Bot {
+            return Err(BotError::Bot {
                 bot: bot.id.clone(),
                 detail: format!(
                     "the bot {:?} has the same id ignoring case, and the two would share \
@@ -262,7 +260,7 @@ pub(crate) fn load_bots(base_text: &str, root: &Path) -> Result<Vec<BotConfig>, 
     for (i, bot) in bots.into_iter().enumerate() {
         // `AppConfig` is not `Clone`, so each bot parses the file again.
         // Its `bots` stays the full list, so a reader can tell a listed bot from the implicit one.
-        let mut app = AppConfig::parse(base_text).map_err(TenantError::Base)?;
+        let mut app = AppConfig::parse(base_text).map_err(BotError::Base)?;
         // A blank `persona_text` is no text, as a blank `[persona] text` is.
         let own_text = bot.persona_text.filter(|t| !t.trim().is_empty());
         let keep_inline = if own_text.is_some() || bot.persona.is_some() {
@@ -339,16 +337,13 @@ fn own_number(app: &AppConfig) -> Vec<String> {
 /// With `[[bots]]`, every number is listed under the bot that answers it: none on `[whatsapp]`,
 /// none without a `[whatsapp]` section to take the secrets from, and none claimed twice, since a
 /// delivery for it could reach only one of them.
-fn check_bot_numbers(
-    base: &AppConfig,
-    bots: &[crate::config::BotSection],
-) -> Result<(), TenantError> {
+fn check_bot_numbers(base: &AppConfig, bots: &[crate::config::BotSection]) -> Result<(), BotError> {
     if base
         .whatsapp
         .as_ref()
         .is_some_and(|w| !w.phone_number_id.trim().is_empty())
     {
-        return Err(TenantError::Base(
+        return Err(BotError::Base(
             "[whatsapp] phone_number_id is set beside [[bots]]: list each number under the bot \
              that answers it, as whatsapp_numbers, and leave phone_number_id out"
                 .to_string(),
@@ -357,7 +352,7 @@ fn check_bot_numbers(
     let mut claimed: Vec<(&str, &str)> = Vec::new();
     for bot in bots {
         if !bot.whatsapp_numbers.is_empty() && base.whatsapp.is_none() {
-            return Err(TenantError::Bot {
+            return Err(BotError::Bot {
                 bot: bot.id.clone(),
                 detail: "whatsapp_numbers needs a [whatsapp] section in config.toml, which holds \
                          the account's secrets"
@@ -367,13 +362,13 @@ fn check_bot_numbers(
         for number in &bot.whatsapp_numbers {
             let number = number.trim();
             if number.is_empty() {
-                return Err(TenantError::Bot {
+                return Err(BotError::Bot {
                     bot: bot.id.clone(),
                     detail: "whatsapp_numbers holds a blank number".to_string(),
                 });
             }
             if let Some((_, first)) = claimed.iter().find(|(n, _)| *n == number) {
-                return Err(TenantError::Bot {
+                return Err(BotError::Bot {
                     bot: bot.id.clone(),
                     detail: format!(
                         "WhatsApp number {number} is also claimed by bot {first:?}: a delivery \
@@ -392,8 +387,8 @@ fn check_bot_numbers(
 
 /// A `[whatsapp]` section that no number uses: refused rather than opening
 /// no webhook in silence, as a missing `phone_number_id` was before S3.
-fn unanswered_whatsapp() -> TenantError {
-    TenantError::Base(
+fn unanswered_whatsapp() -> BotError {
+    BotError::Base(
         "[whatsapp] is set but no number is: give phone_number_id, or with [[bots]] list each \
          number under its bot as whatsapp_numbers"
             .to_string(),
@@ -429,12 +424,12 @@ fn with_bot_id(path: &str, id: &str) -> String {
 pub(crate) fn datastore_of(
     base: &str,
     id: &str,
-) -> Result<Option<nsdatastore::DatastoreConfig>, TenantError> {
-    let fail = |detail: String| TenantError::Datastore {
-        tenant: id.to_string(),
+) -> Result<Option<nsdatastore::DatastoreConfig>, BotError> {
+    let fail = |detail: String| BotError::Datastore {
+        bot: id.to_string(),
         detail,
     };
-    let section_of = |text: &str, what: &str| -> Result<Option<toml::Value>, TenantError> {
+    let section_of = |text: &str, what: &str| -> Result<Option<toml::Value>, BotError> {
         let mut whole: toml::Table = toml::from_str(text)
             .map_err(|e: toml::de::Error| fail(format!("{what}: {}", e.message())))?;
         Ok(whole.remove("datastore"))
@@ -451,15 +446,15 @@ pub(crate) fn datastore_of(
 /// Turns the names in `[library]` into the things they name.
 ///
 /// **The persona.** An inline value beats a reference, at the level that
-/// asked for the reference: a company that wrote its own `[persona] text`
+/// asked for the reference: a bot that wrote its own `[persona] text`
 /// gets it, and a base that wrote both gets its own too. The test is never
 /// the *merged* text, because the merged text is usually the base's and
 /// treating that as an override would mean a library persona could never
 /// reach anybody at all.
 ///
-/// **The modules.** A union, not a replacement. The components a company
+/// **The modules.** A union, not a replacement. The components a bot
 /// writes inline stay, and each named module adds its own; a module naming a
-/// tool the company already defines is left out rather than registered
+/// tool the bot already defines is left out rather than registered
 /// twice, because assembly refuses two tools claiming one name and the
 /// message would be about the harness rather than about the module.
 /// `keep_inline_persona` is whether the level that decides the persona wrote its own text, which
@@ -471,56 +466,54 @@ fn resolve_library(
     // S5c: a listed bot's own folder (`bots/<id>/`), searched for the named flow before `root`.
     own: Option<&Path>,
     id: &str,
-) -> Result<(), TenantError> {
+) -> Result<(), BotError> {
     if let Some(name) = app.library.persona.clone() {
         if !valid_library_name(&name) {
-            return Err(TenantError::BadLibraryName {
-                tenant: id.to_string(),
+            return Err(BotError::BadLibraryName {
+                bot: id.to_string(),
                 kind: "persona",
                 name,
             });
         }
         let path = root.join(PERSONA_DIR).join(format!("{name}.md"));
-        let prose =
-            std::fs::read_to_string(&path).map_err(|_| TenantError::MissingFromLibrary {
-                tenant: id.to_string(),
-                kind: "persona",
-                name: name.clone(),
-                path: path.display().to_string(),
-            })?;
+        let prose = std::fs::read_to_string(&path).map_err(|_| BotError::MissingFromLibrary {
+            bot: id.to_string(),
+            kind: "persona",
+            name: name.clone(),
+            path: path.display().to_string(),
+        })?;
         if !keep_inline_persona {
             app.persona.text = prose.trim().to_string();
         }
     }
     // Which module brought each tool, so a collision between two of them
-    // can name both. Tools the company wrote inline are not in here: losing
+    // can name both. Tools the bot wrote inline are not in here: losing
     // to those is the documented rule, not a mistake.
     let mut brought_by: Vec<(String, String)> = Vec::new();
     for name in app.library.modules.clone() {
         if !valid_library_name(&name) {
-            return Err(TenantError::BadLibraryName {
-                tenant: id.to_string(),
+            return Err(BotError::BadLibraryName {
+                bot: id.to_string(),
                 kind: "module",
                 name,
             });
         }
         let path = root.join(MODULE_DIR).join(format!("{name}.toml"));
-        let text = std::fs::read_to_string(&path).map_err(|_| TenantError::MissingFromLibrary {
-            tenant: id.to_string(),
+        let text = std::fs::read_to_string(&path).map_err(|_| BotError::MissingFromLibrary {
+            bot: id.to_string(),
             kind: "module",
             name: name.clone(),
             path: path.display().to_string(),
         })?;
-        let module: ModuleFile =
-            toml::from_str(&text).map_err(|e| TenantError::MalformedModule {
-                tenant: id.to_string(),
-                name: name.clone(),
-                path: path.display().to_string(),
-                detail: e.to_string(),
-            })?;
+        let module: ModuleFile = toml::from_str(&text).map_err(|e| BotError::MalformedModule {
+            bot: id.to_string(),
+            name: name.clone(),
+            path: path.display().to_string(),
+            detail: e.to_string(),
+        })?;
         if module.http_components.is_empty() {
-            return Err(TenantError::MalformedModule {
-                tenant: id.to_string(),
+            return Err(BotError::MalformedModule {
+                bot: id.to_string(),
                 name: name.clone(),
                 path: path.display().to_string(),
                 detail: "there are no [[http_component]] entries in it, so naming it \
@@ -530,15 +523,15 @@ fn resolve_library(
         }
         for component in module.http_components {
             if let Some((_, first)) = brought_by.iter().find(|(tool, _)| tool == &component.name) {
-                return Err(TenantError::ModuleToolClash {
-                    tenant: id.to_string(),
+                return Err(BotError::ModuleToolClash {
+                    bot: id.to_string(),
                     tool: component.name.clone(),
                     a: first.clone(),
                     b: name.clone(),
                 });
             }
             brought_by.push((component.name.clone(), name.clone()));
-            // A tool the company defines for itself stays its own: the
+            // A tool the bot defines for itself stays its own: the
             // module adds what is missing rather than replacing what is
             // there, and assembly would refuse the pair anyway.
             if !app.http_components.iter().any(|c| c.name == component.name) {
@@ -548,8 +541,8 @@ fn resolve_library(
     }
     if let Some(name) = app.library.flow.clone() {
         if !valid_library_name(&name) {
-            return Err(TenantError::BadLibraryName {
-                tenant: id.to_string(),
+            return Err(BotError::BadLibraryName {
+                bot: id.to_string(),
                 kind: "flow",
                 name,
             });
@@ -566,15 +559,15 @@ fn resolve_library(
         };
         let flow = match found {
             Err(detail) => {
-                return Err(TenantError::MalformedFlow {
-                    tenant: id.to_string(),
+                return Err(BotError::MalformedFlow {
+                    bot: id.to_string(),
                     name,
                     detail,
                 })
             }
             Ok(None) => {
-                return Err(TenantError::MissingFromLibrary {
-                    tenant: id.to_string(),
+                return Err(BotError::MissingFromLibrary {
+                    bot: id.to_string(),
                     kind: "flow",
                     path: crate::flowlib::flow_dir(root, &name).display().to_string(),
                     name,
@@ -592,12 +585,12 @@ fn resolve_library(
     Ok(())
 }
 
-/// The flow, or the company refused with every error `validate` finds in it.
+/// The flow, or the bot refused with every error `validate` finds in it.
 fn validated(
     flow: nscore::flow::FlowDef,
-    tenant: &str,
+    bot: &str,
     name: String,
-) -> Result<nscore::flow::FlowDef, TenantError> {
+) -> Result<nscore::flow::FlowDef, BotError> {
     let errors = flow.validate();
     if errors.is_empty() {
         return Ok(flow);
@@ -607,8 +600,8 @@ fn validated(
         .map(|e| e.to_string())
         .collect::<Vec<_>>()
         .join("; ");
-    Err(TenantError::MalformedFlow {
-        tenant: tenant.to_string(),
+    Err(BotError::MalformedFlow {
+        bot: bot.to_string(),
         name,
         detail,
     })
@@ -693,11 +686,11 @@ mod tests {
         a_component(tool, "from the library")
     }
 
-    /// T3.2 and D5. Two companies name one persona and get the same words;
+    /// T3.2 and D5. Two bots name one persona and get the same words;
     /// the one that wrote its own gets its own, and the reference is simply
     /// not used.
     #[test]
-    fn a_company_can_use_a_shared_persona_and_override_it() {
+    fn a_bot_can_use_a_shared_persona_and_override_it() {
         let root = tempfile::tempdir().expect("tempdir");
         let config = with_bots(
             BASE,
@@ -742,7 +735,7 @@ mod tests {
 
     /// Chunk 5. `[library] flow` names the newest version and it reaches the config.
     #[test]
-    fn a_company_flow_is_loaded_into_its_config() {
+    fn a_bot_flow_is_loaded_into_its_config() {
         let root = tempfile::tempdir().expect("tempdir");
         crate::flowlib::put(root.path(), &a_flow(1, &[])).expect("v1");
         crate::flowlib::put(root.path(), &a_flow(2, &[])).expect("v2");
@@ -753,36 +746,36 @@ mod tests {
         assert_eq!(flow.version, 2, "the newest version runs");
     }
 
-    /// Chunk 5. A flow named but not on disk stops the company, as a missing persona does.
+    /// Chunk 5. A flow named but not on disk stops the bot, as a missing persona does.
     #[test]
-    fn a_missing_flow_stops_the_company() {
+    fn a_missing_flow_stops_the_bot() {
         let root = tempfile::tempdir().expect("tempdir");
         let err = load_bots(&with_flow("nope"), root.path())
             .err()
             .expect("a missing flow is refused");
         assert!(
-            matches!(err, TenantError::MissingFromLibrary { kind: "flow", .. }),
+            matches!(err, BotError::MissingFromLibrary { kind: "flow", .. }),
             "got {err}"
         );
     }
 
-    /// Chunk 5. A flow that fails `validate` stops the company and the detail names the problem.
+    /// Chunk 5. A flow that fails `validate` stops the bot and the detail names the problem.
     #[test]
-    fn an_invalid_flow_stops_the_company_with_its_errors() {
+    fn an_invalid_flow_stops_the_bot_with_its_errors() {
         let root = tempfile::tempdir().expect("tempdir");
         crate::flowlib::put(root.path(), &a_flow(1, &["ghost"])).expect("v1");
         let err = load_bots(&with_flow("trip"), root.path())
             .err()
             .expect("an invalid flow is refused");
         match err {
-            TenantError::MalformedFlow { detail, .. } => {
+            BotError::MalformedFlow { detail, .. } => {
                 assert!(detail.contains("ghost"), "detail was {detail:?}")
             }
             other => panic!("expected MalformedFlow, got {other}"),
         }
     }
 
-    /// Chunk 5. A company that names no flow has none.
+    /// Chunk 5. A bot that names no flow has none.
     #[test]
     fn no_flow_named_means_none() {
         let root = tempfile::tempdir().expect("tempdir");
@@ -792,7 +785,7 @@ mod tests {
         assert!(set.app.resolved_flow.is_none());
     }
 
-    /// A flow named `id`, with no roles, for the company-folder tests.
+    /// A flow named `id`, with no roles, for the bot-folder tests.
     fn named_flow(id: &str, version: u32) -> nscore::flow::FlowDef {
         serde_json::from_value(serde_json::json!({
             "id": id, "version": version, "roles": {}, "required_roles": [],
@@ -829,7 +822,7 @@ mod tests {
         assert_eq!((flow.id.as_str(), flow.version), ("orders", 2));
         assert!(
             flow_of("beta").is_none(),
-            "another company's folder is not beta's"
+            "another bot's folder is not beta's"
         );
     }
 
@@ -924,15 +917,15 @@ mod tests {
         assert!(set[0].app.resolved_flow.is_none());
     }
 
-    /// D5. Modules add; they do not replace. A company keeps the components
+    /// D5. Modules add; they do not replace. A bot keeps the components
     /// it wrote and gains the ones it named.
     #[test]
-    fn modules_from_the_library_and_the_overlay_are_one_set() {
+    fn modules_from_the_library_and_config_toml_are_one_set() {
         let root = tempfile::tempdir().expect("tempdir");
         let config = with_bots(
             &format!(
                 "{BASE}{}",
-                a_component("its_own", "written into the overlay")
+                a_component("its_own", "written into config.toml")
             ),
             &[("acme", "modules = [\"orders\", \"stock\"]")],
         );
@@ -950,24 +943,21 @@ mod tests {
         assert_eq!(names, ["check_stock", "its_own", "place_order"]);
     }
 
-    /// A module that names a tool the company already defines does not
+    /// A module that names a tool the bot already defines does not
     /// register it twice — assembly refuses two tools on one name, and the
     /// message would be about the harness rather than about the module.
     #[test]
-    fn a_module_does_not_shadow_a_tool_the_company_already_has() {
+    fn a_module_does_not_shadow_a_tool_the_bot_already_has() {
         let root = tempfile::tempdir().expect("tempdir");
         let config = with_bots(
-            &format!("{BASE}{}", a_component("place_order", "the company's own")),
+            &format!("{BASE}{}", a_component("place_order", "the bot's own")),
             &[("acme", "modules = [\"orders\"]")],
         );
         library(root.path(), MODULE_DIR, "orders", &a_module("place_order"));
         let set = load_bots(&config, root.path()).expect("the set loads");
 
         assert_eq!(set[0].app.http_components.len(), 1);
-        assert_eq!(
-            set[0].app.http_components[0].description,
-            "the company's own"
-        );
+        assert_eq!(set[0].app.http_components[0].description, "the bot's own");
     }
 
     /// H5. A named persona that is not there is refused at load, with the
@@ -1010,7 +1000,7 @@ mod tests {
     /// The `[library]` value is a file name, which makes it the one field
     /// where an accepted key can still carry a path. A name that walked out
     /// of `personas/` would put a file from anywhere on the box into every
-    /// prompt the company sends — and hand it back to whoever chats with it.
+    /// prompt the bot sends — and hand it back to whoever chats with it.
     #[test]
     fn a_library_name_that_would_leave_the_directory_is_refused_at_load() {
         let secret = tempfile::tempdir().expect("tempdir");
@@ -1062,7 +1052,7 @@ mod tests {
     }
 
     /// A module that parses and registers nothing is the silent version of
-    /// a missing module: the company simply does not have the tools it was
+    /// a missing module: the bot simply does not have the tools it was
     /// sold, and nothing says so.
     #[test]
     fn a_module_that_registers_nothing_is_refused() {
@@ -1082,13 +1072,13 @@ mod tests {
         assert!(said.contains("orders"), "{said}");
     }
 
-    /// The CLI and every one-shot subcommand take the no-`tenants/` path.
+    /// The CLI and every one-shot subcommand take the no-`[[bots]]` path.
     /// A deployment that names a shared persona there means it, and the
     /// reference is resolved and refused exactly as it would be for a
-    /// company — skipping it because there was no tenant directory would be
+    /// bot — skipping it because no `[[bots]]` were listed would be
     /// the silent failure with nobody to blame it on.
     #[test]
-    fn a_deployment_with_no_tenants_directory_still_gets_its_library() {
+    fn a_deployment_with_no_bots_listed_still_gets_its_library() {
         let root = tempfile::tempdir().expect("tempdir");
         library(root.path(), PERSONA_DIR, "house", "The house voice.\n");
         let set =
@@ -1104,7 +1094,7 @@ mod tests {
 
     /// The override rule applies at the level that asked for the
     /// reference. A base that names a persona *and* writes its own text
-    /// gets its own; a company that inherits that reference and writes
+    /// gets its own; a bot that inherits that reference and writes
     /// nothing gets the library's.
     #[test]
     fn an_inline_persona_beats_the_reference_at_the_level_that_made_it() {
@@ -1127,7 +1117,7 @@ mod tests {
     }
 
     /// T4.3. Groups are expressed and inert. The loader carries them and
-    /// nothing downstream narrows anything by them — a company with a group
+    /// nothing downstream narrows anything by them — a bot with a group
     /// naming one module still has every tool it had, because the
     /// enforcement seam is a filter over the registered tool set inside the
     /// turn loop, and it does not exist yet.
@@ -1137,7 +1127,7 @@ mod tests {
         let config = with_bots(
             &format!(
                 "{BASE}[groups]\nagents = [\"orders\"]\nreadonly = []\n{}",
-                a_component("its_own", "written into the overlay")
+                a_component("its_own", "written into config.toml")
             ),
             &[("acme", "modules = [\"orders\"]")],
         );
@@ -1157,10 +1147,10 @@ mod tests {
         assert_eq!(names, ["its_own", "place_order"]);
     }
 
-    /// The CLI invariant: no `tenants/` directory is one tenant called
+    /// The CLI invariant: no `[[bots]]` is one bot called
     /// `local`, the base config alone, every default today's.
     #[test]
-    fn no_tenants_directory_means_one_tenant_with_todays_defaults() {
+    fn no_bots_listed_means_one_bot_with_todays_defaults() {
         let root = tempfile::tempdir().expect("tempdir");
         let set = load_bots(BASE, root.path()).expect("the base config alone");
         assert_eq!(set.len(), 1);
@@ -1201,7 +1191,7 @@ mod tests {
     "#;
 
     #[test]
-    fn a_datastore_section_in_the_base_is_read_with_the_company_id_as_its_prefix() {
+    fn a_datastore_section_in_config_toml_is_read_with_local_as_its_prefix() {
         let root = tempfile::tempdir().expect("tempdir");
         let t = load_bots(&format!("{BASE}{DATASTORE}"), root.path())
             .expect("loads")
@@ -1242,7 +1232,7 @@ mod tests {
     }
 
     #[test]
-    fn a_datastore_section_that_does_not_check_stops_the_company_by_name() {
+    fn a_datastore_section_that_does_not_check_stops_the_bot_by_name() {
         let bad = DATASTORE.replace("\"prestashop\"", "\"woocommerce\"");
         let root = tempfile::tempdir().expect("tempdir");
         let config = with_bots(&format!("{BASE}{bad}"), &[("acme", "")]);

@@ -77,24 +77,24 @@ pub struct AppConfig {
     /// words are the company's.
     #[serde(default)]
     pub chat: ChatSection,
-    /// The flow `[library] flow` names, loaded and validated by `tenant::resolve_library`. Never read
+    /// The flow `[library] flow` names, loaded and validated by `bots::resolve_library`. Never read
     /// from the file itself.
     #[serde(skip)]
     pub resolved_flow: Option<nscore::flow::FlowDef>,
     /// `[datastore]` — this company's searchable catalogue (public datastore
     /// plan, DS-7). Read by `nsdatastore::DatastoreConfig` and never by serde
     /// here, so the importer and the chatbot cannot read one section two ways
-    /// (Q12); filled in by `tenant::load_bots`, like
+    /// (Q12); filled in by `bots::load_bots`, like
     /// `resolved_flow`. `None` means no catalogue tools.
     #[serde(skip)]
     pub datastore: Option<nsdatastore::DatastoreConfig>,
     /// `[[bots]]` — the bots this one company runs, each a voice and a flow over the shared
     /// sections (single-company plan, S3). Empty means one bot, `local`, built from this file
-    /// alone. Resolved by `tenant::load_bots`.
+    /// alone. Resolved by `bots::load_bots`.
     #[serde(default)]
     pub bots: Vec<BotSection>,
     /// config.toml's `[llm]`, kept when a bot's own `model` replaced the emitter's in `llm`
-    /// (single-company plan, S5b). Never read from the file: `tenant::load_bots` fills it. Read
+    /// (single-company plan, S5b). Never read from the file: `bots::load_bots` fills it. Read
     /// through [`AppConfig::shared_llm`] by what serves every bot on one account: the store's
     /// hosted encoder and the judge.
     #[serde(skip)]
@@ -1768,12 +1768,12 @@ pub struct EvolutionSection {
     #[serde(default = "default_embed_backfill_batches")]
     pub embed_backfill_batches: usize,
     /// Single-company plan S3: the start of the session ids this bot's pass learns from
-    /// (`"sales/"`). Never read from the file: `tenant::load_bots` sets it for every bot, one
+    /// (`"sales/"`). Never read from the file: `bots::load_bots` sets it for every bot, one
     /// alone included (S4: every session id starts with its bot). `None` mines every session.
     #[serde(skip)]
     pub session_prefix: Option<String>,
     /// Whether this bot's pass also runs the store-wide steps (fact fitness, consolidation,
-    /// digests, the embeddings backfill). Never read from the file: `tenant::load_bots` keeps it
+    /// digests, the embeddings backfill). Never read from the file: `bots::load_bots` keeps it
     /// on for the first bot only, so the work runs once per store.
     #[serde(skip_deserializing, default = "default_true")]
     pub store_wide: bool,
@@ -1878,7 +1878,7 @@ impl EvolutionSection {
             flow: None,
             labels: nscore::chat::Labels::default(),
             // S3: which bot's sessions this pass learns from, and whether it is the one that
-            // runs the store-wide steps; both set by `tenant::load_bots`.
+            // runs the store-wide steps; both set by `bots::load_bots`.
             session_prefix: self.session_prefix.clone(),
             store_wide: self.store_wide,
         }

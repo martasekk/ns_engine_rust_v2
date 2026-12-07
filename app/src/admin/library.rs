@@ -1,14 +1,14 @@
 //! The shared things, and who reaches them.
 //!
 //! A persona is prose in `personas/<name>.md`; a module is a file of
-//! `[[http_component]]` entries in `modules/<name>.toml`. A company names
+//! `[[http_component]]` entries in `modules/<name>.toml`. A bot names
 //! what it uses ([`crate::config::LibrarySection`]) rather than holding a
-//! copy of it, which is the whole point: two companies meant to share a
+//! copy of it, which is the whole point: two bots meant to share a
 //! persona that each held their own copy would drift apart with nothing
 //! saying so.
 //!
 //! That property is also the hazard. Editing a shared thing edits it for
-//! every company that names it, and the page has to say which ones *before*
+//! every bot that names it, and the page has to say which ones *before*
 //! the save rather than after — so every entry here carries its readers.
 //!
 //! Unlike [`super::secrets`], there is nothing here to keep from the
@@ -18,8 +18,8 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::bots::{MODULE_DIR, PERSONA_DIR};
 use crate::config::AppConfig;
-use crate::tenant::{MODULE_DIR, PERSONA_DIR};
 
 /// Which of the two libraries. The page sends the word, so it is parsed
 /// rather than trusted: a caller naming its own directory would be a way to
@@ -62,12 +62,12 @@ pub(crate) struct Entry {
     pub(crate) kind: Kind,
     /// The prose, or the TOML. Not a secret, and not editable without it.
     pub(crate) text: String,
-    /// Every company whose overlay names it. The list the page has to show
+    /// Every bot that names it, by the loader's rule. The list the page has to show
     /// before an edit, because an edit reaches all of them.
     pub(crate) used_by: Vec<String>,
-    /// Companies that name it *and* write their own `[persona] text`, so
+    /// Bots that name it *and* write their own `[persona] text`, so
     /// the reference sits there unused. Reported rather than silently
-    /// ignored: a company that looks like it shares a persona and does not
+    /// ignored: a bot that looks like it shares a persona and does not
     /// is exactly the thing somebody will edit expecting a change.
     pub(crate) overridden_by: Vec<String>,
     /// For a module, how many tools it registers. Nothing for a persona.
@@ -81,7 +81,7 @@ pub(crate) struct Entry {
 /// page and startup cannot disagree about what is nameable — and so the
 /// check that stops `../../secrets` lives in one place.
 pub(crate) fn valid_name(name: &str) -> bool {
-    crate::tenant::valid_library_name(name)
+    crate::bots::valid_library_name(name)
 }
 
 fn path_of(root: &Path, kind: Kind, name: &str) -> PathBuf {
@@ -93,7 +93,7 @@ fn path_of(root: &Path, kind: Kind, name: &str) -> PathBuf {
 ///
 /// `base` is config.toml as parsed, which is what says who *names* a thing: the resolved config
 /// would have turned the reference into the thing itself and lost the name. The rule is
-/// `tenant::load_bots`': a bot's own `persona` or `modules` replaces config.toml's `[library]`
+/// `bots::load_bots`': a bot's own `persona` or `modules` replaces config.toml's `[library]`
 /// one, and a bot that sets neither persona field, or no `modules`, takes config.toml's.
 pub(crate) fn list(root: &Path, base: &AppConfig) -> Vec<Entry> {
     let readers = readers(base);
@@ -171,7 +171,7 @@ fn entry(root: &Path, kind: Kind, name: &str, readers: &[Reader]) -> Entry {
     };
     let mut components = None;
     if kind == Kind::Module && problem.is_none() {
-        match crate::tenant::check_module(&text) {
+        match crate::bots::check_module(&text) {
             Ok(count) => components = Some(count),
             Err(detail) => problem = Some(detail),
         }
@@ -231,7 +231,7 @@ pub(crate) fn write(
         ));
     }
     // Creating is not a way to edit. "Create" sends empty text, and a name
-    // that already belongs to something every company shares would be
+    // that already belongs to something every bot shares would be
     // blanked without any of the warning the editor gives — so a name that
     // is taken is refused rather than overwritten.
     if fresh && path_of(root, kind, name).exists() {
@@ -244,7 +244,7 @@ pub(crate) fn write(
         ));
     }
     if kind == Kind::Module {
-        crate::tenant::check_module(text).map_err(|e| format!("this is not a module: {e}"))?;
+        crate::bots::check_module(text).map_err(|e| format!("this is not a module: {e}"))?;
     }
     let dir = root.join(kind.dir());
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -293,7 +293,7 @@ mod tests {
         assert_eq!(entries[0].overridden_by, vec!["beta"]);
         assert_eq!(entries[0].text, "Be brief.\n");
 
-        // The process names it too: it reaches every company that does not
+        // The process names it too: it reaches every bot that does not
         // say otherwise, which is the largest blast radius there is.
         let house = config(&format!("[library]\npersona = \"support-brief\"\n{bots}"));
         let entries = list(dir.path(), &house);
@@ -301,7 +301,7 @@ mod tests {
     }
 
     /// Creating is not a way to edit. "Create" sends empty text, and a name
-    /// already belonging to something every company shares would otherwise
+    /// already belonging to something every bot shares would otherwise
     /// be blanked with none of the editor's warning.
     #[test]
     fn creating_something_that_already_exists_is_refused_rather_than_blanking_it() {
@@ -332,7 +332,7 @@ mod tests {
         );
 
         // A file that parses and registers nothing is refused too: naming
-        // it would leave a company without the tools it was sold, and the
+        // it would leave a bot without the tools it was sold, and the
         // only sign would be a "0 tools" pill nobody was looking at.
         for empty in ["", "[[http_components]]\nname = \"typo\"\n"] {
             assert!(

@@ -1,5 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // shortcut: lint debt, removed crate by crate in Phase 1
 mod admin;
+mod bots;
 mod budget;
 mod cli;
 mod clients;
@@ -11,7 +12,6 @@ mod grade;
 mod models;
 mod recall_eval;
 mod serve;
-mod tenant;
 
 // The names `factory.rs` knows the client plumbing under: it asks the crate
 // root for both, and a split is not a reason to rewrite its imports.
@@ -99,7 +99,7 @@ async fn main() {
     // Read before the flags because `token` is a subcommand of the *set*
     // rather than of a session, and flag parsing would otherwise refuse its
     // arguments before the set had been looked at.
-    let set = tenant::load_bots(&cfg_text, std::path::Path::new(".")).unwrap_or_else(|e| {
+    let set = bots::load_bots(&cfg_text, std::path::Path::new(".")).unwrap_or_else(|e| {
         eprintln!("{e}");
         std::process::exit(1);
     });

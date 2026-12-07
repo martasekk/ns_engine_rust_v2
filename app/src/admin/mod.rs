@@ -2,7 +2,7 @@
 //!
 //! What it is for is the hour before anything works — choosing a provider,
 //! naming the variable its key lives in, putting the key there, adding a
-//! company, giving that company a signing key — done in a form instead of in
+//! bot, giving that bot a signing key — done in a form instead of in
 //! four files and a shell. It is a *setup* tool, not an operations console:
 //! it shows no conversations, no logs and no spend.
 //!
@@ -193,7 +193,7 @@ async fn route(admin: &Arc<Admin>, request: &Request) -> Response {
     // The page carries no data, so it is served before anything is checked;
     // everything it then asks for is not.
     // `/flows` is the same shell, opening on the Flows tab; no redirect, so
-    // its `?company=` stays in the address for the editor to read.
+    // its `?bot=` stays in the address for the editor to read.
     if request.method == "GET" && matches!(request.path(), "/" | "/index.html" | "/flows") {
         return Response {
             status: 200,
@@ -257,7 +257,7 @@ fn flow_root(admin: &Admin, request: &Request) -> Result<PathBuf, Response> {
     let Some(id) = request.query("bot") else {
         return Ok(admin.root.clone());
     };
-    if !crate::tenant::valid_library_name(&id) {
+    if !crate::bots::valid_library_name(&id) {
         return Err(bad_request(format!(
             "{id:?} is not a usable bot id: letters, digits, - and _ only"
         )));
@@ -273,7 +273,7 @@ fn flow_root(admin: &Admin, request: &Request) -> Result<PathBuf, Response> {
             }),
         ));
     }
-    Ok(crate::tenant::bot_flow_root(&admin.root, &id))
+    Ok(crate::bots::bot_flow_root(&admin.root, &id))
 }
 
 /// Constant-time, because a comparison that stops at the first wrong byte
@@ -345,7 +345,7 @@ impl Admin {
     }
 
     /// Everything the page draws itself from, in one call: the two field
-    /// schemas, the current value of each, the companies, and which
+    /// schemas, the current value of each, the bots, and which
     /// variables are set.
     fn state(&self) -> Response {
         let survey = match self.survey() {
@@ -357,7 +357,7 @@ impl Admin {
             &serde_json::json!({
                 "root": self.root.display().to_string(),
                 // Every field by tab, each with its owner; the values of
-                // config.toml and of each company's file, every path of both.
+                // config.toml's, every path of it.
                 "sections": schema::SECTIONS,
                 "process": { "values": survey.process_values },
                 // How a client proves who it is: the page shows the shared
@@ -397,7 +397,7 @@ impl Admin {
     }
 
     /// The shared library: every persona and module, each carrying the
-    /// companies that name it. The readers travel with the thing because
+    /// bots that name it. The readers travel with the thing because
     /// the page has to name them before an edit, not after.
     fn library(&self) -> Response {
         let survey = match self.survey() {
@@ -467,7 +467,7 @@ impl Admin {
         base: &AppConfig,
         doc: &toml_edit::DocumentMut,
     ) -> (Vec<serde_json::Value>, Option<String>) {
-        let loaded = crate::tenant::load_bots(base_text, &self.root);
+        let loaded = crate::bots::load_bots(base_text, &self.root);
         let rows = base
             .bots
             .iter()
@@ -558,7 +558,7 @@ impl Admin {
     fn would_start(&self, doc: &toml_edit::DocumentMut) -> Result<(), String> {
         document::loads_as_config(doc).map_err(|e| e.to_string())?;
         let bots =
-            crate::tenant::load_bots(&doc.to_string(), &self.root).map_err(|e| e.to_string())?;
+            crate::bots::load_bots(&doc.to_string(), &self.root).map_err(|e| e.to_string())?;
         bots.iter().try_for_each(|bot| bot.app.resolves())
     }
 
@@ -646,7 +646,7 @@ impl Admin {
             return Response::refused(400);
         };
         let id = request.id.trim().to_string();
-        if !crate::tenant::valid_library_name(&id) {
+        if !crate::bots::valid_library_name(&id) {
             return bad_request(format!(
                 "{id:?} is not usable as a bot id: letters, digits, dashes and underscores, 1 to \
                  64 of them, because it names the bot's files and starts every session id it has"
@@ -839,7 +839,7 @@ impl Admin {
 /// learned rules and ledger, read by no listed bot (each has its own), and its conversations,
 /// learned from by no bot unless the new one is `local` too.
 fn left_by_local(base: &AppConfig, id: &str) -> Vec<String> {
-    let (learned, ledger) = crate::tenant::bot_paths(&base.evolution, id);
+    let (learned, ledger) = crate::bots::bot_paths(&base.evolution, id);
     let mut left = vec![
         format!(
             "{}: the rules learned so far; {id} learns into {learned}",
@@ -881,7 +881,7 @@ fn default_flow(config: &AppConfig, bot: Option<&str>) -> Option<String> {
 /// ns-app runs none of them; or a default that is switched off, so ns-app runs no flow. Never a
 /// refusal: what is in a folder does not stop startup.
 fn flow_warning(root: &Path, config: &AppConfig, bot: &str) -> Option<String> {
-    let own = crate::tenant::bot_flow_root(root, bot);
+    let own = crate::bots::bot_flow_root(root, bot);
     match default_flow(config, Some(bot)) {
         None => {
             let n = crate::flowlib::list(&own).map(|f| f.len()).unwrap_or(0);
@@ -910,21 +910,21 @@ fn flows_without_default(root: &Path, config: &AppConfig, bot: &str) -> usize {
     if default_flow(config, Some(bot)).is_some() {
         return 0;
     }
-    crate::flowlib::list(&crate::tenant::bot_flow_root(root, bot)).map_or(0, |f| f.len())
+    crate::flowlib::list(&crate::bots::bot_flow_root(root, bot)).map_or(0, |f| f.len())
 }
 
 /// What a removed bot leaves on disk (S5m): its learned file, its ledger and `bots/<id>/` when
 /// they are there, and always its conversations, kept in the one store under `<id>/`. Adding the
 /// id again picks all of it up.
 fn left_by_bot(root: &Path, base: &AppConfig, id: &str) -> Vec<String> {
-    let (learned, ledger) = crate::tenant::bot_paths(&base.evolution, id);
+    let (learned, ledger) = crate::bots::bot_paths(&base.evolution, id);
     let mut left: Vec<String> = [learned, ledger]
         .into_iter()
         .filter(|p| root.join(p).exists())
         .collect();
-    let own = crate::tenant::bot_flow_root(root, id);
+    let own = crate::bots::bot_flow_root(root, id);
     if own.exists() {
-        left.push(format!("{}/{}/", crate::tenant::BOT_DIR, id));
+        left.push(format!("{}/{}/", crate::bots::BOT_DIR, id));
     }
     left.push(format!(
         "its conversations under {id}/, in {}",
@@ -1014,11 +1014,11 @@ fn refuse_rename() -> Response {
 }
 
 /// Every field's current value in this file, for the page to fill its forms in.
-/// A `[datastore]` as `tenant::datastore_of` reads it, or `None` when there is none or it does
+/// A `[datastore]` as `bots::datastore_of` reads it, or `None` when there is none or it does
 /// not check: a section that does not check is refused at save and named at startup, and the
 /// survey only needs the key variables of one that would run.
 fn resolved_datastore(base_text: &str, id: &str) -> Option<nsdatastore::DatastoreConfig> {
-    crate::tenant::datastore_of(base_text, id).ok().flatten()
+    crate::bots::datastore_of(base_text, id).ok().flatten()
 }
 
 fn values_of(doc: &toml_edit::DocumentMut) -> serde_json::Value {
@@ -1260,10 +1260,10 @@ mod tests {
         assert_eq!(posted.status, 404, "an asset is only read");
     }
 
-    /// UI-1. A company's editor is the shell with its `?company=`: the
+    /// UI-1. A bot's editor is the shell with its `?bot=`: the
     /// address keeps it, and the shell's scripts read it from there.
     #[tokio::test]
-    async fn flows_with_a_company_serves_the_shell() {
+    async fn flows_with_a_bot_serves_the_shell() {
         let dir = tempfile::tempdir().expect("tempdir");
         let admin = admin(dir.path());
         let page = route(&admin, &request("GET", "/flows?bot=acme", None, "")).await;
@@ -1360,7 +1360,7 @@ mod tests {
         let shared = call("GET", "/api/flows".into(), String::new()).await;
         assert!(
             listed(shared).is_empty(),
-            "no company named: the shared library"
+            "no bot named: the shared library"
         );
     }
 
@@ -1648,7 +1648,7 @@ mod tests {
                 .is_some_and(|w| w.phone_number_id.is_empty()),
             "{text}"
         );
-        crate::tenant::load_bots(&text, dir.path()).expect("the set loads");
+        crate::bots::load_bots(&text, dir.path()).expect("the set loads");
     }
 
     /// S5l: adding the first bot says what the one bot `local` leaves behind: its learned rules,
@@ -1678,7 +1678,7 @@ mod tests {
     /// S5l: a bot field saves into that bot's entry; a config.toml field is refused there, and a
     /// bot key is refused without a bot.
     #[tokio::test]
-    async fn a_bot_field_saves_into_its_entry_and_a_company_field_is_refused_there() {
+    async fn a_bot_field_saves_into_its_entry_and_a_config_field_is_refused_there() {
         let dir = tempfile::tempdir().expect("tempdir");
         bots_config(dir.path());
         let admin = admin(dir.path());
@@ -1783,7 +1783,7 @@ mod tests {
         .await;
         assert_eq!(saved.status, 200, "{}", body_text(&saved));
         let text = config_of(dir.path());
-        let bots = crate::tenant::load_bots(&text, dir.path()).expect("loads");
+        let bots = crate::bots::load_bots(&text, dir.path()).expect("loads");
         let model = |i: usize| {
             bots[i]
                 .app
@@ -1919,7 +1919,7 @@ mod tests {
             "1111",
             "{text}"
         );
-        let bots = crate::tenant::load_bots(&text, dir.path()).expect("the one bot loads");
+        let bots = crate::bots::load_bots(&text, dir.path()).expect("the one bot loads");
         assert_eq!(bots[0].id, crate::DEFAULT_BOT);
     }
 
@@ -2083,7 +2083,7 @@ mod tests {
     async fn a_bot_with_flows_and_no_default_is_warned_about_not_refused() {
         let dir = tempfile::tempdir().expect("tempdir");
         bots_config(dir.path());
-        let own = crate::tenant::bot_flow_root(dir.path(), "sales");
+        let own = crate::bots::bot_flow_root(dir.path(), "sales");
         for id in ["a", "b"] {
             crate::flowlib::put(
                 &own,
@@ -2104,7 +2104,7 @@ mod tests {
         assert_eq!(state["bots"][0]["flows_without_default"], 2);
         assert!(state["bots"][0]["flow_warning"].is_string(), "{state}");
         assert!(state["bots"][1]["flow_warning"].is_null(), "{state}");
-        crate::tenant::load_bots(&config_of(dir.path()), dir.path()).expect("still loads");
+        crate::bots::load_bots(&config_of(dir.path()), dir.path()).expect("still loads");
     }
 
     /// S5o (owner's answer c): a switched-off default is warned about, and a switched-off flow
@@ -2143,7 +2143,7 @@ mod tests {
             .as_str()
             .expect("a warning");
         assert!(said.contains("switched off"), "{said}");
-        let bots = crate::tenant::load_bots(&config_of(dir.path()), dir.path()).expect("loads");
+        let bots = crate::bots::load_bots(&config_of(dir.path()), dir.path()).expect("loads");
         assert!(bots[0].app.resolved_flow.is_none());
     }
 
@@ -2163,8 +2163,8 @@ mod tests {
         }
     }
 
-    /// S5i. The settings page writes config.toml only: it reads no company from the address or
-    /// the state, sends none with a save, and offers no company to add or switch to.
+    /// S5i. The settings page writes config.toml only: it reads no bot from the address or
+    /// the state, sends none with a save, and offers no bot to add or switch to.
     #[test]
     fn the_settings_script_reads_no_company() {
         for gone in [
@@ -2189,7 +2189,7 @@ mod tests {
     }
 
     /// S5e. The shell offers "Shared library" beside the bots and picks none by itself, and
-    /// neither the shell nor the served editor asks for a company any more.
+    /// neither the shell nor the served editor asks for a bot any more.
     #[tokio::test]
     async fn the_shell_and_the_editor_ask_for_a_bot() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -2489,8 +2489,8 @@ provider = \"ollama\"
         )
         .expect("a persona");
         let admin = admin(dir.path());
-        // library.persona is only ever the company's (no process twin), so
-        // this is the company-owned field landing in config.toml.
+        // library.persona is only ever the bot's (no process twin), so
+        // this is the bot-owned field landing in config.toml.
         let alone = save(&admin, r#"{"values":{"library.persona":"house"}}"#).await;
         assert_eq!(alone.status, 200, "{}", body_text(&alone));
         let config = std::fs::read_to_string(dir.path().join("config.toml")).expect("config");
@@ -2548,7 +2548,7 @@ provider = \"ollama\"
         assert!(text.contains("theirs/model"), "{text}");
 
         // The folder does not stop startup: the saved file loads.
-        crate::tenant::load_bots(&text, dir.path()).expect("loads with two flows in the folder");
+        crate::bots::load_bots(&text, dir.path()).expect("loads with two flows in the folder");
     }
 
     /// S5h: a page loaded before S5 sends `{company, values}`; that is refused, not written into
@@ -2612,10 +2612,10 @@ provider = \"ollama\"
         }
     }
 
-    /// T3.4 / H4, through the routes: a persona two companies name comes
+    /// T3.4 / H4, through the routes: a persona two bots name comes
     /// back carrying both, so the page can say so before the save.
     #[tokio::test]
-    async fn a_shared_persona_reports_every_company_it_reaches() {
+    async fn a_shared_persona_reports_every_bot_it_reaches() {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(
             dir.path().join("config.toml"),
@@ -2738,7 +2738,7 @@ provider = \"ollama\"
         assert!(schema::field_of(schema::Owner::Bot, "id").is_none());
     }
 
-    /// A key minted before the company that will use it is still in the
+    /// A key minted before the bot that will use it is still in the
     /// vault, and still absent from the form's own list.
     #[tokio::test]
     async fn a_key_nothing_references_is_in_the_vault_and_not_in_the_form() {
@@ -2785,8 +2785,8 @@ page_url = "https://www.shop.example"
             .unwrap_or_else(|| panic!("{name} is in the vault: {answered}"))
     }
 
-    /// UI-4. The survey resolves `[datastore]` the way the runtime does, so its keys are labelled
-    /// as used: the process's with no company, and a company's from its file laid over config.toml.
+    /// UI-4. The survey resolves config.toml's `[datastore]` the way the runtime does, so its keys
+    /// are labelled as used.
     #[tokio::test]
     async fn the_datastore_keys_are_labelled_as_used() {
         let dir = tempfile::tempdir().expect("tempdir");
