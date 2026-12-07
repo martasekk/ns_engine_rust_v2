@@ -545,10 +545,20 @@ function sharedWithMany() {
     " ", msg);
 }
 
+// A full reload with ?company=<id>, keeping the tab. The shell switched companies until S5e; the
+// company pages that still need it go in S5i.
+function switchCompany(id) {
+  if (typeof flowsMayLeave === "function" && !flowsMayLeave()) return false;
+  const query = new URLSearchParams(location.search);
+  query.set("company", id);
+  location.assign(location.pathname + "?" + query.toString() + location.hash);
+  return true;
+}
+
 function companiesSection() {
   const rows = (state.summaries || []).map((s) => el("tr", {
       class: s.id === company ? "chosen" : null,
-      onclick: () => { if (s.id !== company) window.nsShell.switchCompany(s.id); },
+      onclick: () => { if (s.id !== company) switchCompany(s.id); },
     },
     el("td", {}, el("div", { class: "mono" }, s.id),
       s.problem ? el("div", { class: "msg bad" }, s.problem) : null),
@@ -589,11 +599,11 @@ function companiesSection() {
           // A warning keeps the page on this company and tab, where the switch to jwt is offered. It
           // still reloads, so the company picker, built at load, shows the new company.
           if (out.warning) {
-            if (!window.nsShell.switchCompany(company)) await load();
+            if (!switchCompany(company)) await load();
             return;
           }
           // Kept on the company it was on (the editor has unsaved edits): the list still shows the new one.
-          if (!window.nsShell.switchCompany(id)) await load();
+          if (!switchCompany(id)) await load();
         }
         catch (e) { said.className = "msg bad"; said.textContent = e.message; }
       } }, "Add company"),

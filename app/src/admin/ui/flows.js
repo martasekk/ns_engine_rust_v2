@@ -24,17 +24,17 @@ const $ = id => document.getElementById(id);
 // request. The shell (index.html) has already moved it into sessionStorage and out of the address bar.
 const TOKEN = sessionStorage.getItem('ns_admin_token') || '';
 const token = () => TOKEN;
-// The company whose flows these are (tenants/<id>/flows/), or null for the shared library. Read once
-// at load: the shell's company picker switches company with a full reload of /?company=<id>.
-const COMPANY = new URLSearchParams(location.search).get('company');
+// The bot whose flows these are (bots/<id>/flows/), or null for the shared library. Read once at
+// load: the shell's bot picker switches bot with a full reload of /?bot=<id>.
+const BOT = new URLSearchParams(location.search).get('bot');
 // The editor is one tab of the shell; its window-level keys and clicks act only while that tab shows.
 function flowsShown() { return document.body.classList.contains('tab-flows'); }
-// The shell calls this when the Flows tab is shown: lanes and the company map measure their boxes,
+// The shell calls this when the Flows tab is shown: lanes and the bot map measure their boxes,
 // which measure as nothing while the tab is hidden.
-function flowsTabShown() { if (COMPANY || flow) drawGraph(); }
+function flowsTabShown() { if (BOT || flow) drawGraph(); }
 
 async function api(path, opts = {}) {
-  if (COMPANY) path += (path.includes('?') ? '&' : '?') + 'company=' + encodeURIComponent(COMPANY);
+  if (BOT) path += (path.includes('?') ? '&' : '?') + 'bot=' + encodeURIComponent(BOT);
   opts.headers = Object.assign(
     { 'authorization': 'Bearer ' + token(), 'content-type': 'application/json' },
     opts.headers || {});
@@ -82,7 +82,7 @@ function unsaved() { return flow !== null && savedDoc !== null && docKey(flow) !
 function okToDiscard() {
   return !unsaved() || confirm(`${flow.id} has edits that are not saved. Drop them?`);
 }
-// Set once the user has agreed to drop the edits (the shell's company switch asks first), so the
+// Set once the user has agreed to drop the edits (the shell's bot switch asks first), so the
 // reload that follows does not ask a second time.
 let leaving = false;
 function flowsMayLeave() {
@@ -116,32 +116,18 @@ async function boot() {
   if (flow && latest === null && !body.flows.some(f => f.id === selectedId)) row(selectedId, 'not saved');
   if (!list.children.length) {
     list.innerHTML = '<span class="muted">none yet</span>';
-    if (COMPANY) {
+    if (BOT) {
       const hint = document.createElement('div');
       hint.className = 'muted';
       hint.style.marginTop = '6px';
       hint.textContent = 'Start with "+ flow". "load sample flows" in the test chat adds four flows; ' +
-        'until flow switching is built, a company with more than one does not start, so delete the ' +
-        'others\' folders in tenants/' + COMPANY + '/flows/ when you are done trying them.';
+        'ns-app runs only the one ' + BOT + ' names as its flow, and the others are for the test chat.';
       list.appendChild(hint);
     }
   }
-  // Flow-switching plan, D4 and D5: the classifier switches between flows in the test chat only, so in
-  // production a company runs at most one flow.
-  const running = body.flows.length - (body.off || []).length;
-  if (COMPANY && running > 1) {
-    const warn = document.createElement('div');
-    warn.className = 'muted';
-    warn.style.cssText = 'margin-top:6px; color: var(--err)';
-    warn.textContent = `${COMPANY} runs ${running} flows. The test chat switches between them; ` +
-      `ns-app does not start a company with more than one until switching is cleared for production ` +
-      `(its Bot settings still save). To get back to one, switch the others off under "about", ` +
-      `or delete their folders in tenants/${COMPANY}/flows/.`;
-    list.appendChild(warn);
-  }
-  if (COMPANY) {
+  if (BOT) {
     restFlowPicker(body.flows.map(f => f.id));
-    await loadCompany(body);
+    await loadBotFlows(body);
     // The test chat sends the open flow with every turn, so the map opens one when none is.
     const first = body.flows.find(f => !(body.off || []).includes(f.id)) || body.flows[0];
     if (!flow && first) { drawGraph(); open(first.id); return; }
@@ -149,9 +135,9 @@ async function boot() {
   }
 }
 
-// The company's rest flow ([library] rest_flow): where the test chat sits when no other flow is on.
-// Production ignores it until flow switching (flow-switching plan, D4), so it says "test chat only".
-// Saved through /api/settings like any other setting of the company's file.
+// The bot's rest flow (its `rest_flow`, else [library] rest_flow): where the test chat sits when no
+// other flow is on. Production ignores it until flow switching (flow-switching plan, D4), so it says
+// "test chat only". Read from /api/try/setup; saved through /api/settings as the bot's own key.
 async function restFlowPicker(ids) {
   const list = $('flowlist');
   const wrap = document.createElement('label');
@@ -169,9 +155,8 @@ async function restFlowPicker(ids) {
   const headers = { 'authorization': 'Bearer ' + token(), 'content-type': 'application/json' };
   let current = null;
   try {
-    const res = await fetch('/api/state', { headers });
-    const state = await res.json();
-    current = ((state.company || {}).values || {})[COMPANY]?.['library.rest_flow'] ?? null;
+    const { status, body } = await api('/api/try/setup', { method: 'POST', body: '{}' });
+    if (status === 200) current = body.rest ?? null;
   } catch (e) { /* drawn without the current value; a save still says what happened */ }
   const options = [['', 'the general bot']].concat(ids.map(id => [id, id]));
   if (current && !ids.includes(current)) options.push([current, current + ' (not one of these)']);
@@ -180,7 +165,7 @@ async function restFlowPicker(ids) {
   pick.onchange = async () => {
     said.textContent = 'saving…';
     const res = await fetch('/api/settings', { method: 'POST', headers,
-      body: JSON.stringify({ company: COMPANY, values: { 'library.rest_flow': pick.value } }) });
+      body: JSON.stringify({ bot: BOT, values: { rest_flow: pick.value } }) });
     const out = await res.json().catch(() => ({}));
     said.textContent = res.ok ? 'saved: restart ns-app for it to take effect' : (out.error || 'not saved (' + res.status + ')');
   };
@@ -415,7 +400,7 @@ function resolveSel(s) {
     case 'action': {
       const a = flow.actions.find(x => x.name === s.name);
       return a ? [a, false,
-        'component: the name of a tool the company has (its own, a module\'s or a built-in one); the model is offered it only while the guard holds · reads: role names or $out:action.field · writes: roles', true] : null;
+        'component: the name of a tool the bot has (its own, a module\'s or a built-in one); the model is offered it only while the guard holds · reads: role names or $out:action.field · writes: roles', true] : null;
     }
     case 'template': return s.key in flow.templates ? [flow.templates[s.key], true,
       '{slot_name} placeholders are filled from memory; a missing one renders empty', true] : null;
@@ -560,7 +545,7 @@ function buildActionForm(form) {
     onchange: e => renameAction(act.name, e.target.value.trim()) })));
 
   form.appendChild(frow('component (tool name)', el('input', { type: 'text', value: act.component,
-    placeholder: 'a tool the company has',
+    placeholder: 'a tool the bot has',
     onchange: e => { act.component = e.target.value.trim(); dirty(); } })));
 
   // ---- guard ----
@@ -681,13 +666,13 @@ function buildActionForm(form) {
 // what the tool did and whose condition holds. `on`, `when` and `forget` are left out of the file at
 // their defaults (done, none, nothing), so an action without edges writes no `then` at all.
 function edgeTargets() {
-  const ids = COMPANY ? companyFlows().map(f => f.id).filter(id => id !== flow.id) : [];
+  const ids = BOT ? botFlows().map(f => f.id).filter(id => id !== flow.id) : [];
   return ['rest', ...ids];
 }
 
 function rolesOfFlow(id) {
   if (id === flow.id) return Object.keys(flow.roles);
-  const f = companyFlows().find(x => x.id === id);
+  const f = botFlows().find(x => x.id === id);
   return f ? Object.keys(f.roles) : [];
 }
 
@@ -747,7 +732,7 @@ function edgesEditor(act) {
     const targets = edgeTargets();
     if (!targets.includes(edge.to)) targets.push(edge.to);
     row.appendChild(el('span', { class: 'muted' }, '→'));
-    row.appendChild(el('select', { title: 'the flow that comes next; rest: the company\'s rest node',
+    row.appendChild(el('select', { title: 'the flow that comes next; rest: the bot\'s rest node',
       onchange: e => { edge.to = e.target.value; if (edge.to === 'rest') delete edge.forget; tidy(); } },
       ...targets.map(t => el('option', { value: t, selected: t === edge.to }, t))));
     // up, down, remove
@@ -774,7 +759,7 @@ function edgesEditor(act) {
               tidy();
             } }), r));
       }
-      if (!theirs.length) fg.appendChild(el('span', { class: 'muted' }, COMPANY ? 'that flow has no details' : 'open a company to pick its details'));
+      if (!theirs.length) fg.appendChild(el('span', { class: 'muted' }, BOT ? 'that flow has no details' : 'open a bot to pick its details'));
       box.appendChild(fg);
     }
   });
@@ -1208,7 +1193,7 @@ function nodeCtx(e, name) {
         dirty();
       } },
     { label: 'set component…', fn: () => {
-        const c = prompt('component: the name of a tool the company has:', act.component);
+        const c = prompt('component: the name of a tool the bot has:', act.component);
         if (c === null) return;
         act.component = c.trim(); dirty();
       } },
@@ -1352,9 +1337,9 @@ window.addEventListener('keydown', (e) => {
 });
 
 // ================= graph =================
-// Per company and flow: the sample flows put the same ids into every company. The shared flows keep
+// Per bot and flow: the sample flows put the same ids into every bot. The shared flows keep
 // the key they always had, so a layout saved before the shell is still found.
-function layoutKey() { return 'layout:' + (COMPANY ? COMPANY + '/' : '') + selectedId; }
+function layoutKey() { return 'layout:' + (BOT ? BOT + '/' : '') + selectedId; }
 function loadLayout() {
   try { layout = JSON.parse(localStorage.getItem(layoutKey())) || {}; }
   catch { layout = {}; }
@@ -1454,7 +1439,7 @@ function autoLayout(force) {
 }
 
 function drawGraph() {
-  if (mapMode === 'company' && COMPANY) { applyMapMode(); drawCompanyMap(); return; }
+  if (mapMode === 'bot' && BOT) { applyMapMode(); drawBotMap(); return; }
   if (!flow) return;
   applyMapMode();
   if (mapMode === 'lanes') { drawLanes(); return; }
@@ -1785,29 +1770,29 @@ async function save() {
 // gate holds while the detail is missing) and a gate to its tool. The page lays it out, so nothing
 // overlaps and nothing is stored. Click a box to trace what it connects to; double-click to edit it.
 // The free canvas is still there ("canvas view") for the v1 parts and drag-to-connect.
-// A company's editor opens on the company map (flow-editor plan, section 8); the lane map or the canvas,
+// A bot's editor opens on the bot map (flow-editor plan, section 8); the lane map or the canvas,
 // whichever was used last, is one click away.
-let mapMode = COMPANY ? 'company' : localStorage.getItem('flows:map') === 'canvas' ? 'canvas' : 'lanes';
+let mapMode = BOT ? 'bot' : localStorage.getItem('flows:map') === 'canvas' ? 'canvas' : 'lanes';
 let laneFocus = null;        // 'r:<role>', 'g:<action>' or 't:<action>'
 let laneEdges = [];          // [from, to, kind] as last drawn
 
 function setMapMode(m) {
   mapMode = m;
-  if (m !== 'company') try { localStorage.setItem('flows:map', m); } catch {}
+  if (m !== 'bot') try { localStorage.setItem('flows:map', m); } catch {}
   drawGraph();
   if (m === 'canvas') fitView();
 }
 
 function applyMapMode() {
-  const company = mapMode === 'company' && !!COMPANY;
-  const lanes = !company && mapMode === 'lanes' && !!flow;
-  $('cmap').hidden = !company;
+  const botMap = mapMode === 'bot' && !!BOT;
+  const lanes = !botMap && mapMode === 'lanes' && !!flow;
+  $('cmap').hidden = !botMap;
   $('lanes').hidden = !lanes;
-  $('viewport').hidden = lanes || company;
-  $('zoomhud').hidden = lanes || company || !flow;
+  $('viewport').hidden = lanes || botMap;
+  $('zoomhud').hidden = lanes || botMap || !flow;
   $('mapbtn').textContent = mapMode === 'lanes' ? 'canvas view' : 'lane map';
-  $('cmapbtn').hidden = !COMPANY || company;
-  document.querySelectorAll('.canvasonly').forEach(b => { b.hidden = lanes || company; });
+  $('cmapbtn').hidden = !BOT || botMap;
+  document.querySelectorAll('.canvasonly').forEach(b => { b.hidden = lanes || botMap; });
 }
 
 function gateText(w) {
@@ -2007,14 +1992,14 @@ function drawLanes() {
   // Where the conversation goes after each tool: shown only when some action has an edge.
   if (flow.actions.some(a => (a.then || []).length)) {
     const then = lane('Then');
-    const known = new Set(companyFlows().map(f => f.id));
+    const known = new Set(botFlows().map(f => f.id));
     for (const a of flow.actions) {
       (a.then || []).forEach((e, i) => {
         const key = `e:${a.name}:${i}`;
         const box = laneBox(key, '→ ' + e.to, [
           ['', (e.on === 'refused' ? 'if refused' : 'when done') + (e.when ? ', if ' + edgeWhenText(e.when) : '')],
           ['', e.forget && e.forget.length ? 'forgets ' + e.forget.join(', ') : ''],
-          ['warn', COMPANY && e.to !== 'rest' && !known.has(e.to) ? 'no such flow here: when this edge matches, nothing switches and later edges are not tried' : ''],
+          ['warn', BOT && e.to !== 'rest' && !known.has(e.to) ? 'no such flow here: when this edge matches, nothing switches and later edges are not tried' : ''],
         ], () => select({ kind: 'action', name: a.name }));
         then.appendChild(mark(box, key));
       });
@@ -2066,34 +2051,34 @@ function drawLaneEdges() {
 // The lanes change width when a side panel opens or the window is resized; the lines follow.
 new ResizeObserver(() => requestAnimationFrame(drawLaneEdges)).observe($('lanes'));
 
-// ================= company map =================
-// Every flow of the company as one bot (flow-editor plan, section 8), drawn as a state machine: the
+// ================= bot map =================
+// Every flow of the bot together (flow-editor plan, section 8), drawn as a state machine: the
 // flows are states, Jev decides between them, a flow's handoffs are its own transitions, and the
 // details they keep are shared in memory where flows name the same fact key. With the test chat open,
 // each turn shows the path it took; the stepper shows earlier turns of this chat again.
-let companyDefs = new Map();   // id -> the latest saved version of each company flow
-let companyOff = [];           // ids of flows switched off
-let companySetup = null;       // {tools, min_confidence, classifier} from /api/try/setup
+let botDefs = new Map();   // id -> the latest saved version of each bot flow
+let botOff = [];           // ids of flows switched off
+let botSetup = null;       // {tools, min_confidence, classifier} from /api/try/setup
 let mapTurns = [];             // [{text, out}] — this chat's turns, as /api/try/turn answered them
 let mapTurnIx = -1;
 let mapEdges = [];             // [{from, to, cls, label, width}] as last drawn
 
-async function loadCompany(listBody) {
+async function loadBotFlows(listBody) {
   const want = new Map(listBody.flows.map(f => [f.id, f.latest_version]));
-  for (const id of [...companyDefs.keys()]) if (!want.has(id)) companyDefs.delete(id);
+  for (const id of [...botDefs.keys()]) if (!want.has(id)) botDefs.delete(id);
   for (const [id, version] of want) {
-    if (companyDefs.get(id)?.version === version) continue;
+    if (botDefs.get(id)?.version === version) continue;
     const { status, body } = await api(`/api/flows/${id}`);
-    if (status === 200) companyDefs.set(id, body);
+    if (status === 200) botDefs.set(id, body);
   }
-  companyOff = listBody.off || [];
+  botOff = listBody.off || [];
   const { status, body } = await api('/api/try/setup', { method: 'POST', body: '{}' });
-  companySetup = status === 200 ? Object.assign({ known: true }, body) : null;
+  botSetup = status === 200 ? Object.assign({ known: true }, body) : null;
 }
 
 // The flows as the test chat would run them: the open flow as it is in the editor, the rest as saved.
-function companyFlows() {
-  const defs = new Map(companyDefs);
+function botFlows() {
+  const defs = new Map(botDefs);
   if (flow) defs.set(flow.id, flow);
   return [...defs.values()].sort((a, b) => a.id.localeCompare(b.id));
 }
@@ -2144,22 +2129,22 @@ function chipsOf(f, values) {
   return row;
 }
 
-// The company's flows as one state machine (owner, 4 Dec): every flow is a state inside one block, the
+// The bot's flows as one state machine (owner, 4 Dec): every flow is a state inside one block, the
 // bot. With a turn shown, an arrow brings the message to the state it arrived in; from there it goes to
 // Jev, and Jev's answer fans back out to the states it scored, the width of each arrow its probability
 // and the one it picked solid. A flow's own handoffs are the gray arrows between states. Tools a state
 // unlocks are listed in it; the details it keeps are its chips, and the memory band below shares them.
-function drawCompanyMap() {
+function drawBotMap() {
   const inner = $('cmapin');
   if (!inner || $('cmap').hidden) return;
   inner.innerHTML = '';
-  const flows = companyFlows();
+  const flows = botFlows();
   // The open flow counts as the editor has it; the others as saved.
-  const runs = f => flow && f.id === flow.id ? !f.disabled : !f.disabled && !companyOff.includes(f.id);
+  const runs = f => flow && f.id === flow.id ? !f.disabled : !f.disabled && !botOff.includes(f.id);
   const running = flows.filter(runs);
   const single = running.length === 1;
   const isOff = f => !running.includes(f);
-  const setup = companySetup || { known: false, tools: [], min_confidence: null, classifier: false };
+  const setup = botSetup || { known: false, tools: [], min_confidence: null, classifier: false };
   const turn = mapTurnIx >= 0 ? mapTurns[mapTurnIx] : null;
   const out = turn ? turn.out : null;
 
@@ -2174,7 +2159,7 @@ function drawCompanyMap() {
   ]) : null;
   const pct = id => Object.hasOwn(probs, id) ? (probs[id] / 1000).toFixed(2) : null;
 
-  // The rest node: the company's rest flow when it runs, else the general bot. No flow on means resting.
+  // The rest node: the bot's rest flow when it runs, else the general bot. No flow on means resting.
   const restId = (out ? out.rest : setup.rest) || null;
   const restFlow = restId && running.some(f => f.id === restId) ? restId : null;
   const restKey = restFlow ? 'm:' + restFlow : 'm:general';
@@ -2196,8 +2181,8 @@ function drawCompanyMap() {
   // The bar: which turn is shown, or how to get one.
   const bar = document.createElement('div'); bar.className = 'cmapbar';
   if (mapTurns.length) {
-    const prev = el('button', { title: 'the turn before', onclick: () => { mapTurnIx = Math.max(0, mapTurnIx - 1); drawCompanyMap(); } }, '‹');
-    const next = el('button', { title: 'the turn after', onclick: () => { mapTurnIx = Math.min(mapTurns.length - 1, mapTurnIx + 1); drawCompanyMap(); } }, '›');
+    const prev = el('button', { title: 'the turn before', onclick: () => { mapTurnIx = Math.max(0, mapTurnIx - 1); drawBotMap(); } }, '‹');
+    const next = el('button', { title: 'the turn after', onclick: () => { mapTurnIx = Math.min(mapTurns.length - 1, mapTurnIx + 1); drawBotMap(); } }, '›');
     prev.disabled = mapTurnIx <= 0; next.disabled = mapTurnIx >= mapTurns.length - 1;
     const label = document.createElement('span');
     label.append('turn ', el('b', {}, String(mapTurnIx + 1)), ' of ' + mapTurns.length + ' of this test chat');
@@ -2238,7 +2223,7 @@ function drawCompanyMap() {
   const row = document.createElement('div'); row.className = 'smrow';
   inner.appendChild(row);
   const block = document.createElement('div'); block.className = 'smblock';
-  block.appendChild(el('div', { class: 'smname' }, (COMPANY || 'the bot') + ' bot'));
+  block.appendChild(el('div', { class: 'smname' }, (BOT || 'the bot') + ' bot'));
   const states = document.createElement('div'); states.className = 'smstates';
   block.appendChild(states);
   row.appendChild(block);
@@ -2403,7 +2388,7 @@ function drawCompanyMap() {
       edges.push({ from: 'jev', to: key, cls: 'jev faint' });
   }
   mapEdges = edges;
-  requestAnimationFrame(drawCompanyEdges);
+  requestAnimationFrame(drawBotEdges);
 }
 
 // A point on a cubic curve, for an arrow's label.
@@ -2412,7 +2397,7 @@ function bezierAt(p, t) {
   return [0, 1].map(i => u * u * u * p[0][i] + 3 * u * u * t * p[1][i] + 3 * u * t * t * p[2][i] + t * t * t * p[3][i]);
 }
 
-function drawCompanyEdges() {
+function drawBotEdges() {
   const svg = $('cmapsvg'); const inner = $('cmapin');
   if (!svg || !inner || $('cmap').hidden) return;
   svg.innerHTML = '<defs><marker id="cmaparrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6"'
@@ -2473,7 +2458,7 @@ function drawCompanyEdges() {
     svg.appendChild(t);
   }
 }
-new ResizeObserver(() => requestAnimationFrame(drawCompanyEdges)).observe($('cmap'));
+new ResizeObserver(() => requestAnimationFrame(drawBotEdges)).observe($('cmap'));
 
 // Hovering a flow marks the memory keys it names; hovering a key marks the flows that name it.
 function highlight(what) {
@@ -2754,8 +2739,8 @@ async function seedSamples() {
   const kept = body.kept.length
     ? ` · kept as they were: ${body.kept.join(', ')} (to get a newer sample, delete its folder and load again)`
     : '';
-  const rest = COMPANY && body.written.includes('triage')
-    ? ' · to rest on triage, pick it as the rest flow on the company page'
+  const rest = BOT && body.written.includes('triage')
+    ? ' · to rest on triage, pick it as the rest flow under the list'
     : '';
   report({ errors: [], warnings: [] }, (body.written.length
     ? `added ${body.written.join(', ')} — open one from the list`
@@ -2791,7 +2776,7 @@ async function loadShop() {
   const who = document.createElement('div');
   who.className = 'muted';
   who.style.cssText = 'margin: -4px 0 8px; font-size: 13px';
-  who.textContent = COMPANY ? COMPANY + ' · its own flows' : 'shared flows (flows/)';
+  who.textContent = BOT ? BOT + ' · its own flows (bots/' + BOT + '/flows/)' : 'shared library (flows/)';
   document.querySelector('#left h1').after(who);
 }
 boot();

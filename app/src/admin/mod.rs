@@ -1436,23 +1436,50 @@ mod tests {
         assert!(!dir.path().join("bots").join("beta").exists());
     }
 
-    /// FS-1, UI-1. The company's flow editor is the shell's Flows tab, and
-    /// the bar's company picker is what scopes it to a company (a reload
-    /// with `?company=<id>`).
+    /// S5e, UI-1. A bot's flow editor is the shell's Flows tab, and the
+    /// bar's bot picker is what scopes it to a bot (a reload with
+    /// `?bot=<id>`).
     #[tokio::test]
-    async fn the_shell_carries_the_flows_tab_and_the_company_picker() {
+    async fn the_shell_carries_the_flows_tab_and_the_bot_picker() {
         let dir = tempfile::tempdir().expect("tempdir");
         let admin = admin(dir.path());
         let page = route(&admin, &request("GET", "/", None, "")).await;
         let html = String::from_utf8(page.body).expect("the page is UTF-8");
         assert!(html.contains(r#"data-tab="flows""#), "the Flows tab");
         assert!(html.contains(r#"id="flows-app""#), "the editor's container");
-        assert!(html.contains(r#"id="shell-company""#), "the company picker");
+        assert!(html.contains(r#"id="shell-bot""#), "the bot picker");
         assert!(
-            html.contains(r#"query.set("company", id)"#),
-            "a company is chosen by ?company="
+            html.contains(r#"query.set("bot", id)"#),
+            "a bot is chosen by ?bot="
         );
         assert!(!html.contains("<iframe"), "no editor in a frame");
+    }
+
+    /// S5e. The shell offers "Shared library" beside the bots and picks none by itself, and
+    /// neither the shell nor the served editor asks for a company any more.
+    #[tokio::test]
+    async fn the_shell_and_the_editor_ask_for_a_bot() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let admin = admin(dir.path());
+        let editor = route(&admin, &request("GET", "/ui/flows.js", None, "")).await;
+        assert_eq!(editor.status, 200);
+        let editor = String::from_utf8(editor.body).expect("UTF-8");
+        assert!(
+            SHELL.contains("Shared library"),
+            "the shared library is a choice"
+        );
+        for (name, text) in [("the shell", SHELL), ("flows.js", editor.as_str())] {
+            for gone in [
+                "?company=",
+                "'company='",
+                r#"get("company")"#,
+                "get('company')",
+                "state.companies",
+                "switchCompany",
+            ] {
+                assert!(!text.contains(gone), "{name} still holds {gone}");
+            }
+        }
     }
 
     #[tokio::test]
