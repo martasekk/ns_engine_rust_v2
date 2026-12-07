@@ -700,6 +700,42 @@ impl Paused {
             .unwrap()
     }
 
+    /// `turn`, the emitter a `Script` that plays nothing: the reply and the guidance lines each
+    /// emitter call of the turn saw.
+    async fn turn_seen(&self, incoming: Incoming, jev: Option<&str>) -> (chat::Reply, Vec<String>) {
+        if let Some(top) = jev {
+            self.jev.answers.lock().unwrap().push_back(says(top));
+        }
+        let seen: Seen = Arc::default();
+        let mut b = HarnessBuilder::new();
+        b.set_emitter(Box::new(Script {
+            steps: Mutex::new(Default::default()),
+            seen: seen.clone(),
+        }));
+        b.set_memory(self.store.clone());
+        b.set_channel(Box::new(NullChannel));
+        b.set_consolidator(Box::new(NoopConsolidator));
+        b.add_tool(Arc::new(EchoTool::new()));
+        let cfg = EngineConfig {
+            flows: Some(self.flows.clone()),
+            flow_classifier: Some(self.jev.clone() as Arc<dyn TurnClassifier>),
+            router: Some(self.router.clone() as Arc<dyn Router>),
+            chat_elements: self.elements,
+            ..EngineConfig::default()
+        };
+        let reply = Engine::with_clock(b.build().unwrap(), cfg, Box::new(|| Timestamp(42)))
+            .run_turn_full(incoming)
+            .await
+            .unwrap();
+        let lines = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .flat_map(|(_, guidance)| guidance.clone())
+            .collect();
+        (reply, lines)
+    }
+
     async fn typed(&self, text: &str, jev: Option<&str>) -> chat::Reply {
         self.turn(Incoming::text(self.sid.clone(), text.into()), jev)
             .await
@@ -832,7 +868,7 @@ async fn continue_puts_the_paused_flow_back_without_asking_the_classifier() {
 }
 
 /// Continue while another flow waits leaves that one as the classifier's return would: interrupted,
-/// and paused in its turn, so the reply offers it back. One element, never two.
+/// and paused in its turn, unoffered: the turn put a flow back on, so no resume pair goes out.
 #[tokio::test]
 async fn continue_while_another_flow_waits_swaps_the_pause() {
     let (chat, _) = Paused::interrupted_by(true, "travel").await;
@@ -854,8 +890,99 @@ async fn continue_while_another_flow_waits_swaps_the_pause() {
             since: 3
         })
     );
-    assert_eq!(reply.elements, vec![resume_pair("3-1")]);
+    assert!(reply.elements.is_empty());
     chat.asks_again_and_replays().await;
+}
+
+/// A form flow A and a city flow B: A on with its form `1-1`, a side question Jev reads as B
+/// (turn 2, which pauses A and offers it back as `2-1`).
+async fn form_paused_for_a_waiting_flow() -> Paused {
+    let chat = Paused {
+        flows: Arc::new(FlowSet::new(vec![form_flow("travel"), city_flow("weather")]).unwrap()),
+        ..Paused::new(true)
+    };
+    chat.typed("I want to book a trip", Some("travel")).await;
+    let side = chat.typed("and the weather?", Some("weather")).await;
+    assert_eq!(side.elements, vec![resume_pair("2-1")]);
+    chat
+}
+
+fn is_form(reply: &chat::Reply, id: &str) -> bool {
+    matches!(
+        &reply.elements[..],
+        [Element { id: got, shape: Shape::Form { .. } }] if got.0 == id
+    )
+}
+
+#[tokio::test]
+async fn continue_while_another_waits_shows_the_resumed_flows_form_and_no_second_pair() {
+    let chat = form_paused_for_a_waiting_flow().await;
+    let (reply, lines) = chat
+        .turn_seen(press(&chat.sid, "2-1", "continue", "Continue"), None)
+        .await;
+
+    assert_eq!(
+        chat.decision(3).await,
+        (Some("travel".into()), FlowWhy::Interrupted)
+    );
+    assert_eq!(
+        chat.paused().await,
+        Some(nscore::flow::Pause {
+            flow: "weather".into(),
+            since: 3
+        })
+    );
+    assert!(is_form(&reply, "3-1"), "{:?}", reply.elements);
+    assert!(
+        !lines.iter().any(|l| l.contains("was in the middle of")),
+        "{lines:?}"
+    );
+    let (typed, _) = chat
+        .turn_seen(
+            Incoming::text(chat.sid.clone(), "and the order?".into()),
+            Some("travel"),
+        )
+        .await;
+    assert!(typed.elements.is_empty(), "{:?}", typed.elements);
+    chat.replays().await;
+}
+
+#[tokio::test]
+async fn a_form_answered_for_a_paused_flow_while_another_waits_offers_nothing_back() {
+    let chat = form_paused_for_a_waiting_flow().await;
+    let reply = chat
+        .turn(
+            form_answer(
+                &chat.sid,
+                "1-1",
+                &[("order", "ZR-1001"), ("email", "jana@example.com")],
+            ),
+            None,
+        )
+        .await;
+
+    assert_eq!(
+        chat.decision(3).await,
+        (Some("travel".into()), FlowWhy::Interrupted)
+    );
+    assert_eq!(
+        chat.paused().await,
+        Some(nscore::flow::Pause {
+            flow: "weather".into(),
+            since: 3
+        })
+    );
+    assert!(
+        !reply
+            .elements
+            .iter()
+            .any(|e| matches!(e.shape, Shape::Choices { .. })),
+        "{:?}",
+        reply.elements
+    );
+    let events = chat.events().await;
+    assert_eq!(remembered(&events, 3), ["order.number", "customer.email"]);
+    chat.replays().await;
 }
 
 #[tokio::test]

@@ -149,6 +149,10 @@ impl Engine {
             Some(elements::Meaning::Details { invalid, .. }) => invalid.clone(),
             _ => Vec::new(),
         };
+        // An answer that put a paused flow back on: nothing offers a flow back this turn.
+        let resumed = meaning
+            .as_ref()
+            .is_some_and(elements::Meaning::resumes_a_paused_flow);
 
         // M7 Phase 3: what kind of turn this is, decided once and before any
         // model call, from the message and this turn's own history only.
@@ -314,6 +318,7 @@ impl Engine {
                 turn,
                 decided.as_deref(),
                 paused_at_start.as_ref(),
+                resumed,
             )
             .await;
         // The paused flow the latest note offers back, if it does: the continue / not now pair goes
@@ -847,6 +852,7 @@ impl Engine {
                                         turn,
                                         decided.as_deref(),
                                         paused_at_start.as_ref(),
+                                        resumed,
                                     )
                                     .await;
                                 nudged = nudge.as_ref().map(|(flow, _)| flow.clone());
@@ -882,6 +888,7 @@ impl Engine {
                                     turn,
                                     decided.as_deref(),
                                     paused_at_start.as_ref(),
+                                    resumed,
                                 )
                                 .await;
                             nudged = nudge.as_ref().map(|(flow, _)| flow.clone());
@@ -1328,7 +1335,12 @@ impl Engine {
         turn: u32,
         decided: Option<&str>,
         at_start: Option<&PausedNeeds>,
+        resumed: bool,
     ) -> Option<(String, String)> {
+        // The turn put a paused flow back on: no offer back, whatever else waits.
+        if resumed {
+            return None;
+        }
         let now = self.paused_needs(events, scope, turn, decided).await?;
         let completed_now = now.missing.is_empty()
             && at_start.is_some_and(|s| s.flow == now.flow && !s.missing.is_empty());

@@ -122,6 +122,14 @@ impl Meaning {
             Meaning::Resume { .. } | Meaning::NotNow | Meaning::Details { .. }
         )
     }
+
+    /// Whether the answer put a paused flow back on, so the turn offers nothing to resume.
+    pub(super) fn resumes_a_paused_flow(&self) -> bool {
+        matches!(
+            self,
+            Meaning::Resume { .. } | Meaning::Details { resumes: true, .. }
+        )
+    }
 }
 
 /// One detail the engine writes from an answer: the flow's slot, the checked value, and where in
