@@ -110,9 +110,8 @@ async fn bound_with(
 
 /// What `serve` does at startup for each company: open its queue and keep
 /// the channel its engine drains.
-fn open(hub: &Hub, tenant: &str) -> Arc<BotChannel> {
-    hub.open(tenant)
-        .expect("an open hub opens each company once")
+fn open(hub: &Hub, bot: &str) -> Arc<BotChannel> {
+    hub.open(bot).expect("an open hub opens each company once")
 }
 
 /// True when nothing reaches either company within `QUIET`.

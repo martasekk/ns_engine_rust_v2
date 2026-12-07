@@ -2,9 +2,9 @@
 //! its wire log lands.
 //!
 //! Both are process-wide registries and both are keyed rather than global -
-//! a throttle per endpoint and credential, a trace file per tenant - because
-//! one process now serves many companies, and a single shared value is how
-//! one company's traffic starts pacing or recording another's.
+//! a throttle per endpoint and credential, a trace file per bot - because
+//! one process now serves many bots, and a single shared value is how
+//! one bot's traffic starts pacing or recording another's.
 
 use crate::config::RoleTarget;
 use std::sync::Arc;
@@ -12,9 +12,9 @@ use std::sync::Arc;
 /// One throttle per endpoint *and credential*: roles sharing a base URL and
 /// an API key share the pacing, so the provider sees one paced stream per
 /// account (seen live: Mistral 429s on bursts). Roles on different providers
-/// are paced independently, and so are two tenants on one provider with keys
-/// of their own — a quota each means pacing each (multi-tenant plan H8). Two
-/// tenants sharing a key still share the throttle, because they share the
+/// are paced independently, and so are two bots on one provider with keys
+/// of their own — a quota each means pacing each (plan H8). Two
+/// bots sharing a key still share the throttle, because they share the
 /// quota it exists to respect.
 ///
 /// The key is hashed rather than stored: a `DefaultHasher` is enough here
@@ -36,13 +36,13 @@ fn throttle_for(target: &RoleTarget, key: &str) -> Arc<nsllm::client::Throttle> 
         .clone()
 }
 
-/// `serve`: refuse an NS_TRACE that cannot hold one file per tenant. Called
+/// `serve`: refuse an NS_TRACE that cannot hold one file per bot. Called
 /// at startup so a bad setting is a refusal rather than a surprise on the
 /// first request.
 ///
-/// It names no tenant of its own any more (plan B7): which company a record
+/// It names no bot of its own any more (plan B7): which bot a record
 /// belongs to travels with the client that writes it, so a process serving
-/// two companies cannot put the second one's prompts in the first one's
+/// two bots cannot put the second one's prompts in the first one's
 /// file. All that is left here is the check.
 pub(crate) fn check_trace_dir(bot: &str) -> Result<(), String> {
     if let Some(raw) = env_override("NS_TRACE") {
@@ -51,13 +51,13 @@ pub(crate) fn check_trace_dir(bot: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Where NS_TRACE's value actually writes, for one tenant.
+/// Where NS_TRACE's value actually writes, for one bot.
 ///
-/// In the CLI (`tenant` is `None`) the value is the file, untouched. In
-/// serve mode it must be a directory and the tenant gets its own file inside
-/// it: one process serving twenty companies into one file would interleave
-/// every company's prompts, a disclosure the first operator to open it would
-/// cause by accident (multi-tenant plan H10).
+/// In the CLI (`bot` is `None`) the value is the file, untouched. In
+/// serve mode it must be a directory and the bot gets its own file inside
+/// it: one process serving twenty bots into one file would interleave
+/// every bot's prompts, a disclosure the first operator to open it would
+/// cause by accident (plan H10).
 pub(crate) fn trace_path(raw: &str, bot: Option<&str>) -> Result<String, String> {
     let Some(bot) = bot else {
         return Ok(raw.to_string());
@@ -65,14 +65,14 @@ pub(crate) fn trace_path(raw: &str, bot: Option<&str>) -> Result<String, String>
     let dir = std::path::Path::new(raw);
     if dir.is_file() {
         return Err(format!(
-            "NS_TRACE={raw} is a file; serving needs a directory to write one trace file per tenant into."
+            "NS_TRACE={raw} is a file; serving needs a directory to write one trace file per bot into."
         ));
     }
     std::fs::create_dir_all(dir).map_err(|e| format!("NS_TRACE={raw}: {e}"))?;
     Ok(dir.join(format!("{bot}.jsonl")).to_string_lossy().into())
 }
 
-/// The wire log for one tenant, opened once per path when NS_TRACE names
+/// The wire log for one bot, opened once per path when NS_TRACE names
 /// one. A path that cannot be opened is fatal: a trace the user asked for
 /// and did not get would let them debug against a file that is silently
 /// never written.
@@ -81,8 +81,8 @@ fn trace_sink(bot: Option<&str>) -> Option<Arc<nsllm::trace::Trace>> {
 }
 
 /// The same, with NS_TRACE's value handed in: the registry is keyed by the
-/// resolved path, so two tenants under one directory are two sinks and the
-/// same tenant asked twice is one (plan B7).
+/// resolved path, so two bots under one directory are two sinks and the
+/// same bot asked twice is one (plan B7).
 fn trace_sink_from(raw: Option<String>, bot: Option<&str>) -> Option<Arc<nsllm::trace::Trace>> {
     type Sinks = std::sync::Mutex<std::collections::HashMap<String, Arc<nsllm::trace::Trace>>>;
     static SINKS: std::sync::OnceLock<Sinks> = std::sync::OnceLock::new();
@@ -155,11 +155,11 @@ mod tests {
         }
     }
 
-    /// Multi-tenant plan H8: two companies on one provider, each with its
+    /// Plan H8: two bots on one provider, each with its
     /// own key, have their own quota, so one's traffic must not pace the
     /// other's.
     #[test]
-    fn two_tenants_with_distinct_keys_get_distinct_throttles() {
+    fn two_bots_with_distinct_keys_get_distinct_throttles() {
         let t = target("http://h8-distinct.invalid");
         let acme = throttle_for(&t, "acme-key");
         let globex = throttle_for(&t, "globex-key");
@@ -172,13 +172,13 @@ mod tests {
     /// The other half of H8: sharing a key means sharing a quota, so
     /// sharing the pacing is the correct answer, not a leak.
     #[test]
-    fn two_tenants_sharing_a_key_share_a_throttle() {
+    fn two_bots_sharing_a_key_share_a_throttle() {
         let t = target("http://h8-shared.invalid");
         let first = throttle_for(&t, "one-account");
         let second = throttle_for(&t, "one-account");
         assert!(
             Arc::ptr_eq(&first, &second),
-            "one key is one quota — the two tenants must share the pacing"
+            "one key is one quota — the two bots must share the pacing"
         );
         // And a role on another endpoint under the same key is still its own.
         let elsewhere = throttle_for(&target("http://h8-elsewhere.invalid"), "one-account");
@@ -188,9 +188,9 @@ mod tests {
         );
     }
 
-    /// Multi-tenant plan H10: in serve mode NS_TRACE names a directory with
-    /// one file per tenant. A regular file there would interleave every
-    /// company's prompts, so it is refused before the first request.
+    /// Plan H10: in serve mode NS_TRACE names a directory with
+    /// one file per bot. A regular file there would interleave every
+    /// bot's prompts, so it is refused before the first request.
     #[test]
     fn serve_mode_refuses_a_trace_path_that_is_a_regular_file() {
         let dir = tempfile::tempdir().unwrap();
@@ -201,17 +201,14 @@ mod tests {
         assert!(err.contains("NS_TRACE"), "names the variable: {err}");
         assert!(err.contains("directory"), "says what it expects: {err}");
         assert!(err.contains(&raw), "names the path given: {err}");
-        // A directory is accepted, and the file inside it is the tenant's.
+        // A directory is accepted, and the file inside it is the bot's.
         let ok = trace_path(&dir.path().to_string_lossy(), Some("acme")).unwrap();
-        assert!(
-            ok.ends_with("acme.jsonl"),
-            "per tenant, not per process: {ok}"
-        );
+        assert!(ok.ends_with("acme.jsonl"), "per bot, not per process: {ok}");
         let other = trace_path(&dir.path().to_string_lossy(), Some("globex")).unwrap();
-        assert_ne!(ok, other, "two tenants, two files");
+        assert_ne!(ok, other, "two bots, two files");
     }
 
-    /// The CLI is one tenant on one box: NS_TRACE keeps naming the file it
+    /// The CLI is one bot on one box: NS_TRACE keeps naming the file it
     /// always named, byte for byte.
     #[test]
     fn cli_mode_still_accepts_a_trace_file_path() {
@@ -230,25 +227,25 @@ mod tests {
         assert_eq!(trace_path(&fresh, None).unwrap(), fresh);
     }
 
-    /// Plan B7. The tenant is an argument, not a process-wide global set
-    /// once: with a global, the second company in the process traced into
+    /// Plan B7. The bot is an argument, not a process-wide global set
+    /// once: with a global, the second bot in the process traced into
     /// the first one's file and nothing said so.
     #[test]
-    fn two_tenants_traces_land_in_two_files() {
+    fn two_bots_traces_land_in_two_files() {
         let dir = tempfile::tempdir().unwrap();
         let raw = dir.path().to_string_lossy().to_string();
         let acme = trace_sink_from(Some(raw.clone()), Some("acme")).expect("a sink");
         let globex = trace_sink_from(Some(raw.clone()), Some("globex")).expect("a sink");
         assert!(
             !Arc::ptr_eq(&acme, &globex),
-            "one company's prompts must not append to another's file"
+            "one bot's prompts must not append to another's file"
         );
         assert!(dir.path().join("acme.jsonl").exists());
         assert!(dir.path().join("globex.jsonl").exists());
-        // The same company asked twice is the one open file, as before.
+        // The same bot asked twice is the one open file, as before.
         let again = trace_sink_from(Some(raw), Some("acme")).expect("a sink");
         assert!(Arc::ptr_eq(&acme, &again), "one sink per resolved path");
-        // No tenant is the terminal: NS_TRACE is the file, untouched.
+        // No bot is the terminal: NS_TRACE is the file, untouched.
         let file = dir.path().join("wire.jsonl").to_string_lossy().to_string();
         let cli = trace_sink_from(Some(file.clone()), None).expect("a sink");
         assert_eq!(cli.path().to_string_lossy(), file);

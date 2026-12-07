@@ -1,6 +1,6 @@
 //! The two primitives every credential check in this crate is built from.
 //!
-//! Neither knows what a tenant, a token or a channel is: they take bytes and
+//! Neither knows what a bot, a token or a channel is: they take bytes and
 //! return bytes, and are proven against the published vectors below.
 
 use hmac::{Hmac, Mac};

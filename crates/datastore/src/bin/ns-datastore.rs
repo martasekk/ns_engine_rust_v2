@@ -321,7 +321,7 @@ mod tests {
             format!("sync {CO} --config other"),
             format!("sync {CO} --verbose"),
             "sync --config".into(),
-            "sync --tenant acme --config c.toml".into(),
+            "sync --bot acme --config c.toml".into(),
         ] {
             let err = parse_args(&args(&bad)).unwrap_err();
             assert!(err.contains("usage:"), "{bad:?}: {err}");

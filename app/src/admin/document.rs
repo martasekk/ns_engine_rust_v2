@@ -18,7 +18,7 @@
 
 use std::path::Path;
 
-use toml_edit::{Array, DocumentMut, Item, Table, Value};
+use toml_edit::{Array, ArrayOfTables, DocumentMut, Item, Table, Value};
 
 /// A value as it arrives from the page: JSON, because that is what a form
 /// sends, and the schema says which of these each field may be.
@@ -44,10 +44,20 @@ pub(crate) enum EditError {
     WouldNotLoad(String),
     #[error("{path}: {detail}")]
     Io { path: String, detail: String },
+    /// S5l: no `[[bots]]` entry has this id.
+    #[error("config.toml has no [[bots]] entry with id {0:?}")]
+    UnknownBot(String),
+    /// S5l: `bots = [{ .. }]` written inline. Editing it would mean rewriting the whole line, and
+    /// with it whatever the person who wrote it arranged; they are asked to write tables instead.
+    #[error(
+        "config.toml writes its bots inline (bots = [...]); write each as a [[bots]] table to \
+         edit them here"
+    )]
+    InlineBots,
 }
 
 /// Reads a TOML file into an editable document. A file that is not there is
-/// an empty document: a company whose overlay has never been written is
+/// an empty document: a config.toml that has never been written is
 /// configured entirely by its defaults, and saving one field is how the
 /// file comes to exist.
 pub(crate) fn read(path: &Path) -> Result<DocumentMut, EditError> {
@@ -112,6 +122,100 @@ pub(crate) fn set(doc: &mut DocumentMut, path: &str, value: Setting) -> Result<(
     Ok(())
 }
 
+/// config.toml's `[[bots]]` tables, or `None` when there are none yet. An inline `bots = [..]`
+/// is refused rather than rewritten (S5l). An empty one, `bots = []`, is no bots, as the loader
+/// reads it (S5 review 2): the first bot added replaces it.
+fn bots_mut(doc: &mut DocumentMut) -> Result<Option<&mut ArrayOfTables>, EditError> {
+    match doc.get_mut("bots") {
+        None => Ok(None),
+        Some(item) if item.as_array().is_some_and(toml_edit::Array::is_empty) => Ok(None),
+        Some(item) => item
+            .as_array_of_tables_mut()
+            .map(Some)
+            .ok_or(EditError::InlineBots),
+    }
+}
+
+/// The `[[bots]]` entry with this id, exactly as written.
+fn bot_mut<'a>(doc: &'a mut DocumentMut, id: &str) -> Result<&'a mut Table, EditError> {
+    bots_mut(doc)?
+        .and_then(|bots| {
+            bots.iter_mut()
+                .find(|t| t.get("id").and_then(Item::as_str) == Some(id))
+        })
+        .ok_or_else(|| EditError::UnknownBot(id.to_string()))
+}
+
+/// Sets (or removes) one key of one `[[bots]]` entry (S5l). Only that key of that entry
+/// changes: the other bots, the other keys and every comment stay as written.
+pub(crate) fn set_bot(
+    doc: &mut DocumentMut,
+    id: &str,
+    key: &str,
+    value: Setting,
+) -> Result<(), EditError> {
+    let table = bot_mut(doc, id)?;
+    match value {
+        Setting::Unset => {
+            table.remove(key);
+        }
+        other => {
+            let mut replacement = into_value(other);
+            if let Some(existing) = table.get_mut(key).and_then(Item::as_value_mut) {
+                *replacement.decor_mut() = existing.decor().clone();
+            }
+            table[key] = Item::Value(replacement);
+        }
+    }
+    Ok(())
+}
+
+/// Appends a `[[bots]]` entry holding only its id (S5l). The id is checked by the caller.
+pub(crate) fn add_bot(doc: &mut DocumentMut, id: &str) -> Result<(), EditError> {
+    let mut table = Table::new();
+    table["id"] = Item::Value(Value::from(id));
+    match bots_mut(doc)? {
+        Some(bots) => bots.push(table),
+        None => {
+            let mut bots = ArrayOfTables::new();
+            bots.push(table);
+            doc.insert("bots", Item::ArrayOfTables(bots));
+        }
+    }
+    Ok(())
+}
+
+/// Removes one `[[bots]]` entry (S5m), and the `bots` key with the last one. The others and every
+/// comment stay as written. Returns the entry removed.
+pub(crate) fn remove_bot(doc: &mut DocumentMut, id: &str) -> Result<Table, EditError> {
+    let bots = bots_mut(doc)?.ok_or_else(|| EditError::UnknownBot(id.to_string()))?;
+    let at = bots
+        .iter()
+        .position(|t| t.get("id").and_then(Item::as_str) == Some(id))
+        .ok_or_else(|| EditError::UnknownBot(id.to_string()))?;
+    let removed = bots
+        .get(at)
+        .cloned()
+        .ok_or_else(|| EditError::UnknownBot(id.to_string()))?;
+    bots.remove(at);
+    if bots.is_empty() {
+        doc.remove("bots");
+    }
+    Ok(removed)
+}
+
+/// The ids of config.toml's `[[bots]]`, in order; none for an inline array.
+pub(crate) fn bot_ids(doc: &DocumentMut) -> Vec<String> {
+    doc.get("bots")
+        .and_then(Item::as_array_of_tables)
+        .map(|bots| {
+            bots.iter()
+                .filter_map(|t| t.get("id").and_then(Item::as_str).map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Removes `key` under the tables `parents` names, creating none. A table this leaves empty goes
 /// too, up the path: an emptied `[datastore.live_stock]` header left behind would be a section with
 /// none of its required keys, which the loader refuses. Comments written on a removed header go
@@ -142,7 +246,21 @@ pub(crate) fn get(doc: &DocumentMut, path: &str) -> Option<Setting> {
     for segment in path.split('.') {
         item = item.as_table_like()?.get(segment)?;
     }
-    let value = item.as_value()?;
+    setting_of(item.as_value()?)
+}
+
+/// One key of one `[[bots]]` entry, as written (S5n); nothing when the bot or the key is not
+/// there.
+pub(crate) fn bot_get(doc: &DocumentMut, id: &str, key: &str) -> Option<Setting> {
+    let entry = doc
+        .get("bots")?
+        .as_array_of_tables()?
+        .iter()
+        .find(|t| t.get("id").and_then(Item::as_str) == Some(id))?;
+    setting_of(entry.get(key)?.as_value()?)
+}
+
+fn setting_of(value: &Value) -> Option<Setting> {
     Some(match value {
         Value::String(s) => Setting::Text(s.value().clone()),
         Value::Integer(n) => Setting::Number(*n.value()),
@@ -194,12 +312,9 @@ pub(crate) fn write(path: &Path, doc: &DocumentMut) -> Result<(), EditError> {
     }
     let temporary = path.with_extension("toml.saving");
     std::fs::write(&temporary, doc.to_string()).map_err(failed)?;
-    // Windows will not rename onto an existing file, so the old one goes
-    // first. The window between is why the temporary is written first: the
-    // content is already safely on disk before anything is removed.
-    if path.exists() {
-        std::fs::remove_file(path).map_err(failed)?;
-    }
+    // S5g: the rename replaces the old file in one step, on Windows too (std's rename replaces an
+    // existing file there). The old file is never removed first: a process killed between a remove
+    // and the rename left no config.toml at all, and `ns-app` reads a missing one as empty.
     std::fs::rename(&temporary, path).map_err(failed)
 }
 
@@ -338,12 +453,12 @@ max_connections = 8
         );
     }
 
-    /// A company whose overlay has never been written is configured by its
+    /// A config.toml that has never been written is configured by its
     /// defaults; saving one field is how the file comes to exist.
     #[test]
     fn a_file_that_does_not_exist_is_an_empty_document_and_saving_creates_it() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("tenants").join("acme.toml");
+        let path = dir.path().join("deploy").join("config.toml");
         let mut doc = read(&path).expect("an absent file is empty, not an error");
         assert_eq!(doc.to_string(), "");
         set(
@@ -428,5 +543,173 @@ url = \"http://127.0.0.1:7700\"   # the index service
         let mut doc = PLACEHOLDER.parse::<DocumentMut>().expect("parses");
         set(&mut doc, "library.rest_flow", Setting::Unset).expect("unsets");
         assert_eq!(doc.to_string(), PLACEHOLDER);
+    }
+
+    /// S5g: a save replaces config.toml by a rename over the old file (on Windows too) and leaves
+    /// no temporary behind, and one that fails before its temporary is written leaves the old
+    /// file exactly as it was. (Not proven here: that the old file is never removed before the
+    /// rename. No failure this test can cause falls between the two, so that rests on `write`
+    /// and the comment at its rename. Nor that a reader opening the file during the rename
+    /// always finds it; on Windows a rename that replaces is not atomic for readers.)
+    /// S5 review 2: renamed from `a_write_never_leaves_the_file_missing`, which it cannot catch.
+    #[test]
+    fn a_write_replaces_the_file_and_an_early_failure_keeps_the_old_one() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        let doc = |n: usize| -> DocumentMut {
+            format!("[llm]\nprovider = \"ollama\"\n# save {n}\n")
+                .parse()
+                .expect("parses")
+        };
+        write(&path, &doc(1)).expect("the first write");
+        write(&path, &doc(2)).expect("a write over an existing file");
+        let last = std::fs::read_to_string(&path).expect("reads");
+        assert!(last.contains("# save 2"), "{last}");
+        assert!(
+            !dir.path().join("config.toml.saving").exists(),
+            "no temporary left behind"
+        );
+        // A save that cannot write its temporary stops before the old file is touched.
+        std::fs::create_dir(dir.path().join("config.toml.saving")).expect("in the way");
+        assert!(write(&path, &doc(3)).is_err());
+        let kept = std::fs::read_to_string(&path).expect("still there");
+        assert!(kept.contains("# save 2"), "{kept}");
+    }
+
+    /// S5l: two bots, with comments config.toml's author wrote.
+    const TWO_BOTS: &str = "\
+# The house model.
+[llm]
+provider = \"ollama\"
+
+# Sales, on the web.
+[[bots]]
+id = \"sales\"
+persona_text = \"We sell.\"   # short on purpose
+
+[[bots]]
+id = \"returns\"
+modules = [\"orders\"]
+";
+
+    fn doc(text: &str) -> DocumentMut {
+        text.parse().expect("parses")
+    }
+
+    /// S5l: setting one key of one bot changes that line and nothing else in the file.
+    #[test]
+    fn a_bot_key_is_set_in_its_own_entry_and_nothing_else_moves() {
+        let mut d = doc(TWO_BOTS);
+        set_bot(
+            &mut d,
+            "returns",
+            "model",
+            Setting::Text("mistral:m".into()),
+        )
+        .expect("set");
+        set_bot(
+            &mut d,
+            "sales",
+            "persona_text",
+            Setting::Text("We sell more.".into()),
+        )
+        .expect("set");
+        let after = d.to_string();
+        assert_eq!(
+            after,
+            TWO_BOTS
+                .replace(
+                    "modules = [\"orders\"]\n",
+                    "modules = [\"orders\"]\nmodel = \"mistral:m\"\n"
+                )
+                .replace("\"We sell.\"", "\"We sell more.\""),
+        );
+        assert!(after.contains("# short on purpose"), "{after}");
+    }
+
+    /// S5l: a cleared bot key is removed from its entry, not written empty.
+    #[test]
+    fn clearing_a_bot_key_removes_it() {
+        let mut d = doc(TWO_BOTS);
+        set_bot(&mut d, "returns", "modules", Setting::Unset).expect("cleared");
+        let after = d.to_string();
+        assert!(!after.contains("modules"), "{after}");
+        assert!(after.contains("id = \"returns\""), "{after}");
+    }
+
+    /// S5l: an added bot is an entry holding its id, after the others, and the file still loads.
+    #[test]
+    fn adding_a_bot_appends_an_entry_that_parses() {
+        let mut d = doc(TWO_BOTS);
+        add_bot(&mut d, "support").expect("added");
+        let cfg = crate::config::AppConfig::parse(&d.to_string()).expect("loads");
+        let ids: Vec<&str> = cfg.bots.iter().map(|b| b.id.as_str()).collect();
+        assert_eq!(ids, ["sales", "returns", "support"]);
+        // Into a file with no bots, and one ending in another table.
+        let mut d = doc("[llm]\nprovider = \"ollama\"\n[serve]\nlisten = \"127.0.0.1:1\"\n");
+        add_bot(&mut d, "first").expect("added");
+        let text = d.to_string();
+        let cfg = crate::config::AppConfig::parse(&text).expect("loads");
+        assert_eq!(cfg.bots.len(), 1, "{text}");
+        assert_eq!(cfg.serve.listen, "127.0.0.1:1", "{text}");
+    }
+
+    /// S5l: `bots = [{..}]` written inline is refused with a message, not rewritten.
+    #[test]
+    fn an_inline_bots_array_is_refused_not_rewritten() {
+        let text = "bots = [{ id = \"sales\" }]\n";
+        let mut d = doc(text);
+        let err =
+            set_bot(&mut d, "sales", "model", Setting::Text("m".into())).expect_err("refused");
+        assert!(err.to_string().contains("[[bots]]"), "{err}");
+        assert!(add_bot(&mut d, "more").is_err());
+        assert_eq!(d.to_string(), text);
+    }
+
+    /// S5 review 2: `bots = []` is no bots, so the first bot added replaces it rather than being
+    /// refused as an inline array.
+    #[test]
+    fn an_empty_inline_bots_array_is_no_bots_and_the_first_add_replaces_it() {
+        let mut d = doc("bots = []\n\n# The house model.\n[llm]\nprovider = \"ollama\"\n");
+        let err = set_bot(&mut d, "sales", "model", Setting::Text("m".into())).expect_err("none");
+        assert!(err.to_string().contains("sales"), "{err}");
+        add_bot(&mut d, "sales").expect("added");
+        let text = d.to_string();
+        let cfg = crate::config::AppConfig::parse(&text).expect("loads");
+        assert_eq!(cfg.bots.len(), 1, "{text}");
+        assert_eq!(cfg.bots[0].id, "sales", "{text}");
+        assert!(text.contains("# The house model."), "{text}");
+        assert_eq!(bot_ids(&d), ["sales"]);
+    }
+
+    /// S5l: a key of a bot no entry lists is refused, naming the id.
+    #[test]
+    fn an_unknown_bot_is_refused() {
+        let mut d = doc(TWO_BOTS);
+        let err =
+            set_bot(&mut d, "nobody", "model", Setting::Text("m".into())).expect_err("refused");
+        assert!(err.to_string().contains("nobody"), "{err}");
+        assert_eq!(d.to_string(), TWO_BOTS);
+    }
+
+    /// S5m: removing a bot takes its entry out and leaves the other bots and every comment; the
+    /// last one takes the `bots` key with it.
+    #[test]
+    fn removing_a_bot_keeps_the_others_and_the_comments() {
+        let mut d = doc(TWO_BOTS);
+        let removed = remove_bot(&mut d, "returns").expect("removed");
+        assert_eq!(removed.get("id").and_then(Item::as_str), Some("returns"));
+        let after = d.to_string();
+        assert!(after.contains("# The house model."), "{after}");
+        assert!(after.contains("# short on purpose"), "{after}");
+        assert!(after.contains("id = \"sales\""), "{after}");
+        assert!(!after.contains("returns"), "{after}");
+        remove_bot(&mut d, "sales").expect("the last");
+        let cfg = crate::config::AppConfig::parse(&d.to_string()).expect("loads");
+        assert!(cfg.bots.is_empty());
+        assert!(
+            remove_bot(&mut d, "sales").is_err(),
+            "no bot is left to remove"
+        );
     }
 }

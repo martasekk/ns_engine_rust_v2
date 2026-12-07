@@ -32,23 +32,21 @@ pub(crate) const SECRETS_FILE: &str = ".env";
 
 /// The path of a reference the admin makes itself, for a variable its own test chat reads (U-D4).
 /// Listed on the Keys tab, but no owner of the key: it makes nothing shared, and it does not stop a
-/// company from removing a key it names.
+/// bot from removing a key it names.
 pub(crate) const TEST_CHAT_PATH: &str = "the test chat (a fixed name, not a setting)";
 
 /// One place in the configuration that names a variable.
 ///
 /// The page needs the place and not just the name: a key is picked for a
-/// company on one tab and its consequences land on another, and a row that
+/// bot on one tab and its consequences land on another, and a row that
 /// said only "used somewhere" would leave an operator opening files to find
 /// out where.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct Reference {
     pub(crate) name: String,
-    /// What it is for, in words: "acme's signing key", "the emitter's
+    /// What it is for, in words: "the current signing key", "sales's
     /// provider key".
     pub(crate) used_for: String,
-    /// The company whose overlay names it, or none for the process config.
-    pub(crate) company: Option<String>,
     /// The dotted path that names it, e.g. `llm.api_key_env`.
     pub(crate) path: String,
 }
@@ -62,19 +60,6 @@ pub(crate) struct SecretStatus {
     /// Every place that names it, so a row can be read without opening a
     /// file.
     pub(crate) referenced_by: Vec<Reference>,
-    /// The distinct companies among those references.
-    pub(crate) companies: Vec<String>,
-    /// Whether the process's own config names it too. The process is an
-    /// owner like any company here: picking the house key for a company
-    /// from the vault dropdown is a two-click mistake, and it puts that
-    /// company on the deployment's own quota.
-    pub(crate) process: bool,
-    /// Two owners or more on one entry. They share the provider's quota
-    /// and — by the throttle's key of (base URL, key hash) — one throttle,
-    /// so one company's traffic paces the other's. Sometimes right; never
-    /// something to find out later, which is why it is a field here and not
-    /// an inference the page might forget to draw.
-    pub(crate) shared: bool,
     pub(crate) set: bool,
     /// Where the value came from. Never *what* it is.
     pub(crate) source: Source,
@@ -172,7 +157,7 @@ pub(crate) fn remove(dir: &Path, name: &str) -> Result<(), String> {
 
 fn write(path: &Path, values: &BTreeMap<String, String>) -> Result<(), String> {
     let mut text = String::from(
-        "# Values for the variables config.toml and tenants/*.toml name.\n\
+        "# Values for the variables config.toml names.\n\
          # Written by `ns-app admin`. Keep it out of version control.\n",
     );
     for (name, value) in values {
@@ -182,9 +167,7 @@ fn write(path: &Path, values: &BTreeMap<String, String>) -> Result<(), String> {
     }
     let temporary = path.with_extension("saving");
     std::fs::write(&temporary, &text).map_err(|e| format!("{}: {e}", temporary.display()))?;
-    if path.exists() {
-        std::fs::remove_file(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    }
+    // S5g: replaced in one rename, never removed first, as `document::write` does.
     std::fs::rename(&temporary, path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
@@ -202,7 +185,7 @@ pub(crate) fn status(dir: &Path, wanted: &[Reference]) -> Vec<SecretStatus> {
 /// holds that nothing names yet.
 ///
 /// An unreferenced entry is listed rather than hidden because minting a key
-/// before the company that will use it is the normal order of work, and a
+/// before the bot that will use it is the normal order of work, and a
 /// key that vanished after being saved would read as a save that failed.
 ///
 /// Only the *file* is enumerated, never the environment. A page that listed
@@ -217,28 +200,6 @@ pub(crate) fn vault(dir: &Path, wanted: &[Reference]) -> Vec<SecretStatus> {
             .or_insert_with(|| blank(&in_file, name));
     }
     by_name.into_values().collect()
-}
-
-/// Everything naming this variable, named the way the page would say it:
-/// every company, and "the process" when the deployment's own config names
-/// it too. Two of them is what makes an entry shared, and what makes
-/// removing it a refusal rather than a convenience.
-///
-/// The process counts because it spends the same quota out of the same
-/// throttle. Leaving it out would let the commonest version of the mistake
-/// — giving a company the house key — pass without a word.
-pub(crate) fn owners_referencing(wanted: &[Reference], name: &str) -> Vec<String> {
-    let mut owners: Vec<String> = Vec::new();
-    for reference in wanted.iter().filter(|r| r.name == name) {
-        let owner = reference
-            .company
-            .clone()
-            .unwrap_or_else(|| "the process".into());
-        if !owners.contains(&owner) {
-            owners.push(owner);
-        }
-    }
-    owners
 }
 
 fn gather(
@@ -256,16 +217,6 @@ fn gather(
         if !entry.referenced_by.contains(reference) {
             entry.referenced_by.push(reference.clone());
         }
-        match &reference.company {
-            Some(company) => {
-                if !entry.companies.contains(company) {
-                    entry.companies.push(company.clone());
-                }
-            }
-            None if reference.path == TEST_CHAT_PATH => {}
-            None => entry.process = true,
-        }
-        entry.shared = entry.companies.len() + usize::from(entry.process) > 1;
     }
     by_name
 }
@@ -278,9 +229,6 @@ fn blank(in_file: &BTreeMap<String, String>, name: &str) -> SecretStatus {
         name: name.to_string(),
         used_for: Vec::new(),
         referenced_by: Vec::new(),
-        companies: Vec::new(),
-        process: false,
-        shared: false,
         set: exported || from_file,
         // Exported wins, and is reported as such, because that is the value
         // in force and the page cannot change it.
@@ -302,20 +250,9 @@ mod tests {
             .map(|(name, used_for)| Reference {
                 name: (*name).to_string(),
                 used_for: (*used_for).to_string(),
-                company: None,
                 path: "llm.api_key_env".to_string(),
             })
             .collect()
-    }
-
-    /// The same variable, named by one company's overlay.
-    fn by_company(name: &str, company: &str) -> Reference {
-        Reference {
-            name: name.to_string(),
-            used_for: format!("{company}'s provider key"),
-            company: Some(company.to_string()),
-            path: "llm.api_key_env".to_string(),
-        }
     }
 
     #[test]
@@ -429,7 +366,7 @@ mod tests {
         std::env::remove_var("NS_TEST_ADMIN_KEY_F");
     }
 
-    /// A key minted before the company that will use it exists is the
+    /// A key minted before the bot that will use it exists is the
     /// normal order of work. The vault says so; `status` still does not,
     /// because the form only draws what the config names.
     #[test]
@@ -456,83 +393,24 @@ mod tests {
         assert!(!json.contains("minted-early"), "a value reached the page");
     }
 
-    /// H1. Two companies on one entry share the provider's quota and one
-    /// throttle; the row carries both names so the page can say so.
+    /// S5g: a key's save replaces `.env` by a rename over the old file, as `document::write`
+    /// replaces config.toml, and one that fails before its temporary is written leaves the old
+    /// file as it was. (Not proven here: that the old file is never removed before the rename;
+    /// that rests on `write` and the comment at its rename.)
+    /// S5 review 2: renamed from `a_key_write_never_leaves_the_env_file_missing`, which it cannot
+    /// catch.
     #[test]
-    fn a_key_two_companies_reference_is_marked_shared_and_names_both() {
+    fn a_key_write_replaces_env_and_an_early_failure_keeps_the_old_one() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let wanted = vec![
-            by_company("NS_TEST_ADMIN_SHARED", "acme"),
-            by_company("NS_TEST_ADMIN_SHARED", "beta"),
-        ];
-        let entries = vault(dir.path(), &wanted);
-        let shared = entries
-            .iter()
-            .find(|e| e.name == "NS_TEST_ADMIN_SHARED")
-            .expect("the entry");
-        assert!(shared.shared);
-        assert_eq!(shared.companies, vec!["acme", "beta"]);
-        assert_eq!(shared.referenced_by.len(), 2);
-        assert_eq!(
-            owners_referencing(&wanted, "NS_TEST_ADMIN_SHARED"),
-            vec!["acme", "beta"]
-        );
-        assert!(!shared.process, "no process reference here");
-    }
-
-    /// The commonest version of the mistake: a company handed the key the
-    /// deployment itself runs on. One quota, one throttle, and until now
-    /// nothing said so because only companies were counted.
-    #[test]
-    fn a_key_the_process_and_a_company_share_is_shared_too() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let wanted = vec![
-            Reference {
-                name: "NS_TEST_ADMIN_HOUSE_KEY".into(),
-                used_for: "the emitter's provider key".into(),
-                company: None,
-                path: "llm.api_key_env".into(),
-            },
-            Reference {
-                path: "llm.api_key_env".into(),
-                name: "NS_TEST_ADMIN_HOUSE_KEY".into(),
-                ..by_company("NS_TEST_ADMIN_HOUSE_KEY", "acme")
-            },
-        ];
-        let entry = vault(dir.path(), &wanted)
-            .into_iter()
-            .find(|e| e.name == "NS_TEST_ADMIN_HOUSE_KEY")
-            .expect("the entry");
-        assert!(entry.process, "the process names it");
-        assert_eq!(entry.companies, vec!["acme"]);
-        assert!(entry.shared, "one company plus the process is two owners");
-        assert_eq!(
-            owners_referencing(&wanted, "NS_TEST_ADMIN_HOUSE_KEY"),
-            vec!["the process", "acme"]
-        );
-    }
-
-    /// One company naming a key twice — its emitter and its summarizer, say
-    /// — is not sharing it with anybody.
-    #[test]
-    fn one_company_naming_a_key_twice_is_not_shared() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let wanted = vec![
-            Reference {
-                path: "llm.api_key_env".into(),
-                ..by_company("NS_TEST_ADMIN_ONCE", "acme")
-            },
-            Reference {
-                path: "llm.summarizer.api_key_env".into(),
-                ..by_company("NS_TEST_ADMIN_ONCE", "acme")
-            },
-        ];
-        let entry = vault(dir.path(), &wanted)
-            .into_iter()
-            .find(|e| e.name == "NS_TEST_ADMIN_ONCE")
-            .expect("the entry");
-        assert!(!entry.shared, "{:?}", entry.companies);
-        assert_eq!(entry.companies, vec!["acme"]);
-        assert_eq!(entry.referenced_by.len(), 2, "both places are named");
+        set(dir.path(), "S5G_WRITE_TEST_KEY", "first").expect("the first write");
+        set(dir.path(), "S5G_WRITE_TEST_KEY", "second").expect("a write over an existing file");
+        let path = dir.path().join(SECRETS_FILE);
+        let last = std::fs::read_to_string(&path).expect("reads");
+        assert!(last.contains("second"), "{last}");
+        // A save that cannot write its temporary stops before the old file is touched.
+        std::fs::create_dir(path.with_extension("saving")).expect("in the way");
+        assert!(set(dir.path(), "S5G_WRITE_TEST_KEY", "third").is_err());
+        let kept = std::fs::read_to_string(&path).expect("still there");
+        assert!(kept.contains("second"), "{kept}");
     }
 }

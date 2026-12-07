@@ -32,7 +32,7 @@
 //!   and a later connection claiming the same id joins the others rather
 //!   than displacing them. One conversation across a user's windows is the
 //!   normal case — a second tab is not an impostor — and displacing would
-//!   leave two tabs knocking each other offline in a loop (multi-tenant plan
+//!   leave two tabs knocking each other offline in a loop (runtime plan
 //!   Phase 5, hazard H7).
 //! - Then, from the client: `{"text":"…"}` per message. A line that is not
 //!   that object is ignored, with one line on stderr naming the peer. EOF

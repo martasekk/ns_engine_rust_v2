@@ -319,7 +319,7 @@ body { background: var(--bg); color: var(--text); }
     border-radius: 8px; padding: 6px 12px; font-size: 13px; margin: 0 4px; }
   #usedby.hint { color: var(--dim); }
 
-  /* ---- company map: every flow of the company, what switches them, what they share ---- */
+  /* ---- bot map: every flow of the bot, what switches them, what they share ---- */
   #cmap { position: fixed; top: calc(var(--top) + 64px); left: 274px; right: 12px; bottom: 12px; overflow: auto; }
   @media (min-width: 1100px) {
     body:has(#right:not([hidden])) #cmap, body:has(#chat:not([hidden])) #cmap { right: 384px; }

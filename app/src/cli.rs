@@ -310,7 +310,7 @@ pub(crate) async fn run_oneshot(
 /// `args` are the flags after `evolve` with `--bot` already taken out. The symbolic lane needs no
 /// key; without one the notes lane is skipped with a warning. Returns the exit code.
 pub(crate) async fn evolve(
-    bot: &crate::tenant::BotConfig,
+    bot: &crate::bots::BotConfig,
     args: &[String],
     schema_profile: nscore::SchemaProfile,
 ) -> i32 {
@@ -482,16 +482,16 @@ fn render_dump(events: &[nscore::Event]) -> String {
 /// `ns-app token <bot> [--subject ID] [--minutes N]` → the token, on
 /// stdout, and nothing else on it.
 ///
-/// In production a company's own back end mints these, at the moment it
+/// In production the site's own back end mints these, at the moment it
 /// knows which of *its* users is on the page, and this subcommand does not
 /// exist in that path. What it is for is the step before that exists: a test
-/// company, a staging environment, a demo, someone holding the chat window
+/// deployment, a staging environment, a demo, someone holding the chat window
 /// open to see whether any of this works.
 ///
 /// Nothing but the token is printed, so `TOKEN=$(ns-app token acme)` is the
 /// whole of using it. Everything else goes to stderr.
 pub(crate) fn mint_token(
-    set: &[crate::tenant::BotConfig],
+    set: &[crate::bots::BotConfig],
     args: &[String],
 ) -> Result<String, String> {
     let usage = "usage: ns-app token <bot> [--subject ID] [--minutes N]";
@@ -676,7 +676,7 @@ mod tests {
              [auth]\nsigning_key_envs = [\"NS_TEST_S3C_MINT_KEY\"]\n\
              [[bots]]\nid = \"sales\"\n\
              [[bots]]\nid = \"returns\"\nweb = false\n";
-        let set = crate::tenant::load_bots(config, root.path()).expect("loads");
+        let set = crate::bots::load_bots(config, root.path()).expect("loads");
         let arg = |id: &str| vec![id.to_string()];
         mint_token(&set, &arg("sales")).expect("the web bot's token");
         let err = mint_token(&set, &arg("returns")).expect_err("no token for a closed bot");

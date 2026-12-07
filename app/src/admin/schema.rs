@@ -35,27 +35,19 @@ pub(crate) enum Kind {
     /// [`Kind::Choice`] with its fixed list.
     PersonaRef,
     /// Names of modules in the shared library. Several, and they add to
-    /// whatever the company defines inline rather than replacing it.
+    /// whatever the bot defines inline rather than replacing it.
     ModuleRefs,
 }
 
-/// Which file a field writes.
-///
-/// Not the overlay loader's notion of process-owned (`tenant::PROCESS_OWNED`,
-/// seven keys a company file in `tenants/` may never set; these pages still
-/// write those files until S5): most `Process` fields here are the value in
-/// `config.toml` that every company file inherits unless it says otherwise. The allowlist is keyed by (owner, path), so the same path
-/// can be both: `llm.provider` as the company's own choice and as the
-/// default under it.
+/// Where a field is written (S5k). Everything is in `config.toml`: its own
+/// tables, or one `[[bots]]` entry. The allowlist is keyed by (owner, path).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Owner {
-    /// `config.toml`.
-    Process,
-    /// The chosen company's `tenants/<id>.toml`. With no `tenants/` at all
-    /// the process runs one company from `config.toml`, and these write
-    /// there.
-    Company,
+    /// config.toml's own tables; the path is dotted from the top (`llm.provider`).
+    Config,
+    /// One `[[bots]]` entry; the path is a key of that entry (`model`).
+    Bot,
 }
 
 /// The shell's tab a section is drawn on.
@@ -68,17 +60,17 @@ pub(crate) enum Tab {
     Advanced,
 }
 
-/// When a section is drawn at all: some values only matter with companies
-/// (the defaults they inherit), some only without (the process's database,
-/// which every company added from the page replaces with its own).
+/// When a section is drawn at all (S5k): some values only matter while config.toml lists bots
+/// (each bot's own, and what a bot takes when it leaves a field out), some only while it lists
+/// none (the one bot's persona, modules and flow, written straight into config.toml).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Shown {
     Always,
-    /// Only while `tenants/` holds a company.
-    Companies,
-    /// Only while it holds none.
-    NoCompany,
+    /// Only while config.toml lists `[[bots]]`.
+    Bots,
+    /// Only while it lists none.
+    NoBots,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -109,11 +101,8 @@ pub(crate) struct Section {
     pub(crate) fields: &'static [Field],
 }
 
-const P: Owner = Owner::Process;
-const C: Owner = Owner::Company;
-
+/// A field of config.toml's own tables.
 const fn field(
-    owner: Owner,
     path: &'static str,
     label: &'static str,
     kind: Kind,
@@ -121,7 +110,26 @@ const fn field(
     default: &'static str,
 ) -> Field {
     Field {
-        owner,
+        owner: Owner::Config,
+        path,
+        label,
+        kind,
+        help,
+        choices: &[],
+        default,
+    }
+}
+
+/// A key of one `[[bots]]` entry (S5k).
+const fn bot_field(
+    path: &'static str,
+    label: &'static str,
+    kind: Kind,
+    help: &'static str,
+    default: &'static str,
+) -> Field {
+    Field {
+        owner: Owner::Bot,
         path,
         label,
         kind,
@@ -132,7 +140,6 @@ const fn field(
 }
 
 const fn choice(
-    owner: Owner,
     path: &'static str,
     label: &'static str,
     choices: &'static [&'static str],
@@ -140,7 +147,7 @@ const fn choice(
     default: &'static str,
 ) -> Field {
     Field {
-        owner,
+        owner: Owner::Config,
         path,
         label,
         kind: Kind::Choice,
@@ -154,11 +161,9 @@ const MODEL_HELP: &str = "The model that chooses the actions and writes the repl
      that decides how good the agent is. A turn that acts and then answers costs two calls to it \
      unless `llm.act_and_answer` is on, which it is not by default.";
 
-/// The model as `config.toml` holds it: the process's own with no company,
-/// the default every company inherits with some.
+/// The model as `config.toml` holds it: every bot's, unless a bot names its own (S5b).
 const PROCESS_MODEL: &[Field] = &[
     field(
-        P,
         "llm.provider",
         "Provider",
         Kind::Text,
@@ -168,7 +173,6 @@ const PROCESS_MODEL: &[Field] = &[
         "openrouter",
     ),
     field(
-        P,
         "llm.base_url",
         "Endpoint",
         Kind::Text,
@@ -177,7 +181,6 @@ const PROCESS_MODEL: &[Field] = &[
         "the preset's",
     ),
     field(
-        P,
         "llm.api_key_env",
         "API key variable",
         Kind::EnvName,
@@ -185,7 +188,6 @@ const PROCESS_MODEL: &[Field] = &[
         "the preset's",
     ),
     field(
-        P,
         "llm.emitter.model",
         "Model",
         Kind::Text,
@@ -194,79 +196,142 @@ const PROCESS_MODEL: &[Field] = &[
     ),
 ];
 
-const ENV_OVERRIDE: &str = "The key itself is never here: a field names a variable and the Keys \
-     tab gives it its value. NS_PROVIDER and NS_MODEL, when set in the environment ns-app starts \
-     with, override the provider and the model for every company.";
+const ENV_OVERRIDE: &str = "config.toml's model; a bot may name its own. The key itself is never \
+     here: a field names a variable and the Keys tab gives it its value. NS_PROVIDER and NS_MODEL, \
+     when set in the environment ns-app starts with, override the provider and the model for \
+     every bot.";
 
 /// Every field the page may write, by tab. The order is the order drawn.
 pub(crate) const SECTIONS: &[Section] = &[
     // ---- Bot ----
     Section {
         tab: Tab::Bot,
-        shown: Shown::Companies,
+        shown: Shown::Always,
         title: "Model",
-        note: "Left empty, this company runs on the provider, key and model under Advanced, \
-               which every company inherits. Filling any of it in gives it its own, \
-               including its own quota if the key is its alone. The key itself is never \
-               here: a field names a variable and the Keys tab gives it its value. \
-               NS_PROVIDER and NS_MODEL, when set in the environment ns-app starts with, \
-               override the provider and the model for every company.",
+        note: ENV_OVERRIDE,
+        fields: PROCESS_MODEL,
+    },
+    // S5k: each bot's own keys, saved into its `[[bots]]` entry.
+    Section {
+        tab: Tab::Bot,
+        shown: Shown::Bots,
+        title: "This bot's name",
+        note: "A label for this page; customers never see it. The id beside it names the bot's \
+               files, conversations and tokens, so it never changes.",
+        fields: &[bot_field(
+            "name",
+            "Name",
+            Kind::Text,
+            "At most 64 characters. Empty: the page shows the id.",
+            "the id",
+        )],
+    },
+    Section {
+        tab: Tab::Bot,
+        shown: Shown::Bots,
+        title: "This bot's model",
+        note: "Left empty, the bot runs on the model above. \"model-id\" changes only the model; \
+               \"provider:model-id\" also takes that provider's endpoint and key variable.",
+        fields: &[bot_field(
+            "model",
+            "Model",
+            Kind::Text,
+            MODEL_HELP,
+            "config.toml's",
+        )],
+    },
+    Section {
+        tab: Tab::Bot,
+        shown: Shown::Bots,
+        title: "This bot's persona",
+        note: "What this bot is, in its own words. Left out, it takes the persona under \
+               Advanced. Its own text beats a shared persona.",
         fields: &[
-            field(
-                C,
-                "llm.provider",
-                "Provider",
-                Kind::Text,
-                "A preset name (openrouter, ollama, lmstudio, groq, openai, mistral, \
-                 llamacpp). Naming one here points this company's calls somewhere else \
-                 entirely, key included.",
-                "the process's",
+            bot_field(
+                "persona",
+                "Shared persona",
+                Kind::PersonaRef,
+                "One of personas/.",
+                "config.toml's",
             ),
-            field(
-                C,
-                "llm.base_url",
-                "Endpoint",
-                Kind::Text,
-                "Spelled out, when the provider is not one of the presets.",
-                "the process's",
-            ),
-            field(
-                C,
-                "llm.api_key_env",
-                "API key variable",
-                Kind::EnvName,
-                "The name of the variable holding this company's provider key, not the \
-                 key. A variable another company also names is a shared quota and a \
-                 shared throttle, and the Keys tab says which.",
-                "the process's",
-            ),
-            field(
-                C,
-                "llm.emitter.model",
-                "Model",
-                Kind::Text,
-                MODEL_HELP,
-                "the process's",
+            bot_field(
+                "persona_text",
+                "Its own persona",
+                Kind::Paragraph,
+                "This bot, in its own words.",
+                "config.toml's",
             ),
         ],
     },
     Section {
         tab: Tab::Bot,
-        shown: Shown::NoCompany,
-        title: "Model",
-        note: ENV_OVERRIDE,
-        fields: PROCESS_MODEL,
+        shown: Shown::Bots,
+        title: "This bot's modules",
+        note: "Shared files of tools in modules/. A list of its own replaces the one under \
+               Advanced; an empty list is none.",
+        fields: &[bot_field(
+            "modules",
+            "Shared modules",
+            Kind::ModuleRefs,
+            "Editing one below changes it for every bot that names it, and says which.",
+            "config.toml's",
+        )],
     },
     Section {
         tab: Tab::Bot,
-        shown: Shown::Always,
+        shown: Shown::Bots,
+        title: "This bot's flows",
+        note: "The flow this bot runs on every turn, looked for in its own folder \
+               (bots/<id>/flows/) first, then the shared flows/.",
+        fields: &[
+            bot_field(
+                "flow",
+                "Default flow",
+                Kind::Text,
+                "The flow it runs. Empty: config.toml's, else none.",
+                "config.toml's",
+            ),
+            bot_field(
+                "rest_flow",
+                "Rest flow",
+                Kind::Text,
+                "Test chat only: where the conversation sits when no other flow is on.",
+                "config.toml's",
+            ),
+        ],
+    },
+    Section {
+        tab: Tab::Bot,
+        shown: Shown::Bots,
+        title: "How this bot is reached",
+        note: "Its WhatsApp numbers, with config.toml's one WhatsApp account, and whether a \
+               web or socket token may name it.",
+        fields: &[
+            bot_field(
+                "whatsapp_numbers",
+                "WhatsApp numbers",
+                Kind::List,
+                "Meta phone_number_ids, one per line. A number belongs to one bot.",
+                "none",
+            ),
+            bot_field(
+                "web",
+                "Reached by web and socket tokens",
+                Kind::Flag,
+                "Off for a bot reached only by WhatsApp.",
+                "on",
+            ),
+        ],
+    },
+    Section {
+        tab: Tab::Bot,
+        shown: Shown::NoBots,
         title: "Persona",
         note: "What the agent is, in its own words; every turn carries it. Either a shared \
                persona from the library, named rather than copied so a correction reaches \
-               every company using it, or text of its own.",
+               every bot using it, or text of its own.",
         fields: &[
             field(
-                C,
                 "library.persona",
                 "Shared persona",
                 Kind::PersonaRef,
@@ -275,7 +340,6 @@ pub(crate) const SECTIONS: &[Section] = &[
                 "none",
             ),
             field(
-                C,
                 "persona.text",
                 "Its own persona",
                 Kind::Paragraph,
@@ -286,16 +350,15 @@ pub(crate) const SECTIONS: &[Section] = &[
     },
     Section {
         tab: Tab::Bot,
-        shown: Shown::Always,
+        shown: Shown::NoBots,
         title: "Modules",
-        note: "Shared files of tools in modules/. They add to whatever the company defines \
-               for itself: this company also has X, rather than only X.",
+        note: "Shared files of tools in modules/. They add to whatever the bot defines \
+               for itself: this bot also has X, rather than only X.",
         fields: &[field(
-            C,
             "library.modules",
             "Shared modules",
             Kind::ModuleRefs,
-            "Editing one below changes it for every company that names it, and says which.",
+            "Editing one below changes it for every bot that names it, and says which.",
             "none",
         )],
     },
@@ -306,7 +369,6 @@ pub(crate) const SECTIONS: &[Section] = &[
         note: "Replies may carry buttons, choice lists and forms the engine decides: Confirm and                Cancel before an action that cannot be undone, Continue and Not now for a paused                flow, and a form for a flow's details that have an input type. The web chat draws                them; WhatsApp gets text for now. The test chat always shows them.",
         fields: &[
             field(
-                C,
                 "chat.elements",
                 "Show buttons and forms",
                 Kind::Flag,
@@ -314,7 +376,6 @@ pub(crate) const SECTIONS: &[Section] = &[
                 "off",
             ),
             field(
-                C,
                 "chat.labels.confirm",
                 "Confirm",
                 Kind::Text,
@@ -322,7 +383,6 @@ pub(crate) const SECTIONS: &[Section] = &[
                 "Confirm",
             ),
             field(
-                C,
                 "chat.labels.cancel",
                 "Cancel",
                 Kind::Text,
@@ -330,7 +390,6 @@ pub(crate) const SECTIONS: &[Section] = &[
                 "Cancel",
             ),
             field(
-                C,
                 "chat.labels.continue",
                 "Continue",
                 Kind::Text,
@@ -338,7 +397,6 @@ pub(crate) const SECTIONS: &[Section] = &[
                 "Continue",
             ),
             field(
-                C,
                 "chat.labels.not_now",
                 "Not now",
                 Kind::Text,
@@ -346,7 +404,6 @@ pub(crate) const SECTIONS: &[Section] = &[
                 "Not now",
             ),
             field(
-                C,
                 "chat.labels.choose",
                 "Choose",
                 Kind::Text,
@@ -354,7 +411,6 @@ pub(crate) const SECTIONS: &[Section] = &[
                 "Choose",
             ),
             field(
-                C,
                 "chat.labels.please_send",
                 "Please send",
                 Kind::Text,
@@ -369,10 +425,9 @@ pub(crate) const SECTIONS: &[Section] = &[
         shown: Shown::Always,
         title: "The socket",
         note: "One JSON object per line: what a desktop app or a script connects to. The \
-               process's, shared by every company: there is one socket.",
+               process's, shared by every bot: there is one socket.",
         fields: &[
             field(
-                P,
                 "serve.listen",
                 "Listen on",
                 Kind::Text,
@@ -380,7 +435,6 @@ pub(crate) const SECTIONS: &[Section] = &[
                 "127.0.0.1:7375",
             ),
             field(
-                P,
                 "serve.token_env",
                 "Shared token variable",
                 Kind::EnvName,
@@ -389,7 +443,6 @@ pub(crate) const SECTIONS: &[Section] = &[
                 "NS_SERVE_TOKEN",
             ),
             field(
-                P,
                 "serve.max_connections",
                 "Connections at once",
                 Kind::Number,
@@ -397,7 +450,6 @@ pub(crate) const SECTIONS: &[Section] = &[
                 "8",
             ),
             field(
-                P,
                 "serve.allow_remote",
                 "Allow a non-loopback address",
                 Kind::Flag,
@@ -412,11 +464,10 @@ pub(crate) const SECTIONS: &[Section] = &[
         shown: Shown::Always,
         title: "Web chat",
         note: "The HTTP endpoint: web chat windows, one-shot requests, and every platform \
-               webhook. The process's, shared by every company. Leave the address empty and \
+               webhook. The process's, shared by every bot. Leave the address empty and \
                it is never opened.",
         fields: &[
             field(
-                P,
                 "http.listen",
                 "Listen on",
                 Kind::Text,
@@ -424,7 +475,6 @@ pub(crate) const SECTIONS: &[Section] = &[
                 "not opened",
             ),
             field(
-                P,
                 "http.origins",
                 "Browser origins allowed",
                 Kind::List,
@@ -433,7 +483,6 @@ pub(crate) const SECTIONS: &[Section] = &[
                 "none",
             ),
             field(
-                P,
                 "http.reply_timeout_ms",
                 "Wait for a reply (ms)",
                 Kind::Number,
@@ -442,7 +491,6 @@ pub(crate) const SECTIONS: &[Section] = &[
                 "120000",
             ),
             field(
-                P,
                 "http.max_connections",
                 "Connections at once",
                 Kind::Number,
@@ -450,7 +498,6 @@ pub(crate) const SECTIONS: &[Section] = &[
                 "256",
             ),
             field(
-                P,
                 "http.allow_remote",
                 "Allow a non-loopback address",
                 Kind::Flag,
@@ -463,20 +510,18 @@ pub(crate) const SECTIONS: &[Section] = &[
         tab: Tab::Connectors,
         shown: Shown::Always,
         title: "WhatsApp: the account",
-        note: "Fill this in only for a company reachable on WhatsApp. The account is the \
-               company's; the endpoint deliveries arrive on is the process's (below).",
+        note: "Fill this in only when a bot is reachable on WhatsApp. The one account every \
+               bot's numbers use; the endpoint deliveries arrive on is below.",
         fields: &[
             field(
-                C,
                 "whatsapp.phone_number_id",
                 "Business phone number id",
                 Kind::Text,
                 "Meta's id for the business number. The only thing in a delivery that \
-                 says which company it is for, and it is inside the signed payload.",
+                 says which bot it is for, and it is inside the signed payload.",
                 "unset",
             ),
             field(
-                C,
                 "whatsapp.access_token_env",
                 "Access token variable",
                 Kind::EnvName,
@@ -484,7 +529,6 @@ pub(crate) const SECTIONS: &[Section] = &[
                 "unset",
             ),
             field(
-                C,
                 "whatsapp.app_secret_env",
                 "App secret variable",
                 Kind::EnvName,
@@ -492,13 +536,12 @@ pub(crate) const SECTIONS: &[Section] = &[
                 "unset",
             ),
             field(
-                C,
                 "whatsapp.session_salt_env",
                 "Session salt variable",
                 Kind::EnvName,
                 "The variable holding the salt customer ids are hashed under, so a phone \
-                 number never becomes a session id. Per company, so the same person at \
-                 two companies is two unrelated subjects.",
+                 number never becomes a session id. One for the account, so one customer \
+                 is one subject on every bot's number.",
                 "unset",
             ),
         ],
@@ -507,11 +550,10 @@ pub(crate) const SECTIONS: &[Section] = &[
         tab: Tab::Connectors,
         shown: Shown::Always,
         title: "WhatsApp: the endpoint",
-        note: "The process's, shared by every company: deliveries for all of them arrive on \
+        note: "The process's, shared by every bot: deliveries for all of them arrive on \
                the one HTTP endpoint.",
         fields: &[
             field(
-                P,
                 "http.seen_path",
                 "Answered-messages file",
                 Kind::Text,
@@ -521,7 +563,6 @@ pub(crate) const SECTIONS: &[Section] = &[
                 "ns-webhooks-seen.tsv",
             ),
             field(
-                P,
                 "http.whatsapp_verify_token_env",
                 "Verify token variable",
                 Kind::EnvName,
@@ -531,9 +572,8 @@ pub(crate) const SECTIONS: &[Section] = &[
             ),
         ],
     },
-    // `[datastore]` and `[router]` may be set in a company file: neither is in `tenant::PROCESS_OWNED`,
-    // and its `[datastore]` is laid over config.toml's key by key (`tenant::datastore_of`). At runtime
-    // every bot reads config.toml's one `[datastore]` (S3).
+    // `[datastore]` and `[router]` are config.toml's: every bot reads its one `[datastore]` (S3,
+    // `bots::datastore_of`).
     Section {
         tab: Tab::Connectors,
         shown: Shown::Always,
@@ -544,7 +584,6 @@ pub(crate) const SECTIONS: &[Section] = &[
                [datastore.source.conditions] are edited in the file.",
         fields: &[
             field(
-                C,
                 "datastore.url",
                 "Index service address",
                 Kind::Text,
@@ -552,7 +591,6 @@ pub(crate) const SECTIONS: &[Section] = &[
                 "unset",
             ),
             field(
-                C,
                 "datastore.key_env",
                 "Search key variable",
                 Kind::EnvName,
@@ -560,7 +598,6 @@ pub(crate) const SECTIONS: &[Section] = &[
                 "NS_DATASTORE_KEY",
             ),
             field(
-                C,
                 "datastore.import_key_env",
                 "Import key variable",
                 Kind::EnvName,
@@ -568,16 +605,13 @@ pub(crate) const SECTIONS: &[Section] = &[
                 "NS_DATASTORE_IMPORT_KEY",
             ),
             field(
-                C,
                 "datastore.index_prefix",
                 "Index prefix",
                 Kind::Text,
-                "What every index name of this company starts with. Two companies on one \
-                 prefix are refused at startup.",
-                "the company id",
+                "What every index name starts with.",
+                "local",
             ),
             field(
-                C,
                 "datastore.info",
                 "Information index",
                 Kind::Flag,
@@ -585,7 +619,6 @@ pub(crate) const SECTIONS: &[Section] = &[
                 "on",
             ),
             field(
-                C,
                 "datastore.keep_sold_days",
                 "Keep sold items (days)",
                 Kind::Number,
@@ -593,7 +626,6 @@ pub(crate) const SECTIONS: &[Section] = &[
                 "7",
             ),
             field(
-                C,
                 "datastore.quick_every",
                 "Quick sync every",
                 Kind::Text,
@@ -601,7 +633,6 @@ pub(crate) const SECTIONS: &[Section] = &[
                 "1m",
             ),
             field(
-                C,
                 "datastore.compare_every",
                 "Compare with the shop every",
                 Kind::Text,
@@ -609,7 +640,6 @@ pub(crate) const SECTIONS: &[Section] = &[
                 "30m",
             ),
             field(
-                C,
                 "datastore.full_sync_at",
                 "Full sync at",
                 Kind::Text,
@@ -617,7 +647,6 @@ pub(crate) const SECTIONS: &[Section] = &[
                 "01:00",
             ),
             choice(
-                C,
                 "datastore.source.kind",
                 "Shop",
                 &["prestashop"],
@@ -625,7 +654,6 @@ pub(crate) const SECTIONS: &[Section] = &[
                 "required",
             ),
             field(
-                C,
                 "datastore.source.url",
                 "Shop address",
                 Kind::Text,
@@ -633,7 +661,6 @@ pub(crate) const SECTIONS: &[Section] = &[
                 "required",
             ),
             field(
-                C,
                 "datastore.source.key_env",
                 "Shop key variable",
                 Kind::EnvName,
@@ -641,7 +668,6 @@ pub(crate) const SECTIONS: &[Section] = &[
                 "required",
             ),
             field(
-                C,
                 "datastore.source.currency",
                 "Currency",
                 Kind::Text,
@@ -649,7 +675,6 @@ pub(crate) const SECTIONS: &[Section] = &[
                 "required",
             ),
             field(
-                C,
                 "datastore.source.page_url",
                 "Product page address",
                 Kind::Text,
@@ -657,7 +682,6 @@ pub(crate) const SECTIONS: &[Section] = &[
                 "required",
             ),
             field(
-                C,
                 "datastore.source.order_lines",
                 "Read order lines",
                 Kind::Flag,
@@ -665,7 +689,6 @@ pub(crate) const SECTIONS: &[Section] = &[
                 "off",
             ),
             field(
-                C,
                 "datastore.source.stock_list_every",
                 "Stock list every",
                 Kind::Text,
@@ -673,7 +696,6 @@ pub(crate) const SECTIONS: &[Section] = &[
                 "the importer's",
             ),
             choice(
-                C,
                 "datastore.live_stock.kind",
                 "Live stock check: shop",
                 &["prestashop"],
@@ -681,7 +703,6 @@ pub(crate) const SECTIONS: &[Section] = &[
                 "the shop above",
             ),
             field(
-                C,
                 "datastore.live_stock.url",
                 "Live stock check: address",
                 Kind::Text,
@@ -689,7 +710,6 @@ pub(crate) const SECTIONS: &[Section] = &[
                 "the shop above",
             ),
             field(
-                C,
                 "datastore.live_stock.key_env",
                 "Live stock check: key variable",
                 Kind::EnvName,
@@ -697,7 +717,6 @@ pub(crate) const SECTIONS: &[Section] = &[
                 "the shop above",
             ),
             field(
-                C,
                 "router.enabled",
                 "Route turns by tier",
                 Kind::Flag,
@@ -707,7 +726,7 @@ pub(crate) const SECTIONS: &[Section] = &[
             ),
         ],
     },
-    // `[pointer]` is the company's: each company's tools are built from its own config.
+    // `[pointer]` is config.toml's: every bot's tools are built from it.
     Section {
         tab: Tab::Connectors,
         shown: Shown::Always,
@@ -716,7 +735,6 @@ pub(crate) const SECTIONS: &[Section] = &[
                set in the environment ns-app starts with, wins over the address here.",
         fields: &[
             field(
-                C,
                 "pointer.addr",
                 "Agent address",
                 Kind::Text,
@@ -724,7 +742,6 @@ pub(crate) const SECTIONS: &[Section] = &[
                 "unset",
             ),
             field(
-                C,
                 "pointer.token_env",
                 "Token variable",
                 Kind::EnvName,
@@ -732,7 +749,6 @@ pub(crate) const SECTIONS: &[Section] = &[
                 "NS_POINTER_TOKEN",
             ),
             field(
-                C,
                 "pointer.messages",
                 "Read the agent's compose box",
                 Kind::Flag,
@@ -744,58 +760,75 @@ pub(crate) const SECTIONS: &[Section] = &[
     // ---- Advanced ----
     Section {
         tab: Tab::Advanced,
-        shown: Shown::Companies,
-        title: "The model every company inherits",
-        note: "config.toml's model. A company whose Bot tab leaves its model empty runs on \
-               this. NS_PROVIDER and NS_MODEL, when set in the environment ns-app starts \
-               with, override it for every company.",
-        fields: PROCESS_MODEL,
-    },
-    Section {
-        tab: Tab::Advanced,
-        shown: Shown::Companies,
-        title: "The persona every company inherits",
-        note: "config.toml's persona. A company whose Bot tab names no persona of its own \
-               runs on this.",
-        fields: &[field(
-            P,
-            "persona.text",
-            "Persona",
-            Kind::Paragraph,
-            "What the agent is, in its own words.",
-            "empty",
-        )],
+        shown: Shown::Bots,
+        title: "What a bot takes when it leaves a field out",
+        note: "config.toml's library, persona and flows. A bot whose entry leaves one of these \
+               out runs on this.",
+        fields: &[
+            field(
+                "library.persona",
+                "Shared persona",
+                Kind::PersonaRef,
+                "One of personas/. If config.toml also writes its own text, the own text wins.",
+                "none",
+            ),
+            field(
+                "persona.text",
+                "Persona",
+                Kind::Paragraph,
+                "What the agent is, in its own words.",
+                "empty",
+            ),
+            field(
+                "library.modules",
+                "Shared modules",
+                Kind::ModuleRefs,
+                "Editing one below changes it for every bot that names it, and says which.",
+                "none",
+            ),
+            field(
+                "library.flow",
+                "Flow",
+                Kind::Text,
+                "One of flows/: what a bot that names no flow runs.",
+                "none",
+            ),
+            field(
+                "library.rest_flow",
+                "Rest flow",
+                Kind::Text,
+                "Test chat only: a bot's rest flow when it names none.",
+                "the general bot",
+            ),
+        ],
     },
     Section {
         tab: Tab::Advanced,
         shown: Shown::Always,
         title: "Serving",
-        note: "config.toml. How callers prove who they are is the process's, for every \
-               company; the other two are defaults a company file may override by hand.",
+        note: "config.toml's, for every bot: how callers prove who they are, how many \
+               turns run at once, and how much of a conversation rides verbatim.",
         fields: &[
             choice(
-                P,
                 "serve.auth",
                 "How a client proves who it is",
                 &["shared", "jwt"],
                 "`shared` is one token for everyone and proves nothing, so it is refused \
-                 off loopback and `ns-app serve` refuses more than one company under it. \
-                 `jwt` is a signed token per person, verified against each company's own \
+                 off loopback and `ns-app serve` refuses more than one bot under it. \
+                 `jwt` is a signed token per person, verified against each bot's own \
                  signing keys.",
                 "shared",
             ),
             field(
-                P,
                 "engine.serve_worker_slots",
-                "Turns at once, per company",
+                "Turns at once, per bot",
                 Kind::Number,
-                "Under `ns-app serve`, how many of one company's conversations may be \
+                "Under `ns-app serve`, how many of one bot's conversations may be \
                  mid-turn together. What a slot overlaps is waiting, so more of them is \
                  close to free.",
                 "4",
             ),
             field(
-                P,
                 "memory.window_turns",
                 "Turns kept verbatim",
                 Kind::Number,
@@ -807,11 +840,10 @@ pub(crate) const SECTIONS: &[Section] = &[
     },
     Section {
         tab: Tab::Advanced,
-        shown: Shown::NoCompany,
+        shown: Shown::Always,
         title: "Database",
-        note: "config.toml. Every company added from this page gets its own file instead.",
+        note: "config.toml. Every bot shares the one database.",
         fields: &[field(
-            P,
             "store.path",
             "Database",
             Kind::Text,
@@ -821,42 +853,15 @@ pub(crate) const SECTIONS: &[Section] = &[
     },
     Section {
         tab: Tab::Advanced,
-        shown: Shown::Companies,
-        title: "This company",
-        note: "Its own file in tenants/.",
-        fields: &[
-            field(
-                C,
-                "store.path",
-                "Database",
-                Kind::Text,
-                "Its own file; Add company writes ns-<id>.sqlite. Left empty it is the \
-                 process's database, and two companies on one file are refused at startup, \
-                 naming both.",
-                "the process's",
-            ),
-            field(
-                C,
-                "engine.serve_worker_slots",
-                "Turns at once",
-                Kind::Number,
-                "How many of this company's conversations may be mid-turn together under \
-                 `ns-app serve`.",
-                "the process's",
-            ),
-        ],
-    },
-    Section {
-        tab: Tab::Advanced,
         shown: Shown::Always,
         title: "Credentials",
-        note: "Read only under `jwt`. A company signs its own tokens. Two variables mean a \
+        note: "Read only under `jwt`. Every bot's tokens are signed with these; a token's bot \
+               claim names the bot. Two variables mean a \
                rotation is in progress: the first is what tokens are signed with now, the \
                second the key it replaced, still accepted until everything minted under it \
                expires.",
         fields: &[
             field(
-                C,
                 "auth.signing_key_envs",
                 "Signing key variables",
                 Kind::List,
@@ -864,11 +869,10 @@ pub(crate) const SECTIONS: &[Section] = &[
                 "none",
             ),
             field(
-                C,
                 "auth.iat_floor",
                 "Refuse tokens issued before (unix seconds)",
                 Kind::Number,
-                "This company's way of revoking everything minted up to a breach, without \
+                "The way to revoke everything minted up to a breach, without \
                  a revocation list. 0 means no floor.",
                 "0",
             ),
@@ -876,13 +880,11 @@ pub(crate) const SECTIONS: &[Section] = &[
     },
     Section {
         tab: Tab::Advanced,
-        shown: Shown::Always,
+        shown: Shown::NoBots,
         title: "Shared flow",
-        note: "The older way to run one flow from the shared flows/. A company's own flows \
-               (the Flows tab) replace it, and startup refuses a company that has both. \
-               With no company it is the only way the process runs a flow.",
+        note: "The flow config.toml runs, from the shared flows/: with no [[bots]] listed, the \
+               one bot's flow.",
         fields: &[field(
-            C,
             "library.flow",
             "Flow",
             Kind::Text,
@@ -892,8 +894,7 @@ pub(crate) const SECTIONS: &[Section] = &[
         )],
     },
     // `[recall]` is read by each engine (`factory.rs`, the engine's `recall_hybrid`); `[models]` is the
-    // one local model service this machine runs, which a company file may not set
-    // (`tenant::PROCESS_OWNED`).
+    // one local model service this machine runs.
     Section {
         tab: Tab::Advanced,
         shown: Shown::Always,
@@ -902,7 +903,6 @@ pub(crate) const SECTIONS: &[Section] = &[
                and Deep turns.",
         fields: &[
             field(
-                C,
                 "recall.hybrid",
                 "Hybrid recall",
                 Kind::Flag,
@@ -911,7 +911,6 @@ pub(crate) const SECTIONS: &[Section] = &[
                 "off",
             ),
             choice(
-                C,
                 "recall.encoder",
                 "Encoder",
                 &["local", "remote"],
@@ -920,7 +919,6 @@ pub(crate) const SECTIONS: &[Section] = &[
                 "local",
             ),
             field(
-                C,
                 "recall.embed_model",
                 "Embedding model",
                 Kind::Text,
@@ -928,7 +926,6 @@ pub(crate) const SECTIONS: &[Section] = &[
                 "bge-m3",
             ),
             field(
-                C,
                 "recall.rerank_model",
                 "Rerank model",
                 Kind::Text,
@@ -936,7 +933,6 @@ pub(crate) const SECTIONS: &[Section] = &[
                 "unset",
             ),
             field(
-                C,
                 "recall.coarse_k",
                 "Candidates per arm",
                 Kind::Number,
@@ -944,7 +940,6 @@ pub(crate) const SECTIONS: &[Section] = &[
                 "10",
             ),
             field(
-                C,
                 "recall.rerank_budget_ms",
                 "Time budget (ms)",
                 Kind::Number,
@@ -957,10 +952,9 @@ pub(crate) const SECTIONS: &[Section] = &[
         tab: Tab::Advanced,
         shown: Shown::Always,
         title: "Local model service",
-        note: "config.toml's: the one model service this machine runs, for every company.",
+        note: "config.toml's: the one model service this machine runs, for every bot.",
         fields: &[
             field(
-                P,
                 "models.enabled",
                 "Use the local model service",
                 Kind::Flag,
@@ -968,7 +962,6 @@ pub(crate) const SECTIONS: &[Section] = &[
                 "off",
             ),
             field(
-                P,
                 "models.base_url",
                 "Address",
                 Kind::Text,
@@ -976,7 +969,6 @@ pub(crate) const SECTIONS: &[Section] = &[
                 "http://127.0.0.1:7374",
             ),
             field(
-                P,
                 "models.timeout_ms",
                 "Timeout (ms)",
                 Kind::Number,
@@ -988,15 +980,14 @@ pub(crate) const SECTIONS: &[Section] = &[
     // ---- Flows ----
     Section {
         tab: Tab::Flows,
-        shown: Shown::Always,
+        shown: Shown::NoBots,
         title: "Rest flow",
         note: "Test chat only: ns-app runs one flow, so it has nothing to rest between yet.",
         fields: &[field(
-            C,
             "library.rest_flow",
             "Rest flow",
             Kind::Text,
-            "One of this company's own flows: where the conversation sits when no other \
+            "One of this bot's own flows: where the conversation sits when no other \
              flow is on, and where a flow's edge to \"rest\" leads. Empty: the general bot.",
             "the general bot",
         )],
@@ -1018,22 +1009,19 @@ pub(crate) fn fields() -> impl Iterator<Item = &'static Field> {
     SECTIONS.iter().flat_map(|s| s.fields.iter())
 }
 
-/// Every variable this configuration names, and what it is for.
+/// Every variable config.toml names, with what it is for and the path naming it (S5j): its own
+/// sections, and the provider key each bot's own `model` reaches for when that is not config.toml's.
 ///
 /// Built by reading the config rather than by listing the environment: a
 /// page that showed every variable on the machine would be a way to learn
 /// what else is running on it.
-pub(crate) fn variables_named(
-    base: &AppConfig,
-    companies: &[(String, AppConfig)],
-) -> Vec<Reference> {
+pub(crate) fn variables_named(base: &AppConfig) -> Vec<Reference> {
     let mut named: Vec<Reference> = Vec::new();
-    let mut note = |name: Option<&str>, what: &str, path: &str, company: Option<&str>| {
+    let mut note = |name: Option<&str>, what: &str, path: &str| {
         if let Some(name) = name.map(str::trim).filter(|n| !n.is_empty()) {
             named.push(Reference {
                 name: name.to_string(),
                 used_for: what.to_string(),
-                company: company.map(str::to_string),
                 path: path.to_string(),
             });
         }
@@ -1050,7 +1038,6 @@ pub(crate) fn variables_named(
                         Some(&target.api_key_env),
                         &format!("the {}'s provider key", target.role.as_str()),
                         key_path(&base.llm, target.role),
-                        None,
                     );
                 }
             }
@@ -1060,24 +1047,58 @@ pub(crate) fn variables_named(
             base.llm.api_key_env.as_deref(),
             "the provider key",
             "llm.api_key_env",
-            None,
         ),
+    }
+    // S5j: a bot whose own `model` moves it to another provider reaches for that provider's key;
+    // one that stays on config.toml's provider uses config.toml's key, listed above.
+    let shared_key = base
+        .llm
+        .role(crate::config::Role::Emitter)
+        .ok()
+        .map(|t| t.api_key_env);
+    for bot in &base.bots {
+        let Some(model) = bot
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+        else {
+            continue;
+        };
+        let mut llm = base.llm.clone();
+        crate::bots::apply_bot_model(&mut llm, model);
+        if let Ok(target) = llm.role(crate::config::Role::Emitter) {
+            if !target.local && Some(&target.api_key_env) != shared_key.as_ref() {
+                note(
+                    Some(&target.api_key_env),
+                    &format!("{}'s provider key", bot.id),
+                    &format!("bots.{}.model", bot.id),
+                );
+            }
+        }
     }
     if base.serve.auth == crate::config::AuthMode::Shared {
         note(
             Some(&base.serve.token_env),
             "the shared socket token",
             "serve.token_env",
-            None,
+        );
+    }
+    // S5j: the keys tokens are signed with. `ns-app serve` reads them under jwt
+    // (`factory::signing_keys`); listed either way, so a switch to jwt finds them.
+    for (index, env) in base.auth.signing_key_envs.iter().enumerate() {
+        let which = if index == 0 { "current" } else { "previous" };
+        note(
+            Some(env),
+            &format!("the {which} signing key"),
+            "auth.signing_key_envs",
         );
     }
     note(
         Some(&base.http.whatsapp_verify_token_env),
         "the WhatsApp verification token",
         "http.whatsapp_verify_token_env",
-        None,
     );
-    // With no company the process is the one company, and its WhatsApp account is in config.toml.
     if let Some(whatsapp) = &base.whatsapp {
         for (name, what, path) in [
             (
@@ -1096,7 +1117,7 @@ pub(crate) fn variables_named(
                 "whatsapp.session_salt_env",
             ),
         ] {
-            note(Some(name), what, path, None);
+            note(Some(name), what, path);
         }
     }
     if let Some(pointer) = &base.pointer {
@@ -1104,62 +1125,13 @@ pub(crate) fn variables_named(
             Some(&pointer.token_env),
             "the pointer agent's token",
             "pointer.token_env",
-            None,
         );
     }
     // Resolved by the caller the way the runtime resolves it (`AppConfig.datastore` is not read by
-    // serde): config.toml's own only while there is no company, each company's merged with it.
+    // serde).
     if let Some(datastore) = &base.datastore {
         for (name, what, path) in datastore_keys(datastore) {
-            note(Some(&name), what, path, None);
-        }
-    }
-
-    for (id, company) in companies {
-        if let Some(pointer) = &company.pointer {
-            note(
-                Some(&pointer.token_env),
-                &format!("{id}'s pointer agent token"),
-                "pointer.token_env",
-                Some(id),
-            );
-        }
-        if let Some(datastore) = &company.datastore {
-            for (name, what, path) in datastore_keys(datastore) {
-                note(Some(&name), &format!("{id}'s {what}"), path, Some(id));
-            }
-        }
-        for (index, env) in company.auth.signing_key_envs.iter().enumerate() {
-            let which = if index == 0 { "current" } else { "previous" };
-            note(
-                Some(env),
-                &format!("{id}'s {which} signing key"),
-                "auth.signing_key_envs",
-                Some(id),
-            );
-        }
-        if let Some(whatsapp) = &company.whatsapp {
-            note(
-                Some(&whatsapp.access_token_env),
-                &format!("{id}'s WhatsApp access token"),
-                "whatsapp.access_token_env",
-                Some(id),
-            );
-            note(
-                Some(&whatsapp.app_secret_env),
-                &format!("{id}'s WhatsApp app secret"),
-                "whatsapp.app_secret_env",
-                Some(id),
-            );
-            note(
-                Some(&whatsapp.session_salt_env),
-                &format!("{id}'s WhatsApp session salt"),
-                "whatsapp.session_salt_env",
-                Some(id),
-            );
-        }
-        for (name, used_for, path) in company_provider_keys(id, &company.llm) {
-            note(Some(&name), &used_for, &path, Some(id));
+            note(Some(&name), what, path);
         }
     }
     named
@@ -1208,87 +1180,14 @@ pub(crate) fn test_chat_variables() -> Vec<Reference> {
     vec![Reference {
         name: super::try_chat::JEV_KEY_ENV.to_string(),
         used_for: "test chat classifier (Jev)".to_string(),
-        company: None,
         path: super::secrets::TEST_CHAT_PATH.to_string(),
     }]
-}
-
-/// Which key a company's own `[llm]` reaches for, and nothing more.
-///
-/// Only what the overlay actually says. A company with no `[llm]` of its own
-/// runs on the process's provider and the process's key, and reporting that
-/// as *its* key would hang a phantom reference on every company's row — and
-/// make a key look shared the moment a second company existed.
-fn company_provider_keys(
-    id: &str,
-    llm: &crate::config::LlmConfig,
-) -> Vec<(String, String, String)> {
-    if !picks_a_provider(llm) {
-        return Vec::new();
-    }
-    let mut keys: Vec<(String, String, String)> = Vec::new();
-    let mut note = |name: String, path: &str| {
-        if !name.trim().is_empty() && !keys.iter().any(|(known, _, _)| known == &name) {
-            keys.push((name, format!("{id}'s provider key"), path.to_string()));
-        }
-    };
-    match llm.roles() {
-        Ok(targets) => {
-            for target in targets {
-                if !target.local {
-                    note(target.api_key_env.clone(), key_path(llm, target.role));
-                }
-            }
-        }
-        // Named a provider but no model the resolver can place. The
-        // provider still decides the key, and that is the half of it worth
-        // showing — the other half is the company's missing model, which the
-        // company list reports on its own.
-        Err(_) => {
-            if let Some(env) = llm.api_key_env.clone() {
-                note(env, "llm.api_key_env");
-            } else if let Some(preset) = chosen_preset(llm).filter(|p| !p.local) {
-                note(preset.api_key_env.to_string(), "llm.provider");
-            }
-        }
-    }
-    keys
-}
-
-/// Whether this `[llm]` says anything at all about which provider — and so
-/// which key variable — its calls use.
-///
-/// There are four ways to say it and they are easy to count as three. A
-/// `provider:model` prefix reads least like a provider choice and is the one
-/// that gets missed: miss it and the company's real key appears in no row,
-/// can never be seen as shared, and counts as nothing missing on a company
-/// that cannot make a single request.
-fn picks_a_provider(llm: &crate::config::LlmConfig) -> bool {
-    llm.provider.is_some()
-        || llm.base_url.is_some()
-        || llm.api_key_env.is_some()
-        || llm.emitter.api_key_env.is_some()
-        || llm.summarizer.api_key_env.is_some()
-        || has_prefix(&llm.emitter.model)
-        || has_prefix(&llm.summarizer.model)
 }
 
 fn has_prefix(model: &Option<String>) -> bool {
     model
         .as_deref()
         .is_some_and(|spec| nsllm::provider::split_model(spec).0.is_some())
-}
-
-fn chosen_preset(llm: &crate::config::LlmConfig) -> Option<&'static nsllm::provider::Provider> {
-    llm.provider
-        .as_deref()
-        .and_then(nsllm::provider::find)
-        .or_else(|| {
-            llm.emitter
-                .model
-                .as_deref()
-                .and_then(|spec| nsllm::provider::split_model(spec).0)
-        })
 }
 
 /// The control that decided the key a role resolved to, so the page can
@@ -1331,55 +1230,13 @@ mod tests {
 
     #[test]
     fn only_a_listed_path_may_be_written() {
-        assert!(field_of(Owner::Process, "llm.provider").is_some());
-        assert!(field_of(Owner::Company, "whatsapp.phone_number_id").is_some());
+        assert!(field_of(Owner::Config, "llm.provider").is_some());
+        assert!(field_of(Owner::Config, "whatsapp.phone_number_id").is_some());
         // Not on the page, so not writable through it — including the keys
-        // a company must never set for itself.
-        assert!(field_of(Owner::Company, "serve.listen").is_none());
-        assert!(field_of(Owner::Company, "http.listen").is_none());
-        assert!(field_of(Owner::Process, "anything.else").is_none());
-    }
-
-    /// The process-owned keys are refused in a company file by the overlay
-    /// loader (`tenant::PROCESS_OWNED`), which these pages run until S5. The page must not offer them at all, or it
-    /// would present a control whose every save is refused.
-    #[test]
-    fn no_company_field_is_one_the_loader_would_refuse() {
-        for field in fields().filter(|f| f.owner == Owner::Company) {
-            let head = field.path.split('.').next().expect("a path has a head");
-            assert_ne!(head, "http", "{}", field.path);
-            assert_ne!(head, "models", "{}", field.path);
-            assert!(
-                !field.path.starts_with("serve."),
-                "{} is process-owned",
-                field.path
-            );
-            assert_ne!(field.path, "engine.shard_worker_slots", "process-owned");
-        }
-    }
-
-    /// UI-4. Each new field writes the file its owner allows, as the loader treats it: the
-    /// datastore, router, pointer and recall are a company's (none is process-owned), the local
-    /// model service is the process's.
-    #[test]
-    fn the_ui4_fields_have_the_loader_s_owner() {
-        for path in [
-            "datastore.url",
-            "datastore.source.url",
-            "datastore.live_stock.key_env",
-            "router.enabled",
-            "pointer.addr",
-            "pointer.token_env",
-            "recall.hybrid",
-            "recall.encoder",
-        ] {
-            assert!(field_of(Owner::Company, path).is_some(), "{path}");
-            assert!(field_of(Owner::Process, path).is_none(), "{path}");
-        }
-        for path in ["models.enabled", "models.base_url", "models.timeout_ms"] {
-            assert!(field_of(Owner::Process, path).is_some(), "{path}");
-            assert!(field_of(Owner::Company, path).is_none(), "{path}");
-        }
+        // a bot's entry must never carry.
+        assert!(field_of(Owner::Bot, "serve.listen").is_none());
+        assert!(field_of(Owner::Bot, "http.listen").is_none());
+        assert!(field_of(Owner::Config, "anything.else").is_none());
     }
 
     /// UI-2. One Save writes one file: every field of a section has the
@@ -1395,24 +1252,48 @@ mod tests {
         }
     }
 
+    /// S5k. Every bot field is a key a `[[bots]]` entry takes (`BotSection` refuses unknown keys),
+    /// with a value of the field's kind: the page cannot offer a bot control whose save the
+    /// loader refuses.
+    #[test]
+    fn every_bot_field_is_a_key_a_bots_entry_accepts() {
+        let mut seen = 0;
+        for field in fields().filter(|f| f.owner == Owner::Bot) {
+            let value = match field.kind {
+                Kind::Flag => "true",
+                Kind::List | Kind::ModuleRefs => "[\"a\"]",
+                Kind::Number => "1",
+                _ => "\"a\"",
+            };
+            let text = format!("[[bots]]\nid = \"x\"\n{} = {value}\n", field.path);
+            let parsed = AppConfig::parse(&text).unwrap_or_else(|e| panic!("{}: {e}", field.path));
+            assert_eq!(parsed.bots.len(), 1, "{}", field.path);
+            seen += 1;
+        }
+        assert_eq!(
+            seen, 9,
+            "name, model, persona, persona_text, modules, flow, rest_flow, whatsapp_numbers, web"
+        );
+    }
+
     /// U-D3. What left the page is not writable through it either.
     #[test]
     fn the_fields_the_page_dropped_are_not_writable() {
-        for owner in [Owner::Process, Owner::Company] {
+        for owner in [Owner::Config, Owner::Bot] {
             assert!(field_of(owner, "engine.worker_slots").is_none());
             assert!(field_of(owner, "groups").is_none());
         }
         // rest_flow moved to the Flows tab and kept its entry.
-        assert!(field_of(Owner::Company, "library.rest_flow").is_some());
+        assert!(field_of(Owner::Config, "library.rest_flow").is_some());
     }
 
     #[test]
     fn a_choice_field_offers_the_values_the_config_accepts() {
-        let auth = field_of(Owner::Process, "serve.auth").expect("the field");
+        let auth = field_of(Owner::Config, "serve.auth").expect("the field");
         assert_eq!(auth.choices, &["shared", "jwt"]);
     }
 
-    /// With no company, config.toml's WhatsApp account is the one in use, and its keys are named.
+    /// config.toml's WhatsApp account is the one in use, and its keys are named.
     #[test]
     fn the_process_s_own_whatsapp_keys_are_named() {
         let base = AppConfig::parse(
@@ -1421,7 +1302,7 @@ mod tests {
              app_secret_env = \"WA_SECRET\"\nsession_salt_env = \"WA_SALT\"\n",
         )
         .expect("parses");
-        let named = variables_named(&base, &[]);
+        let named = variables_named(&base);
         for (name, path) in [
             ("WA_TOKEN", "whatsapp.access_token_env"),
             ("WA_SECRET", "whatsapp.app_secret_env"),
@@ -1432,7 +1313,6 @@ mod tests {
                 .find(|r| r.name == name)
                 .unwrap_or_else(|| panic!("{name} is named: {named:?}"));
             assert_eq!(found.path, path);
-            assert_eq!(found.company, None, "the process's own");
         }
     }
 
@@ -1440,25 +1320,23 @@ mod tests {
     #[test]
     fn the_test_chat_names_its_classifier_key() {
         let listed = test_chat_variables();
-        assert!(listed.iter().any(|r| r.name == "OPENROUTER_API_KEY"
-            && r.used_for == "test chat classifier (Jev)"
-            && r.company.is_none()));
+        assert!(listed
+            .iter()
+            .any(|r| r.name == "OPENROUTER_API_KEY" && r.used_for == "test chat classifier (Jev)"));
     }
 
     #[test]
     fn the_variables_listed_are_the_ones_the_config_names() {
+        // S5j: the signing keys and the WhatsApp account are config.toml's own.
         let base = AppConfig::parse(
             "[llm]\nprovider = \"openrouter\"\napi_key_env = \"MY_KEY\"\n\
-             [serve]\nauth = \"shared\"\ntoken_env = \"MY_SOCKET_TOKEN\"\n",
-        )
-        .expect("parses");
-        let acme = AppConfig::parse(
-            "[auth]\nsigning_key_envs = [\"ACME_NOW\", \"ACME_BEFORE\"]\n\
+             [serve]\nauth = \"shared\"\ntoken_env = \"MY_SOCKET_TOKEN\"\n\
+             [auth]\nsigning_key_envs = [\"ACME_NOW\", \"ACME_BEFORE\"]\n\
              [whatsapp]\nphone_number_id = \"1\"\naccess_token_env = \"ACME_WA_TOKEN\"\n\
              app_secret_env = \"ACME_WA_SECRET\"\nsession_salt_env = \"ACME_WA_SALT\"\n",
         )
         .expect("parses");
-        let named = variables_named(&base, &[("acme".to_string(), acme)]);
+        let named = variables_named(&base);
         let names: Vec<&str> = named.iter().map(|r| r.name.as_str()).collect();
 
         assert!(names.contains(&"MY_KEY"), "{names:?}");
@@ -1470,6 +1348,7 @@ mod tests {
             .find(|r| r.name == "ACME_NOW")
             .expect("current");
         assert!(current.used_for.contains("current"), "{current:?}");
+        assert_eq!(current.used_for, "the current signing key");
         let previous = named
             .iter()
             .find(|r| r.name == "ACME_BEFORE")
@@ -1477,59 +1356,59 @@ mod tests {
         assert!(previous.used_for.contains("previous"), "{previous:?}");
     }
 
-    /// T1.1. Every entry says where it is named, and whose it is — the two
-    /// things that turn a list of variables into something an operator can
-    /// act on without opening a file.
+    /// T1.1. Every entry says where it is named — what turns a list of
+    /// variables into something an operator can act on without opening a file.
     #[test]
-    fn every_reference_carries_its_path_and_its_owner() {
-        let base = AppConfig::parse("[llm]\nprovider = \"openrouter\"\napi_key_env = \"MY_KEY\"\n")
-            .expect("parses");
-        let acme = AppConfig::parse("[auth]\nsigning_key_envs = [\"ACME_NOW\"]\n").expect("parses");
-        let named = variables_named(&base, &[("acme".to_string(), acme)]);
+    fn every_reference_carries_its_path() {
+        let base = AppConfig::parse(
+            "[llm]\nprovider = \"openrouter\"\napi_key_env = \"MY_KEY\"\n\
+             [auth]\nsigning_key_envs = [\"ACME_NOW\"]\n",
+        )
+        .expect("parses");
+        let named = variables_named(&base);
 
         let process = named.iter().find(|r| r.name == "MY_KEY").expect("the key");
         assert_eq!(process.path, "llm.api_key_env");
-        assert_eq!(process.company, None, "the process's own");
 
         let theirs = named.iter().find(|r| r.name == "ACME_NOW").expect("theirs");
         assert_eq!(theirs.path, "auth.signing_key_envs");
-        assert_eq!(theirs.company.as_deref(), Some("acme"));
     }
 
-    /// A company with no `[llm]` of its own is not a company referencing
-    /// the process's key: it would make that key look shared as soon as a
-    /// second company existed, and sharing is the one thing this page must
-    /// not cry wolf about.
+    /// S5j. A bot's `provider:model` picks a provider, and a provider brings a
+    /// key variable with it. Missing it would leave the bot's real key in no
+    /// row at all, on a bot that cannot make a single request.
     #[test]
-    fn a_company_without_its_own_provider_references_no_key() {
-        let base =
-            AppConfig::parse("[llm]\nprovider = \"openrouter\"\napi_key_env = \"SHARED_KEY\"\n")
-                .expect("parses");
-        let plain = AppConfig::parse("[store]\npath = \"ns-acme.sqlite\"\n").expect("parses");
-        let named = variables_named(&base, &[("acme".to_string(), plain)]);
-        assert!(
-            !named.iter().any(|r| r.company.is_some()),
-            "a company claimed a key it never named: {named:?}"
-        );
-    }
-
-    /// A `provider:model` prefix picks a provider, and a provider brings a
-    /// key variable with it. Missing it would leave the company's real key
-    /// in no row at all — unlistable, never shared, and counted as nothing
-    /// missing on a company that cannot make a single request.
-    #[test]
-    fn a_company_that_picks_its_provider_in_the_model_prefix_still_names_a_key() {
-        let base = AppConfig::parse("[llm]\napi_key_env = \"HOUSE_KEY\"\n").expect("parses");
-        let acme = AppConfig::parse("[llm.emitter]\nmodel = \"mistral:mistral-small-latest\"\n")
-            .expect("parses");
-        let named = variables_named(&base, &[("acme".to_string(), acme)]);
+    fn a_bot_that_picks_its_provider_in_its_model_names_a_key() {
+        let base = AppConfig::parse(
+            "[llm]\napi_key_env = \"HOUSE_KEY\"\n\
+             [[bots]]\nid = \"acme\"\nmodel = \"mistral:mistral-small-latest\"\n",
+        )
+        .expect("parses");
+        let named = variables_named(&base);
+        // The row points at the control that actually chose it.
         let theirs = named
             .iter()
-            .find(|r| r.company.as_deref() == Some("acme"))
+            .find(|r| r.path == "bots.acme.model")
             .expect("acme names a key through the prefix");
         assert_eq!(theirs.name, "MISTRAL_API_KEY");
-        // And the row points at the control that actually chose it.
-        assert_eq!(theirs.path, "llm.emitter.model");
+    }
+
+    /// S5j. A bot with no model, or one on config.toml's own provider, runs on
+    /// config.toml's key, already listed: it names no key of its own.
+    #[test]
+    fn a_bot_without_a_model_names_no_key_of_its_own() {
+        let base = AppConfig::parse(
+            "[llm]\nprovider = \"openrouter\"\napi_key_env = \"HOUSE_KEY\"\n\
+             [[bots]]\nid = \"plain\"\n\
+             [[bots]]\nid = \"same\"\nmodel = \"house/other-model\"\n",
+        )
+        .expect("parses");
+        let named = variables_named(&base);
+        assert!(
+            !named.iter().any(|r| r.path.starts_with("bots.")),
+            "{named:?}"
+        );
+        assert!(named.iter().any(|r| r.name == "HOUSE_KEY"), "{named:?}");
     }
 
     /// The prefix beats `[llm] api_key_env` in the resolver, so it has to
@@ -1541,7 +1420,7 @@ mod tests {
             "[llm]\napi_key_env = \"HOUSE_KEY\"\n[llm.emitter]\nmodel = \"mistral:m\"\n",
         )
         .expect("parses");
-        let named = variables_named(&base, &[]);
+        let named = variables_named(&base);
         let emitter = named
             .iter()
             .find(|r| r.used_for.contains("emitter"))
@@ -1550,29 +1429,12 @@ mod tests {
         assert_eq!(emitter.path, "llm.emitter.model");
     }
 
-    /// T2.2's half of the vault: a company that names its own key is a
-    /// reference like any other, and the row can say whose it is.
-    #[test]
-    fn a_company_with_its_own_key_is_a_reference_of_its_own() {
-        let base = AppConfig::parse("[llm]\napi_key_env = \"SHARED_KEY\"\n").expect("parses");
-        let acme =
-            AppConfig::parse("[llm]\nprovider = \"groq\"\napi_key_env = \"ACME_PROVIDER_KEY\"\n")
-                .expect("parses");
-        let named = variables_named(&base, &[("acme".to_string(), acme)]);
-        let theirs = named
-            .iter()
-            .find(|r| r.name == "ACME_PROVIDER_KEY")
-            .expect("the company's own key");
-        assert_eq!(theirs.company.as_deref(), Some("acme"));
-        assert_eq!(theirs.path, "llm.api_key_env");
-    }
-
     /// A local server needs no key, so naming one on the page would be a
     /// box nobody has to fill in and everybody would try to.
     #[test]
     fn a_local_provider_names_no_key() {
         let base = AppConfig::parse("[llm]\nprovider = \"ollama\"\n").expect("parses");
-        let named = variables_named(&base, &[]);
+        let named = variables_named(&base);
         let names: Vec<&str> = named.iter().map(|r| r.name.as_str()).collect();
         assert!(
             !names.iter().any(|n| n.contains("API_KEY")),

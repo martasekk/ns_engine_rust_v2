@@ -1,5 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // shortcut: lint debt, removed crate by crate in Phase 1
 mod admin;
+mod bots;
 mod budget;
 mod cli;
 mod clients;
@@ -11,7 +12,6 @@ mod grade;
 mod models;
 mod recall_eval;
 mod serve;
-mod tenant;
 
 // The names `factory.rs` knows the client plumbing under: it asks the crate
 // root for both, and a split is not a reason to rewrite its imports.
@@ -19,8 +19,8 @@ pub(crate) use clients::{client_for, env_override};
 
 use config::AppConfig;
 
-/// The one tenant a process with no tenant set is: `ns-app` on its own is
-/// the company called `local` (multi-tenant plan §2).
+/// The one bot a process with no bot set is: `ns-app` on its own is
+/// the bot called `local` (plan §2).
 pub(crate) const DEFAULT_BOT: &str = "local";
 
 /// What was asked for, in the order it has to be asked in: a subcommand
@@ -61,7 +61,7 @@ async fn main() {
     let args: Vec<String> = std::env::args().collect();
 
     // `ns-app admin [host:port]`: the settings page. Before `run_oneshot`
-    // and before the tenant set, because the whole point of it is the
+    // and before the bot set, because the whole point of it is the
     // config that does not load yet — a page that refused to open until the
     // config was already right would be no help at all.
     if args.get(1).map(String::as_str) == Some("admin") {
@@ -91,15 +91,7 @@ async fn main() {
     // at the points that differ: the channel, the fact scope, the banner.
     let serve = args.get(1).map(String::as_str) == Some("serve");
 
-    // A `tenants/` folder stops everything that runs the config (single-company plan, S3): serve,
-    // the terminal, `token` and `evolve`. Not `admin` above, whose company pages still edit it, and
-    // not the read-only one-shot subcommands above.
-    if let Err(e) = tenant::refuse_legacy_tenants(std::path::Path::new(".")) {
-        eprintln!("{e}");
-        std::process::exit(1);
-    }
-
-    // The bots `config.toml` configures (single-company plan, S3). With no
+    // The bots `config.toml` configures (S3). With no
     // `[[bots]]` that is one bot called `local` built from `config.toml`
     // alone, which is this process exactly as it was; a bot that will not
     // load is refused by name here rather than at the first turn.
@@ -107,7 +99,7 @@ async fn main() {
     // Read before the flags because `token` is a subcommand of the *set*
     // rather than of a session, and flag parsing would otherwise refuse its
     // arguments before the set had been looked at.
-    let set = tenant::load_bots(&cfg_text, std::path::Path::new(".")).unwrap_or_else(|e| {
+    let set = bots::load_bots(&cfg_text, std::path::Path::new(".")).unwrap_or_else(|e| {
         eprintln!("{e}");
         std::process::exit(1);
     });
@@ -125,8 +117,7 @@ async fn main() {
         });
         // The same swap the terminal gets: NS_PROVIDER=ollama ns-app evolve.
         bot.app
-            .llm
-            .apply_overrides(env_override("NS_PROVIDER"), env_override("NS_MODEL"));
+            .apply_llm_overrides(env_override("NS_PROVIDER"), env_override("NS_MODEL"));
         std::process::exit(cli::evolve(&bot, &flags, schema_profile).await);
     }
 
@@ -172,8 +163,8 @@ async fn main() {
         }
     };
 
-    // `serve` is the whole set: one socket, and every company's engine built
-    // at startup (single-company plan, S1). The terminal below runs one bot, one
+    // `serve` is the whole set: one socket, and every bot's engine built
+    // at startup (S1). The terminal below runs one bot, one
     // dispatcher: the one `--bot` names, or the first (S3).
     if serve {
         serve::serve_shard(set, max_requests).await;
@@ -185,8 +176,7 @@ async fn main() {
     });
     // The same swap the base config gets: NS_PROVIDER=ollama ns-app.
     bot.app
-        .llm
-        .apply_overrides(env_override("NS_PROVIDER"), env_override("NS_MODEL"));
+        .apply_llm_overrides(env_override("NS_PROVIDER"), env_override("NS_MODEL"));
     let bot = bot;
     // S4: the terminal's session starts with its bot, as every session does.
     let mode = factory::Mode::Cli {

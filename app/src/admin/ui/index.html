@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>ns-engine admin</title>
-<!-- The shell of `ns-app admin`: one bar (title, company picker, tabs) and one container per part.
+<!-- The shell of `ns-app admin`: one bar (title, bot picker, tabs) and one container per part.
      The flow editor is the Flows tab (#flows-app); Bot, Connectors, Keys and Advanced are the
      settings (#settings-app). The scripts and the one sheet are compiled in and served at
      /ui/<name>. docs/plans/archive/2026-12-03-one-app-ui.md, steps UI-1 and UI-2. -->
@@ -22,7 +22,7 @@
     background: #1c1f26; border-bottom: 1px solid #2a2e38; color: #d7dae0;
     font: 14px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
   #shell-bar .shell-title { font-weight: 600; white-space: nowrap; }
-  #shell-company { font: inherit; color: #d7dae0; background: #14161a; border: 1px solid #2a2e38;
+  #shell-bot { font: inherit; color: #d7dae0; background: #14161a; border: 1px solid #2a2e38;
     border-radius: 6px; padding: 3px 8px; max-width: 220px; }
   #shell-tabs { display: flex; gap: 2px; height: 100%; overflow-x: auto; }
   #shell-tabs button { background: none; border: none; border-bottom: 2px solid transparent;
@@ -36,7 +36,7 @@
 <body>
 <header id="shell-bar">
   <span class="shell-title">ns-engine</span>
-  <select id="shell-company" title="the company these tabs are for" hidden></select>
+  <select id="shell-bot" title="whose flows the Flows tab edits: the shared library or one bot" hidden></select>
   <nav id="shell-tabs">
     <button data-tab="flows" aria-selected="false">Flows</button>
     <button data-tab="bot" aria-selected="false">Bot</button>
@@ -61,8 +61,8 @@
   <div id="tree"></div>
   <div class="foot">
     <button onclick="newFlow()">+ flow</button>
-    <button id="cmapbtn" onclick="setMapMode('company')" hidden
-      title="every flow of the company: what switches them on, the tools they unlock, the details they share">company map</button>
+    <button id="cmapbtn" onclick="setMapMode('bot')" hidden
+      title="every flow of the bot: what switches them on, the tools they unlock, the details they share">bot map</button>
     <button id="mapbtn" onclick="setMapMode(mapMode === 'lanes' ? 'canvas' : 'lanes')">canvas view</button>
     <button class="canvasonly" onclick="fitView()">fit view</button>
     <button class="canvasonly" onclick="autoLayout(true); fitView()">auto-layout</button>
@@ -78,7 +78,7 @@
     title="type as a customer and watch this flow drive the engine, against a made-up shop">Test chat</button>
   <button onclick="runValidate()">Validate</button>
   <button class="primary" onclick="save()"
-    title="saves a new version; restart ns-app for companies running this flow to pick it up">Save</button>
+    title="saves a new version; restart ns-app for bots running this flow to pick it up">Save</button>
 </div>
 <div id="report"></div>
 
@@ -133,7 +133,7 @@
 
 <script>
 // The shell. It runs before either part's script: it takes the token out of the link, settles which
-// company the page is for, then loads /ui/flows.js and /ui/settings.js. flows.js is a global script
+// bot the Flows tab is for, then loads /ui/flows.js and /ui/settings.js. flows.js is a global script
 // (its buttons call its functions by name); settings.js keeps to a scope of its own. The one name
 // the shell adds to the page is window.nsShell.
 (() => {
@@ -142,7 +142,7 @@
   const flowsApp = document.getElementById("flows-app");
   const settingsApp = document.getElementById("settings-app");
   const notice = document.getElementById("shell-notice");
-  const picker = document.getElementById("shell-company");
+  const picker = document.getElementById("shell-bot");
   const buttons = [...document.querySelectorAll("#shell-tabs button")];
 
   // The token is in the link's fragment, which is never sent with a request. Kept in sessionStorage
@@ -154,13 +154,12 @@
   const named = location.hash.slice(1);
   // The page opens on Flows, at / and at /flows alike.
   let tab = TABS.includes(named) ? named : "flows";
-  // The company is a load-time value for both scripts: switching it reloads the page.
-  let company = new URLSearchParams(location.search).get("company");
+  // The bot is a load-time value for both scripts: switching it reloads the page. None is the
+  // shared library.
+  const bot = new URLSearchParams(location.search).get("bot");
 
   function address() {
-    const query = new URLSearchParams(location.search);
-    if (company) query.set("company", company);
-    const q = query.toString();
+    const q = location.search.slice(1);
     return location.pathname + (q ? "?" + q : "") + "#" + tab;
   }
 
@@ -175,25 +174,26 @@
     for (const b of buttons) b.setAttribute("aria-selected", String(b.dataset.tab === name));
     try { history.replaceState(null, "", address()); } catch (e) {}
     window.dispatchEvent(new CustomEvent("ns:tab", { detail: name }));
-    // The editor measures its lanes and company map, which measure as nothing while hidden.
+    // The editor measures its lanes and bot map, which measure as nothing while hidden.
     if (name === "flows" && typeof flowsTabShown === "function") {
       try { flowsTabShown(); } catch (e) { console.error(e); }
     }
   }
 
-  // A full reload with ?company=<id>, keeping the tab; the editor asks first about unsaved edits.
-  // False when the user keeps them, and nothing is reloaded.
-  function switchCompany(id) {
+  // A full reload with ?bot=<id>, or without it for the shared library, keeping the tab; the editor
+  // asks first about unsaved edits. False when the user keeps them, and nothing is reloaded.
+  function switchBot(id) {
     if (typeof flowsMayLeave === "function" && !flowsMayLeave()) {
-      picker.value = company || "";
+      picker.value = bot || "";
       return false;
     }
-    // The same company: the address would differ at most in its fragment, so assign would not
+    // The same bot: the address would differ at most in its fragment, so assign would not
     // reload. Reload instead, so the picker and the lists are rebuilt.
-    if (id === company) { location.reload(); return true; }
+    if ((id || null) === bot) { location.reload(); return true; }
     const query = new URLSearchParams(location.search);
-    query.set("company", id);
-    location.assign(location.pathname + "?" + query.toString() + "#" + tab);
+    if (id) query.set("bot", id); else query.delete("bot");
+    const q = query.toString();
+    location.assign(location.pathname + (q ? "?" + q : "") + "#" + tab);
     return true;
   }
 
@@ -216,9 +216,9 @@
     }
   }
 
-  window.nsShell = { showTab, switchCompany };
+  window.nsShell = { showTab, switchBot };
   for (const b of buttons) b.addEventListener("click", () => showTab(b.dataset.tab));
-  picker.addEventListener("change", () => switchCompany(picker.value));
+  picker.addEventListener("change", () => switchBot(picker.value));
   window.addEventListener("hashchange", () => {
     const h = location.hash.slice(1);
     const again = new URLSearchParams(h).get("token");
@@ -230,9 +230,9 @@
   if (!token) { noToken(notice.textContent); return; }
   showTab(tab);
 
-  // The companies decide the picker. With none, the editor edits the shared flows/ (no ?company=);
-  // with one or more and none named, the first is used. The picker
-  // shows only when there is a choice to make.
+  // The bots config.toml lists decide the picker: "Shared library" and every bot. Nothing is
+  // chosen for the user: with no ?bot= the editor edits the shared flows/. The picker shows once
+  // there is a bot to choose.
   fetch("/api/state", { headers: { "authorization": "Bearer " + token } })
     .then(async (res) => {
       if (res.status === 401) {
@@ -240,15 +240,12 @@
         return;
       }
       const state = await res.json().catch(() => ({}));
-      const ids = Array.isArray(state.companies) ? state.companies : [];
-      if (!company && ids.length) {
-        company = ids[0];
-        try { history.replaceState(null, "", address()); } catch (e) {}
-      }
-      if (ids.length > 1) {
+      const ids = (Array.isArray(state.bots) ? state.bots : []).map(b => b.id);
+      if (ids.length || bot) {
+        picker.append(new Option("Shared library", ""));
         for (const id of ids) picker.append(new Option(id, id));
-        if (company && !ids.includes(company)) picker.append(new Option(company + " (unknown)", company));
-        picker.value = company || "";
+        if (bot && !ids.includes(bot)) picker.append(new Option(bot + " (unknown)", bot));
+        picker.value = bot || "";
         picker.hidden = false;
       }
       loadScripts();

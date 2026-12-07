@@ -1,6 +1,6 @@
 # ns_engine_rust_v2
 
-A multi-tenant conversational engine in one Cargo workspace. The rules come from `docs/rust-guardrails.md`. How this
+A multi-bot conversational engine in one Cargo workspace. The rules come from `docs/rust-guardrails.md`. How this
 workspace maps onto them, and what is still being cleaned up, is in `docs/plans/2026-11-30-architecture-cleanup.md`.
 
 ## Commands

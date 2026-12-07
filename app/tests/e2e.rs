@@ -173,14 +173,14 @@ async fn serve_answers_a_tcp_client_through_the_dispatcher() {
         .unwrap();
     let addr = listener.local_addr();
 
-    // The company's queue is opened first, as `serve` opens it at startup
-    // (`local` is the company a shared-token listener speaks for). The
+    // The bot's queue is opened first, as `serve` opens it at startup
+    // (`local` is the bot a shared-token listener speaks for). The
     // client then speaks before the engine exists: its line waits in the
-    // queue, and the engine is built on that company's own channel.
+    // queue, and the engine is built on that bot's own channel.
     let channel = listener
         .hub()
         .open("local")
-        .expect("an open hub opens a company once");
+        .expect("an open hub opens a bot once");
     let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
     let (r, mut w) = stream.into_split();
     w.write_all(b"{\"token\":\"t0k\",\"session\":\"s1\"}\n{\"text\":\"hi\"}\n")
@@ -240,52 +240,52 @@ async fn serve_answers_a_tcp_client_through_the_dispatcher() {
     drop(listener);
 }
 
-/// Multi-tenant plan B9, the end to end for Part B: one port, two companies,
+/// Multi-bot plan B9, the end to end for Part B: one port, two bots,
 /// two personas, two stores.
 ///
-/// Each client presents its own company's token, the listener hands each
-/// company its own inbound queue, and a dispatcher per company drains it -
-/// the shape `serve` runs: one dispatcher per company. What is proven
+/// Each client presents its own bot's token, the listener hands each
+/// bot its own inbound queue, and a dispatcher per bot drains it -
+/// the shape `serve` runs: one dispatcher per bot. What is proven
 /// here is the isolation the shard exists for: each client gets the reply
-/// only its own company's engine could have produced, and each company's
+/// only its own bot's engine could have produced, and each bot's
 /// store holds its own turn and nothing of the other's.
 ///
-/// The personas are scripted rather than configured, because what a company
+/// The personas are scripted rather than configured, because what a bot
 /// says is all a client can observe of it: acme echoes "acme speaking",
 /// globex echoes "globex speaking", and neither string may reach the other's
 /// client or the other's database.
 #[tokio::test]
-async fn one_process_serves_two_tenants_with_different_personas_over_one_port() {
+async fn one_process_serves_two_bots_with_different_personas_over_one_port() {
     use nsidentity::{Denied, Hello, Identity, IdentityResolver, Trust};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-    /// A token per company, which is all identity has to do here: Part A
+    /// A token per bot, which is all identity has to do here: Part A
     /// proves the JWT path, and this test is about what happens once a
-    /// connection is known to speak for a company.
-    struct PerTenantToken;
+    /// connection is known to speak for a bot.
+    struct PerBotToken;
     #[async_trait::async_trait]
-    impl IdentityResolver<Hello> for PerTenantToken {
+    impl IdentityResolver<Hello> for PerBotToken {
         async fn resolve(&self, hello: Hello) -> Result<Identity, Denied> {
-            let tenant = match hello.token.as_str() {
+            let bot = match hello.token.as_str() {
                 "acme-token" => "acme",
                 "globex-token" => "globex",
                 _ => return Err(Denied::UnknownBot { bot: hello.token }),
             };
             Ok(Identity {
-                bot: tenant.to_string(),
-                session: nsidentity::session_id(tenant, "u1"),
+                bot: bot.to_string(),
+                session: nsidentity::session_id(bot, "u1"),
                 trust: Trust::Verified,
             })
         }
         fn describe(&self) -> &str {
-            "per-tenant token (test)"
+            "per-bot token (test)"
         }
     }
 
     let dir = tempfile::tempdir().unwrap();
     let listener = nschannel_tcp::TcpChannel::bind_with(
         "127.0.0.1:0",
-        Arc::new(PerTenantToken),
+        Arc::new(PerBotToken),
         8,
         false,
         nschannel_tcp::HELLO_TIMEOUT,
@@ -294,17 +294,17 @@ async fn one_process_serves_two_tenants_with_different_personas_over_one_port() 
     .unwrap();
     let addr = listener.local_addr();
 
-    // Each company's queue is opened first, as `serve` opens them at
+    // Each bot's queue is opened first, as `serve` opens them at
     // startup. Both clients then speak before either engine exists: the
-    // listener queues each company's message, and the engines are built
+    // listener queues each bot's message, and the engines are built
     // after.
     let mut opened = Vec::new();
-    for tenant in ["acme", "globex"] {
+    for bot in ["acme", "globex"] {
         let channel = listener
             .hub()
-            .open(tenant)
-            .expect("an open hub opens each company once");
-        opened.push((tenant.to_string(), channel));
+            .open(bot)
+            .expect("an open hub opens each bot once");
+        opened.push((bot.to_string(), channel));
     }
     let mut clients = Vec::new();
     for token in ["acme-token", "globex-token"] {
@@ -318,17 +318,16 @@ async fn one_process_serves_two_tenants_with_different_personas_over_one_port() 
         clients.push((BufReader::new(r), w));
     }
 
-    // Each company gets an engine of its own, on its own opened channel.
+    // Each bot gets an engine of its own, on its own opened channel.
     let mut stores = std::collections::HashMap::new();
     let mut runs = Vec::new();
-    for (tenant, channel) in opened {
-        let store =
-            Arc::new(SqliteStore::open(&dir.path().join(format!("{tenant}.sqlite"))).unwrap());
+    for (bot, channel) in opened {
+        let store = Arc::new(SqliteStore::open(&dir.path().join(format!("{bot}.sqlite"))).unwrap());
         let mut b = HarnessBuilder::new();
         b.set_emitter(Box::new(ScriptedEmitter::new(vec![Proposal {
-            rationale: "the company answers".into(),
+            rationale: "the bot answers".into(),
             action: "echo".into(),
-            args: serde_json::json!({ "text": format!("{tenant} speaking") }),
+            args: serde_json::json!({ "text": format!("{bot} speaking") }),
         }])));
         b.set_memory(store.clone());
         b.set_shared_channel(channel.clone());
@@ -349,13 +348,13 @@ async fn one_process_serves_two_tenants_with_different_personas_over_one_port() 
             },
             Box::new(|| Timestamp(42)),
         ));
-        stores.insert(tenant.clone(), store);
+        stores.insert(bot.clone(), store);
         runs.push(tokio::spawn(
             nsengine::dispatch::Dispatcher::new(engine, channel, 1).run(),
         ));
     }
 
-    for ((mut reader, w), tenant) in clients.into_iter().zip(["acme", "globex"]) {
+    for ((mut reader, w), bot) in clients.into_iter().zip(["acme", "globex"]) {
         let mut line = String::new();
         tokio::time::timeout(
             std::time::Duration::from_secs(5),
@@ -365,27 +364,27 @@ async fn one_process_serves_two_tenants_with_different_personas_over_one_port() 
         .expect("a reply in time")
         .unwrap();
         let reply: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
-        assert_eq!(reply["session"], format!("{tenant}/web/u1"));
+        assert_eq!(reply["session"], format!("{bot}/web/u1"));
         let text = reply["text"].as_str().unwrap();
-        let other = if tenant == "acme" { "globex" } else { "acme" };
-        assert!(text.contains(tenant), "{tenant} got: {text}");
-        assert!(!text.contains(other), "{tenant} saw {other}: {text}");
+        let other = if bot == "acme" { "globex" } else { "acme" };
+        assert!(text.contains(bot), "{bot} got: {text}");
+        assert!(!text.contains(other), "{bot} saw {other}: {text}");
         drop(reader);
         drop(w);
     }
 
-    for (tenant, store) in &stores {
+    for (bot, store) in &stores {
         let events = store
-            .load(&SessionId(format!("{tenant}/web/u1")))
+            .load(&SessionId(format!("{bot}/web/u1")))
             .await
             .unwrap();
         assert_eq!(events.last().map(|e| e.turn), Some(1));
-        let other = if tenant == "acme" { "globex" } else { "acme" };
+        let other = if bot == "acme" { "globex" } else { "acme" };
         let dumped = serde_json::to_string(&events).unwrap();
-        assert!(!dumped.contains(other), "{tenant}'s store holds {other}");
+        assert!(!dumped.contains(other), "{bot}'s store holds {other}");
     }
     for run in runs {
-        assert!(!run.is_finished(), "a company's engine outlives its client");
+        assert!(!run.is_finished(), "a bot's engine outlives its client");
         run.abort();
     }
 }

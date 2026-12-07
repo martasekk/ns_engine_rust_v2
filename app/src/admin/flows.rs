@@ -1,5 +1,5 @@
 //! The operator's Flows page: list, read, check and save flows. A flow holds no code and no URLs,
-//! so the worst a bad save does is narrow one company's tools.
+//! so the worst a bad save does is narrow one bot's tools.
 
 use nschannel_http::http::{Request, Response};
 use nscore::flow::{FlowDef, FlowError, FlowSet, Guard, CLOSING, GENERAL, REST};
@@ -14,8 +14,8 @@ pub(super) fn route(admin: &super::Admin, request: &Request) -> Option<Response>
     if !ours && path != "/api/validate-flow" {
         return None;
     }
-    // A company's own flows, or the shared library (`?company=`, flow-switching plan D1).
-    let company = request.query("company");
+    // A bot's own flows, or the shared library (`?bot=`, S5d).
+    let bot = request.query("bot");
     let root_buf = if ours {
         match super::flow_root(admin, request) {
             Ok(root) => root,
@@ -30,14 +30,32 @@ pub(super) fn route(admin: &super::Admin, request: &Request) -> Option<Response>
             // With `?off=1`, also `off`: the flows kept but not run (FS-6), so the page can count the
             // others. Asked for, rather than always sent, so the list's shape stays what it was.
             let with_off = request.query("off").is_some();
+            // S5o: the default flow (the bot's `flow`, else config.toml's `[library] flow`) and
+            // what is worth warning about it, with or without `?off=1`.
+            let config = super::config_toml(&admin.root);
+            let default = super::default_flow(&config, bot.as_deref());
+            let warning = bot
+                .as_deref()
+                .and_then(|b| super::flow_warning(&admin.root, &config, b));
+            // Added only when there is one, so the list's shape stays what it was without.
+            let extras = |mut body: serde_json::Value| {
+                if let Some(default) = &default {
+                    body["default"] = serde_json::json!(default);
+                }
+                if let Some(warning) = &warning {
+                    body["warning"] = serde_json::json!(warning);
+                }
+                body
+            };
             return Some(match flowlib::list(root) {
                 Ok(flows) if with_off => match flowlib::switched_off(root) {
-                    Ok(off) => {
-                        Response::json(200, &serde_json::json!({ "flows": flows, "off": off }))
-                    }
+                    Ok(off) => Response::json(
+                        200,
+                        &extras(serde_json::json!({ "flows": flows, "off": off })),
+                    ),
                     Err(e) => server_error(e),
                 },
-                Ok(flows) => Response::json(200, &serde_json::json!({ "flows": flows })),
+                Ok(flows) => Response::json(200, &extras(serde_json::json!({ "flows": flows }))),
                 Err(e) => server_error(e),
             });
         }
@@ -70,20 +88,49 @@ pub(super) fn route(admin: &super::Admin, request: &Request) -> Option<Response>
         return Some(Response::refused(404));
     }
     let id = segments[0];
-    if !crate::tenant::valid_library_name(id) {
+    if !crate::bots::valid_library_name(id) {
         return Some(super::bad_request(format!(
             "{id:?} is not a usable flow name: letters, digits, - and _ only"
         )));
     }
     Some(match (method, segments.as_slice()) {
         ("GET", [_]) => get_flow(root, id, request),
-        ("POST", [_]) => save_flow(
-            root,
-            id,
-            company.as_deref(),
-            super::try_chat::rest_flow(&admin.root, company.as_deref()),
-            &request.body,
-        ),
+        ("POST", [_]) => {
+            // S5o (owner's answer c): the first flow saved into an empty bot folder becomes the
+            // bot's default, when it has none, own or inherited, and is not switched off.
+            let was_empty = flowlib::list(root).is_ok_and(|flows| flows.is_empty());
+            let mut saved = save_flow(
+                root,
+                id,
+                bot.as_deref().map(|b| (b, admin.root.as_path())),
+                super::try_chat::rest_flow(&admin.root, bot.as_deref()),
+                &request.body,
+            );
+            if let (Some(bot), true, 200) = (bot.as_deref(), was_empty, saved.status) {
+                let config = super::config_toml(&admin.root);
+                let off =
+                    flowlib::load(root, id, None).is_ok_and(|f| f.is_some_and(|f| f.disabled));
+                if super::default_flow(&config, Some(bot)).is_none() && !off {
+                    // A default set since the check above stays, and the reply says nothing,
+                    // as for a second flow.
+                    let said = match admin.make_default(bot, id) {
+                        Ok(super::Defaulted::Made) => Some(format!(
+                            "{id} is now {bot}'s default flow, the one ns-app runs"
+                        )),
+                        Ok(super::Defaulted::Kept(_)) => None,
+                        Err(e) => Some(format!("saved, but not made {bot}'s default: {e}")),
+                    };
+                    if let (Some(said), Ok(mut body)) = (
+                        said,
+                        serde_json::from_slice::<serde_json::Value>(&saved.body),
+                    ) {
+                        body["default"] = serde_json::json!(said);
+                        saved = Response::json(200, &body);
+                    }
+                }
+            }
+            saved
+        }
         ("GET", [_, _]) => match flowlib::versions(root, id) {
             Ok(versions) => Response::json(200, &serde_json::json!({ "versions": versions })),
             Err(e) => server_error(e),
@@ -126,7 +173,8 @@ fn get_flow(root: &std::path::Path, id: &str, request: &Request) -> Response {
 fn save_flow(
     root: &std::path::Path,
     id: &str,
-    company: Option<&str>,
+    // The bot whose folder `root` is, and the shared library's root beside it.
+    bot: Option<(&str, &std::path::Path)>,
     rest: Option<String>,
     body: &[u8],
 ) -> Response {
@@ -182,26 +230,19 @@ fn save_flow(
         return server_error(e);
     }
     let mut warnings = report.warnings;
-    let note = match company {
-        None => "saved; restart ns-app for companies running this flow to pick it up".to_string(),
-        Some(company) => {
-            // D5 of the flow-switching plan: until the classifier switches between them, a company
-            // with more than one flow does not start. Said at the save that makes it so.
-            // Flows kept but switched off do not run, so they do not count (FS-6).
-            let off = flowlib::switched_off(root).map(|o| o.len()).unwrap_or(0);
-            let count = flowlib::list(root)
-                .map(|flows| flows.len().saturating_sub(off))
-                .unwrap_or(0);
-            if count > 1 {
+    let note = match bot {
+        None => "saved; restart ns-app for bots running this flow to pick it up".to_string(),
+        Some((bot, library)) => {
+            // S5c: a bot's own flow is read before the shared one of that name, so saving one
+            // here changes what this bot runs wherever it names that flow. Said at the save.
+            if flowlib::versions(library, id).is_ok_and(|v| !v.is_empty()) {
                 warnings.push(format!(
-                    "{company} now runs {count} flows. The test chat switches between them; ns-app \
-                     does not start {company} with more than one until switching is cleared for \
-                     production (its Settings still save). To get back to one, switch the others off \
-                     (\"about\" in the editor) or delete their folders in tenants/{company}/flows/"
+                    "{bot}'s own flow {id} now stands in for the shared flow {id}: wherever {bot} \
+                     names {id}, it runs this one"
                 ));
             }
             warnings.extend(graph_warnings(root, rest));
-            format!("saved; restart ns-app for {company} to pick it up")
+            format!("saved; restart ns-app for {bot} to pick it up")
         }
     };
     Response::json(
@@ -214,11 +255,11 @@ fn save_flow(
     )
 }
 
-/// What is worth saying about the company's flows as a graph after a save (flow handoffs plan):
+/// What is worth saying about the bot's flows as a graph after a save (flow handoffs plan):
 /// `FlowSet::warnings` (an edge to a flow that is missing or switched off, a forget of a role the
 /// target lacks, a rest flow that is not there), and each edge of a cycle on which no edge forgets
 /// anything, since every flow on it will find the details it asked for still filled when the
-/// conversation comes round again. A company whose flows do not load says nothing here; the save
+/// conversation comes round again. A bot whose flows do not load says nothing here; the save
 /// itself already succeeded.
 fn graph_warnings(root: &std::path::Path, rest: Option<String>) -> Vec<String> {
     let Ok(listed) = flowlib::list(root) else {
@@ -309,7 +350,7 @@ fn delete_version(root: &std::path::Path, id: &str, n: &str) -> Response {
         return Response::json(
             409,
             &serde_json::json!({ "error": format!(
-                "version {version} is the only version of {id}; delete the flow's directory by hand if you mean to remove it, after taking it off every company that names it"
+                "version {version} is the only version of {id}; delete the flow's directory by hand if you mean to remove it, after taking it off every bot that names it"
             ) }),
         );
     }
@@ -465,7 +506,7 @@ pub(super) fn check_flow(body: &serde_json::Value) -> Report {
     }
     for action in &flow.actions {
         warnings.push(format!(
-            "action `{}` offers tool `{}`: the company must have a tool by that name (its own, a module's, or a built-in one), or nothing is offered",
+            "action `{}` offers tool `{}`: the bot must have a tool by that name (its own, a module's, or a built-in one), or nothing is offered",
             action.name, action.component
         ));
     }
@@ -600,7 +641,7 @@ mod tests {
             &"action `buy` waits for intent `purchase`: v2 has no intent classifier yet, so it is never offered".to_string()
         ));
         assert!(report.warnings.contains(
-            &"action `buy` offers tool `shop`: the company must have a tool by that name (its own, a module's, or a built-in one), or nothing is offered".to_string()
+            &"action `buy` offers tool `shop`: the bot must have a tool by that name (its own, a module's, or a built-in one), or nothing is offered".to_string()
         ));
         assert!(!report
             .warnings
@@ -615,6 +656,7 @@ mod tests {
         Arc::new(super::super::Admin {
             root: root.to_path_buf(),
             token: "the-token".into(),
+            saving: Default::default(),
             chats: Default::default(),
         })
     }
@@ -867,38 +909,37 @@ mod tests {
         .to_string()
     }
 
-    /// A company `acme` the admin can save flows for.
-    fn company(root: &Path) {
-        std::fs::create_dir_all(root.join("tenants")).expect("tenants");
-        std::fs::write(root.join("tenants").join("acme.toml"), "").expect("acme.toml");
+    /// A bot `acme` the admin can save flows for: a `[[bots]]` entry of config.toml.
+    fn acme_bot(root: &Path) {
+        std::fs::write(root.join("config.toml"), "[[bots]]\nid = \"acme\"\n").expect("config.toml");
     }
 
     #[tokio::test]
     async fn an_edge_survives_a_save_and_a_load() {
         let dir = tempfile::tempdir().expect("tempdir");
-        company(dir.path());
+        acme_bot(dir.path());
         let a = admin(dir.path());
         let then = json!([{"on": "refused", "when": {"when": "role_is", "value": {"role": "email", "any_of": ["x@example.com"]}},
             "to": "rest"}, {"to": "other", "forget": ["email"]}]);
         let r = call(
             &a,
             "POST",
-            "/api/flows/one?company=acme",
+            "/api/flows/one?bot=acme",
             &with_edges("one", 1, then.clone()),
         )
         .await;
         assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
-        let r = call(&a, "GET", "/api/flows/one?company=acme", "").await;
+        let r = call(&a, "GET", "/api/flows/one?bot=acme", "").await;
         assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
         assert_eq!(json_of(&r)["actions"][0]["then"], then);
     }
 
     /// Edges that go round with nothing forgotten draw a warning at the save; one that forgets on the
-    /// way back does not; an edge to a flow the company lacks is named.
+    /// way back does not; an edge to a flow the bot lacks is named.
     #[tokio::test]
     async fn a_loop_that_forgets_nothing_warns_at_the_save() {
         let dir = tempfile::tempdir().expect("tempdir");
-        company(dir.path());
+        acme_bot(dir.path());
         let a = admin(dir.path());
         let warnings = |r: &Response| -> Vec<String> {
             json_of(r)["warnings"]
@@ -911,7 +952,7 @@ mod tests {
         let r = call(
             &a,
             "POST",
-            "/api/flows/one?company=acme",
+            "/api/flows/one?bot=acme",
             &with_edges("one", 1, json!([{"to": "two"}])),
         )
         .await;
@@ -924,7 +965,7 @@ mod tests {
         let r = call(
             &a,
             "POST",
-            "/api/flows/two?company=acme",
+            "/api/flows/two?bot=acme",
             &with_edges("two", 1, json!([{"to": "one"}])),
         )
         .await;
@@ -934,12 +975,211 @@ mod tests {
         let r = call(
             &a,
             "POST",
-            "/api/flows/two?company=acme",
+            "/api/flows/two?bot=acme",
             &with_edges("two", 2, json!([{"to": "one", "forget": ["email"]}])),
         )
         .await;
         assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
         assert_eq!(loops(&warnings(&r)), 0, "{:?}", warnings(&r));
+    }
+
+    /// S5d: saving a bot's own flow that has a shared flow of that name says the bot's one now
+    /// stands in for it (a bot reads its own folder first, S5c); one with no shared namesake does not.
+    #[tokio::test]
+    async fn a_bot_flow_that_stands_in_for_a_shared_one_says_so() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        acme_bot(dir.path());
+        let a = admin(dir.path());
+        let shared = call(
+            &a,
+            "POST",
+            "/api/flows/one",
+            &with_edges("one", 1, json!([])),
+        )
+        .await;
+        assert_eq!(
+            shared.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&shared.body)
+        );
+        let said = |r: &Response| json_of(r)["warnings"].to_string();
+        let own = call(
+            &a,
+            "POST",
+            "/api/flows/one?bot=acme",
+            &with_edges("one", 1, json!([])),
+        )
+        .await;
+        assert_eq!(own.status, 200, "{}", String::from_utf8_lossy(&own.body));
+        assert!(
+            said(&own).contains("stands in for the shared flow one"),
+            "{}",
+            said(&own)
+        );
+        let alone = call(
+            &a,
+            "POST",
+            "/api/flows/two?bot=acme",
+            &with_edges("two", 1, json!([])),
+        )
+        .await;
+        assert!(!said(&alone).contains("stands in"), "{}", said(&alone));
+    }
+
+    fn config(root: &Path) -> String {
+        std::fs::read_to_string(root.join("config.toml")).expect("config.toml")
+    }
+
+    /// S5o (owner's answer c): the first flow saved into a bot's empty folder, while it has no
+    /// default, becomes its default in the same request, and the reply says so.
+    #[tokio::test]
+    async fn the_first_flow_saved_for_a_bot_becomes_its_default() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        acme_bot(dir.path());
+        let a = admin(dir.path());
+        let r = call(
+            &a,
+            "POST",
+            "/api/flows/one?bot=acme",
+            &with_edges("one", 1, json!([])),
+        )
+        .await;
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+        assert!(json_of(&r)["default"]
+            .as_str()
+            .is_some_and(|s| s.contains("default")));
+        let cfg = crate::config::AppConfig::parse(&config(dir.path())).expect("loads");
+        assert_eq!(cfg.bots[0].flow.as_deref(), Some("one"));
+        crate::bots::load_bots(&config(dir.path()), dir.path()).expect("and it runs");
+    }
+
+    /// S5o: a second flow, or a bot that already has a default, moves nothing.
+    #[tokio::test]
+    async fn a_second_flow_does_not_move_the_default() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        acme_bot(dir.path());
+        let a = admin(dir.path());
+        call(
+            &a,
+            "POST",
+            "/api/flows/one?bot=acme",
+            &with_edges("one", 1, json!([])),
+        )
+        .await;
+        let r = call(
+            &a,
+            "POST",
+            "/api/flows/two?bot=acme",
+            &with_edges("two", 1, json!([])),
+        )
+        .await;
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+        assert!(json_of(&r)["default"].is_null(), "{}", json_of(&r));
+        let cfg = crate::config::AppConfig::parse(&config(dir.path())).expect("loads");
+        assert_eq!(cfg.bots[0].flow.as_deref(), Some("one"));
+    }
+
+    /// S5o, S5 review 2: a first flow that cannot be made the default (config.toml would no
+    /// longer start with it named) is still saved, and the reply says why it is not the default.
+    #[tokio::test]
+    async fn a_first_flow_that_cannot_be_made_default_is_saved_and_says_why() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[llm]\nprovider = \"nosuch\"\n[[bots]]\nid = \"acme\"\n",
+        )
+        .expect("config.toml");
+        let before = config(dir.path());
+        let a = admin(dir.path());
+        let r = call(
+            &a,
+            "POST",
+            "/api/flows/one?bot=acme",
+            &with_edges("one", 1, json!([])),
+        )
+        .await;
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+        let said = json_of(&r)["default"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            said.contains("saved, but not made acme's default"),
+            "{said}"
+        );
+        assert_eq!(config(dir.path()), before, "config.toml is not touched");
+    }
+
+    /// S5o: the list names the default, the bot's own or the one it inherits from config.toml.
+    #[tokio::test]
+    async fn the_flow_list_names_the_default_own_or_inherited() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[library]\nflow = \"shared\"\n[[bots]]\nid = \"acme\"\n[[bots]]\nid = \"beta\"\nflow = \"mine\"\n",
+        )
+        .expect("config.toml");
+        let a = admin(dir.path());
+        let acme = call(&a, "GET", "/api/flows?bot=acme", "").await;
+        assert_eq!(json_of(&acme)["default"], "shared", "inherited");
+        let beta = call(&a, "GET", "/api/flows?bot=beta&off=1", "").await;
+        assert_eq!(json_of(&beta)["default"], "mine", "its own");
+        let library = call(&a, "GET", "/api/flows", "").await;
+        assert_eq!(json_of(&library)["default"], "shared");
+    }
+
+    /// S5o: "make default" is a save of the bot's flow key.
+    #[tokio::test]
+    async fn making_a_flow_the_default_writes_the_bot_s_flow_key() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        acme_bot(dir.path());
+        let a = admin(dir.path());
+        call(
+            &a,
+            "POST",
+            "/api/flows/one?bot=acme",
+            &with_edges("one", 1, json!([])),
+        )
+        .await;
+        call(
+            &a,
+            "POST",
+            "/api/flows/two?bot=acme",
+            &with_edges("two", 1, json!([])),
+        )
+        .await;
+        let r = call(
+            &a,
+            "POST",
+            "/api/settings",
+            r#"{"bot":"acme","values":{"flow":"two"}}"#,
+        )
+        .await;
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+        let cfg = crate::config::AppConfig::parse(&config(dir.path())).expect("loads");
+        assert_eq!(cfg.bots[0].flow.as_deref(), Some("two"));
+        let listed = call(&a, "GET", "/api/flows?bot=acme", "").await;
+        assert_eq!(json_of(&listed)["default"], "two");
+    }
+
+    /// S5o: a default naming a flow in neither the bot's folder nor the library is refused at
+    /// the save, as startup would refuse it.
+    #[tokio::test]
+    async fn a_default_naming_no_flow_is_refused_at_the_save() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        acme_bot(dir.path());
+        let a = admin(dir.path());
+        let before = config(dir.path());
+        let r = call(
+            &a,
+            "POST",
+            "/api/settings",
+            r#"{"bot":"acme","values":{"flow":"nowhere"}}"#,
+        )
+        .await;
+        assert_eq!(r.status, 400);
+        assert_eq!(config(dir.path()), before);
     }
 
     #[tokio::test]

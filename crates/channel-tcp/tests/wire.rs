@@ -83,7 +83,7 @@ impl Client {
 }
 
 /// The company every shared-token connection speaks for: one process, one
-/// token, one tenant.
+/// token, one bot.
 const LOCAL: &str = "local";
 
 async fn bound(max_connections: usize) -> Arc<TcpChannel> {
@@ -99,7 +99,7 @@ fn b64u(bytes: &[u8]) -> String {
     URL_SAFE_NO_PAD.encode(bytes)
 }
 
-/// A token this tenant's own backend would have minted.
+/// A token this bot's own backend would have minted.
 fn token(key: &[u8], bot: &str, sub: &str) -> String {
     let header = b64u(br#"{"alg":"HS256","typ":"JWT"}"#);
     let payload = b64u(
@@ -155,16 +155,16 @@ async fn bound_two() -> Arc<TcpChannel> {
 
 /// What `serve` does at startup for each company: open its queue, before
 /// any client speaks, and keep the channel its engine drains.
-fn open(ch: &TcpChannel, tenant: &str) -> Arc<BotChannel> {
+fn open(ch: &TcpChannel, bot: &str) -> Arc<BotChannel> {
     ch.hub()
-        .open(tenant)
+        .open(bot)
         .expect("an open hub opens each company once")
 }
 
 /// Waits until this company's queue holds a message nobody has taken yet,
 /// without taking it.
-async fn wait_queued(ch: &TcpChannel, tenant: &str) {
-    let tx = ch.hub().sender_for(tenant).expect("an opened queue");
+async fn wait_queued(ch: &TcpChannel, bot: &str) {
+    let tx = ch.hub().sender_for(bot).expect("an opened queue");
     timeout(T, async {
         while tx.capacity() == INBOUND_DEPTH {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -185,7 +185,7 @@ async fn bot_recv(ch: &BotChannel) -> Incoming {
 /// connections and nothing else: the other company round trips while the
 /// flooding connection is still stuck mid-write.
 #[tokio::test]
-async fn one_tenants_flood_does_not_delay_another() {
+async fn one_bots_flood_does_not_delay_another() {
     // Enough to fill acme's queue and then the socket buffers behind it,
     // so the flooding client is certainly still writing at the end.
     const FLOOD: usize = INBOUND_DEPTH * 8;
@@ -234,7 +234,7 @@ async fn one_tenants_flood_does_not_delay_another() {
 /// the shutdown waits for: dropping the listener closes it, even though
 /// the engine holding that queue is draining nothing.
 #[tokio::test]
-async fn listener_shutdown_unblocks_a_connection_stalled_on_a_full_tenant_queue() {
+async fn listener_shutdown_unblocks_a_connection_stalled_on_a_full_bot_queue() {
     let ch = bound_jwt(ACME).await;
     let acme = open(&ch, "acme");
     let mut c = Client::connect(ch.local_addr()).await;
@@ -297,7 +297,7 @@ async fn a_companys_messages_reach_its_opened_queue_in_order() {
 /// company's channel hands over what its queue already held and only then
 /// reports closed, which is what the single inbound queue did.
 #[tokio::test]
-async fn dropping_the_listener_closes_every_tenant_channel_after_it_drains() {
+async fn dropping_the_listener_closes_every_bot_channel_after_it_drains() {
     let ch = bound_two().await;
     let acme = open(&ch, "acme");
     let beta = open(&ch, "beta");
@@ -312,14 +312,14 @@ async fn dropping_the_listener_closes_every_tenant_channel_after_it_drains() {
     wait_queued(&ch, "beta").await;
     drop(ch);
 
-    for (name, tenant) in [("acme", &acme), ("beta", &beta)] {
-        let incoming = bot_recv(tenant).await;
+    for (name, bot) in [("acme", &acme), ("beta", &beta)] {
+        let incoming = bot_recv(bot).await;
         assert_eq!(
             incoming.text,
             format!("from {name}"),
             "what was queued before the shutdown still arrives"
         );
-        let err = timeout(T, tenant.recv())
+        let err = timeout(T, bot.recv())
             .await
             .expect("closed in time")
             .expect_err("closed once it has drained");
@@ -502,7 +502,7 @@ async fn bind_refuses_an_empty_token_and_a_non_loopback_address_unless_allowed()
 
 /// (f) Two windows of one conversation: a second connection claiming a
 /// session joins it rather than displacing it, both stay live, and one
-/// reply reaches both (multi-tenant plan Phase 5, T5.2).
+/// reply reaches both (runtime plan Phase 5, T5.2).
 #[tokio::test]
 async fn two_connections_on_one_session_both_receive_the_reply() {
     let ch = bound(8).await;
@@ -684,7 +684,7 @@ async fn a_jwt_hello_derives_its_session_and_ignores_the_clients_session_field()
     without.say("no session field").await;
     assert_eq!(bot_recv(&acme).await.session, sid("acme/web/u1"));
 
-    // A second subject of the same tenant is a different session, derived
+    // A second subject of the same bot is a different session, derived
     // the same way.
     let mut other = Client::connect(ch.local_addr()).await;
     other.hello(&token(KEY, "acme", "u2"), "acme/web/u1").await;
@@ -710,8 +710,8 @@ async fn a_token_reaches_only_the_bot_it_names() {
     let ch = TcpChannel::bind("127.0.0.1:0", verifier(ACME, &["acme", "other"]), 8, false)
         .await
         .expect("bind loopback");
-    let acme_tenant = open(&ch, "acme");
-    let other_tenant = open(&ch, "other");
+    let acme_bot = open(&ch, "acme");
+    let other_bot = open(&ch, "other");
 
     // A key that is not the company's, naming bot `acme`.
     let mut forged = Client::connect(ch.local_addr()).await;
@@ -720,21 +720,21 @@ async fn a_token_reaches_only_the_bot_it_names() {
         .await;
     forged.say("must never arrive").await;
     assert_eq!(forged.read().await, None, "closed, nothing sent");
-    assert!(nothing_received(&acme_tenant).await);
-    assert!(nothing_received(&other_tenant).await);
+    assert!(nothing_received(&acme_bot).await);
+    assert!(nothing_received(&other_bot).await);
 
     // The same subject name under each bot is two distinct sessions.
     let mut a = Client::connect(ch.local_addr()).await;
     a.hello(&token(ACME, "acme", "u1"), "").await;
     a.say("from acme").await;
-    assert_eq!(bot_recv(&acme_tenant).await.session, sid("acme/web/u1"));
+    assert_eq!(bot_recv(&acme_bot).await.session, sid("acme/web/u1"));
 
     let mut b = Client::connect(ch.local_addr()).await;
     b.hello(&token(ACME, "other", "u1"), "").await;
     b.say("from other").await;
-    assert_eq!(bot_recv(&other_tenant).await.session, sid("other/web/u1"));
+    assert_eq!(bot_recv(&other_bot).await.session, sid("other/web/u1"));
 
-    acme_tenant
+    acme_bot
         .send(&sid("acme/web/u1"), "for acme")
         .await
         .unwrap();
@@ -742,7 +742,7 @@ async fn a_token_reaches_only_the_bot_it_names() {
         a.read().await.as_deref(),
         Some(r#"{"session":"acme/web/u1","text":"for acme"}"#)
     );
-    assert!(b.quiet().await, "the other tenant saw nothing of it");
+    assert!(b.quiet().await, "the other bot saw nothing of it");
 }
 
 /// (A5) A connection that never says anything is dropped at the hello

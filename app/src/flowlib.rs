@@ -22,7 +22,7 @@ pub(crate) fn flow_dir(root: &Path, id: &str) -> PathBuf {
 
 /// Refuses any name that could escape `root/flows` (`../`, separators, empty).
 fn check_name(id: &str) -> Result<(), String> {
-    if crate::tenant::valid_library_name(id) {
+    if crate::bots::valid_library_name(id) {
         Ok(())
     } else {
         Err(format!(
@@ -69,7 +69,7 @@ pub(crate) fn list(root: &Path) -> Result<Vec<FlowSummary>, String> {
         let Ok(id) = entry.file_name().into_string() else {
             continue;
         };
-        if !crate::tenant::valid_library_name(&id) || !entry.path().is_dir() {
+        if !crate::bots::valid_library_name(&id) || !entry.path().is_dir() {
             continue;
         }
         if let Some(&latest_version) = versions(root, &id)?.last() {

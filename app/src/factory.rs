@@ -1,6 +1,6 @@
-//! One tenant's config in, one `Engine` out.
+//! One bot's config in, one `Engine` out.
 //!
-//! Multi-tenant plan D2: everything that varies per company is already a
+//! Plan D2: everything that varies per bot is already a
 //! field of `EngineConfig` or a slot of `HarnessParts`, so the factory is
 //! not a design — it is the assembly that used to be inlined in `main`,
 //! lifted out unchanged so a second caller can run it. The only difference
@@ -8,9 +8,9 @@
 //! exiting, and the caller decides (`serve` stops the start, naming the
 //! bot, while the port is still its own).
 
+use crate::bots::BotConfig;
 use crate::config::{AppConfig, AuthMode, Role, RoleTarget, ServeSection};
 use crate::env_override;
-use crate::tenant::BotConfig;
 use nscore::{Channel, HarnessBuilder, SessionId, Tool};
 use nsengine::store::NoopConsolidator;
 use nsengine::turn::{Engine, EngineConfig};
@@ -30,7 +30,7 @@ pub(crate) enum Mode {
     Cli { session: String },
     /// `ns-app serve`: the caller's already-bound channel and the address it
     /// landed on, a fact scope per session. The listener belongs to the
-    /// caller because one socket feeds every company in the process, and a
+    /// caller because one socket feeds every bot in the process, and a
     /// factory that bound one for itself could only ever build one engine
     /// (plan A1). The store is the caller's for the same reason: every bot
     /// in the process writes to one `[store]`, opened once (S3).
@@ -41,7 +41,7 @@ pub(crate) enum Mode {
     },
 }
 
-/// A startup the tenant refused, with the text `main` used to print before
+/// A startup the bot refused, with the text `main` used to print before
 /// exiting on it. Every variant is exit code 1; `code` exists so a caller
 /// never has to remember that.
 #[derive(Debug)]
@@ -247,6 +247,15 @@ pub(crate) fn signing_keys(cfg: &AppConfig, bots: &str) -> Result<SigningKeys, S
     })
 }
 
+/// The webhook endpoints `serve` opens, and why the WhatsApp one is closed when it is.
+pub(crate) struct Platforms {
+    pub(crate) endpoints: Vec<Arc<nschannel_http::PlatformEndpoint>>,
+    /// Set when bots list WhatsApp numbers but the account is not ready to answer them: the
+    /// webhook stays closed, everything else serves, and this says what to finish (S5 review,
+    /// owner: "it should serve even with it").
+    pub(crate) whatsapp_closed: Option<String>,
+}
+
 /// The platforms this process answers webhooks for.
 ///
 /// The endpoint is the process's - one URL, one verification token, one file
@@ -256,38 +265,57 @@ pub(crate) fn signing_keys(cfg: &AppConfig, bots: &str) -> Result<SigningKeys, S
 /// number inside its own signed payload, so each number reaches the one bot
 /// that lists it.
 ///
-/// No bot with a number opens no endpoint; secrets that are not exported are
-/// a named refusal rather than an account that would fail every signature at
-/// run time.
+/// No bot with a number opens no endpoint. A number claimed twice is refused: that is a mistake
+/// in the file. An account that is not finished yet (a secret or the verification token unset,
+/// no verification variable named) is not: the endpoint stays closed, named in
+/// [`Platforms::whatsapp_closed`], and every other way in serves. Before Meta has verified the
+/// webhook it delivers nothing, so nothing is lost meanwhile; an account Meta already delivers
+/// to gets 404s, not logged, until it is finished and serve restarted (WhatsApp plan W1 logs them).
 pub(crate) fn shard_platforms(
     set: &[BotConfig],
     http: &crate::config::HttpSection,
-) -> Result<Vec<Arc<nschannel_http::PlatformEndpoint>>, StartupError> {
+) -> Result<Platforms, StartupError> {
+    let closed = |why: String| Platforms {
+        endpoints: Vec::new(),
+        whatsapp_closed: Some(why),
+    };
     let Some((account, numbers)) = whatsapp_account(set)? else {
-        return Ok(Vec::new());
+        return Ok(Platforms {
+            endpoints: Vec::new(),
+            whatsapp_closed: None,
+        });
+    };
+    let account = match account {
+        Ok(account) => account,
+        Err(why) => return Ok(closed(why)),
     };
     let graph_version = set
         .first()
         .and_then(|t| t.app.whatsapp.as_ref())
         .map(|w| w.graph_version.clone())
         .unwrap_or_else(crate::config::default_graph_version);
-    let verify_env = http.whatsapp_verify_token_env.trim();
-    if verify_env.is_empty() {
-        return Err(StartupError::Config(
-            "a [whatsapp] account is configured but [http] whatsapp_verify_token_env names no \
-             variable: Meta will not deliver to an endpoint that cannot answer its verification"
-                .into(),
+    if !http.enabled() {
+        return Ok(closed(
+            "[http] listen is empty, so a platform has nowhere to deliver to".to_string(),
         ));
     }
-    let verify_token = std::env::var(verify_env)
+    let verify_env = http.whatsapp_verify_token_env.trim();
+    if verify_env.is_empty() {
+        return Ok(closed(
+            "[http] whatsapp_verify_token_env names no variable, and Meta does not deliver to an \
+             endpoint that cannot answer its verification"
+                .to_string(),
+        ));
+    }
+    let Some(verify_token) = std::env::var(verify_env)
         .ok()
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
-        .ok_or_else(|| {
-            StartupError::Config(format!(
-                "[http] whatsapp_verify_token_env names {verify_env}, which is unset"
-            ))
-        })?;
+    else {
+        return Ok(closed(format!(
+            "[http] whatsapp_verify_token_env names {verify_env}, which is unset"
+        )));
+    };
     let adapter = nschannel_http::whatsapp::WhatsApp::new(account, numbers, verify_token)
         .with_graph_version(graph_version);
     let seen = match http.seen_path.trim() {
@@ -296,25 +324,27 @@ pub(crate) fn shard_platforms(
         "" => nschannel_http::SeenIds::in_memory(),
         path => nschannel_http::SeenIds::open(path),
     };
-    Ok(vec![nschannel_http::PlatformEndpoint::new(
-        Arc::new(adapter),
-        Arc::new(nschannel_http::platform::ReqwestReplyTransport::new()),
-        seen,
-    )])
+    Ok(Platforms {
+        endpoints: vec![nschannel_http::PlatformEndpoint::new(
+            Arc::new(adapter),
+            Arc::new(nschannel_http::platform::ReqwestReplyTransport::new()),
+            seen,
+        )],
+        whatsapp_closed: None,
+    })
 }
 
-/// The company's one WhatsApp account, from the shared `[whatsapp]` secrets
+/// The account (or why it is not ready) and the numbers routed to their bots.
+type WhatsAppSetup = (
+    Result<nschannel_http::whatsapp::Account, String>,
+    Vec<nschannel_http::whatsapp::Number>,
+);
+
+/// The deployment's one WhatsApp account, from the shared `[whatsapp]` secrets
 /// (`set[0]`'s copy: every bot parses the same config.toml), and each number a
-/// bot lists, routed to that bot. `None` when no bot lists a number.
-fn whatsapp_account(
-    set: &[BotConfig],
-) -> Result<
-    Option<(
-        nschannel_http::whatsapp::Account,
-        Vec<nschannel_http::whatsapp::Number>,
-    )>,
-    StartupError,
-> {
+/// bot lists, routed to that bot. `None` when no bot lists a number. The account is `Err` with
+/// the reason when a secret it needs is unset; the numbers are checked either way.
+fn whatsapp_account(set: &[BotConfig]) -> Result<Option<WhatsAppSetup>, StartupError> {
     let Some(first) = set.iter().find(|t| !t.whatsapp_numbers.is_empty()) else {
         return Ok(None);
     };
@@ -324,24 +354,6 @@ fn whatsapp_account(
              account's secrets from",
             first.id
         )));
-    };
-    let secret = |env: &str| -> Result<String, StartupError> {
-        std::env::var(env)
-            .ok()
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-            .ok_or_else(|| {
-                StartupError::Config(format!(
-                    "bot {:?} answers WhatsApp but [whatsapp] names {env}, which is unset: an \
-                     account whose secrets are missing would refuse every delivery Meta sent it",
-                    first.id
-                ))
-            })
-    };
-    let account = nschannel_http::whatsapp::Account {
-        access_token: secret(&cfg.access_token_env)?,
-        app_secret: secret(&cfg.app_secret_env)?,
-        session_salt: secret(&cfg.session_salt_env)?,
     };
     let mut numbers: Vec<nschannel_http::whatsapp::Number> = Vec::new();
     for bot in set {
@@ -362,6 +374,26 @@ fn whatsapp_account(
             });
         }
     }
+    let secret = |env: &str| -> Result<String, String> {
+        std::env::var(env)
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| {
+                format!(
+                    "bot {:?} answers WhatsApp but [whatsapp] names {env}, which is unset: an \
+                     account whose secrets are missing would refuse every delivery Meta sent it",
+                    first.id
+                )
+            })
+    };
+    let account = (|| {
+        Ok(nschannel_http::whatsapp::Account {
+            access_token: secret(&cfg.access_token_env)?,
+            app_secret: secret(&cfg.app_secret_env)?,
+            session_salt: secret(&cfg.session_salt_env)?,
+        })
+    })();
     Ok(Some((account, numbers)))
 }
 
@@ -396,7 +428,7 @@ pub(crate) async fn check_serve_address(cfg: &ServeSection) -> Result<(), Startu
 ///
 /// `Engine::run` consumes the engine, and `config`/`parts` are the engine's
 /// own, so an `Arc<Engine>` can be neither run nor asked for its channel or
-/// its slot count. `serve`, holding one engine per company, needs all
+/// its slot count. `serve`, holding one engine per bot, needs all
 /// three, and the factory is where all three are already in hand, so it
 /// hands them back rather than the engine exporting its internals for two
 /// scalars (plan B2). The caller builds `Dispatcher::new(engine, channel,
@@ -437,8 +469,8 @@ pub(crate) async fn build_engine(
         } => (Some((channel, addr)), String::new(), Some(store)),
     };
     let serve = tcp.is_some();
-    // Plan B7: which company's file this engine's clients trace into. The
-    // terminal is `None` — one tenant on one box, where NS_TRACE names the
+    // Plan B7: which bot's file this engine's clients trace into. The
+    // terminal is `None` — one bot on one box, where NS_TRACE names the
     // file itself and always has.
     let trace_bot: Option<&str> = serve.then_some(bot.id.as_str());
 
@@ -645,19 +677,25 @@ pub(crate) async fn build_engine(
         // M12 T6.1: no ceiling unless this run asked for one.
         max_requests,
         flow: cfg.resolved_flow.clone().map(Arc::new),
-        // A company runs at most one flow, and no classifier, in production: switching runs only in
+        // A bot runs at most one flow, and no classifier, in production: switching runs only in
         // the flow editor's test chat until hosted Jev is cleared for customer text (flow-switching
-        // plan, D4 and D5).
+        // plan, D4 and D5). Turning `flows` on also turns on hand-offs, and a hand-off's `forget`
+        // clears facts by customer scope, so for every bot of the deployment (S5r).
         flows: None,
         flow_classifier: None,
         flow_min_confidence: nsengine::turn::EngineConfig::default().flow_min_confidence,
-        // Chat-elements plan: the company's `[chat]` switch and labels. Off by default (C-D10); a
+        // Chat-elements plan: the bot's `[chat]` switch and labels. Off by default (C-D10); a
         // channel that draws only text gets the numbered fallback, which a typed number answers.
         chat_elements: cfg.chat.elements,
         labels: cfg.chat.labels.clone(),
     };
     let engine = Arc::new(Engine::new(parts, engine_cfg));
-    println!("ns-harness — {}", emitter_target.describe());
+    // Under serve, one line per bot, naming it: bots may run different models (S5b). The line
+    // saying where they are served is serve's, once, after every engine is built.
+    match serve_addr {
+        Some(_) => println!("ns-harness — {}: {}", bot.id, emitter_target.describe()),
+        None => println!("ns-harness — {}", emitter_target.describe()),
+    }
     if !cfg.engine.confirm_irreversible {
         // Said out loud because it is the one thing a glance at the process
         // cannot tell you, and because the gate it names is the one that would
@@ -669,12 +707,8 @@ pub(crate) async fn build_engine(
              input for 5s, or use the badge's pie menu)."
         );
     }
-    match serve_addr {
-        Some(addr) => println!(
-            "serving on {addr} — one session per connection, facts scoped per session  ·  \
-             `ns-app providers` lists the backends"
-        ),
-        None => println!("type text, /quit to exit  ·  `ns-app providers` lists the backends"),
+    if serve_addr.is_none() {
+        println!("type text, /quit to exit  ·  `ns-app providers` lists the backends");
     }
     Ok(BuiltBot {
         engine,
@@ -751,9 +785,9 @@ pub(crate) fn check_datastore_keys(
     Ok(())
 }
 
-/// DS-7: the three catalogue tools of one company's `[datastore]`, over
+/// DS-7: the three catalogue tools of one bot's `[datastore]`, over
 /// `transport`. A key set nowhere is a startup error naming its variable, as
-/// for a model role. The probe is one search for no hits on the company's
+/// for a model role. The probe is one search for no hits on the bot's
 /// products index with the search key (3 s at most), so it also catches a key
 /// the service refuses and a prefix with no index behind it. One that fails is
 /// a warning and the tools stay registered, as for the desktop: it may be
@@ -850,6 +884,29 @@ async fn connect_pointer(
     Ok(tools)
 }
 
+/// The endpoint and key the paid judge uses: config.toml's emitter account, whatever model this
+/// bot names for itself (S5b). A bot without its own `model` is that account already, so its
+/// emitter and key come back as they are. `None`, said on stderr, when the shared account does
+/// not resolve or has no key: the judge is skipped, the rest of the pass is not.
+fn judge_account(cfg: &AppConfig, emitter: &RoleTarget, key: &str) -> Option<(RoleTarget, String)> {
+    let Some(shared) = &cfg.shared_llm else {
+        return Some((emitter.clone(), key.to_string()));
+    };
+    match shared.role(Role::Emitter) {
+        Ok(target) => match target.key() {
+            Some(key) => Some((target, key)),
+            None => {
+                eprintln!("{} is not set — judge skipped.", target.api_key_env);
+                None
+            }
+        },
+        Err(e) => {
+            eprintln!("judge skipped: {e}");
+            None
+        }
+    }
+}
+
 /// Resolve a role, or refuse: an unknown provider or a missing model must
 /// not fall back silently to someone else's endpoint.
 pub(crate) fn role(cfg: &AppConfig, role: Role) -> Result<RoleTarget, StartupError> {
@@ -918,8 +975,8 @@ pub(crate) fn build_pass(
     emitter: &RoleTarget,
     dry_run: bool,
     spend: bool,
-    // Plan B7: the company whose trace file the pass's own paid lanes append
-    // to. `None` is the terminal and `ns-app evolve`, which are one tenant.
+    // Plan B7: the bot whose trace file the pass's own paid lanes append
+    // to. `None` is the terminal and `ns-app evolve`, which are one bot.
     trace_bot: Option<&str>,
 ) -> nsevolution::pass::EvolutionPass {
     let specs: Vec<nscore::ActionSpec> = tools.iter().map(|t| t.spec().clone()).collect();
@@ -990,26 +1047,38 @@ pub(crate) fn build_pass(
             // M11 T1.3: the paid judge, and only when `[models] judge_model`
             // names one. `for_model` is the gate — `None` in, `None` out —
             // so an unset id cannot reach a request, and `pass` is handed
-            // back unchanged. It rides the emitter's endpoint, key and
-            // throttle because it is the same provider account; what makes
-            // it not a role is that it is added here, to the idle pass, and
-            // nowhere a turn can see it.
+            // back unchanged. It rides config.toml's emitter endpoint, key
+            // and throttle because it is the same provider account; what
+            // makes it not a role is that it is added here, to the idle
+            // pass, and nowhere a turn can see it. S5b: config.toml's, not a
+            // bot's own `model`, so one bot on another provider does not
+            // send every grade there.
             let mut pass = pass;
-            if let Some(judge) = nsevolution::client_eval::ClientEvaluator::for_model(
-                cfg.models.judge_model.as_deref(),
-                crate::client_for(emitter, transport.clone(), &key, trace_bot)
-                    .with_usage_sink(judge_sink.clone(), "judge"),
-                |c| nsevolution::client_eval::JudgeConfig {
-                    // Sonnet 5's shape, and harmless on anything else: no
-                    // sampling key at all, one short reasoning block, a
-                    // 1,024-token cap on a two-field answer.
-                    unsampled: true,
-                    structured_output: nsllm::provider::for_base_url(emitter.base_url_or_default())
+            let account = cfg
+                .models
+                .judge_model
+                .as_ref()
+                .and_then(|_| judge_account(cfg, emitter, &key));
+            let judge = account.and_then(|(judge_target, judge_key)| {
+                nsevolution::client_eval::ClientEvaluator::for_model(
+                    cfg.models.judge_model.as_deref(),
+                    crate::client_for(&judge_target, transport.clone(), &judge_key, trace_bot)
+                        .with_usage_sink(judge_sink.clone(), "judge"),
+                    |c| nsevolution::client_eval::JudgeConfig {
+                        // Sonnet 5's shape, and harmless on anything else: no
+                        // sampling key at all, one short reasoning block, a
+                        // 1,024-token cap on a two-field answer.
+                        unsampled: true,
+                        structured_output: nsllm::provider::for_base_url(
+                            judge_target.base_url_or_default(),
+                        )
                         .is_some_and(|p| p.structured_output),
-                    ..c
-                },
-                nsevolution::evaluate::SymbolicEvaluator { cfg: evaluate_cfg },
-            ) {
+                        ..c
+                    },
+                    nsevolution::evaluate::SymbolicEvaluator { cfg: evaluate_cfg },
+                )
+            });
+            if let Some(judge) = judge {
                 eprintln!(
                     "judge: {} grades up to {} turns per idle pass, κ-gated at {:.2}.",
                     cfg.models.judge_model.as_deref().unwrap_or_default(),
@@ -1028,7 +1097,7 @@ pub(crate) fn build_pass(
             let factory_key = key.clone();
             let factory_model = model.clone();
             let factory_sink = probe_sink.clone();
-            // The factory outlives this call, so the tenant it traces under
+            // The factory outlives this call, so the bot it traces under
             // is owned rather than borrowed from the config.
             let factory_trace = trace_bot.map(str::to_string);
             let emitter_factory: nsevolution::notes::EmitterFactory = Arc::new(move || {
@@ -1075,10 +1144,10 @@ fn scope_mapping(serve: bool) -> Arc<dyn Fn(&SessionId) -> String + Send + Sync>
 }
 
 /// The fact scope of a serve session: its id after the first `/`, which is the
-/// bot (`sales/web/u1` → `web/u1`), so the bots of one company share what they
+/// bot (`sales/web/u1` → `web/u1`), so the bots of one deployment share what they
 /// learn about one customer. The channel stays in the scope, so a WhatsApp customer
 /// and a web user never share facts. An id with no `/` is its own scope.
-fn fact_scope(sid: &SessionId) -> &str {
+pub(crate) fn fact_scope(sid: &SessionId) -> &str {
     sid.0
         .split_once('/')
         .map_or(sid.0.as_str(), |(_bot, rest)| rest)
@@ -1088,7 +1157,7 @@ fn fact_scope(sid: &SessionId) -> &str {
 mod tests {
     use super::*;
 
-    /// A fixture tenant set whose base config reaches nothing: the local
+    /// A fixture bot set whose base config reaches nothing: the local
     /// provider resolves a key without one being exported, and every path it
     /// writes to lives under `root`. `listen` is the address the caller has
     /// already bound, which is the whole point of the serve tests below.
@@ -1108,20 +1177,20 @@ mod tests {
         for id in ids {
             base.push_str(&format!("[[bots]]\nid = {id:?}\n"));
         }
-        crate::tenant::load_bots(&base, root).expect("the fixture tenants")
+        crate::bots::load_bots(&base, root).expect("the fixture bots")
     }
 
-    /// A tenant set where each named company has a WhatsApp account on the
+    /// A bot set where each named bot has a WhatsApp account on the
     /// number given, with its secrets in env vars named after it.
     /// Every environment variable is named for `scope` as well as for the
-    /// company, because the environment is the process's and these tests run
+    /// bot, because the environment is the process's and these tests run
     /// beside each other: one that unsets a variable to prove a refusal would
     /// otherwise unset it under another test that is mid-assertion.
     fn whatsapp_fixture(
         root: &std::path::Path,
         scope: &str,
         accounts: &[(&str, &str)],
-    ) -> Vec<crate::tenant::BotConfig> {
+    ) -> Vec<crate::bots::BotConfig> {
         let addr: SocketAddr = "127.0.0.1:7399".parse().expect("a literal address");
         let ids: Vec<&str> = accounts.iter().map(|(id, _)| *id).collect();
         let mut set = serve_fixture(root, addr, &ids);
@@ -1132,16 +1201,16 @@ mod tests {
         std::env::set_var(format!("NS_TEST_WA_TOKEN_{up}"), "a-graph-token");
         std::env::set_var(format!("NS_TEST_WA_SECRET_{up}"), "an-app-secret");
         std::env::set_var(format!("NS_TEST_WA_SALT_{up}"), "a-salt");
-        for (tenant, (id, number)) in set.iter_mut().zip(accounts) {
-            assert_eq!(&tenant.id, id, "the fixture keeps the order it was given");
-            tenant.app.whatsapp = Some(crate::config::WhatsAppSection {
+        for (bot, (id, number)) in set.iter_mut().zip(accounts) {
+            assert_eq!(&bot.id, id, "the fixture keeps the order it was given");
+            bot.app.whatsapp = Some(crate::config::WhatsAppSection {
                 phone_number_id: String::new(),
                 access_token_env: format!("NS_TEST_WA_TOKEN_{up}"),
                 app_secret_env: format!("NS_TEST_WA_SECRET_{up}"),
                 session_salt_env: format!("NS_TEST_WA_SALT_{up}"),
                 graph_version: "v21.0".into(),
             });
-            tenant.whatsapp_numbers = vec![(*number).to_string()];
+            bot.whatsapp_numbers = vec![(*number).to_string()];
         }
         set
     }
@@ -1158,8 +1227,8 @@ mod tests {
         }
     }
 
-    /// A company with no `[whatsapp]` is simply not reachable that way, and
-    /// a shard of such companies opens no webhook endpoint at all.
+    /// A bot with no `[whatsapp]` is simply not reachable that way, and
+    /// a shard of such bots opens no webhook endpoint at all.
     #[test]
     fn a_set_with_no_platform_account_serves_no_webhooks() {
         let root = tempfile::tempdir().expect("tempdir");
@@ -1167,18 +1236,19 @@ mod tests {
         let set = serve_fixture(root.path(), addr, &["acme"]);
         let platforms = shard_platforms(&set, &http_with_verify("NS_TEST_WA_VERIFY_NONE"))
             .expect("nothing to configure");
-        assert!(platforms.is_empty());
+        assert!(platforms.endpoints.is_empty());
+        assert!(platforms.whatsapp_closed.is_none(), "nothing to close");
     }
 
     #[test]
-    fn two_tenants_claiming_one_whatsapp_number_are_refused_naming_both() {
+    fn two_bots_claiming_one_whatsapp_number_are_refused_naming_both() {
         let root = tempfile::tempdir().expect("tempdir");
         // A copy-pasted `[[bots]]` entry, which is the likeliest way one
         // bot's customers ever reach another's engine.
         let set = whatsapp_fixture(root.path(), "dup", &[("acme", "111"), ("globex", "111")]);
         let err = match shard_platforms(&set, &http_with_verify("NS_TEST_WA_VERIFY_DUP")) {
             Err(e) => e.to_string(),
-            Ok(_) => panic!("two companies on one business number must be refused"),
+            Ok(_) => panic!("two bots on one business number must be refused"),
         };
         assert!(err.contains("acme"), "{err}");
         assert!(err.contains("globex"), "{err}");
@@ -1189,64 +1259,74 @@ mod tests {
         assert_eq!(
             shard_platforms(&set, &http_with_verify("NS_TEST_WA_VERIFY_DUP"))
                 .expect("two accounts, one endpoint")
+                .endpoints
                 .len(),
             1,
-            "one endpoint serves every company on the platform"
+            "one endpoint serves every bot on the platform"
         );
     }
 
+    /// S5 review (owner, 7 Dec: "it should serve even with it"): an account whose secret is
+    /// unset is not ready, not wrong. Serve starts with the webhook closed, naming the variable.
     #[test]
-    fn a_whatsapp_account_whose_secret_is_unset_is_refused_by_name() {
+    fn a_whatsapp_account_whose_secret_is_unset_serves_with_the_webhook_closed() {
         let root = tempfile::tempdir().expect("tempdir");
         let set = whatsapp_fixture(root.path(), "secret", &[("acme", "111")]);
         std::env::remove_var("NS_TEST_WA_SECRET_SECRET_ACME");
-        let err = match shard_platforms(&set, &http_with_verify("NS_TEST_WA_VERIFY_SECRET")) {
-            Err(e) => e.to_string(),
-            Ok(_) => panic!("an account with no secret would refuse every delivery"),
-        };
-        assert!(err.contains("acme"), "{err}");
-        assert!(err.contains("NS_TEST_WA_SECRET_SECRET_ACME"), "{err}");
+        let platforms = shard_platforms(&set, &http_with_verify("NS_TEST_WA_VERIFY_SECRET"))
+            .expect("an unfinished account does not stop serve");
+        assert!(platforms.endpoints.is_empty(), "no endpoint opens");
+        let why = platforms
+            .whatsapp_closed
+            .expect("the closed webhook is named");
+        assert!(why.contains("acme"), "{why}");
+        assert!(why.contains("NS_TEST_WA_SECRET_SECRET_ACME"), "{why}");
     }
 
-    /// Meta will not deliver to an endpoint that cannot answer its
-    /// verification handshake, so a shard that could never be subscribed to
-    /// says so at startup rather than waiting silently for traffic.
+    /// Meta will not deliver to an endpoint that cannot answer its verification handshake, so
+    /// without a verification token the webhook stays closed and says so; serve starts (S5
+    /// review). Without `[http] listen` the same.
     #[test]
-    fn a_platform_with_no_verification_token_is_refused_at_startup() {
+    fn a_platform_with_no_verification_token_serves_with_the_webhook_closed() {
         let root = tempfile::tempdir().expect("tempdir");
         let set = whatsapp_fixture(root.path(), "verify", &[("acme", "111")]);
         let mut http = http_with_verify("NS_TEST_WA_VERIFY_MISSING");
         http.whatsapp_verify_token_env = String::new();
-        let err = match shard_platforms(&set, &http) {
-            Err(e) => e.to_string(),
-            Ok(_) => panic!("an endpoint Meta cannot verify must be refused"),
+        let closed = |http: &crate::config::HttpSection| {
+            let platforms = shard_platforms(&set, http).expect("serve starts");
+            assert!(platforms.endpoints.is_empty(), "no endpoint opens");
+            platforms.whatsapp_closed.expect("the reason is given")
         };
-        assert!(err.contains("whatsapp_verify_token_env"), "{err}");
+        let why = closed(&http);
+        assert!(why.contains("whatsapp_verify_token_env"), "{why}");
 
-        // Named but unset is the same refusal, with the variable in it.
+        // Named but unset is the same, with the variable in it.
         http.whatsapp_verify_token_env = "NS_TEST_WA_VERIFY_UNSET".into();
         std::env::remove_var("NS_TEST_WA_VERIFY_UNSET");
-        let err = match shard_platforms(&set, &http) {
-            Err(e) => e.to_string(),
-            Ok(_) => panic!("an unset verification token must be refused"),
-        };
-        assert!(err.contains("NS_TEST_WA_VERIFY_UNSET"), "{err}");
+        let why = closed(&http);
+        assert!(why.contains("NS_TEST_WA_VERIFY_UNSET"), "{why}");
+
+        // Nowhere to deliver to.
+        let mut http = http_with_verify("NS_TEST_WA_VERIFY_NOLISTEN");
+        http.listen = String::new();
+        let why = closed(&http);
+        assert!(why.contains("[http] listen"), "{why}");
     }
 
-    /// One company's side of a listener the caller has bound: what `serve`
+    /// One bot's side of a listener the caller has bound: what `serve`
     /// hands each engine, and what `Mode::Serve` takes. Opened on the
-    /// listener's hub as `serve` opens each company at startup; `local` is
-    /// the company a shared-token listener speaks for.
+    /// listener's hub as `serve` opens each bot at startup; `local` is
+    /// the bot a shared-token listener speaks for.
     async fn bot_channel_of(listener: &nschannel_tcp::TcpChannel) -> Arc<dyn Channel> {
         listener
             .hub()
             .open("local")
-            .expect("an open hub opens a company once")
+            .expect("an open hub opens a bot once")
     }
 
     /// Plan A6. `auth = "jwt"` and nothing to verify against is a process
     /// that could only ever refuse every client, so it is refused at
-    /// startup instead — with the tenant and the variable named, in both
+    /// startup instead — with the bot and the variable named, in both
     /// shapes the mistake takes: no variable named at all, and one named
     /// that is not exported.
     #[test]
@@ -1277,7 +1357,7 @@ mod tests {
 
         // Exported, and the resolver builds.
         std::env::set_var("NS_TEST_A6_SIGNING_KEY", "a signing key");
-        serve_resolver(&set).expect("the tenant's verifier");
+        serve_resolver(&set).expect("the bot's verifier");
         std::env::remove_var("NS_TEST_A6_SIGNING_KEY");
     }
 
@@ -1287,7 +1367,7 @@ mod tests {
     /// web bot beside a WhatsApp-only bot (`web = false`) builds, since only
     /// the web bot can be named by a client; and one bot alone is unchanged.
     #[test]
-    fn shared_auth_cannot_serve_more_than_one_tenant() {
+    fn shared_auth_cannot_serve_more_than_one_web_bot() {
         let root = tempfile::tempdir().expect("tempdir");
         let addr: SocketAddr = "127.0.0.1:7380".parse().expect("a literal address");
         let mut set = serve_fixture(root.path(), addr, &["acme", "globex"]);
@@ -1373,7 +1453,7 @@ mod tests {
         let addr: SocketAddr = "127.0.0.1:7382".parse().expect("a literal address");
         let mut set = serve_fixture(root.path(), addr, &["sales", "returns", "billing"]);
         // A variable no other test touches, so this cannot race one.
-        std::env::set_var("NS_TEST_S4B_SIGNING_KEY", "the company key");
+        std::env::set_var("NS_TEST_S4B_SIGNING_KEY", "the bot key");
         for bot in &mut set {
             bot.app.serve.auth = AuthMode::Jwt;
             bot.app.auth.signing_key_envs = vec!["NS_TEST_S4B_SIGNING_KEY".into()];
@@ -1388,13 +1468,13 @@ mod tests {
         };
         for bot in ["sales", "returns"] {
             let id = resolver
-                .resolve(hello(b"the company key", bot))
+                .resolve(hello(b"the bot key", bot))
                 .await
                 .expect("a web bot's token is accepted");
             assert_eq!(id.bot, bot);
             assert_eq!(id.session.0, format!("{bot}/web/u1"));
         }
-        let closed = resolver.resolve(hello(b"the company key", "billing")).await;
+        let closed = resolver.resolve(hello(b"the bot key", "billing")).await;
         assert!(
             matches!(closed, Err(nsidentity::Denied::UnknownBot { ref bot }) if bot == "billing"),
             "{closed:?}"
@@ -1425,7 +1505,7 @@ mod tests {
              [[bots]]\nid = \"sales\"\nwhatsapp_numbers = [\"1111\", \"3333\"]\n\
              [[bots]]\nid = \"returns\"\nweb = false\nwhatsapp_numbers = [\"2222\"]\n\
              [[bots]]\nid = \"site\"\n";
-        let set = crate::tenant::load_bots(config, root.path()).expect("loads");
+        let set = crate::bots::load_bots(config, root.path()).expect("loads");
         assert_eq!(set[0].whatsapp_numbers, ["1111", "3333"]);
         assert!(set[0].web && !set[1].web && set[2].web);
         let (_account, numbers) = whatsapp_account(&set)
@@ -1447,6 +1527,7 @@ mod tests {
         assert_eq!(
             shard_platforms(&set, &http_with_verify("NS_TEST_S3C_WA_VERIFY"))
                 .expect("one endpoint")
+                .endpoints
                 .len(),
             1
         );
@@ -1566,7 +1647,7 @@ mod tests {
             None,
         )
         .await
-        .expect("the tenant's engine");
+        .expect("the bot's engine");
 
         assert_eq!(Arc::strong_count(&built.engine), 1);
         assert!(
@@ -1604,7 +1685,7 @@ mod tests {
         let mut set = serve_fixture(root.path(), addr, &["acme"]);
         // Not either default, so a hard-coded slot count cannot pass for it.
         // Both knobs, because which one a build reads is its mode's (B6) and
-        // what is asserted below is that the tenant's own number comes back.
+        // what is asserted below is that the bot's own number comes back.
         set[0].app.engine.worker_slots = 3;
         set[0].app.engine.serve_worker_slots = 3;
         let channel: Arc<dyn Channel> = Arc::new(ClosedChannel);
@@ -1619,15 +1700,15 @@ mod tests {
             None,
         )
         .await
-        .expect("the tenant's engine");
+        .expect("the bot's engine");
 
         assert!(
             Arc::ptr_eq(&built.channel, &channel),
             "the dispatcher must read the very channel the engine was built on"
         );
-        assert_eq!(built.worker_slots, 3, "this tenant's own slot count");
+        assert_eq!(built.worker_slots, 3, "this bot's own slot count");
 
-        // The handle the caller keeps - `serve` keeps one per company.
+        // The handle the caller keeps - `serve` keeps one per bot.
         let held = built.engine.clone();
         nsengine::dispatch::Dispatcher::new(built.engine, built.channel, built.worker_slots)
             .run()
@@ -1640,10 +1721,10 @@ mod tests {
         );
     }
 
-    /// Why the bind moved out: one engine per company, in one process. The
+    /// Why the bind moved out: one engine per bot, in one process. The
     /// factory binding for itself would reach for the same socket a second
     /// time and fail with `StartupError::Serve`, so the fixture points both
-    /// tenants at the address the caller has already taken.
+    /// bots at the address the caller has already taken.
     #[tokio::test]
     async fn build_engine_no_longer_binds_a_socket() {
         let root = tempfile::tempdir().expect("tempdir");
@@ -1655,9 +1736,9 @@ mod tests {
         let set = serve_fixture(root.path(), addr, &["acme", "beta"]);
         assert_eq!(set.len(), 2);
 
-        for tenant in &set {
+        for bot in &set {
             build_engine(
-                tenant,
+                bot,
                 Mode::Serve {
                     channel: channel.clone(),
                     addr,
@@ -1666,7 +1747,7 @@ mod tests {
                 None,
             )
             .await
-            .unwrap_or_else(|e| panic!("{} could not be built: {e}", tenant.id));
+            .unwrap_or_else(|e| panic!("{} could not be built: {e}", bot.id));
         }
     }
 
@@ -1685,10 +1766,10 @@ mod tests {
 
     /// Two bots, one config, one process: each engine is built from its own
     /// `[[bots]]` entry, so each gets its own persona and its own HTTP tool,
-    /// and both share `[store]` (single-company plan, S3). The base's own
+    /// and both share `[store]` (S3). The base's own
     /// persona reaches neither.
     #[tokio::test]
-    async fn factory_builds_two_tenants_with_different_personas_and_tools() {
+    async fn factory_builds_two_bots_with_different_personas_and_tools() {
         let root = tempfile::tempdir().expect("tempdir");
         let store = |id: &str| root.path().join(format!("ns-{id}.sqlite"));
         // Ollama is the local provider: a key resolves without one being
@@ -1703,7 +1784,7 @@ mod tests {
             root.path().join("ledger.json").display().to_string()
         );
         // S3: each bot's own tool comes from a module it names; inline components are shared.
-        let modules = root.path().join(crate::tenant::MODULE_DIR);
+        let modules = root.path().join(crate::bots::MODULE_DIR);
         std::fs::create_dir(&modules).expect("modules dir");
         for (id, persona, tool) in [
             ("acme", "acme's persona", "acme_orders"),
@@ -1713,7 +1794,7 @@ mod tests {
                 modules.join(format!("{id}.toml")),
                 format!(
                     "[[http_component]]\nname = {tool:?}\n\
-                     description = \"one company's own tool\"\n\
+                     description = \"one bot's own tool\"\n\
                      url = \"https://example.invalid/{tool}\"\n\
                      side_effect = \"Pure\"\n\
                      args_schema = {{ type = \"object\" }}\n"
@@ -1725,14 +1806,14 @@ mod tests {
             ));
         }
 
-        let set = crate::tenant::load_bots(&base, root.path()).expect("two tenants");
+        let set = crate::bots::load_bots(&base, root.path()).expect("two bots");
         assert_eq!(set.len(), 2);
         for t in &set {
             let tools = build_tools(&t.app, nscore::SchemaProfile::Full)
                 .await
-                .expect("the tenant's tools");
+                .expect("the bot's tools");
             let names: Vec<&str> = tools.iter().map(|x| x.spec().name.as_str()).collect();
-            // Its own tool, and not the other company's.
+            // Its own tool, and not the other bot's.
             assert!(
                 names.contains(&format!("{}_{}", t.id, tool_suffix(&t.id)).as_str()),
                 "{names:?}"
@@ -1748,7 +1829,7 @@ mod tests {
                 None,
             )
             .await
-            .expect("the tenant's engine");
+            .expect("the bot's engine");
             // The engine is built and holds the only handle there is; what is
             // observable from here is that it opened the shared store. The
             // channel now returned alongside is a handle to the
@@ -1758,7 +1839,7 @@ mod tests {
         }
     }
 
-    /// The tool each fixture tenant owns, by tenant id.
+    /// The tool each fixture bot owns, by bot id.
     fn tool_suffix(id: &str) -> &'static str {
         match id {
             "acme" => "orders",
@@ -1829,10 +1910,10 @@ mod tests {
     const SHOP_KEY: &str = "NS_TEST_SHOP_KEY_2026_12_01";
 
     /// A config whose `[datastore]` names `key_env` and points at `url`, read
-    /// the way startup reads it: through the tenant loader.
+    /// the way startup reads it: through the bot loader.
     fn with_datastore(root: &std::path::Path, id: &str, key_env: &str, url: &str) -> AppConfig {
         let mut set =
-            crate::tenant::load_bots(&datastore_config(id, key_env, url), root).expect("loads");
+            crate::bots::load_bots(&datastore_config(id, key_env, url), root).expect("loads");
         set.remove(0).app
     }
 
@@ -1855,14 +1936,14 @@ mod tests {
     /// bind, naming the variable, and a config without `[datastore]` needs
     /// none. S3: one `[datastore]` serves every bot, so it is checked once.
     #[test]
-    fn serve_refuses_a_company_whose_catalogue_keys_are_missing_before_the_bind() {
+    fn serve_refuses_a_bot_whose_catalogue_keys_are_missing_before_the_bind() {
         let root = tempfile::tempdir().expect("tempdir");
         // S3: one config, its catalogue shared by both bots; acme is listed first.
         let config = format!(
             "{}[[bots]]\nid = \"beta\"\n",
             datastore_config("acme", "ACME_SEARCH", "http://127.0.0.1:1")
         );
-        let set = crate::tenant::load_bots(&config, root.path()).expect("loads");
+        let set = crate::bots::load_bots(&config, root.path()).expect("loads");
         assert_eq!(set.len(), 2);
         let env = root.path().join(".env");
         let with = |names: &'static [&'static str]| {
@@ -1885,7 +1966,7 @@ mod tests {
         assert!(check_datastore_keys(&set[0].app, &with(&["ACME_SEARCH", SHOP_KEY])).is_ok());
 
         let plain = tempfile::tempdir().expect("tempdir");
-        let alone = crate::tenant::load_bots("", plain.path()).expect("loads");
+        let alone = crate::bots::load_bots("", plain.path()).expect("loads");
         assert!(check_datastore_keys(&alone[0].app, &with(&[])).is_ok());
     }
 
@@ -1937,7 +2018,7 @@ mod tests {
     /// The tools read the indexes `[datastore] index_prefix` names (the
     /// fixture sets it to the bot's id).
     #[tokio::test]
-    async fn the_catalogue_tools_search_the_tenants_own_indexes() {
+    async fn the_catalogue_tools_search_the_bot_s_indexes() {
         let root = tempfile::tempdir().expect("tempdir");
         let cfg = with_datastore(root.path(), "acme", "ACME_SEARCH", "http://127.0.0.1:1");
         let ds = cfg.datastore.as_ref().expect("read");
@@ -1972,7 +2053,7 @@ mod tests {
             .await
             .expect("an empty answer");
         let sent = transport.sent();
-        // The startup probe: a search for no hits, on the tenant's own index.
+        // The startup probe: a search for no hits, on the bot's own index.
         assert_eq!(
             sent[0].body,
             Some(serde_json::json!({ "q": "", "limit": 0 }))
@@ -2057,5 +2138,28 @@ mod tests {
             let read = store.facts(&scope(other), "").await.expect("a read");
             assert!(read.is_empty(), "{other} must not see u1's web fact");
         }
+    }
+    /// S5b: the paid judge grades on config.toml's emitter account, not on the model a bot
+    /// names for itself; a bot without its own model hands its emitter and key over unchanged.
+    #[test]
+    fn the_judge_runs_on_shared_llm_not_the_bot_s_model() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let text = "[llm]\nprovider = \"ollama\"\n[llm.emitter]\nmodel = \"shop-model\"\n\
+                    [[bots]]\nid = \"returns\"\nmodel = \"mistral:mistral-small-latest\"\n\
+                    [[bots]]\nid = \"plain\"\n";
+        let bots = crate::bots::load_bots(text, dir.path()).expect("loads");
+        let returns = role(&bots[0].app, Role::Emitter).expect("resolves");
+        assert_eq!(
+            returns.api_key_env, "MISTRAL_API_KEY",
+            "the bot itself runs on Mistral"
+        );
+        let (judge, key) =
+            judge_account(&bots[0].app, &returns, "mistral-key").expect("a local account");
+        assert_eq!(judge.base_url_or_default(), "http://localhost:11434");
+        assert_eq!(key, "local", "config.toml's key, not the bot's");
+        let plain = role(&bots[1].app, Role::Emitter).expect("resolves");
+        let (same, key) = judge_account(&bots[1].app, &plain, "its-key").expect("its own");
+        assert_eq!(same.model, plain.model);
+        assert_eq!(key, "its-key");
     }
 }

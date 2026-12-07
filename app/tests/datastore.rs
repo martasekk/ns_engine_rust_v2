@@ -109,7 +109,7 @@ fn page(docs: Vec<Value>) -> Result<nsdatastore::Response, nsdatastore::Transpor
     ScriptedTransport::reply(200, json!({ "hits": hits, "estimatedTotalHits": total }))
 }
 
-/// The company `acme`'s three tools over the scripted service and the shop.
+/// The bot `acme`'s three tools over the scripted service and the shop.
 fn tools(
     replies: Vec<Result<nsdatastore::Response, nsdatastore::TransportFailure>>,
     shop: Arc<Shop>,
@@ -235,7 +235,7 @@ async fn the_live_check_drops_a_sold_hit_and_a_reply_quoting_the_other_is_ground
     let reply = turn(&e, &sid, "Máte nějaká bezdrátová sluchátka?").await;
     assert_eq!(reply, reply_text);
 
-    // One search on the company's products index, then one live check of
+    // One search on the bot's products index, then one live check of
     // both hits.
     let sent = transport.sent();
     assert_eq!(sent.len(), 1, "{sent:?}");

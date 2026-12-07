@@ -1,14 +1,14 @@
 //! The shared things, and who reaches them.
 //!
 //! A persona is prose in `personas/<name>.md`; a module is a file of
-//! `[[http_component]]` entries in `modules/<name>.toml`. A company names
+//! `[[http_component]]` entries in `modules/<name>.toml`. A bot names
 //! what it uses ([`crate::config::LibrarySection`]) rather than holding a
-//! copy of it, which is the whole point: two companies meant to share a
+//! copy of it, which is the whole point: two bots meant to share a
 //! persona that each held their own copy would drift apart with nothing
 //! saying so.
 //!
 //! That property is also the hazard. Editing a shared thing edits it for
-//! every company that names it, and the page has to say which ones *before*
+//! every bot that names it, and the page has to say which ones *before*
 //! the save rather than after — so every entry here carries its readers.
 //!
 //! Unlike [`super::secrets`], there is nothing here to keep from the
@@ -18,8 +18,8 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::bots::{MODULE_DIR, PERSONA_DIR};
 use crate::config::AppConfig;
-use crate::tenant::{MODULE_DIR, PERSONA_DIR};
 
 /// Which of the two libraries. The page sends the word, so it is parsed
 /// rather than trusted: a caller naming its own directory would be a way to
@@ -62,12 +62,12 @@ pub(crate) struct Entry {
     pub(crate) kind: Kind,
     /// The prose, or the TOML. Not a secret, and not editable without it.
     pub(crate) text: String,
-    /// Every company whose overlay names it. The list the page has to show
+    /// Every bot that names it, by the loader's rule. The list the page has to show
     /// before an edit, because an edit reaches all of them.
     pub(crate) used_by: Vec<String>,
-    /// Companies that name it *and* write their own `[persona] text`, so
+    /// Bots that name it *and* write their own `[persona] text`, so
     /// the reference sits there unused. Reported rather than silently
-    /// ignored: a company that looks like it shares a persona and does not
+    /// ignored: a bot that looks like it shares a persona and does not
     /// is exactly the thing somebody will edit expecting a change.
     pub(crate) overridden_by: Vec<String>,
     /// For a module, how many tools it registers. Nothing for a persona.
@@ -81,7 +81,7 @@ pub(crate) struct Entry {
 /// page and startup cannot disagree about what is nameable — and so the
 /// check that stops `../../secrets` lives in one place.
 pub(crate) fn valid_name(name: &str) -> bool {
-    crate::tenant::valid_library_name(name)
+    crate::bots::valid_library_name(name)
 }
 
 fn path_of(root: &Path, kind: Kind, name: &str) -> PathBuf {
@@ -89,19 +89,14 @@ fn path_of(root: &Path, kind: Kind, name: &str) -> PathBuf {
         .join(format!("{name}.{}", kind.extension()))
 }
 
-/// Everything in both libraries, each with the companies that name it.
+/// Everything in both libraries, each with the bots that use it (S5g).
 ///
-/// `companies` is the overlays as they were parsed, which is what says who
-/// *names* a thing — the merged config would have resolved the reference
-/// into the thing itself and lost the name.
-pub(crate) fn list(root: &Path, base: &AppConfig, companies: &[(String, AppConfig)]) -> Vec<Entry> {
-    // The process is a reader like any company: a `[library]` in the base
-    // config reaches every company that does not say otherwise, so an edit
-    // that left it out of the "used by" list would understate its blast
-    // radius in exactly the case where the radius is largest.
-    let mut readers: Vec<(String, &AppConfig)> = vec![("the process".to_string(), base)];
-    readers.extend(companies.iter().map(|(id, c)| (id.clone(), c)));
-
+/// `base` is config.toml as parsed, which is what says who *names* a thing: the resolved config
+/// would have turned the reference into the thing itself and lost the name. The rule is
+/// `bots::load_bots`': a bot's own `persona` or `modules` replaces config.toml's `[library]`
+/// one, and a bot that sets neither persona field, or no `modules`, takes config.toml's.
+pub(crate) fn list(root: &Path, base: &AppConfig) -> Vec<Entry> {
+    let readers = readers(base);
     let mut entries = Vec::new();
     for kind in [Kind::Persona, Kind::Module] {
         for name in names_in(root, kind) {
@@ -109,6 +104,45 @@ pub(crate) fn list(root: &Path, base: &AppConfig, companies: &[(String, AppConfi
         }
     }
     entries
+}
+
+/// One reader of the library: who, the persona it names and whether its own text beats it, and
+/// the modules it names.
+struct Reader {
+    id: String,
+    persona: Option<String>,
+    inline: bool,
+    modules: Vec<String>,
+}
+
+/// config.toml's own `[library]` first, as "the process": it reaches every bot that does not say
+/// otherwise, which is the largest blast radius there is. Then each `[[bots]]` entry by the
+/// loader's rule, so a bot that inherits a reference is listed as using it.
+fn readers(base: &AppConfig) -> Vec<Reader> {
+    let base_inline = !base.persona.text.trim().is_empty();
+    let mut readers = vec![Reader {
+        id: "the process".to_string(),
+        persona: base.library.persona.clone(),
+        inline: base_inline,
+        modules: base.library.modules.clone(),
+    }];
+    for bot in &base.bots {
+        let own_text = bot
+            .persona_text
+            .as_deref()
+            .is_some_and(|t| !t.trim().is_empty());
+        let decides = own_text || bot.persona.is_some();
+        readers.push(Reader {
+            id: bot.id.clone(),
+            persona: bot.persona.clone().or_else(|| base.library.persona.clone()),
+            inline: if decides { own_text } else { base_inline },
+            modules: bot
+                .modules
+                .clone()
+                .unwrap_or_else(|| base.library.modules.clone()),
+        });
+    }
+    readers
 }
 
 /// The names in one library directory, sorted. A directory that is not
@@ -129,7 +163,7 @@ fn names_in(root: &Path, kind: Kind) -> Vec<String> {
     names
 }
 
-fn entry(root: &Path, kind: Kind, name: &str, readers: &[(String, &AppConfig)]) -> Entry {
+fn entry(root: &Path, kind: Kind, name: &str, readers: &[Reader]) -> Entry {
     let path = path_of(root, kind, name);
     let (text, mut problem) = match std::fs::read_to_string(&path) {
         Ok(text) => (text, None),
@@ -137,7 +171,7 @@ fn entry(root: &Path, kind: Kind, name: &str, readers: &[(String, &AppConfig)]) 
     };
     let mut components = None;
     if kind == Kind::Module && problem.is_none() {
-        match crate::tenant::check_module(&text) {
+        match crate::bots::check_module(&text) {
             Ok(count) => components = Some(count),
             Err(detail) => problem = Some(detail),
         }
@@ -153,18 +187,18 @@ fn entry(root: &Path, kind: Kind, name: &str, readers: &[(String, &AppConfig)]) 
     }
     let mut used_by = Vec::new();
     let mut overridden_by = Vec::new();
-    for (id, config) in readers {
+    for reader in readers {
         let names_it = match kind {
-            Kind::Persona => config.library.persona.as_deref() == Some(name),
-            Kind::Module => config.library.modules.iter().any(|m| m == name),
+            Kind::Persona => reader.persona.as_deref() == Some(name),
+            Kind::Module => reader.modules.iter().any(|m| m == name),
         };
         if !names_it {
             continue;
         }
-        used_by.push(id.clone());
+        used_by.push(reader.id.clone());
         // D5: an inline persona wins, and the reference is left unused.
-        if kind == Kind::Persona && !config.persona.text.trim().is_empty() {
-            overridden_by.push(id.clone());
+        if kind == Kind::Persona && reader.inline {
+            overridden_by.push(reader.id.clone());
         }
     }
     Entry {
@@ -197,7 +231,7 @@ pub(crate) fn write(
         ));
     }
     // Creating is not a way to edit. "Create" sends empty text, and a name
-    // that already belongs to something every company shares would be
+    // that already belongs to something every bot shares would be
     // blanked without any of the warning the editor gives — so a name that
     // is taken is refused rather than overwritten.
     if fresh && path_of(root, kind, name).exists() {
@@ -210,7 +244,7 @@ pub(crate) fn write(
         ));
     }
     if kind == Kind::Module {
-        crate::tenant::check_module(text).map_err(|e| format!("this is not a module: {e}"))?;
+        crate::bots::check_module(text).map_err(|e| format!("this is not a module: {e}"))?;
     }
     let dir = root.join(kind.dir());
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -238,7 +272,7 @@ mod tests {
     /// H4. The list carries the readers, so the page can name them before
     /// the save rather than after it.
     #[test]
-    fn an_entry_names_every_company_that_uses_it() {
+    fn an_entry_names_every_bot_that_uses_it() {
         let dir = tempfile::tempdir().expect("tempdir");
         write(
             dir.path(),
@@ -248,37 +282,26 @@ mod tests {
             true,
         )
         .expect("writes");
-        let companies = vec![
-            (
-                "acme".to_string(),
-                config("[library]\npersona = \"support-brief\"\n"),
-            ),
-            (
-                "beta".to_string(),
-                config("[library]\npersona = \"support-brief\"\n[persona]\ntext = \"ours\"\n"),
-            ),
-            (
-                "gamma".to_string(),
-                config("[store]\npath = \"g.sqlite\"\n"),
-            ),
-        ];
-        let nothing = config("");
-        let entries = list(dir.path(), &nothing, &companies);
+        // Bots `acme` and `beta` name it, beta with its own text; `gamma` names another persona.
+        let bots = "[[bots]]\nid = \"acme\"\npersona = \"support-brief\"\n\
+                    [[bots]]\nid = \"beta\"\npersona = \"support-brief\"\npersona_text = \"ours\"\n\
+                    [[bots]]\nid = \"gamma\"\npersona = \"another\"\n";
+        let entries = list(dir.path(), &config(bots));
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].used_by, vec!["acme", "beta"]);
         // beta names it and writes its own, so the reference is inert.
         assert_eq!(entries[0].overridden_by, vec!["beta"]);
         assert_eq!(entries[0].text, "Be brief.\n");
 
-        // The process names it too: it reaches every company that does not
+        // The process names it too: it reaches every bot that does not
         // say otherwise, which is the largest blast radius there is.
-        let house = config("[library]\npersona = \"support-brief\"\n");
-        let entries = list(dir.path(), &house, &companies);
+        let house = config(&format!("[library]\npersona = \"support-brief\"\n{bots}"));
+        let entries = list(dir.path(), &house);
         assert_eq!(entries[0].used_by, vec!["the process", "acme", "beta"]);
     }
 
     /// Creating is not a way to edit. "Create" sends empty text, and a name
-    /// already belonging to something every company shares would otherwise
+    /// already belonging to something every bot shares would otherwise
     /// be blanked with none of the editor's warning.
     #[test]
     fn creating_something_that_already_exists_is_refused_rather_than_blanking_it() {
@@ -309,7 +332,7 @@ mod tests {
         );
 
         // A file that parses and registers nothing is refused too: naming
-        // it would leave a company without the tools it was sold, and the
+        // it would leave a bot without the tools it was sold, and the
         // only sign would be a "0 tools" pill nobody was looking at.
         for empty in ["", "[[http_components]]\nname = \"typo\"\n"] {
             assert!(
@@ -323,7 +346,7 @@ mod tests {
                     args_schema = { type = \"object\" }\n";
         write(dir.path(), Kind::Module, "orders", good, true).expect("writes");
         let nothing = config("");
-        let entries = list(dir.path(), &nothing, &[]);
+        let entries = list(dir.path(), &nothing);
         assert_eq!(entries[0].components, Some(1));
         assert_eq!(entries[0].problem, None);
     }
@@ -337,7 +360,7 @@ mod tests {
         std::fs::create_dir_all(dir.path().join("personas")).expect("dir");
         std::fs::write(dir.path().join("personas").join("my.brief.md"), "x").expect("file");
         let nothing = config("");
-        let entries = list(dir.path(), &nothing, &[]);
+        let entries = list(dir.path(), &nothing);
         assert_eq!(entries.len(), 1);
         assert!(
             entries[0]
@@ -357,7 +380,7 @@ mod tests {
         std::fs::create_dir_all(dir.path().join("modules")).expect("dir");
         std::fs::write(dir.path().join("modules").join("orders.toml"), "[[[").expect("file");
         let nothing = config("");
-        let entries = list(dir.path(), &nothing, &[]);
+        let entries = list(dir.path(), &nothing);
         assert_eq!(entries.len(), 1);
         assert!(entries[0].problem.is_some(), "{:?}", entries[0]);
     }
@@ -366,6 +389,6 @@ mod tests {
     fn a_library_that_does_not_exist_is_empty_rather_than_an_error() {
         let dir = tempfile::tempdir().expect("tempdir");
         let nothing = config("");
-        assert!(list(dir.path(), &nothing, &[]).is_empty());
+        assert!(list(dir.path(), &nothing).is_empty());
     }
 }

@@ -5,7 +5,7 @@
 //! hub's business: a TCP socket (`ns-channel-tcp`), a browser's WebSocket or
 //! a platform's signed webhook (`ns-channel-http`) all put messages in the
 //! same queue and take replies out of the same map. That is the whole point
-//! of this crate existing — the multi-tenant plan's D6 puts identity at the
+//! of this crate existing — the runtime plan's D6 puts identity at the
 //! edge, one resolver per arrival, and everything downstream reads only what
 //! the resolver produced. The layer downstream of *every* edge is this one,
 //! so it holds no resolver, no address and no wire format.
