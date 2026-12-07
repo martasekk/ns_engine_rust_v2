@@ -924,11 +924,16 @@ with it in v1.58.0, which the docs did not confirm. Needs an embedding provider 
 ## 7. Open questions
 
 - **Q1.** Answered: repasovnik.cz, through its PrestaShop API.
-- **Q2.** Answered by D9 to D11: exact quantities, a live check, sold items kept 7 days. Is 7 days right?
+- **Q2.** Answered by D9 to D11: exact quantities, a live check, sold items kept 7 days. Is 7 days right? **Answered by the owner 7 Dec:** "make it
+  config always, those settings, you may set it at 7 for now". Already so: `keep_sold_days` (default 7),
+  `quick_every`, `compare_every`, `full_sync_at` and `source.stock_list_every` are all `[datastore]` keys
+  (`crates/datastore/src/config.rs`, `config.example.toml`); 7 stays.
 - **Q3.** Which model provider replaces Ollama for the DS-8 manual run? **Answered by the owner 7 Dec:** OpenRouter with
   `anthropic/claude-haiku-5.5`, what the local `config.toml` already sets.
 - **Q4.** If DS-9 is needed: which embedding provider, hosted or local?
-- **Q5.** Should the staff list also sit in the persona text for small companies, so that it needs no lookup?
+- **Q5.** Should the staff list also sit in the persona text for small companies, so that it needs no lookup? **Answered by the owner 7 Dec:** "it would be
+  cleaner if it was separate, depends". The staff list stays a separate lookup, not persona text; a company may
+  still write it into its persona by hand.
 - **Q6.** May the importer query the live shop this often, and is there a quieter hour for the full sync? The
   numbers: a quick sync every minute is two to four requests of about 0.1 s each; every 5 minutes it also lists
   the stock (0.3 to 10 s, about half of the calls above 4 s); a comparison every 30 minutes is one listing of 5 to 56 s
@@ -937,7 +942,8 @@ with it in v1.58.0, which the docs did not confirm. Needs an embedding provider 
   defaults: the deployment's `[datastore]` sets `quick_every = "5m"` and `compare_every = "1h"`; the full sync
   stays at `01:00` UTC. The defaults in `crates/datastore` (1 minute, 30 minutes) are unchanged, so other shops keep
   them; the stock listing (`source.stock_list_every`) is left as configured.
-- **Q7.** Is the price a customer sees the same for everyone, or does it depend on a customer group or country?
+- **Q7.** Is the price a customer sees the same for everyone, or does it depend on a customer group or country? **Answered by the owner 7 Dec:** "assume
+  same for now": one price for everyone, the not-logged-in price the API returns.
   DS-1: the API's price equals the page's for a visitor who is not logged in, 11 of 11.
 - **Q8.** **Answered 2026-11-26.** The page takes every count from `stock_availables`, which the key now reads:
   4 of 4 external-warehouse pages match, and all 656 such items have stock. They are offered like any other
@@ -963,7 +969,7 @@ with it in v1.58.0, which the docs did not confirm. Needs an embedding provider 
   section's code lives in `crates/datastore` and `app` reads through it; the importer stays its own binary and
   can still move to `graph_engine`. (b) The importer becomes a subcommand of the app's binary, which changes
   approval 1 and ties it to the chatbot. Recommended, and written into DS-5b and DS-7: (a). Decide before DS-5b.
-  **Taken as (a) on 2026-11-26**, with Q13, on the same instruction; to be confirmed.
+  **Taken as (a) on 2026-11-26**, with Q13, on the same instruction; **confirmed by the owner 7 Dec.**
 - **Q13.** (review) `stock_checked_at` is "when the quantity was last read from the shop", but only changed
   fields are written. An item whose count never changes would keep the stamp of the last full sync although it
   was confirmed minutes ago, and the tools' "how old is this reading" would be wrong. (a) Every complete view
@@ -971,7 +977,7 @@ with it in v1.58.0, which the docs did not confirm. Needs an embedding provider 
   cost to be measured in DS-5c. (b) The tools read the time of the last complete view from a status document,
   which then becomes part of the contract. Recommended, and written into section 2 and DS-5a: (a).
   **Taken as (a) on 2026-11-26**, when the owner asked the ns engine session to finish this plan; not answered in
-  words, to be confirmed. The code that rests on it: `restamps` in `compare` and the `checked` patches of `quick`
+  words; **confirmed by the owner 7 Dec.** The code that rests on it: `restamps` in `compare` and the `checked` patches of `quick`
   (`sync/decide.rs`). It read: Decide
   before DS-5a.
 - **Q14.** (review) The shop's HTML (tags, entities, the parameter table) is handled by a hand-written scanner
@@ -980,7 +986,7 @@ with it in v1.58.0, which the docs did not confirm. Needs an embedding provider 
   hand-written. Decide before DS-4b.
   **Taken as answered on 2026-11-26: hand-written.** The owner answered the DS-4a report, which named Q14 as
   open, with "continue". That was read as the go-ahead for DS-4b on the recommended answer, the only one that
-  needs no further yes. To be confirmed by the owner; a parser crate can replace `text.rs` later without
+  needs no further yes. **Confirmed by the owner 7 Dec.** A parser crate can replace `text.rs` later without
   touching anything outside it.
 
 ## 8. Risks
