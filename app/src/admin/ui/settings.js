@@ -193,7 +193,7 @@ function collect(scope) {
 // schema keeps for a set of many files are not drawn.
 function sectionsOn(name) {
   return (state.sections || []).filter((s) => s.tab === name &&
-    (s.shown === "always" || s.shown === "nocompany"));
+    (s.shown === "always" || s.shown === "nobots"));
 }
 
 function valuesFor() {

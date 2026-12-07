@@ -465,8 +465,9 @@ impl Admin {
         let Ok(save) = serde_json::from_slice::<SaveRequest>(body) else {
             return Response::refused(400);
         };
-        // Every field is written into config.toml (S5h): both owners' fields.
-        let owners = [schema::Owner::Process, schema::Owner::Company];
+        // config.toml's own tables (S5k). A bot's keys go into its `[[bots]]` entry, by their own
+        // route, so a bot path such as `model` can never land as a top-level key here.
+        let owners = [schema::Owner::Config];
         let path = self.config_path();
         let mut doc = match document::read(&path) {
             Ok(doc) => doc,
@@ -1727,7 +1728,7 @@ provider = \"ollama\"
         assert!(said.contains("session id"), "{said}");
         assert!(said.contains("store file"), "{said}");
         // Not a setting either, so it cannot arrive through a save.
-        assert!(schema::field_of(schema::Owner::Company, "id").is_none());
+        assert!(schema::field_of(schema::Owner::Bot, "id").is_none());
     }
 
     /// A key minted before the company that will use it is still in the
