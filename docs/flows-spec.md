@@ -15,16 +15,16 @@ one chunk at a time (log: `docs/haiku-trial-log.md`).
   `flows/<id>/<version>.json` under the config root. Every save is a new version file; a save must bump
   the version (v1's rule); deleting the highest version is the rollback; the last version cannot be deleted.
 - **Which flow a bot runs.** `[library] flow = "<id>"` in `config.toml`, or `flow = "<id>"` in the bot's
-  `[[bots]]` entry, resolved like `[library] persona`: the highest version of `flows/<id>/` is loaded and
-  validated at startup. A missing or invalid flow stops startup with the bot named. Restart to pick up an edit, as
-  for personas.
-- **A company's own flows** (since 2 Dec 2026, `docs/plans/2026-12-02-flow-switching.md`, FS-1). A company
-  may instead keep its flows in `tenants/<company>/flows/<id>/<version>.json`, edited from the Flows tab of
-  its page in the settings. One flow there runs on every turn, like `[library] flow`. Until flow switching
-  (FS-5) is built, more than one, or one beside a `[library] flow`, stops startup with the company named. Its settings still save: the settings page does not check a company's own flows.
-  **On hold since S3** (`docs/plans/archive/2026-12-06-single-company-s3.md`): `ns-app serve` and the terminal no longer
-  read `tenants/` and stop when it exists, so these flows run nowhere. A bot names a shared flow with
-  `flow = "<id>"` in its `[[bots]]` entry; per-bot flow folders wait for S5.
+  `[[bots]]` entry, resolved like `[library] persona`: the highest version is loaded and validated at startup.
+  A listed bot's flow is looked for in its own folder, `bots/<bot>/flows/<id>/<version>.json`, first, then in
+  the shared `flows/<id>/` (since S5c, `docs/plans/2026-12-07-single-company-s5.md`). One in the bot's folder
+  that does not load or validate stops startup with the bot named; the shared one of that name does not stand
+  in. A missing or invalid flow stops startup with the bot named. A switched-off (`disabled`) flow is never run,
+  even when it is the one named: the bot starts on no flow. Flows in a bot's folder that it does not name are
+  not run and never stop startup. With no `[[bots]]`, the one bot `local` reads the shared library only.
+  Restart to pick up an edit, as for personas.
+- **A company's own flows** in `tenants/<company>/flows/` (FS-1) are not read by `ns-app serve` or the
+  terminal since S3; the admin's Flows tab still edits them until S5d moves it to `bots/<bot>/flows/`.
 - **Description, disabled, and the general bot** (FS-3). A flow may carry `description` (what it handles, in a
   sentence) and `disabled` (kept, not run). Both are left out of the file when empty or false, so v1 files
   round-trip unchanged. A disabled flow does not count towards the one-flow limit. In the engine,

@@ -31,6 +31,15 @@ pub(crate) const TENANT_DIR: &str = "tenants";
 /// storing.
 pub(crate) const PERSONA_DIR: &str = "personas";
 pub(crate) const MODULE_DIR: &str = "modules";
+/// Where each listed bot's own files live, relative to the working directory: `bots/<id>/`.
+/// Its flows are in `bots/<id>/flows/`, laid out as the shared `flows/` is (S5c).
+pub(crate) const BOT_DIR: &str = "bots";
+
+/// `bots/<id>/`, the root a bot's own flows are read from before the shared library. The id must
+/// already be checked ([`valid_library_name`]): it becomes a path segment.
+pub(crate) fn bot_flow_root(root: &Path, id: &str) -> std::path::PathBuf {
+    root.join(BOT_DIR).join(id)
+}
 
 /// One module file: the same shape `[[http_component]]` has in the config,
 /// so a module is moved into the library by cutting the entries out of a
@@ -277,7 +286,7 @@ pub(crate) fn load_overlay(
     } else {
         base_text
     };
-    resolve_library(&mut app, writes_its_own_persona(asked), root, id)?;
+    resolve_library(&mut app, writes_its_own_persona(asked), root, None, id)?;
     app.datastore = resolve_datastore(base_text, Some(overlay_text), id)?;
     Ok(BotConfig {
         id: id.to_string(),
@@ -334,7 +343,7 @@ pub(crate) fn load_bots(base_text: &str, root: &Path) -> Result<Vec<BotConfig>, 
     let bots = std::mem::take(&mut base.bots);
     if bots.is_empty() {
         let id = crate::DEFAULT_BOT;
-        resolve_library(&mut base, writes_its_own_persona(base_text), root, id)?;
+        resolve_library(&mut base, writes_its_own_persona(base_text), root, None, id)?;
         base.datastore = resolve_datastore(base_text, None, id)?;
         // The implicit bot too learns only from its own sessions (`local/...`; S4).
         base.evolution.session_prefix = Some(format!("{id}/"));
@@ -426,7 +435,9 @@ pub(crate) fn load_bots(base_text: &str, root: &Path) -> Result<Vec<BotConfig>, 
         // The store is shared, so its own upkeep (fact fitness, consolidation, digests, the
         // embeddings backfill) runs in one bot's pass: the first.
         app.evolution.store_wide = i == 0;
-        resolve_library(&mut app, keep_inline, root, &bot.id)?;
+        // S5c: a listed bot's named flow is looked for in `bots/<id>/flows/` first.
+        let own = bot_flow_root(root, &bot.id);
+        resolve_library(&mut app, keep_inline, root, Some(&own), &bot.id)?;
         app.datastore = datastore.clone();
         set.push(BotConfig {
             id: bot.id,
@@ -613,6 +624,8 @@ fn resolve_library(
     app: &mut AppConfig,
     keep_inline_persona: bool,
     root: &Path,
+    // S5c: a listed bot's own folder (`bots/<id>/`), searched for the named flow before `root`.
+    own: Option<&Path>,
     id: &str,
 ) -> Result<(), TenantError> {
     if let Some(name) = app.library.persona.clone() {
@@ -697,7 +710,17 @@ fn resolve_library(
                 name,
             });
         }
-        let flow = match crate::flowlib::load(root, &name, None) {
+        // S5c: the bot's own folder first. A flow there that does not load is refused, not
+        // replaced by the shared one of that name; one that is not there is read from `root`.
+        let own_flow = match own {
+            Some(own) => crate::flowlib::load(own, &name, None),
+            None => Ok(None),
+        };
+        let found = match own_flow {
+            Ok(None) => crate::flowlib::load(root, &name, None),
+            other => other,
+        };
+        let flow = match found {
             Err(detail) => {
                 return Err(TenantError::MalformedFlow {
                     tenant: id.to_string(),
@@ -715,6 +738,11 @@ fn resolve_library(
             }
             Ok(Some(flow)) => flow,
         };
+        // S5c (owner, 7 Dec): a switched-off flow is kept, never run, even when it is the one
+        // named. The bot starts on no flow; the admin's flow list warns.
+        if flow.disabled {
+            return Ok(());
+        }
         app.resolved_flow = Some(validated(flow, id, name)?);
     }
     Ok(())
@@ -1105,28 +1133,25 @@ mod tests {
         .expect("test flow")
     }
 
-    /// FS-1 (D1, D5). A company's one flow in `tenants/<id>/flows/` runs, newest version, like `[library] flow`.
+    /// S5c: two bots, `acme` naming `orders` and `beta` naming nothing; `files` is written first.
+    fn two_bots(files: impl FnOnce(&Path)) -> (tempfile::TempDir, Vec<BotConfig>) {
+        let root = tempfile::tempdir().expect("tempdir");
+        files(root.path());
+        let text =
+            format!("{BASE}[[bots]]\nid = \"acme\"\nflow = \"orders\"\n[[bots]]\nid = \"beta\"\n");
+        let bots = load_bots(&text, root.path()).expect("loads");
+        (root, bots)
+    }
+
+    /// S5c: a bot's named flow is found in `bots/<id>/flows/`, newest version, and another bot's
+    /// folder is not read for it.
     #[test]
-    fn a_company_runs_the_one_flow_in_its_own_folder() {
-        let root = tenants(&[
-            (
-                "acme",
-                "[store]\npath = \"acme.sqlite\"\n[evolution]\nlearned_path = \"acme-learned.toml\"\n\
-                 ledger_path = \"acme-ledger.json\"\n",
-            ),
-            (
-                "beta",
-                "[store]\npath = \"beta.sqlite\"\n[evolution]\nlearned_path = \"beta-learned.toml\"\n\
-                 ledger_path = \"beta-ledger.json\"\n",
-            ),
-        ]);
-        let acme = company_flow_root(root.path(), "acme");
-        crate::flowlib::put(&acme, &named_flow("orders", 1)).expect("v1");
-        crate::flowlib::put(&acme, &named_flow("orders", 2)).expect("v2");
-        let set = [
-            load_one(BASE, root.path(), "acme").expect("the set loads"),
-            load_one(BASE, root.path(), "beta").expect("the set loads"),
-        ];
+    fn a_bot_s_flow_is_found_in_its_own_folder() {
+        let (_root, set) = two_bots(|root| {
+            let acme = bot_flow_root(root, "acme");
+            crate::flowlib::put(&acme, &named_flow("orders", 1)).expect("v1");
+            crate::flowlib::put(&acme, &named_flow("orders", 2)).expect("v2");
+        });
         let flow_of = |id: &str| {
             set.iter()
                 .find(|t| t.id == id)
@@ -1138,6 +1163,97 @@ mod tests {
             flow_of("beta").is_none(),
             "another company's folder is not beta's"
         );
+    }
+
+    /// S5c: a flow in the bot's folder beats the shared one of that name.
+    #[test]
+    fn a_bot_s_own_flow_beats_the_shared_one_of_that_name() {
+        let (_root, set) = two_bots(|root| {
+            crate::flowlib::put(root, &named_flow("orders", 5)).expect("shared");
+            crate::flowlib::put(&bot_flow_root(root, "acme"), &named_flow("orders", 1))
+                .expect("own");
+        });
+        let flow = set[0].app.resolved_flow.clone().expect("a flow");
+        assert_eq!(flow.version, 1, "the bot's own, not the shared v5");
+    }
+
+    /// S5c: a named flow that is not in the bot's folder is read from the shared library.
+    #[test]
+    fn a_flow_not_in_the_bot_s_folder_is_read_from_the_library() {
+        let (_root, set) = two_bots(|root| {
+            crate::flowlib::put(root, &named_flow("orders", 3)).expect("shared");
+            crate::flowlib::put(&bot_flow_root(root, "acme"), &named_flow("other", 1))
+                .expect("own, another name");
+        });
+        let flow = set[0].app.resolved_flow.clone().expect("a flow");
+        assert_eq!((flow.id.as_str(), flow.version), ("orders", 3));
+    }
+
+    /// S5c: a flow in the bot's folder that does not load refuses the bot by name; the shared
+    /// one of that name does not silently stand in.
+    #[test]
+    fn a_broken_flow_in_the_bot_s_folder_is_refused_not_skipped() {
+        let root = tempfile::tempdir().expect("tempdir");
+        crate::flowlib::put(root.path(), &named_flow("orders", 1)).expect("shared");
+        let own = crate::flowlib::flow_dir(&bot_flow_root(root.path(), "acme"), "orders");
+        std::fs::create_dir_all(&own).expect("own dir");
+        std::fs::write(own.join("1.json"), "{ not json").expect("broken");
+        let text = format!("{BASE}[[bots]]\nid = \"acme\"\nflow = \"orders\"\n");
+        let err = load_bots(&text, root.path())
+            .err()
+            .map(|e| e.to_string())
+            .expect("refused");
+        assert!(err.contains("acme"), "{err}");
+        assert!(err.contains("orders"), "{err}");
+    }
+
+    /// S5c: flows in a bot's folder that its `flow` does not name change nothing, and a folder
+    /// never stops startup.
+    #[test]
+    fn flows_a_bot_does_not_name_change_nothing() {
+        let (_root, set) = two_bots(|root| {
+            crate::flowlib::put(root, &named_flow("orders", 1)).expect("shared");
+            let beta = bot_flow_root(root, "beta");
+            crate::flowlib::put(&beta, &named_flow("a", 1)).expect("a");
+            crate::flowlib::put(&beta, &named_flow("b", 1)).expect("b");
+            let broken = crate::flowlib::flow_dir(&beta, "c");
+            std::fs::create_dir_all(&broken).expect("dir");
+            std::fs::write(broken.join("1.json"), "{ not json").expect("broken");
+        });
+        assert!(set[1].app.resolved_flow.is_none(), "beta names no flow");
+        assert_eq!(
+            set[0].app.resolved_flow.as_ref().map(|f| f.version),
+            Some(1)
+        );
+    }
+
+    /// S5c: with no `[[bots]]`, the one bot `local` reads `[library] flow` from the shared
+    /// library only, even when `bots/local/flows/` holds one of that name.
+    #[test]
+    fn the_implicit_bot_reads_no_own_folder() {
+        let root = tempfile::tempdir().expect("tempdir");
+        crate::flowlib::put(root.path(), &named_flow("orders", 4)).expect("shared");
+        crate::flowlib::put(
+            &bot_flow_root(root.path(), crate::DEFAULT_BOT),
+            &named_flow("orders", 1),
+        )
+        .expect("own");
+        let text = format!("{BASE}[library]\nflow = \"orders\"\n");
+        let bots = load_bots(&text, root.path()).expect("loads");
+        let flow = bots[0].app.resolved_flow.clone().expect("a flow");
+        assert_eq!(flow.version, 4);
+    }
+
+    /// S5c (owner, 7 Dec): a switched-off flow is never run, even when the bot names it; the bot
+    /// still starts, on no flow.
+    #[test]
+    fn a_switched_off_default_flow_is_not_run_and_the_bot_starts() {
+        let (_root, set) = two_bots(|root| {
+            let mut off = named_flow("orders", 1);
+            off.disabled = true;
+            crate::flowlib::put(&bot_flow_root(root, "acme"), &off).expect("own, off");
+        });
+        assert!(set[0].app.resolved_flow.is_none());
     }
 
     /// FS-1 (D5). Two flows and no classifier yet: the company does not start, and the message names it.
