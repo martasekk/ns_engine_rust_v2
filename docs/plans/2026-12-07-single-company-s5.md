@@ -20,7 +20,7 @@ test names, test locals and one test input. No public item of a library crate ch
    tab marks it and can change it. Folder contents never stop startup. `bots/<id>/flows/` is a new on-disk layout.
 5. **"yes, remove all company mentions".** Taken literally (review 2, should-fix 4): in `app/`, every
    user-facing word, identifier, comment and test name says bot. What every bot shares is "shared" or
-   "config.toml's", never "the company's". Acceptance is a grep: `grep -rni compan app/` prints nothing.
+   "config.toml's", never "the company's". Acceptance is a grep: `grep -rni compan app/` prints only (a) the refusals of pre-S5 inputs and their tests, (b) the tests asserting the word is gone, (c) the sample shop's key from `components-std`, (d) `fixtures/recall_questions.toml`. No page text, identifier or message says company for what is a bot (amended 7 Dec after the branch review, Fable's classification of the 32 remaining lines; owner: "review these points with fable, then merge").
    **"remove all tenant lines" (7 Dec):** that includes `crates/` (77 lines) and `CLAUDE.md`'s "multi-tenant",
    in a separate last commit, S5s. Acceptance: `grep -rni tenant app/ crates/ CLAUDE.md README.md docs/ \
    config.example.toml`, with `docs/plans/` left out because it is the record, prints nothing.
@@ -230,8 +230,8 @@ section extraction stays), `TENANT_DIR`, and `TenantError::{Missing, Malformed, 
 `tenant.rs`: `factory.rs` 70, `clients.rs` 38, `config.rs` 38, `e2e.rs` 43, `recall_eval.rs` 28, `serve.rs` 27,
 `main.rs` 13, `cli.rs` 5, `flowlib.rs` 2, `tests/datastore.rs` 2. Test functions named for a tenant or company:
 `tenant.rs` 21, `admin/` 47 (most are deleted first), `factory.rs` 5, `clients.rs` 3, `serve.rs` 2,
-`recall_eval.rs` 2, `e2e.rs` 1. Acceptance: `grep -rni tenant app/` prints nothing, and every `compan` line left
-in `app/` is gone (answer 5, literal). The tenant lines in `crates/` and `CLAUDE.md` go in S5s.
+`recall_eval.rs` 2, `e2e.rs` 1. Acceptance: `grep -rni tenant app/` prints nothing, and `grep -rni compan app/`
+prints only the exceptions section 0 answer 5 lists (amended 7 Dec). The tenant lines in `crates/` and `CLAUDE.md` go in S5s.
 
 **`crates/` and `CLAUDE.md` (S5s).** 77 lines: `engine` 37 (`dispatch.rs` 18, `turn/run.rs` 1, `tests/turn_loop.rs`
 18), `channel-tcp` 23 (`lib.rs` 1, `tests/wire.rs` 22), `channel-http` 10, `identity` 3, `datastore` 2,

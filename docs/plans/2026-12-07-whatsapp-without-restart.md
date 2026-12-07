@@ -483,6 +483,9 @@ Start here: `hooks.rs` and `pump.rs` as D6 left them, `server.rs:100-156`.
 - **New public:** `open_with(&self, platform: Arc<dyn Platform>)` opens, or replaces the adapter, and wakes the
   pumps. `close(&self)` closes the door and keeps the adapter, so turns already taken still get their replies.
 - Closed: deliveries and the verification answer 404. `Serve.platforms` (`server.rs:106`) does not change.
+- **Added 7 Dec (S5 branch review, owner):** a delivery refused while closed is logged: the first, then a count at
+  most once a minute, no payload. An already-subscribed account whose secret goes missing otherwise goes quiet
+  with only the start line as a sign.
 - Pumps wait while there is no adapter.
 - Tests (`wire.rs`):
   - `a_webhook_opened_after_the_bind_takes_deliveries`;
@@ -490,7 +493,8 @@ Start here: `hooks.rs` and `pump.rs` as D6 left them, `server.rs:100-156`.
   - `a_replaced_adapter_sends_the_next_reply_of_an_open_conversation_with_its_token`;
   - `a_redelivery_after_a_replacement_is_still_a_redelivery`;
   - `reopening_does_not_send_a_reply_twice`;
-  - `messages_waiting_while_closed_are_answered_when_it_opens`.
+  - `messages_waiting_while_closed_are_answered_when_it_opens`;
+  - `a_delivery_to_a_closed_webhook_is_logged_and_counted` (added 7 Dec).
 
 ### W2 (`app`): key values that can be read again
 
@@ -539,7 +543,7 @@ Start here: `serve.rs:105-227` as D7 left it, and hazards 4c.4 to 4c.6.
 - Saves of WhatsApp fields and of the three WhatsApp variables say "a running ns-app serve picks this up at
   once". The Keys tab labels the previous salt and warns before it is removed (N12).
 - `connecting-clients.md` (the seen-file lines at `:313`, `:326`, `:402`, the "never becomes a session id"
-  rule, the salt paragraph), `config.example.toml`'s `[whatsapp]`, `channel-http/examples/serve-config.toml:30`,
+  rule, the salt paragraph, the closed-webhook paragraph at `:347-353`), `config.example.toml`'s `[whatsapp]`, `channel-http/examples/serve-config.toml:30`,
   the table in `channel-http/src/lib.rs:13`, the module doc of `hooks.rs` (`:1-22`), `config.rs:195`,
   `schema.rs:557`.
 - Manual check, on a test Meta app:

@@ -347,9 +347,10 @@ With no `[[bots]]`, `[whatsapp] phone_number_id` is the number of the one bot `l
 
 Until the account is finished — a secret or the verification token unset, no
 `whatsapp_verify_token_env`, no `[http] listen` — `ns-app serve` still starts: every other way
-in serves, the webhook stays closed, and the start says what is missing. Meta delivers nothing
-to an endpoint that cannot answer its verification, so nothing is lost meanwhile; finish it and
-restart. A number two bots claim, or numbers with no `[whatsapp]` section, still stop the start.
+in serves, the webhook stays closed, and the start says what is missing. Before Meta has
+verified the webhook it delivers nothing, so nothing is lost meanwhile. An account Meta already
+delivers to is different: while the webhook is closed each delivery is refused with 404 and not
+logged; Meta retries for a limited time and then drops it. Finish the setup and restart promptly. A number two bots claim, or numbers with no `[whatsapp]` section, still stop the start.
 
 Point Meta at `https://<your host>/hooks/whatsapp`. It will `GET` it once
 with `hub.challenge`, which is answered only if `hub.verify_token` matches;

@@ -709,6 +709,8 @@ impl Admin {
     /// S5 review 2: whether the bot has a default is read again here, under the lock. The caller
     /// looked before taking it, so a default saved in between (from the Bot tab, or by another
     /// first save) is kept rather than overwritten.
+    // shortcut: String errors like the rest of the admin (with `a_usable_name` and
+    // `to_bot_setting`), typed when cleanup Phase 4 (ns-settings) moves this out.
     fn make_default(&self, bot: &str, flow: &str) -> Result<Defaulted, String> {
         let _saving = self.save_lock();
         let path = self.config_path();
@@ -2876,7 +2878,7 @@ provider = \"ollama\"
         let said = String::from_utf8_lossy(&refused.body);
         assert!(said.contains("session id"), "{said}");
         assert!(said.contains("learned"), "{said}");
-        assert!(said.contains("name"), "{said}");
+        assert!(said.contains("the name field"), "{said}");
         // Not a setting either, so it cannot arrive through a save.
         assert!(schema::field_of(schema::Owner::Bot, "id").is_none());
     }

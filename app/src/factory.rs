@@ -268,8 +268,9 @@ pub(crate) struct Platforms {
 /// No bot with a number opens no endpoint. A number claimed twice is refused: that is a mistake
 /// in the file. An account that is not finished yet (a secret or the verification token unset,
 /// no verification variable named) is not: the endpoint stays closed, named in
-/// [`Platforms::whatsapp_closed`], and every other way in serves. Meta delivers nothing to an
-/// endpoint that cannot answer its verification, so a closed one loses no message.
+/// [`Platforms::whatsapp_closed`], and every other way in serves. Before Meta has verified the
+/// webhook it delivers nothing, so nothing is lost meanwhile; an account Meta already delivers
+/// to gets 404s, not logged, until it is finished and serve restarted (WhatsApp plan W1 logs them).
 pub(crate) fn shard_platforms(
     set: &[BotConfig],
     http: &crate::config::HttpSection,
