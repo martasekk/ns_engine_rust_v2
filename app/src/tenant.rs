@@ -2090,7 +2090,7 @@ mod tests {
         let text = |first: &str, second: &str| {
             format!(
                 "{MODEL_BASE}[llm]\nprovider = \"openrouter\"\n\
-                 [llm.emitter]\nmodel = \"shop/default\"\napi_key_env = \"SHOP_KEY\"\n\
+                 [llm.emitter]\nmodel = \"shop/default\"\napi_key_env = \"S5B_ENCODER_TEST_KEY\"\n\
                  [recall]\nencoder = \"remote\"\nembed_model = \"shop/embed\"\n\
                  rerank_model = \"shop/rerank\"\n\
                  {first}{second}"
@@ -2107,7 +2107,7 @@ mod tests {
                     .role(crate::config::Role::Emitter)
                     .expect("resolves");
                 assert_eq!(shared.model, "shop/default", "{}", bot.id);
-                assert_eq!(shared.api_key_env, "SHOP_KEY", "{}", bot.id);
+                assert_eq!(shared.api_key_env, "S5B_ENCODER_TEST_KEY", "{}", bot.id);
                 assert!(
                     !shared.base_url_or_default().contains("mistral"),
                     "{}: {}",
@@ -2118,7 +2118,11 @@ mod tests {
                 let refused = crate::models::remote_encoder(&bot.app)
                     .err()
                     .expect("no key in the test environment");
-                assert!(refused.contains("SHOP_KEY"), "{}: {refused}", bot.id);
+                assert!(
+                    refused.contains("S5B_ENCODER_TEST_KEY"),
+                    "{}: {refused}",
+                    bot.id
+                );
             }
         }
     }

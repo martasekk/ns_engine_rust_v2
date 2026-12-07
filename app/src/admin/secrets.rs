@@ -182,9 +182,7 @@ fn write(path: &Path, values: &BTreeMap<String, String>) -> Result<(), String> {
     }
     let temporary = path.with_extension("saving");
     std::fs::write(&temporary, &text).map_err(|e| format!("{}: {e}", temporary.display()))?;
-    if path.exists() {
-        std::fs::remove_file(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    }
+    // S5g: replaced in one rename, never removed first, as `document::write` does.
     std::fs::rename(&temporary, path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
@@ -534,5 +532,38 @@ mod tests {
         assert!(!entry.shared, "{:?}", entry.companies);
         assert_eq!(entry.companies, vec!["acme"]);
         assert_eq!(entry.referenced_by.len(), 2, "both places are named");
+    }
+
+    /// S5g: a key's save replaces `.env` in one rename, as `document::write` replaces config.toml:
+    /// a reader beside many saves always finds the file.
+    #[test]
+    fn a_key_write_never_leaves_the_env_file_missing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        set(dir.path(), "S5G_WRITE_TEST_KEY", "first").expect("the first write");
+        let path = dir.path().join(SECRETS_FILE);
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader = {
+            let (path, done) = (path.clone(), done.clone());
+            std::thread::spawn(move || {
+                let mut reads = 0;
+                while !done.load(std::sync::atomic::Ordering::SeqCst) || reads == 0 {
+                    match std::fs::read_to_string(&path) {
+                        Ok(text) => assert!(text.contains("S5G_WRITE_TEST_KEY="), "{text}"),
+                        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {}
+                        Err(e) => panic!(".env was missing mid-save: {e}"),
+                    }
+                    reads += 1;
+                }
+            })
+        };
+        for n in 1..=200 {
+            set(dir.path(), "S5G_WRITE_TEST_KEY", &format!("value-{n}")).expect("a write");
+        }
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        reader
+            .join()
+            .expect("the reader never found the file missing");
+        let last = std::fs::read_to_string(&path).expect("reads");
+        assert!(last.contains("value-200"), "{last}");
     }
 }

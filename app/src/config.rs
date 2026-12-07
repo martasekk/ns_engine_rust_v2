@@ -30,6 +30,9 @@ pub struct AppConfig {
     /// to say who may reach a tool than anybody can hold in their head.
     ///
     /// Ordered, so the page lists them the same way on every box.
+    // Owner, 7 Dec (S5, answer 6): `[groups]` stays a key that parses and nothing reads; the
+    // admin's group routes that wrote it are gone. Read only by the test that says it is inert.
+    #[cfg_attr(not(test), expect(dead_code))]
     #[serde(default)]
     pub groups: std::collections::BTreeMap<String, Vec<String>>,
     #[serde(default)]

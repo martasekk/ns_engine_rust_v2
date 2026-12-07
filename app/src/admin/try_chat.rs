@@ -1218,6 +1218,7 @@ mod tests {
         Arc::new(super::super::Admin {
             root: root.to_path_buf(),
             token: "the-token".into(),
+            saving: Default::default(),
             chats: Chats::with_model(model),
         })
     }
@@ -1672,6 +1673,7 @@ mod tests {
         Arc::new(super::super::Admin {
             root: root.to_path_buf(),
             token: "the-token".into(),
+            saving: Default::default(),
             chats: Chats::with_model(scripted(vec![])).with_classifier(classifier),
         })
     }
@@ -2013,6 +2015,7 @@ mod tests {
         let admin = Arc::new(super::super::Admin {
             root: dir.path().to_path_buf(),
             token: "the-token".into(),
+            saving: Default::default(),
             chats: Chats::with_model(scripted_turns(vec![])),
         });
         let setup = json_of(&post(&admin, "/api/try/setup?bot=acme", serde_json::json!({})).await);
@@ -2043,6 +2046,7 @@ mod tests {
         let admin = Arc::new(super::super::Admin {
             root: dir.path().to_path_buf(),
             token: "the-token".into(),
+            saving: Default::default(),
             chats: Chats::with_model(scripted_turns(vec![
                 vec![call("find_customer", serde_json::json!({ "email": email }))],
                 vec![call(
@@ -2132,6 +2136,7 @@ mod tests {
             let admin = Arc::new(super::super::Admin {
                 root: dir.path().to_path_buf(),
                 token: "the-token".into(),
+                saving: Default::default(),
                 chats: Chats::with_model(scripted_turns(vec![
                     vec![call("request_return", args)],
                     vec![call("confirm_pending", serde_json::json!({}))],

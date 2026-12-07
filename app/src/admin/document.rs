@@ -194,12 +194,9 @@ pub(crate) fn write(path: &Path, doc: &DocumentMut) -> Result<(), EditError> {
     }
     let temporary = path.with_extension("toml.saving");
     std::fs::write(&temporary, doc.to_string()).map_err(failed)?;
-    // Windows will not rename onto an existing file, so the old one goes
-    // first. The window between is why the temporary is written first: the
-    // content is already safely on disk before anything is removed.
-    if path.exists() {
-        std::fs::remove_file(path).map_err(failed)?;
-    }
+    // S5g: the rename replaces the old file in one step, on Windows too (std's rename replaces an
+    // existing file there). The old file is never removed first: a process killed between a remove
+    // and the rename left no config.toml at all, and `ns-app` reads a missing one as empty.
     std::fs::rename(&temporary, path).map_err(failed)
 }
 
@@ -428,5 +425,48 @@ url = \"http://127.0.0.1:7700\"   # the index service
         let mut doc = PLACEHOLDER.parse::<DocumentMut>().expect("parses");
         set(&mut doc, "library.rest_flow", Setting::Unset).expect("unsets");
         assert_eq!(doc.to_string(), PLACEHOLDER);
+    }
+
+    /// S5g: a save replaces config.toml in one rename and never removes it first, so a reader
+    /// running beside many saves always finds the file, whole.
+    #[test]
+    fn a_write_never_leaves_the_file_missing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        let doc = |n: usize| -> DocumentMut {
+            format!("[llm]\nprovider = \"ollama\"\n# save {n}\n")
+                .parse()
+                .expect("parses")
+        };
+        write(&path, &doc(0)).expect("the first write");
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader = {
+            let (path, done) = (path.clone(), done.clone());
+            std::thread::spawn(move || {
+                let mut reads = 0;
+                while !done.load(std::sync::atomic::Ordering::SeqCst) || reads == 0 {
+                    match std::fs::read_to_string(&path) {
+                        Ok(text) => assert!(text.contains("provider = \"ollama\""), "{text}"),
+                        // Windows refuses a read while the rename holds the file: busy, not gone.
+                        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {}
+                        Err(e) => panic!("config.toml was missing mid-save: {e}"),
+                    }
+                    reads += 1;
+                }
+            })
+        };
+        for n in 1..=200 {
+            write(&path, &doc(n)).expect("a write");
+        }
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        reader
+            .join()
+            .expect("the reader never found the file missing");
+        let last = std::fs::read_to_string(&path).expect("reads");
+        assert!(last.contains("# save 200"), "{last}");
+        assert!(
+            !dir.path().join("config.toml.saving").exists(),
+            "no temporary left behind"
+        );
     }
 }

@@ -94,6 +94,9 @@ pub(crate) struct Admin {
     token: String,
     /// The Flows page's test chats, kept in memory only and gone when the process ends.
     chats: try_chat::Chats,
+    /// Held from a file's read to its write by every save, so two saves at once cannot each
+    /// read the old file and have the second write drop the first's change (S5g).
+    saving: std::sync::Mutex<()>,
 }
 
 /// Serves until the process is stopped. Prints the one URL that works.
@@ -124,6 +127,7 @@ pub(crate) async fn run(root: PathBuf, listen: &str) -> Result<(), String> {
     let admin = Arc::new(Admin {
         root,
         token,
+        saving: Default::default(),
         chats: try_chat::Chats::default(),
     });
     loop {
@@ -227,7 +231,6 @@ async fn route(admin: &Arc<Admin>, request: &Request) -> Response {
         ("GET", "/api/vault") => admin.vault(),
         ("GET", "/api/library") => admin.library(),
         ("POST", "/api/library") => admin.save_library(&request.body),
-        ("POST", "/api/group") => admin.save_group(&request.body),
         ("POST", "/api/settings") => admin.save_settings(&request.body),
         ("POST", "/api/company") => admin.add_company(&request.body),
         ("POST", "/api/company/rename") => refuse_rename(),
@@ -299,17 +302,6 @@ struct CompanyRequest {
 }
 
 #[derive(serde::Deserialize)]
-struct GroupRequest {
-    company: String,
-    name: String,
-    #[serde(default)]
-    modules: Vec<String>,
-    /// Take it out rather than write it.
-    #[serde(default)]
-    remove: bool,
-}
-
-#[derive(serde::Deserialize)]
 struct LibraryRequest {
     /// "persona" or "module".
     kind: String,
@@ -328,10 +320,6 @@ struct Survey {
     companies: Vec<String>,
     /// The process's own config, which is a reader of the library too.
     base: AppConfig,
-    /// Each company's overlay as parsed on its own — what says which
-    /// library things it *names*, which the merged config has already
-    /// resolved away.
-    configs: Vec<(String, AppConfig)>,
     summaries: Vec<CompanySummary>,
     process_values: serde_json::Value,
     company_values: serde_json::Value,
@@ -469,11 +457,6 @@ impl Admin {
                 "bots": survey.base.bots.iter()
                     .map(|b| serde_json::json!({ "id": b.id }))
                     .collect::<Vec<_>>(),
-                // Per company, name → the modules that group may reach.
-                // Nothing enforces it yet; the page says so.
-                "groups": survey.configs.iter()
-                    .map(|(id, c)| (id.clone(), serde_json::json!(c.groups)))
-                    .collect::<serde_json::Map<String, serde_json::Value>>(),
                 "secrets": secrets::status(&self.root, &survey.named),
                 "secretsFile": secrets::SECRETS_FILE,
             }),
@@ -511,12 +494,13 @@ impl Admin {
         Response::json(
             200,
             &serde_json::json!({
-                "entries": library::list(&self.root, &survey.base, &survey.configs),
+                "entries": library::list(&self.root, &survey.base),
             }),
         )
     }
 
     fn save_library(&self, body: &[u8]) -> Response {
+        let _saving = self.save_lock();
         let Ok(request) = serde_json::from_slice::<LibraryRequest>(body) else {
             return Response::refused(400);
         };
@@ -539,54 +523,6 @@ impl Admin {
             ),
             Err(e) => bad_request(e),
         }
-    }
-
-    /// One group, written or removed.
-    ///
-    /// Groups do not go through [`schema`]'s allowlist because their names
-    /// are the operator's, and a fixed list of dotted paths cannot hold a
-    /// name nobody has chosen yet. The property the allowlist exists for is
-    /// kept another way: this writes under `groups.` and nowhere else, and
-    /// the name is checked against the same charset a library name is, so a
-    /// caller cannot walk out of the table with a dotted name.
-    fn save_group(&self, body: &[u8]) -> Response {
-        let Ok(request) = serde_json::from_slice::<GroupRequest>(body) else {
-            return Response::refused(400);
-        };
-        let id = request.company.trim();
-        if !self.company_ids().iter().any(|known| known == id) {
-            return bad_request(format!("no company {id:?} is configured"));
-        }
-        let name = request.name.trim();
-        if !library::valid_name(name) {
-            return bad_request(format!(
-                "{name:?} is not usable as a group name: letters, digits, dashes and \
-                 underscores — a dot would make it a table of its own"
-            ));
-        }
-        let path = self.company_path(id);
-        let mut doc = match document::read(&path) {
-            Ok(doc) => doc,
-            Err(e) => return bad_request(e.to_string()),
-        };
-        let setting = if request.remove {
-            Setting::Unset
-        } else {
-            // A group with no modules is a real thing to say — these people
-            // reach nothing — so it is written as an empty list rather than
-            // collapsing into a removal the way a cleared field does.
-            Setting::List(request.modules.clone())
-        };
-        if let Err(e) = document::set(&mut doc, &format!("groups.{name}"), setting) {
-            return bad_request(e.to_string());
-        }
-        if let Err(e) = self.would_start(Some(id), &doc) {
-            return bad_request(e);
-        }
-        if let Err(e) = document::write(&path, &doc) {
-            return bad_request(e.to_string());
-        }
-        Response::json(200, &serde_json::json!({ "saved": name }))
     }
 
     /// The base config, every company's overlay, and every variable the
@@ -678,7 +614,6 @@ impl Admin {
             company_values: serde_json::Value::Object(company_values),
             companies,
             base,
-            configs,
             summaries,
             named,
         })
@@ -731,7 +666,17 @@ impl Admin {
         ids
     }
 
+    /// The save lock (S5g), held by every save from its read to its write. Each write is a rename,
+    /// so a save that panicked while holding it left no half-written file: a poisoned lock is
+    /// taken as it is.
+    fn save_lock(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.saving
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     fn save_settings(&self, body: &[u8]) -> Response {
+        let _saving = self.save_lock();
         let Ok(save) = serde_json::from_slice::<SaveRequest>(body) else {
             return Response::refused(400);
         };
@@ -806,6 +751,7 @@ impl Admin {
     /// A new company is a new overlay with its own database, which is the
     /// one field it cannot sensibly default to the same as everybody's.
     fn add_company(&self, body: &[u8]) -> Response {
+        let _saving = self.save_lock();
         let Ok(request) = serde_json::from_slice::<CompanyRequest>(body) else {
             return Response::refused(400);
         };
@@ -870,6 +816,7 @@ impl Admin {
     }
 
     fn save_secret(&self, body: &[u8]) -> Response {
+        let _saving = self.save_lock();
         let Ok(request) = serde_json::from_slice::<SecretRequest>(body) else {
             return Response::refused(400);
         };
@@ -884,6 +831,7 @@ impl Admin {
     }
 
     fn remove_secret(&self, body: &[u8]) -> Response {
+        let _saving = self.save_lock();
         let Ok(request) = serde_json::from_slice::<SecretRequest>(body) else {
             return Response::refused(400);
         };
@@ -1095,6 +1043,7 @@ mod tests {
         Arc::new(Admin {
             root: root.to_path_buf(),
             token: "the-token".into(),
+            saving: Default::default(),
             chats: Default::default(),
         })
     }
@@ -2257,10 +2206,10 @@ provider = \"ollama\"
         assert_eq!(acme["reach"], serde_json::json!([]));
     }
 
-    /// T4.1. A group is a name and a set of modules, written into the
-    /// company's own overlay and read back from it.
-    #[tokio::test]
-    async fn a_group_is_stored_on_the_company_and_read_back() {
+    /// S5g: saves that arrive together each read the file the last one wrote, so neither change
+    /// is lost.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn two_saves_at_once_both_land() {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(
             dir.path().join("config.toml"),
@@ -2268,107 +2217,34 @@ provider = \"ollama\"
         )
         .expect("the config");
         let admin = admin(dir.path());
-        route(
-            &admin,
-            &request(
-                "POST",
-                "/api/company",
-                Some("the-token"),
-                r#"{"id":"acme"}"#,
-            ),
-        )
-        .await;
-
-        let saved = route(
-            &admin,
-            &request(
-                "POST",
-                "/api/group",
-                Some("the-token"),
-                r#"{"company":"acme","name":"agents","modules":["orders","stock"]}"#,
-            ),
-        )
-        .await;
-        assert_eq!(
-            saved.status,
-            200,
-            "{}",
-            String::from_utf8_lossy(&saved.body)
-        );
-
-        let state = route(&admin, &request("GET", "/api/state", Some("the-token"), "")).await;
-        let answered: serde_json::Value = serde_json::from_slice(&state.body).expect("json");
-        assert_eq!(
-            answered["groups"]["acme"]["agents"],
-            serde_json::json!(["orders", "stock"])
-        );
-
-        // A group that reaches nothing is a real thing to say, so an empty
-        // set is written rather than collapsing into a removal.
-        route(
-            &admin,
-            &request(
-                "POST",
-                "/api/group",
-                Some("the-token"),
-                r#"{"company":"acme","name":"agents","modules":[]}"#,
-            ),
-        )
-        .await;
-        let state = route(&admin, &request("GET", "/api/state", Some("the-token"), "")).await;
-        let answered: serde_json::Value = serde_json::from_slice(&state.body).expect("json");
-        assert_eq!(answered["groups"]["acme"]["agents"], serde_json::json!([]));
-
-        // And removing takes it out.
-        route(
-            &admin,
-            &request(
-                "POST",
-                "/api/group",
-                Some("the-token"),
-                r#"{"company":"acme","name":"agents","remove":true}"#,
-            ),
-        )
-        .await;
-        let state = route(&admin, &request("GET", "/api/state", Some("the-token"), "")).await;
-        let answered: serde_json::Value = serde_json::from_slice(&state.body).expect("json");
-        assert_eq!(answered["groups"]["acme"], serde_json::json!({}));
-    }
-
-    /// The groups route is the one place that writes outside the schema's
-    /// allowlist, so it keeps the property the allowlist exists for by
-    /// hand: under `groups.` and nowhere else.
-    #[tokio::test]
-    async fn a_group_name_cannot_walk_out_of_its_table() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let admin = admin(dir.path());
-        route(
-            &admin,
-            &request(
-                "POST",
-                "/api/company",
-                Some("the-token"),
-                r#"{"id":"acme"}"#,
-            ),
-        )
-        .await;
-        for bad in ["serve.listen", "../x", "has space", ""] {
-            let body = serde_json::json!({ "company": "acme", "name": bad, "modules": [] });
-            let refused = route(
-                &admin,
-                &request("POST", "/api/group", Some("the-token"), &body.to_string()),
-            )
-            .await;
-            assert_eq!(refused.status, 400, "{bad:?} was accepted");
+        let fields = [
+            ("llm.emitter.model", "the/model"),
+            ("serve.listen", "127.0.0.1:7999"),
+            ("store.path", "both.sqlite"),
+            ("memory.window_turns", "9"),
+        ];
+        let saves: Vec<_> = fields
+            .iter()
+            .map(|(path, value)| {
+                let admin = admin.clone();
+                let body = serde_json::json!({ "values": { *path: value } }).to_string();
+                tokio::spawn(async move {
+                    route(
+                        &admin,
+                        &request("POST", "/api/settings", Some("the-token"), &body),
+                    )
+                    .await
+                })
+            })
+            .collect();
+        for save in saves {
+            let saved = save.await.expect("the save ran");
+            assert_eq!(saved.status, 200, "{}", body_text(&saved));
         }
-        // And a company that does not exist is not a file to create.
-        let body = r#"{"company":"nobody","name":"agents","modules":[]}"#;
-        let refused = route(
-            &admin,
-            &request("POST", "/api/group", Some("the-token"), body),
-        )
-        .await;
-        assert_eq!(refused.status, 400);
+        let text = std::fs::read_to_string(dir.path().join("config.toml")).expect("config.toml");
+        for (_, value) in fields {
+            assert!(text.contains(value), "{value} was lost: {text}");
+        }
     }
 
     /// T3.4 / H4, through the routes: a persona two companies name comes
@@ -2378,17 +2254,11 @@ provider = \"ollama\"
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(
             dir.path().join("config.toml"),
-            "[llm]\nprovider = \"ollama\"\n",
+            "[llm]\nprovider = \"ollama\"\n\
+             [[bots]]\nid = \"acme\"\npersona = \"support-brief\"\n\
+             [[bots]]\nid = \"beta\"\npersona = \"support-brief\"\npersona_text = \"ours\"\n",
         )
         .expect("the config");
-        std::fs::create_dir_all(dir.path().join("tenants")).expect("tenants");
-        for (id, extra) in [("acme", ""), ("beta", "[persona]\ntext = \"ours\"\n")] {
-            std::fs::write(
-                dir.path().join("tenants").join(format!("{id}.toml")),
-                format!("[library]\npersona = \"support-brief\"\n{extra}"),
-            )
-            .expect("the overlay");
-        }
         let admin = admin(dir.path());
 
         let created = route(
