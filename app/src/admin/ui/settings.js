@@ -7,6 +7,9 @@ const TOKEN = sessionStorage.getItem("ns_admin_token") || "";
 
 const main = document.getElementById("settings-main");
 let state = null;
+// The bot the Bot tab's bot sections edit: the shell's ?bot=, the same the Flows tab reads. A
+// row's click switches it with a reload, through the shell, as its picker does.
+const chosenBot = new URLSearchParams(location.search).get("bot");
 // The shell's tab: flows, bot, connectors, keys or advanced. It says when it changes.
 let tab = document.body.dataset.tab || "flows";
 
@@ -123,7 +126,7 @@ function control(field, value) {
     const chosen = Array.isArray(value) ? value : [];
     const known = libraryOf("module").map((e) => e.name);
     for (const name of chosen) if (!known.includes(name)) known.push(name);
-    input = el("div", { id },
+    const boxes = el("div", {},
       ...(known.length
         ? known.map((n) => {
             const box = el("input", { type: "checkbox", value: n });
@@ -131,6 +134,18 @@ function control(field, value) {
             return el("label", { class: "row check" }, box, el("span", {}, n));
           })
         : [el("span", { class: "help" }, "the library has no modules yet")]));
+    input = el("div", { id }, boxes);
+    // A bot's list has three states (S5p): its own list, empty included, or config.toml's
+    // (sent as null, which removes its key). The switch says which.
+    if (field.owner === "bot") {
+      const own = el("input", { type: "checkbox", "data-own": "" });
+      own.checked = Array.isArray(value);
+      const show = () => { boxes.hidden = !own.checked; };
+      own.addEventListener("change", show);
+      show();
+      input.prepend(el("label", { class: "row check" }, own,
+        el("span", {}, "its own list (off: config.toml's, under Advanced)")));
+    }
   } else if (field.kind === "paragraph") {
     input = el("textarea", { id });
     input.value = value ?? "";
@@ -177,8 +192,9 @@ function collect(scope) {
   for (const input of scope.querySelectorAll("[data-path]")) {
     const kind = input.dataset.kind;
     if (kind === "modulerefs") {
-      values[input.dataset.path] =
-        [...input.querySelectorAll("input[type=checkbox]")].filter((b) => b.checked)
+      const own = input.querySelector("input[data-own]");
+      values[input.dataset.path] = own && !own.checked ? null
+        : [...input.querySelectorAll("input[type=checkbox]:not([data-own])")].filter((b) => b.checked)
           .map((b) => b.value);
     }
     else if (kind === "flag") values[input.dataset.path] = input.checked;
@@ -189,14 +205,20 @@ function collect(scope) {
   return values;
 }
 
-// The sections the schema draws on this tab. Every one writes config.toml (S5h); the ones the
-// schema keeps for a set of many files are not drawn.
+// The sections the schema draws on this tab: always, and those for a config with bots or with
+// none (S5p).
 function sectionsOn(name) {
+  const which = (state.bots || []).length ? "bots" : "nobots";
   return (state.sections || []).filter((s) => s.tab === name &&
-    (s.shown === "always" || s.shown === "nobots"));
+    (s.shown === "always" || s.shown === which));
 }
 
-function valuesFor() {
+// A section of one bot's keys (S5p), or of config.toml's own.
+function isBotSection(section) { return section.fields.some((f) => f.owner === "bot"); }
+function botRow(id) { return (state.bots || []).find((b) => b.id === id) || null; }
+
+function valuesFor(section) {
+  if (section && isBotSection(section)) return (botRow(chosenBot) || {}).values || {};
   return (state.process || {}).values || {};
 }
 function shared() { return state.auth !== "jwt"; }
@@ -204,11 +226,15 @@ function shared() { return state.auth !== "jwt"; }
 // A field the page leaves out where it is read by nothing: the shared token only under `shared`.
 function fieldShown(field) {
   if (field.path === "serve.token_env") return shared();
+  // With bots, a number is listed under the bot that answers it (S5p).
+  if (field.path === "whatsapp.phone_number_id") return !(state.bots || []).length;
   return true;
 }
 
 async function saveValues(section, values, key) {
-  const out = await api("/api/settings", { values });
+  const out = isBotSection(section)
+    ? await api("/api/settings", { bot: chosenBot, values })
+    : await api("/api/settings", { values });
   await reloadSaying(key, "Saved to " + out.saved + " — restart ns-app for it to take effect.");
 }
 
@@ -220,7 +246,8 @@ function sectionForm(section, extra, inCard, shape) {
   const msg = savedLine(key);
   const box = el(inCard ? "div" : "section", { class: inCard ? "part" : null },
     el(inCard ? "h3" : "h2", {}, section.title, " ",
-      el("span", { class: "pill" }, "config.toml")),
+      el("span", { class: "pill" },
+        isBotSection(section) ? chosenBot + "'s entry in config.toml" : "config.toml")),
     section.note ? el("p", { class: "note" }, section.note) : null,
     extra || null,
     ...section.fields.filter(fieldShown).map((f) => control(f, values[f.path])));
@@ -289,11 +316,91 @@ function personaSection(section) {
       msg));
 }
 
+// The bots config.toml lists (S5p): one row each, with Rename and Remove, and Add below. Each
+// asks in words first where something is left behind.
+function botsSection() {
+  const bots = state.bots || [];
+  const said = el("p", { class: "help" });
+  const fail = (e) => { said.className = "msg bad"; said.textContent = e.message; };
+  const rows = bots.map((b) => el("tr", { class: b.id === chosenBot ? "chosen" : null,
+      onclick: () => { if (b.id !== chosenBot) window.nsShell.switchBot(b.id); } },
+    el("td", {}, el("div", {}, b.name || b.id),
+      b.name ? el("div", { class: "help mono" }, b.id) : null,
+      b.problem ? el("div", { class: "msg bad" }, b.problem) : null,
+      b.flow_warning ? el("div", { class: "help sharing" }, b.flow_warning) : null),
+    el("td", {}, b.model || "—"),
+    el("td", {}, b.reach.length ? b.reach.join(", ")
+      : el("span", { class: "pill missing" }, "nothing reaches it")),
+    el("td", {}, el("div", { class: "row" },
+      el("button", { class: "quiet", onclick: async (e) => {
+        e.stopPropagation();
+        const name = window.prompt("A name for " + b.id + ", shown on this page only. " +
+          "Its id stays " + b.id + ": it names its files, conversations and tokens.", b.name || "");
+        if (name === null) return;
+        try { await api("/api/settings", { bot: b.id, values: { name } }); await load(); }
+        catch (err) { fail(err); }
+      } }, "Rename"),
+      el("button", { class: "quiet", onclick: async (e) => {
+        e.stopPropagation();
+        const ok = window.confirm("Remove " + b.id + "? Its entry leaves config.toml. Its learned " +
+          "rules, its ledger, bots/" + b.id + "/ and its conversations stay on disk, and adding " +
+          b.id + " again picks them up. Restart ns-app serve afterwards.");
+        if (!ok) return;
+        try {
+          const out = await api("/api/bot/remove", { id: b.id });
+          savedLines["bots"] = "Removed " + b.id + "; left on disk: " + out.left_on_disk.join("; ");
+          if (b.id === chosenBot) window.nsShell.switchBot(""); else await load();
+        } catch (err) { fail(err); }
+      } }, "Remove")))));
+  const newId = el("input", { type: "text", placeholder: bots.length ? "new bot id, e.g. returns" : "local" });
+  const msg = savedLine("bots");
+  return el("section", {},
+    el("h2", {}, "Bots"),
+    el("p", { class: "note" },
+      "The bots config.toml runs, one [[bots]] entry each. Click a row to edit that bot below " +
+      "and its flows on the Flows tab."),
+    state.botsWarning ? el("p", { class: "help sharing" }, state.botsWarning) : null,
+    rows.length
+      ? el("table", { class: "pick" }, el("thead", {}, el("tr", {},
+          el("th", {}, "Bot"), el("th", {}, "Model"), el("th", {}, "Reached by"), el("th", {}, ""))),
+          el("tbody", {}, ...rows))
+      : el("p", { class: "help" }, "None listed: config.toml runs one bot, local."),
+    el("div", { class: "row", style: "margin-top:14px" }, newId,
+      el("button", { class: "quiet", onclick: async () => {
+        const id = newId.value.trim() || (bots.length ? "" : "local");
+        if (!id) return;
+        if (!bots.length) {
+          const ok = window.confirm("The first bot turns config.toml from the one bot local into " +
+            "a list. local's learned rules and ledger are not read by " + id + ", which keeps " +
+            "its own; local's conversations are learned from only by a bot called local (empty " +
+            "id: local). A WhatsApp number moves into the bot. An id cannot change later.");
+          if (!ok) return;
+        }
+        try {
+          const out = await api("/api/bot", { id });
+          if (out.leaves_behind) savedLines["bots"] = "Added " + id + "; left behind: " + out.leaves_behind.join("; ");
+          window.nsShell.switchBot(id);
+        } catch (e) { fail(e); }
+      } }, "Add a bot")),
+    msg, said,
+    el("p", { class: "help" }, "An id is letters, digits, - and _, and never changes; " +
+      "Rename changes the name this page shows."));
+}
+
 function botTab() {
+  const hasBots = (state.bots || []).length > 0;
+  const forBot = (s) => !isBotSection(s) || !!botRow(chosenBot);
   return el("div", {},
     el("div", { class: "banner" },
-      "config.toml's settings. Every bot takes them unless its [[bots]] entry says otherwise."),
-    ...sectionsOn("bot").map((s) =>
+      hasBots
+        ? "config.toml's settings, and below the bot chosen above. Every bot takes config.toml's " +
+          "unless its [[bots]] entry says otherwise."
+        : "config.toml's settings: it runs one bot, local."),
+    botsSection(),
+    hasBots && !botRow(chosenBot)
+      ? el("p", { class: "help" }, "Choose a bot above to edit its own settings.")
+      : null,
+    ...sectionsOn("bot").filter(forBot).map((s) =>
       s.fields.some((f) => f.path === "library.persona") ? personaSection(s) : sectionForm(s)),
     el("h2", { class: "chosen-name" }, "Shared personas and modules"),
     libraryEditor());

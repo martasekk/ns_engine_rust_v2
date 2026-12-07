@@ -2147,6 +2147,22 @@ mod tests {
         assert!(bots[0].app.resolved_flow.is_none());
     }
 
+    /// S5p. The settings page edits bots: it lists `state.bots`, adds and removes them, renames
+    /// one by its name, and a bot's module list can go back to config.toml's (null).
+    #[test]
+    fn the_settings_script_edits_bots() {
+        for held in [
+            "state.bots",
+            r#"api("/api/bot", { id })"#,
+            r#""/api/bot/remove""#,
+            "values: { name }",
+            "!own.checked ? null",
+            "bot: chosenBot",
+        ] {
+            assert!(SETTINGS_JS.contains(held), "settings.js lacks {held}");
+        }
+    }
+
     /// S5i. The settings page writes config.toml only: it reads no company from the address or
     /// the state, sends none with a save, and offers no company to add or switch to.
     #[test]
