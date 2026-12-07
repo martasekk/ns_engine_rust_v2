@@ -1,8 +1,8 @@
 # S5 spec: the admin edits one company and its bots; `tenants/` and the overlay loader go; no tenant left anywhere
 
 State: **Revised twice on 7 Dec: to the owner's answers, then to the second Fable review (approve with changes,
-applied) and the owner's "remove all tenant lines". Waiting for the owner on b, c and the test delta (end of
-section 0).** Earlier: drafted 7 Dec, reviewed by Fable 7 Dec (approve with changes, applied). Base: branch `s5-owner-answers` at 85966c5 (main c242eaf plus one
+applied) and the owner's "remove all tenant lines"; b, c and the test delta answered the same day (end of
+section 0). Approved by the owner 7 Dec; ready to build from S5a.** Earlier: drafted 7 Dec, reviewed by Fable 7 Dec (approve with changes, applied). Base: branch `s5-owner-answers` at 85966c5 (main c242eaf plus one
 docs commit). Line numbers are on that HEAD; `crates/engine` and `recall_eval.rs` were re-read after CE-4b and
 RQ-6(b). The S3 and S4 specs are in `docs/plans/archive/`. Read-only research: nothing was compiled or run.
 Package: `ns-app` (Rust, plus `app/src/admin/ui/*.js` and `index.html`). S5s alone touches `crates/`: comments,
@@ -14,6 +14,7 @@ test names, test locals and one test input. No public item of a library crate ch
    `TENANT_DIR` are deleted. No banner. A leftover folder is ignored.
 2. **"per bot model".** A new `[[bots]]` key, `model`. **Config-schema change, approved.** Design in section 4.
 3. **"also remove them and rename".** The page adds, edits, renames and removes bots. Design in section 4.
+   **Rename changes only the name (7 Dec, answer b):** a bot gets a display `name`; its `id` is fixed once added.
 4. **"i guess, one flow should be default though".** A bot's `flow = "x"` is looked up in `bots/<id>/flows/x/`
    first, then in the shared `flows/x/`. That flow is the bot's **default flow**: the one serve runs. The Flows
    tab marks it and can change it. Folder contents never stop startup. `bots/<id>/flows/` is a new on-disk layout.
@@ -43,17 +44,20 @@ test names, test locals and one test input. No public item of a library crate ch
   and today `flows.js:2503` makes a new chat id on every load.
 - e. **Answered 7 Dec: "remove all tenant lines".** S5s.
 
-**Questions for the owner (recommendations in brackets):**
-- b. "Renaming a bot restarts its conversations and voids its tokens; removing one keeps its files and
-  conversations on disk, and adding the id again revives them. OK?" [yes]
-- c. "May saving a flow change what serve runs?" [Only the first flow saved into an empty bot folder becomes the
-  default; otherwise the page warns and offers "Make default". A switched-off flow is never run, even when a bot
-  names it, and is never made the default by itself; the page warns.]
-- The test delta of section 5 (38 deletions, 19 edits, the reversed rename test). [yes]
+**The owner's answers to the last questions (7 Dec):**
+- b. **"i want renaming to only change the name"**, then "yes" to the proposal: `[[bots]]` gains `name`, a label
+  for the admin page (blank shows the id). Rename edits `name` only: no file moves, conversations and tokens keep
+  working. The `id` is chosen when the bot is added and never changes; a request to change it is refused with the
+  reason. **Config-schema change, approved.** Remove as proposed: the files and conversations stay on disk, and
+  adding the id again picks them up.
+- c. **"yes, i take your recommended".** Only the first flow saved into an empty bot folder becomes the default;
+  otherwise the page warns and offers "Make default". A switched-off flow is never run, even when a bot names it,
+  and is never made the default by itself; the page warns.
+- **The test delta: "yes".** 38 deletions, 19 edits (section 5).
 
 ## 1. Where the plan is wrong against the code
 - **"About -300 (not measured)".** Measured: about 2,100 lines go. Estimated: about 1,500 come in (bot editing,
-  rename and remove about 600, new tests about 650, JS about 250). Expect about **-600 net**.
+  name and remove about 250, new tests about 550, JS about 230). Expect about **-1,000 net**.
 - **"The company list becomes a bot list"** understates it. The company pages are a second configuration system:
   overlay files, a store and key per company, shared-key detection, own flow folders. What S5 keeps already
   exists: with no `tenants/`, every field saves to `config.toml` (`admin/mod.rs:731-735`). S5 makes that the only
@@ -146,7 +150,7 @@ Facts are scoped by customer (`{channel}/{subject}`), so a forget in one bot is 
     `disabled` says (`tenant.rs:670-697`; only `FlowSet::new` skips, `crates/core/src/flow.rs:351`), and S5d
     deletes the only test of it (`tenant.rs:1140`). From S5c: a bot whose default is switched off runs no flow,
     and starts. The flow list and the bot's row warn ("its default is switched off: ns-app runs no flow"). The
-    first-save rule never makes a switched-off flow the default. Subject to the owner's answer c.
+    first-save rule never makes a switched-off flow the default. The owner's answer c.
 
 **Flows tab and test chat (S5d, S5e, S5f).**
 - `flow_root` reads `?bot=`: 400 for `?company=`, a bad id, or a `config.toml` that does not parse; 404 when
@@ -195,27 +199,22 @@ section extraction stays), `TENANT_DIR`, and `TenantError::{Missing, Malformed, 
   - `Always`: Model (`PROCESS_MODEL`, now "the company's model; a bot may name its own"), and the rest;
   - deleted: the company Model section (`:204-253`), "The model every company inherits" and "The persona every
     company inherits" (`:745-769`), "This company" (`:822-848`).
-- `document.rs` (S5l, S5m): `set_bot`, `add_bot`, `rename_bot`, `remove_bot` on the `[[bots]]` array of tables.
+- `document.rs` (S5l, S5m): `set_bot`, `add_bot`, `remove_bot` on the `[[bots]]` array of tables.
   An inline `bots = [{..}]` is refused with a message, not rewritten.
 - **Add and save (S5l).** `POST /api/bot {id}`; `POST /api/settings {bot, values}` takes `Owner::Bot` fields only.
   For a bot, `modules: null` removes the key (inherit) and an array, empty included, is written (`[]` is none).
   The first bot takes `[whatsapp] phone_number_id` in the same write; the page confirms and offers `local`.
-- **Rename (S5m), `POST /api/bot/rename {id, to}`.** Under the save lock:
-  1. refuse an unknown `id`, the implicit bot, a `to` that is not a bot id, one that equals another id or `id`
-     itself ignoring case, and a config that does not load as it stands (`would_start` on the unchanged
-     document, before anything moves);
-  2. build the three paths: `bot_paths` (`tenant.rs:488`) returns `[evolution]` strings relative to the process
-     folder, so each is joined to `Admin.root`; one that is absolute or leaves the root is refused. Refuse when
-     any target exists, **naming every existing target path** (after a crash that list is the only recovery);
-  3. move `learned.<id>.toml`, the ledger and `bots/<id>/` to the new id, each only if it exists; a failed move
-     undoes the earlier ones;
-  4. set `id`, pass `would_start`, write; on a refusal move the files back.
-  - Not moved, and said in the confirmation and the reply: sessions keep their `{old}/...` ids, so each
-    conversation starts again and the old ones are no longer mined; tokens minted for the old id are refused.
-    Customers' facts stay (their scope has no bot). WhatsApp numbers stay with the entry.
-  - `// shortcut: files move before the config is written; a crash between leaves them under the new id.`
-- Both routes join the authenticated-route list of `every_api_call_needs_the_token_and_the_page_does_not`
-  (`mod.rs:1102`).
+- **Name (S5b, S5l; answer b).** `BotSection` gains `pub name: Option<String>`; blank is no name. `load_bots`
+  reads it and nothing at runtime uses it: it is not sent to the model, so a customer never sees it (the persona
+  says what the bot calls itself). It is an `Owner::Bot` field in the Bot section ("Name"), saved through
+  `POST /api/settings {bot, values: {name}}` like any other. The save refuses a name over 64 characters or with a
+  control character; two bots may share a name (the page shows the id beside it). The page's Rename edits it.
+- **The id cannot change (S5m).** It names the bot's learned file, ledger and `bots/<id>/`, starts every session
+  id the bot has had, and is the token's `bot` claim. `id` is not a writable field (`field_of(Owner::Bot, "id")`
+  is `None`), and `POST /api/bot/rename`, today's `refuse_rename` (`mod.rs:940-956`) reworded, is a 400 that
+  says so and points at the name. No file is moved anywhere in S5.
+- Both routes (`/api/bot/rename`, `/api/bot/remove`) are in the authenticated-route list of
+  `every_api_call_needs_the_token_and_the_page_does_not` (`mod.rs:1102`).
 - **Remove (S5m), `POST /api/bot/remove {id}`.** Deletes the entry, passes `would_start`, writes.
   - Left on disk, listed in the reply: the learned file, the ledger, `bots/<id>/`, the bot's sessions. Adding
     the id again picks the files up.
@@ -223,7 +222,7 @@ section extraction stays), `TENANT_DIR`, and `TenantError::{Missing, Malformed, 
   - The last bot may go: the process is the one bot `local` again, and a single WhatsApp number moves back to
     `[whatsapp] phone_number_id`. No config key names another bot (checked: `BotSection`), so nothing else can
     dangle. Removing the first bot hands the store-wide evolution steps to the next (`tenant.rs:393`).
-- **Rows (S5n).** `/api/state.bots[]`: `id`, `values` (all eight keys as written), `model` (what the bot's
+- **Rows (S5n).** `/api/state.bots[]`: `id`, `values` (all nine keys as written, `name` included), `model` (what the bot's
   emitter resolves to), `reach`, `problem`, `flows_without_default`. The shared-auth warning counts **web** bots
   (`factory.rs:192`).
 
@@ -247,7 +246,7 @@ conversational engine".
 
 **Invariants kept.**
 - Every save must load (`would_start` before `document::write`); one save is one write, under the save lock.
-- A rename or remove never overwrites or deletes a file. A refused rename leaves every file where it was.
+- A remove never deletes a file. A bot's id never changes once added; its name is only a label.
 - The allowlist is `(owner, path)`. A save sends back what the page was given.
 - Folder contents never stop startup. A secret never reaches the config or the browser.
 - A bot id is checked before it becomes a path segment or a file name.
@@ -275,15 +274,15 @@ conversational engine".
   `MISTRAL_API_KEY` stays.
 - No longer an edit, answer 2: `try_chat.rs:997` `the_test_chat_model_is_the_company_s`. Both assertions stay; the
   fixture becomes a bot with `model = "acme-model"` [S5d].
-- Edit changed, answer 3: `mod.rs:2504` `a_company_cannot_be_renamed_and_the_refusal_says_why`. [S5k] only
-  `Owner::Company` → `Owner::Bot`. [S5m] it becomes `a_bot_is_renamed_with_its_files`: 400 → 200; the "session
-  id" and "store file" assertions are replaced by: the three paths are under the new id, `config.toml` names it,
-  the reply says sessions and tokens stay behind. **It reverses meaning on purpose.**
+- Edit, answer b: `mod.rs:2504` `a_company_cannot_be_renamed_and_the_refusal_says_why`. [S5k] only
+  `Owner::Company` → `Owner::Bot`. [S5m] it becomes `a_bot_s_id_cannot_be_changed_and_the_refusal_says_why`:
+  `/api/bot/rename`, still 400; "session id" stays; "store file" (there is one shared store now) becomes "learned";
+  a new assertion that the reply names `name`; `field_of(Owner::Bot, "id").is_none()` stays. Same meaning.
 - Fixture only, answer 1: [S5a] `recall_eval.rs:5359` `live_root` loses its overlay argument (12 call sites);
   [S5h] `mod.rs:1547` `admin_saves_config_with_bots_beside_a_tenants_folder` → `admin_saves_config_with_bots`,
   the folder lines go.
 - Dropped from the reviewed draft's new tests: `a_tenants_folder_is_reported_not_read`,
-  `a_bot_cannot_be_renamed_and_the_refusal_says_why`.
+  `a_bot_cannot_be_renamed_and_the_refusal_says_why` (the edited `mod.rs:2504` is that test).
 
 **Deleted (38):**
 - [S5a] the two above.
@@ -386,6 +385,7 @@ conversational engine".
 - [S5j] `schema.rs`: `a_bot_without_a_model_names_no_key_of_its_own`. `mod.rs`:
   `under_jwt_the_signing_keys_are_in_the_keys_tab` (replaces the deleted `mod.rs:1936`: both keys listed, labelled
   current and previous, and removing one that `[auth]` names is refused).
+- [S5b] `tenant.rs`: `a_bot_s_name_is_read_and_a_blank_one_is_none`.
 - [S5k] `schema.rs`: `every_bot_field_is_a_key_a_bots_entry_accepts`.
 - [S5l] `document.rs`: `a_bot_key_is_set_in_its_own_entry_and_nothing_else_moves`;
   `clearing_a_bot_key_removes_it`; `adding_a_bot_appends_an_entry_that_parses`;
@@ -396,14 +396,14 @@ conversational engine".
   `a_bot_field_saves_into_its_entry_and_a_company_field_is_refused_there`;
   `a_bot_save_that_would_not_load_changes_nothing`; `a_bot_s_empty_module_list_is_written_and_null_removes_it`;
   `a_bot_can_be_given_its_own_model`; `a_bot_reference_that_would_leave_the_directory_is_refused_at_the_save`
-  (`persona`, `modules` and `flow` each holding `..`; `config.toml` unchanged).
-- [S5m] `document.rs`: `renaming_a_bot_changes_only_its_id`; `removing_a_bot_keeps_the_others_and_the_comments`.
-- [S5m] `mod.rs`: `a_rename_onto_a_taken_id_or_an_existing_file_is_refused_and_moves_nothing`;
-  `a_case_only_rename_is_refused`; `a_rename_that_would_not_load_moves_the_files_back`;
+  (`persona`, `modules` and `flow` each holding `..`; `config.toml` unchanged);
+  `renaming_a_bot_changes_only_its_name` (`name` written in its entry; `id`, the other keys, the other bots, the
+  learned file, the ledger and `bots/<id>/` unchanged); `a_name_too_long_or_with_a_control_character_is_refused`.
+- [S5m] `document.rs`: `removing_a_bot_keeps_the_others_and_the_comments`.
+- [S5m] `mod.rs`:
   `removing_a_bot_leaves_its_files_and_says_which`; `removing_the_last_bot_gives_the_number_back`;
   `a_remove_that_leaves_whatsapp_unanswered_is_refused_and_changes_nothing`;
-  `an_unknown_bot_cannot_be_renamed_or_removed`; `a_rename_names_every_target_that_already_exists`;
-  `a_rename_refuses_an_evolution_path_outside_the_folder`; `a_rename_of_a_config_that_does_not_load_moves_nothing`.
+  `an_unknown_bot_cannot_be_removed`.
 - [S5n] `mod.rs`: `a_bot_s_row_carries_every_key_as_written`; `posting_a_row_s_values_back_changes_nothing`;
   `saving_one_bot_section_keeps_the_bot_s_other_keys`; `a_bot_the_loader_refuses_says_so_on_its_row`;
   `a_bot_s_row_shows_the_model_it_runs`; `two_web_bots_under_shared_are_warned_about_and_one_is_not`.
@@ -412,7 +412,7 @@ conversational engine".
   `making_a_flow_the_default_writes_the_bot_s_flow_key`; `a_default_naming_no_flow_is_refused_at_the_save`.
   `mod.rs`: `a_bot_with_flows_and_no_default_is_warned_about_not_refused` (the list, the row, and `load_bots` Ok);
   `a_switched_off_default_is_warned_about_and_never_made_default`.
-- [S5p] `mod.rs`: `the_settings_script_edits_bots` (`SETTINGS_JS` holds `/api/bot/rename`, `/api/bot/remove`,
+- [S5p] `mod.rs`: `the_settings_script_edits_bots` (`SETTINGS_JS` holds `/api/bot/remove`, the `name` field,
   `state.bots`, and the "its own list" switch's `null`).
 - [S5r] `mod.rs`: `no_page_text_says_tenant_or_company` (`SHELL` and the three assets, lower-cased, hold neither).
 
@@ -434,7 +434,7 @@ below is that run's `Start here` block.
 **S5b: a bot may name its model.** Net about +110. Pre-read about 250 lines.
 - Read: `config.rs:95-128, 1220-1232, 1378-1398, 1419-1445`; `tenant.rs:298-408`; `main.rs:122-130`;
   `serve.rs:62-72, 128-136`; `models.rs:170-195`; `factory.rs:960-1012`; grep `models::store` in `app/src`.
-- Steps: `BotSection.model`; `apply_bot_model` (with the shape clear); `BotConfig.shared_llm`; `load_bots` calls
+- Steps: `BotSection.model` and `BotSection.name`; `apply_bot_model` (with the shape clear); `BotConfig.shared_llm`; `load_bots` calls
   it; the store, the encoder and the judge read `shared_llm`. Docs: `config.example.toml`'s `[[bots]]` block,
   `connecting-clients.md`. Net about +150.
 - Tests: [S5b]. Gate: `cargo test -p ns-app tenant::`, then `cargo test -p ns-app`.
@@ -444,7 +444,7 @@ below is that run's `Start here` block.
 **S5c: a bot's flow is looked up in its own folder first.** Net about +90. Pre-read about 260 lines.
 - Read: `tenant.rs:298-408, 590-600, 664-698, 935-956, 1078-1122`.
 - Steps: `BOT_DIR`, `bot_flow_root`; `resolve_library(.., own)`; the implicit bot and `load_overlay` pass `None`;
-  a switched-off default is not run (answer c pending: if the owner says otherwise, this step changes).
+  a switched-off default is not run (answer c).
 - Tests: [S5c]. Docs: `flows-spec.md:17-27`. Gate: `cargo test -p ns-app tenant::`.
 - Catches: a bot on another bot's flow; a broken own flow silently replaced by the shared one.
 
@@ -521,13 +521,13 @@ Pre-read about 300 lines.
 - Tests: [S5l]. Gate: `cargo test -p ns-app admin::`, then `-p ns-app`.
 - Catches: a save that rewrites another bot or drops a comment; `modules = []` turned into "inherit".
 
-**S5m: bots are renamed and removed.** Net about +260. Pre-read about 200 lines.
+**S5m: bots are removed; the id cannot change.** Net about +110. Pre-read about 150 lines.
 - Read: `mod.rs` `refuse_rename` (`:940-956`), `/api/bot` as S5l left it; `tenant.rs:484-505`;
   `document.rs` `set_bot`, `add_bot`.
-- Steps: `document::{rename_bot, remove_bot}`; `rename_bot` in `mod.rs` replaces `refuse_rename` (the four
-  steps of section 4); `/api/bot/remove`; both routes added to the `mod.rs:1102` list.
+- Steps: `document::remove_bot`; `refuse_rename` reworded for `/api/bot/rename` (the id cannot change; change the
+  name); `/api/bot/remove`; both routes in the `mod.rs:1102` list.
 - Tests: [S5m]. Gate: `cargo test -p ns-app admin::`.
-- Catches: a rename that overwrites another bot's rules; files left under the new id after a refusal; a remove
+- Catches: an id changed under its files, conversations or tokens; a remove
   that leaves a config that does not load.
 
 **S5n: bots are read.** Net about +220. Pre-read about 220 lines.
@@ -546,8 +546,9 @@ Pre-read about 300 lines.
 **S5p: the bot list and the bot form on the page.** Net about +200 (JS). Pre-read about 250 lines.
 - Read: `settings.js` `collect`, `control`, `sectionsOn`, `sectionForm`, `saveValues`, `personaSection`, `botTab`,
   `advancedTab`, `render`, as S5i left them.
-- Steps: the bot table with Add, Rename and Remove. Each confirms in words first: the first add (what `local`
-  leaves, `local` offered), a rename (files move; sessions and tokens do not), a remove (what stays on disk). A
+- Steps: the bot table (name, or the id when blank, with the id beside it) with Add, Rename and Remove. Rename
+  edits the name in place. Add and Remove confirm in words first: the first add (what `local` leaves, `local`
+  offered; the id cannot change later), a remove (what stays on disk). A
   `bot` section is filled from the row's `values`; the "its own list" switch; `fieldShown` hides
   `whatsapp.phone_number_id` while bots are listed.
 - Tests: [S5p]. Manual: add two bots, rename one, remove one, set one's modules to none and its model; check
@@ -580,12 +581,9 @@ Pre-read about 300 lines.
 - If a hit is a public item, or an assertion's expected value says tenant, stop and ask.
 
 ## 7. Risks and unverified points
-- **Size.** Nineteen commits. S5d and S5h are the heavy runs; S5m is the one that moves files.
-- **Rename is not atomic** across three paths and the config. A crash between the moves and the write leaves the
-  files under the new id while `config.toml` names the old one. Accepted with a `shortcut:`; the bot then starts
-  without its rules, or stops if its default flow lived only in its own folder.
-- **Rename and remove while `ns-app serve` runs:** the running process keeps the old id until it restarts, and
-  may write the learned file or ledger again under the old name. The confirmation says to stop serve first.
+- **Size.** Nineteen commits. S5d and S5h are the heavy runs. No commit moves a file.
+- **Remove while `ns-app serve` runs:** the running process keeps answering as the removed bot until it
+  restarts, and may write its learned file or ledger again. The confirmation says to restart serve.
 - **The page is thinly tested:** string tests and `node --check` catch a leftover name or a syntax error, not a
   wrong form. The inline script of `index.html` gets neither.
 - **Security paths touched:** the save allowlist (S5k); paths built from a bot id (S5c, S5d, S5m); the key
@@ -594,12 +592,12 @@ Pre-read about 300 lines.
   flow folder are read (S5b, S5c). No fixture or example has `bots/` today (grep).
 - **Shared `[llm]` for the store, encoder and judge (S5b)** adds a field to `BotConfig` read by serve and the
   factory. The judge split is unread past `factory.rs:1012`; S5b stops if it needs a new type.
-- **A switched-off default now runs no flow** (S5c), where today it runs. Pending answer c.
+- **A switched-off default now runs no flow** (S5c), where today it runs. The owner's answer c.
 - **Not checked:**
   - where `toml_edit` renders a pushed `[[bots]]` table when the document ends in another table;
   - whether `nsdatastore::DatastoreConfig::from_text_if_present` accepts a whole config text (S5h keeps the
     section extraction);
-  - `std::fs::rename` over an existing file, and of a non-empty folder, on this PC;
+  - `std::fs::rename` over an existing file on this PC (S5g's config and `.env` writes);
   - the page JS beyond a grep (review 2); engine consumers of `{bot}/try/{chat}` session ids;
   - that each bot's event log keeps values `forget_all` purged (section 3);
   - whether any assertion string outside `admin/` and `tenant.rs` says tenant or company (S5r stops if so);
