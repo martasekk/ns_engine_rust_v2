@@ -66,7 +66,8 @@ impl IdentityResolver<Hello> for SharedTokenResolver {
         // The server names the bot segment, and the `shared` channel segment
         // keeps an anonymous client's session (and so its fact scope) apart
         // from every verified `web/...` and `whatsapp/...` one. No charset
-        // check: the client id is only ever the last segment.
+        // check: the client id is everything after `{bot}/shared/`, and nothing
+        // reads past the first `/` to route or scope it.
         Ok(Identity {
             session: SessionId(format!("{}/shared/{session}", self.bot)),
             bot: self.bot.clone(),

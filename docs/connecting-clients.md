@@ -89,7 +89,9 @@ its bot (`sales/web/u1` keeps its facts under `web/u1`), so every bot reads what
 about the same customer on the same channel: the returns bot finds the order number the sales bot
 was told. Conversations stay apart: each bot's log, rolling summary and active flow belong to its
 own session. The channel is part of the scope, so a web user and a WhatsApp customer never share
-facts, nor do two customers. Session digests are still written under `global`, which serve never
+facts, nor do two customers. Forgetting is shared too: when one bot forgets a fact about a
+customer (the model's `forget_fact`, or a flow hand-off with `forget`), the other bots no longer
+see it either. Session digests are still written under `global`, which serve never
 reads, so serve has no recall of earlier conversations yet.
 
 One `[auth]` is one key set: under `auth = "jwt"` every bot is verified against the same keys, and a

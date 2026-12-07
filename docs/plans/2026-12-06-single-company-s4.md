@@ -1,6 +1,6 @@
 # S4 spec: tenant becomes bot; every session id starts with its bot; customer facts shared across bots
 
-State: **approved by the owner 6 Dec as written (S4e included); built 7 Dec on `single-company`, not merged.** Drafted 6 Dec. Base `main` ce198fd (S1-S3 and the cleanup pass merged). Line
+State: **approved by the owner 6 Dec as written (S4e included); built 7 Dec and merged into main the same day.** Drafted 6 Dec. Base `main` ce198fd (S1-S3 and the cleanup pass merged). Line
 numbers are on that HEAD. This was read-only research: nothing was compiled or run. Packages: `ns-identity`,
 `ns-channel-hub`, `ns-channel-tcp`, `ns-channel-http` and `ns-app`, plus `ns-components-std` if decision 0.7 is yes.
 

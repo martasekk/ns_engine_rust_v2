@@ -198,8 +198,8 @@ pub(crate) fn serve_resolver(
                     env: cfg.serve.token_env.clone(),
                 });
             };
-            // `SHARED_BOT` in the channel is the CLI's `local`, which is
-            // this bot's id in exactly the case shared auth is for.
+            // The resolver names the one web bot, so every shared-auth session
+            // is `{that bot}/shared/...` and reaches only that bot's queue.
             Ok(Arc::new(SharedTokenResolver::new(token, only.id.clone())))
         }
         AuthMode::Jwt => {
@@ -586,17 +586,7 @@ pub(crate) async fn build_engine(
     let parts = b
         .build()
         .map_err(|e| StartupError::Harness(e.to_string()))?;
-    // M6 §6.6: the fact scope. The CLI is single-user, so every session
-    // shares `global`. `serve` is a multi-user channel, and a global scope
-    // there is a leak — what one client tells the engine would surface as a
-    // standing fact in every other client's context — so each customer is
-    // its own scope: the session id without its bot (S4d), so every bot
-    // reads what another learned about the same customer on the same channel.
-    let scope_for: Arc<dyn Fn(&SessionId) -> String + Send + Sync> = if serve {
-        Arc::new(|sid| fact_scope(sid).to_string())
-    } else {
-        Arc::new(|_| "global".to_string())
-    };
+    let scope_for = scope_mapping(serve);
     let engine_cfg = EngineConfig {
         max_iterations: cfg.engine.max_iterations,
         max_emit_retries: cfg.engine.max_emit_retries,
@@ -1067,6 +1057,20 @@ pub(crate) fn build_pass(
             pass.with_notes(Box::new(probe), Box::new(proposer))
                 .with_lane_sinks(lane_sinks)
         }
+    }
+}
+
+/// M6 §6.6: the fact scope of each session. The CLI is single-user, so every
+/// session shares `global`. `serve` is a multi-user channel, and a global
+/// scope there is a leak (what one client tells the engine would surface as a
+/// standing fact in every other client's context), so each customer is its
+/// own scope: `fact_scope`, the session id without its bot (S4d), so every
+/// bot reads what another learned about the same customer on the same channel.
+fn scope_mapping(serve: bool) -> Arc<dyn Fn(&SessionId) -> String + Send + Sync> {
+    if serve {
+        Arc::new(|sid| fact_scope(sid).to_string())
+    } else {
+        Arc::new(|_| "global".to_string())
     }
 }
 
@@ -2005,6 +2009,20 @@ mod tests {
         assert_eq!(scope("local/shared/a/b"), "shared/a/b");
         assert_eq!(scope("sales/whatsapp/k3"), "whatsapp/k3");
         assert_eq!(scope("try-x"), "try-x");
+    }
+
+    /// S4d: serve maps a session to its customer's scope, the same for every bot; the terminal
+    /// keeps every session in `global`.
+    #[test]
+    fn serve_scopes_facts_by_customer_and_the_terminal_by_global() {
+        let serve = scope_mapping(true);
+        let sid = |id: &str| SessionId(id.into());
+        assert_eq!(serve(&sid("sales/web/u1")), "web/u1");
+        assert_eq!(serve(&sid("sales/web/u1")), serve(&sid("returns/web/u1")));
+        assert_ne!(serve(&sid("sales/web/u1")), serve(&sid("sales/web/u2")));
+        let terminal = scope_mapping(false);
+        assert_eq!(terminal(&sid("local/cli/cli")), "global");
+        assert_eq!(terminal(&sid("local/cli/other")), "global");
     }
 
     /// S4d: in one store, what the sales bot learns about a customer the returns bot reads for
