@@ -256,6 +256,8 @@ pub(super) fn accept(
         return None;
     };
     let choice = options.iter().find(|c| &c.id == picked)?;
+    // What the press answers, for the recorded text: the flow, or the staged action.
+    let mut what = String::new();
     let meaning = match &offer.purpose {
         Purpose::Confirm { pending } => {
             // The same rule the typed "yes" meets: the staged action is still the one pending,
@@ -265,9 +267,13 @@ pub(super) fn accept(
             if !live {
                 return None;
             }
+            let proposed = staged(events, *pending);
+            if let Some((_, proposal)) = &proposed {
+                what.clone_from(&proposal.action);
+            }
             match choice.id.as_str() {
                 CONFIRM => {
-                    let (proposal_of, proposal) = staged(events, *pending)?;
+                    let (proposal_of, proposal) = proposed?;
                     Meaning::Confirm {
                         pending: *pending,
                         proposal_of,
@@ -283,6 +289,7 @@ pub(super) fn accept(
             if state.paused.as_ref().is_none_or(|p| &p.flow != flow) {
                 return None;
             }
+            what.clone_from(flow);
             match choice.id.as_str() {
                 CONTINUE => Meaning::Resume { flow: flow.clone() },
                 NOT_NOW => Meaning::NotNow,
@@ -293,9 +300,21 @@ pub(super) fn accept(
     };
     Some(Accepted {
         answer: answer.clone(),
-        said: choice.label.clone(),
+        said: named(&choice.label, &what),
         meaning,
     })
+}
+
+/// A press as the log keeps it: "Not now (order status)", the label and the id of what it answers
+/// with `_` as a space; the bare label when there is no id.
+fn named(label: &str, id: &str) -> String {
+    let what = id.replace('_', " ");
+    let what = what.trim();
+    if what.is_empty() {
+        label.to_string()
+    } else {
+        format!("{label} ({what})")
+    }
 }
 
 /// A details answer: a choice or a form, for the roles its offer asks for that the flow still
@@ -481,4 +500,16 @@ fn staged(events: &[Event], pending: EventId) -> Option<(EventId, Proposal)> {
             EventKind::Proposed { proposal } => Some((proposal_of, proposal.clone())),
             _ => None,
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::named;
+
+    #[test]
+    fn a_press_without_an_id_is_the_bare_label() {
+        assert_eq!(named("Cancel", ""), "Cancel");
+        assert_eq!(named("Cancel", "_"), "Cancel");
+        assert_eq!(named("Not now", "order_status"), "Not now (order status)");
+    }
 }

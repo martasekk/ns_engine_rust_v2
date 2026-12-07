@@ -286,7 +286,7 @@ async fn a_confirm_press_runs_the_staged_action_with_no_emitter_call_for_it() {
         ]
     );
     let turn2 = of_turn(&events, 2);
-    assert!(matches!(&turn2[0].kind, EventKind::UserSaid { text } if text == "Confirm"));
+    assert!(matches!(&turn2[0].kind, EventKind::UserSaid { text } if text == "Confirm (wipe)"));
     let pending = events
         .iter()
         .find(|e| matches!(e.kind, EventKind::PendingConfirmation { .. }))
@@ -351,7 +351,7 @@ async fn a_cancel_press_cannot_confirm_even_when_the_model_proposes_it() {
 
     let events = store.load(&sid).await.unwrap();
     let turn2 = of_turn(&events, 2);
-    assert!(matches!(&turn2[0].kind, EventKind::UserSaid { text } if text == "Cancel"));
+    assert!(matches!(&turn2[0].kind, EventKind::UserSaid { text } if text == "Cancel (wipe)"));
     assert!(matches!(
         &turn2[1].kind,
         EventKind::Answered { typed: None, .. }
@@ -659,6 +659,7 @@ struct Paused {
     flows: Arc<FlowSet>,
     sid: SessionId,
     elements: bool,
+    labels: Labels,
 }
 
 impl Paused {
@@ -670,6 +671,7 @@ impl Paused {
             flows: weather_and_travel(),
             sid: SessionId("paused".into()),
             elements,
+            labels: Labels::default(),
         }
     }
 
@@ -692,6 +694,7 @@ impl Paused {
             flow_classifier: Some(self.jev.clone() as Arc<dyn TurnClassifier>),
             router: Some(self.router.clone() as Arc<dyn Router>),
             chat_elements: self.elements,
+            labels: self.labels.clone(),
             ..EngineConfig::default()
         };
         engine(cfg, vec![], &self.store)
@@ -859,7 +862,7 @@ async fn continue_puts_the_paused_flow_back_without_asking_the_classifier() {
     assert_eq!(chat.router.0.lock().unwrap().len(), routed_before);
     let events = chat.events().await;
     let turn3 = of_turn(&events, 3);
-    assert!(matches!(&turn3[0].kind, EventKind::UserSaid { text } if text == "Continue"));
+    assert!(matches!(&turn3[0].kind, EventKind::UserSaid { text } if text == "Continue (weather)"));
     assert!(matches!(
         &turn3[1].kind,
         EventKind::Answered { typed: None, .. }
@@ -1003,7 +1006,7 @@ async fn not_now_keeps_what_is_on_asks_nothing_and_offers_nothing_again() {
     assert!(reply.elements.is_empty(), "the nudge does not come again");
     let events = chat.events().await;
     assert!(
-        matches!(&of_turn(&events, 3)[0].kind, EventKind::UserSaid { text } if text == "Not now")
+        matches!(&of_turn(&events, 3)[0].kind, EventKind::UserSaid { text } if text == "Not now (weather)")
     );
     chat.asks_again_and_replays().await;
 }
@@ -1012,8 +1015,8 @@ async fn not_now_keeps_what_is_on_asks_nothing_and_offers_nothing_again() {
 #[tokio::test]
 async fn a_typed_number_answers_the_live_choice() {
     for (typed, choice, on, label) in [
-        ("1", "continue", Some("weather"), "Continue"),
-        (" 2. ", "not_now", None, "Not now"),
+        ("1", "continue", Some("weather"), "Continue (weather)"),
+        (" 2. ", "not_now", None, "Not now (weather)"),
     ] {
         let (chat, _) = Paused::interrupted_by(true, "general").await;
         chat.typed(typed, None).await;
@@ -1034,6 +1037,81 @@ async fn a_typed_number_answers_the_live_choice() {
             other => panic!("{typed:?}: expected Answered, got {other:?}"),
         }
         chat.asks_again_and_replays().await;
+    }
+}
+
+/// What a press is recorded as: the company's label and, in brackets, the flow or action it answers
+/// (its id with `_` as a space), never the client's text.
+#[tokio::test]
+async fn a_press_is_recorded_with_the_flow_or_action_it_answers() {
+    let labels = Labels {
+        resume: "Pokračovat".into(),
+        not_now: "Teď ne".into(),
+        ..czech()
+    };
+    let user_said = |events: &[Event], turn: u32| match &of_turn(events, turn)[0].kind {
+        EventKind::UserSaid { text } => text.clone(),
+        other => panic!("expected UserSaid, got {other:?}"),
+    };
+
+    // Continue and Not now, for a flow whose id has an underscore.
+    for (choice, want) in [
+        ("continue", "Pokračovat (order status)"),
+        ("not_now", "Teď ne (order status)"),
+    ] {
+        let chat = Paused {
+            flows: Arc::new(
+                FlowSet::new(vec![city_flow("order_status"), city_flow("returns")]).unwrap(),
+            ),
+            labels: labels.clone(),
+            ..Paused::new(true)
+        };
+        let says_of = |top: &str| {
+            router::Classification::new(
+                [("general", 50), ("order_status", 50), ("returns", 50)]
+                    .into_iter()
+                    .map(|(k, v)| {
+                        (
+                            k.to_string(),
+                            Permille::new(if k == top { 900 } else { v }).unwrap(),
+                        )
+                    })
+                    .collect(),
+            )
+            .unwrap()
+        };
+        chat.jev
+            .answers
+            .lock()
+            .unwrap()
+            .push_back(says_of("order_status"));
+        chat.typed("where is my order?", None).await;
+        chat.jev
+            .answers
+            .lock()
+            .unwrap()
+            .push_back(says_of("general"));
+        let side = chat.typed("how do returns work?", None).await;
+        assert_eq!(side.elements.len(), 1, "the pause is offered back");
+        chat.pressed("2-1", choice, "whatever the client sent")
+            .await;
+        assert_eq!(user_said(&chat.events().await, 3), want);
+    }
+
+    // Confirm and Cancel, for the staged action.
+    for (choice, want) in [("confirm", "Potvrdit (wipe)"), ("cancel", "Zrušit (wipe)")] {
+        let store = Arc::new(InMemoryStore::new());
+        let sid = SessionId("czech press".into());
+        let cfg = || EngineConfig {
+            labels: czech(),
+            ..on()
+        };
+        staged(cfg(), &store, &sid).await;
+        engine(cfg(), vec![], &store)
+            .run_turn(press(&sid, "1-1", choice, "whatever the client sent"))
+            .await
+            .unwrap();
+        assert_eq!(user_said(&store.load(&sid).await.unwrap(), 2), want);
     }
 }
 
