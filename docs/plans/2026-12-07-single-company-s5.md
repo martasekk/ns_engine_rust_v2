@@ -2,7 +2,7 @@
 
 State: **Revised twice on 7 Dec: to the owner's answers, then to the second Fable review (approve with changes,
 applied) and the owner's "remove all tenant lines"; b, c and the test delta answered the same day (end of
-section 0). Approved by the owner 7 Dec; ready to build from S5a.** Earlier: drafted 7 Dec, reviewed by Fable 7 Dec (approve with changes, applied). Base: branch `s5-owner-answers` at 85966c5 (main c242eaf plus one
+section 0). Approved by the owner 7 Dec; built the same day (S5a-S5s, see the parent plan's section 8 for each commit and its deviations), not merged.** Earlier: drafted 7 Dec, reviewed by Fable 7 Dec (approve with changes, applied). Base: branch `s5-owner-answers` at 85966c5 (main c242eaf plus one
 docs commit). Line numbers are on that HEAD; `crates/engine` and `recall_eval.rs` were re-read after CE-4b and
 RQ-6(b). The S3 and S4 specs are in `docs/plans/archive/`. Read-only research: nothing was compiled or run.
 Package: `ns-app` (Rust, plus `app/src/admin/ui/*.js` and `index.html`). S5s alone touches `crates/`: comments,
