@@ -88,8 +88,8 @@ const ASSETS: [(&str, &str, &str); 3] = [
 const MAX_BODY: usize = 256 * 1024;
 
 pub(crate) struct Admin {
-    /// The directory holding `config.toml` and `tenants/`. Everything this
-    /// page reads or writes is under it.
+    /// The directory holding `config.toml`, the library and `bots/`.
+    /// Everything this page reads or writes is under it.
     root: PathBuf,
     token: String,
     /// The Flows page's test chats, kept in memory only and gone when the process ends.
@@ -232,7 +232,6 @@ async fn route(admin: &Arc<Admin>, request: &Request) -> Response {
         ("GET", "/api/library") => admin.library(),
         ("POST", "/api/library") => admin.save_library(&request.body),
         ("POST", "/api/settings") => admin.save_settings(&request.body),
-        ("POST", "/api/company") => admin.add_company(&request.body),
         ("POST", "/api/company/rename") => refuse_rename(),
         ("POST", "/api/secret") => admin.save_secret(&request.body),
         ("POST", "/api/secret/remove") => admin.remove_secret(&request.body),
@@ -288,17 +287,12 @@ fn authorised(admin: &Arc<Admin>, request: &Request) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
+/// A save into config.toml. `deny_unknown_fields` (S5h): a page loaded before S5 sends
+/// `{company, values}`, and that is refused rather than written into config.toml.
 #[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SaveRequest {
-    /// The company this is for, or absent for the process itself.
-    #[serde(default)]
-    company: Option<String>,
     values: std::collections::HashMap<String, serde_json::Value>,
-}
-
-#[derive(serde::Deserialize)]
-struct CompanyRequest {
-    id: String,
 }
 
 #[derive(serde::Deserialize)]
@@ -317,97 +311,10 @@ struct LibraryRequest {
 /// Everything read off disk for one request. Built once per call so the
 /// form and the vault are always describing the same files.
 struct Survey {
-    companies: Vec<String>,
-    /// The process's own config, which is a reader of the library too.
+    /// config.toml as parsed, which is a reader of the library too.
     base: AppConfig,
-    summaries: Vec<CompanySummary>,
     process_values: serde_json::Value,
-    company_values: serde_json::Value,
     named: Vec<secrets::Reference>,
-}
-
-/// One row of the company list: what an operator needs to see without
-/// opening anything — who it is, what it runs on, how a message reaches it,
-/// and whether it can work at all yet.
-#[derive(serde::Serialize)]
-struct CompanySummary {
-    id: String,
-    /// The model this company's emitter runs.
-    model: String,
-    /// Whether that model is its own choice or the process's. A page that
-    /// showed only the model would make every company look configured.
-    own_model: bool,
-    /// The ways in it is reachable by. Empty means nothing can reach it —
-    /// which is a normal state for a company added a minute ago, and not
-    /// one to leave silent.
-    reach: Vec<String>,
-    /// How many of its variables have no value. The one number that says
-    /// "this company will not work yet".
-    missing: usize,
-    /// Why its overlay does not load, when it does not. A row that showed a
-    /// plausible model for a company the loader refuses would be the page
-    /// disagreeing with startup, which is the one thing it is here to
-    /// prevent.
-    problem: Option<String>,
-}
-
-/// The model this config's emitter resolves to, or the reason it does not.
-/// The reason is the one startup would print, so an operator reading the row
-/// is reading the error they would otherwise have met at the next restart.
-fn emitter_model(llm: &crate::config::LlmConfig) -> Result<String, String> {
-    llm.roles()?
-        .into_iter()
-        .find(|target| target.role == crate::config::Role::Emitter)
-        .map(|target| target.model)
-        .ok_or_else(|| "no emitter role resolves".to_string())
-}
-
-/// The ways a message can arrive for this company. Both are properties of
-/// what it holds, never of a route it was given: there is one socket and one
-/// endpoint for the whole process, and a company is told apart by the
-/// credential or by the account id inside a signed payload.
-///
-/// A token it signs counts only under `serve.auth = "jwt"`: under `shared`
-/// the socket reads one token for everyone and never a company's signing key.
-fn reachable_by(overlay: &AppConfig) -> Vec<String> {
-    let mut ways = Vec::new();
-    if overlay.serve.auth == crate::config::AuthMode::Jwt
-        && !overlay.auth.signing_key_envs.is_empty()
-    {
-        ways.push("a token it signs".to_string());
-    }
-    if overlay
-        .whatsapp
-        .as_ref()
-        .is_some_and(|w| !w.phone_number_id.trim().is_empty())
-    {
-        ways.push("WhatsApp".to_string());
-    }
-    ways
-}
-
-/// This company's variables that have no value yet. Under `shared` its
-/// signing keys are read by nothing, so a missing one is not counted: "Add
-/// company" still writes one, so a later switch to `jwt` works.
-fn missing_values(
-    id: &str,
-    named: &[secrets::Reference],
-    entries: &[secrets::SecretStatus],
-    auth: crate::config::AuthMode,
-) -> usize {
-    let mut theirs: Vec<&str> = Vec::new();
-    for reference in named.iter().filter(|r| {
-        r.company.as_deref() == Some(id)
-            && (auth == crate::config::AuthMode::Jwt || r.path != "auth.signing_key_envs")
-    }) {
-        if !theirs.contains(&reference.name.as_str()) {
-            theirs.push(&reference.name);
-        }
-    }
-    theirs
-        .iter()
-        .filter(|name| !entries.iter().any(|e| e.name == **name && e.set))
-        .count()
 }
 
 #[derive(serde::Deserialize)]
@@ -420,12 +327,6 @@ struct SecretRequest {
 impl Admin {
     fn config_path(&self) -> PathBuf {
         self.root.join("config.toml")
-    }
-
-    fn company_path(&self, id: &str) -> PathBuf {
-        self.root
-            .join(crate::tenant::TENANT_DIR)
-            .join(format!("{id}.toml"))
     }
 
     /// Everything the page draws itself from, in one call: the two field
@@ -444,15 +345,16 @@ impl Admin {
                 // config.toml and of each company's file, every path of both.
                 "sections": schema::SECTIONS,
                 "process": { "values": survey.process_values },
-                "company": { "values": survey.company_values },
+                // Until S5j drops them, the shapes the settings page still reads.
+                "company": { "values": {} },
                 // How a client proves who it is: the page shows the shared
                 // token or the signing keys by it.
                 "auth": match survey.base.serve.auth {
                     crate::config::AuthMode::Shared => "shared",
                     crate::config::AuthMode::Jwt => "jwt",
                 },
-                "companies": survey.companies,
-                "summaries": survey.summaries,
+                "companies": [],
+                "summaries": [],
                 // S5d: the bots config.toml lists, for the Flows tab's picker.
                 "bots": survey.base.bots.iter()
                     .map(|b| serde_json::json!({ "id": b.id }))
@@ -525,145 +427,33 @@ impl Admin {
         }
     }
 
-    /// The base config, every company's overlay, and every variable the
-    /// whole set names — what both `/api/state` and `/api/vault` are built
+    /// config.toml and every variable it names: what both `/api/state` and `/api/vault` are built
     /// from, read once so the two can never disagree.
     fn survey(&self) -> Result<Survey, String> {
-        // The base config as startup reads it, so the page reports what is
-        // in force rather than what the file says in isolation.
+        // config.toml as startup reads it, so the page reports what is in force rather than what
+        // the file says in isolation.
         let base_text = std::fs::read_to_string(self.config_path()).unwrap_or_default();
         let mut base = AppConfig::parse(&base_text).map_err(|e| e.to_string())?;
-        let companies = self.company_ids();
-        let mut configs = Vec::new();
-        let mut company_values = serde_json::Map::new();
-        for id in &companies {
-            let doc = document::read(&self.company_path(id)).map_err(|e| e.to_string())?;
-            company_values.insert(id.clone(), values_of(&doc));
-            let text = doc.to_string();
-            if let Ok(mut cfg) = AppConfig::parse(&text) {
-                // The one section resolved merged, as the runtime does: a company's `[datastore]`
-                // is laid over config.toml's key by key, and the keys it ends up reading are its own.
-                cfg.datastore = resolved_datastore(&base_text, Some(&text), id);
-                configs.push((id.clone(), cfg));
-            }
-        }
-        if companies.is_empty() {
-            base.datastore = resolved_datastore(&base_text, None, crate::DEFAULT_BOT);
-        }
+        base.datastore = resolved_datastore(&base_text, crate::DEFAULT_BOT);
         let doc = document::read(&self.config_path()).map_err(|e| e.to_string())?;
-        // Deliberately the overlays *alone*: a merged config inherits the
-        // base's key variable, which would make every company reference the
-        // house key and make it look shared the moment there were two.
-        let named = schema::variables_named(&base, &configs);
-        let entries = secrets::status(&self.root, &named);
-        let base_model = emitter_model(&base.llm).ok();
-        // Every company gets a row, including one whose overlay does not
-        // parse. That company is exactly the one somebody needs to open and
-        // fix, and a list built only from the overlays that loaded would
-        // leave it with no row to click.
-        let summaries = companies
-            .iter()
-            .map(|id| {
-                if !configs.iter().any(|(known, _)| known == id) {
-                    return CompanySummary {
-                        id: id.clone(),
-                        model: "—".to_string(),
-                        own_model: false,
-                        reach: Vec::new(),
-                        missing: 0,
-                        problem: Some(format!(
-                            "{}.toml is not a configuration this can read — open it and \
-                             fix the line it names at startup",
-                            id
-                        )),
-                    };
-                }
-                // The model and the ways in are properties of the merged
-                // config, because that is the one the company's engine is
-                // built from. Running the loader's own merge is what keeps
-                // this row and startup from ever disagreeing.
-                let merged = crate::tenant::load_one(&base_text, &self.root, id);
-                let (model, problem) = match &merged {
-                    Ok(tenant) => match emitter_model(&tenant.app.llm) {
-                        Ok(model) => (model, None),
-                        Err(why) => ("—".to_string(), Some(why)),
-                    },
-                    Err(e) => ("—".to_string(), Some(e.to_string())),
-                };
-                CompanySummary {
-                    id: id.clone(),
-                    // Its own model means the merged config runs something
-                    // other than what the process runs — which is true
-                    // whether it named the model or named a provider that
-                    // carried one. Reading the overlay for a `model` key
-                    // would call a company inherited while it ran a model
-                    // the process has never heard of.
-                    own_model: problem.is_none() && Some(&model) != base_model.as_ref(),
-                    model,
-                    reach: match &merged {
-                        Ok(tenant) => reachable_by(&tenant.app),
-                        Err(_) => Vec::new(),
-                    },
-                    missing: missing_values(id, &named, &entries, base.serve.auth),
-                    problem,
-                }
-            })
-            .collect();
+        // S5j passes each bot's model.
+        let named = schema::variables_named(&base, &[]);
         Ok(Survey {
             process_values: values_of(&doc),
-            company_values: serde_json::Value::Object(company_values),
-            companies,
             base,
-            summaries,
             named,
         })
     }
 
-    /// Whether the process would start on `doc` once it is written: it has
-    /// to parse, and then resolve the way startup resolves it — an unknown
-    /// provider parses fine and stops the process anyway. A company's overlay
-    /// is judged laid over the base, because that merge is what its engine is
-    /// built from. What the environment decides (keys, tokens) is not judged
-    /// here: the vault is where those are set, often after this save.
-    fn would_start(
-        &self,
-        company: Option<&str>,
-        doc: &toml_edit::DocumentMut,
-    ) -> Result<(), String> {
+    /// Whether the process would start on `doc` once it is written: it has to parse, and then
+    /// every bot in it resolve the way startup builds it — an unknown provider parses fine and
+    /// stops the process anyway. What the environment decides (keys, tokens) is not judged here:
+    /// the vault is where those are set, often after this save.
+    fn would_start(&self, doc: &toml_edit::DocumentMut) -> Result<(), String> {
         document::loads_as_config(doc).map_err(|e| e.to_string())?;
-        let text = doc.to_string();
-        match company {
-            // config.toml is every bot in it, each judged as startup builds it. A `tenants/`
-            // folder beside it is not judged here: startup refuses it, and these pages still
-            // edit it until S5.
-            None => {
-                let bots =
-                    crate::tenant::load_bots(&text, &self.root).map_err(|e| e.to_string())?;
-                bots.iter().try_for_each(|bot| bot.app.resolves())
-            }
-            Some(id) => {
-                let base = std::fs::read_to_string(self.config_path()).unwrap_or_default();
-                crate::tenant::load_overlay(&base, &text, &self.root, id)
-                    .map_err(|e| e.to_string())?
-                    .app
-                    .resolves()
-            }
-        }
-    }
-
-    fn company_ids(&self) -> Vec<String> {
-        let mut ids: Vec<String> = std::fs::read_dir(self.root.join(crate::tenant::TENANT_DIR))
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(|entry| {
-                let path = entry.path();
-                (path.extension()? == "toml")
-                    .then(|| path.file_stem()?.to_str().map(str::to_string))?
-            })
-            .collect();
-        ids.sort();
-        ids
+        let bots =
+            crate::tenant::load_bots(&doc.to_string(), &self.root).map_err(|e| e.to_string())?;
+        bots.iter().try_for_each(|bot| bot.app.resolves())
     }
 
     /// The save lock (S5g), held by every save from its read to its write. Each write is a rename,
@@ -680,25 +470,9 @@ impl Admin {
         let Ok(save) = serde_json::from_slice::<SaveRequest>(body) else {
             return Response::refused(400);
         };
-        // Which file, and which owners' fields it takes. A company's file
-        // takes its fields only. config.toml takes the process's, and the
-        // company's too while there is no company: the process then is the
-        // one company. Decided here from tenants/, not from the request, so
-        // a page that forgot the company cannot write a WhatsApp account or
-        // a signing key into the base every company inherits.
-        let (owners, path): (&[schema::Owner], PathBuf) = match &save.company {
-            None if self.company_ids().is_empty() => (
-                &[schema::Owner::Process, schema::Owner::Company],
-                self.config_path(),
-            ),
-            None => (&[schema::Owner::Process], self.config_path()),
-            Some(id) => {
-                if !self.company_ids().contains(id) {
-                    return bad_request(format!("no company {id:?} is configured"));
-                }
-                (&[schema::Owner::Company], self.company_path(id))
-            }
-        };
+        // Every field is written into config.toml (S5h): both owners' fields.
+        let owners = [schema::Owner::Process, schema::Owner::Company];
+        let path = self.config_path();
         let mut doc = match document::read(&path) {
             Ok(doc) => doc,
             Err(e) => return bad_request(e.to_string()),
@@ -710,13 +484,8 @@ impl Admin {
                 .iter()
                 .find_map(|owner| schema::field_of(*owner, field_path))
             else {
-                let whose = if save.company.is_some() {
-                    "a company's file: it is the process's, saved without a company"
-                } else {
-                    "config.toml while companies exist: it is each company's own"
-                };
                 return bad_request(format!(
-                    "{field_path} is not a setting this page owns in {whose}"
+                    "{field_path} is not a setting this page owns in config.toml"
                 ));
             };
             let setting = match to_setting(field, value) {
@@ -736,7 +505,7 @@ impl Admin {
         }
         // The gate: what is written must load, or the next start would fail
         // on a file this page wrote.
-        if let Err(e) = self.would_start(save.company.as_deref(), &doc) {
+        if let Err(e) = self.would_start(&doc) {
             return bad_request(e);
         }
         if let Err(e) = document::write(&path, &doc) {
@@ -746,73 +515,6 @@ impl Admin {
             200,
             &serde_json::json!({ "saved": path.display().to_string() }),
         )
-    }
-
-    /// A new company is a new overlay with its own database, which is the
-    /// one field it cannot sensibly default to the same as everybody's.
-    fn add_company(&self, body: &[u8]) -> Response {
-        let _saving = self.save_lock();
-        let Ok(request) = serde_json::from_slice::<CompanyRequest>(body) else {
-            return Response::refused(400);
-        };
-        let id = request.id.trim().to_string();
-        // The id becomes the first segment of every session this company
-        // ever has, so it takes the charset a session segment may use.
-        if !nsidentity::valid_claim(&id) {
-            return bad_request(format!(
-                "{id:?} is not usable as a company id: 1-64 characters of [A-Za-z0-9_.:-], \
-                 because it becomes the first segment of every session id"
-            ));
-        }
-        let path = self.company_path(&id);
-        if path.exists() {
-            return bad_request(format!("{id} already has an overlay at {}", path.display()));
-        }
-        let mut doc = toml_edit::DocumentMut::new();
-        // Its own store, named for it: two companies on one file is refused
-        // at startup naming both, and defaulting them all to `ns.sqlite`
-        // would make that the normal first experience.
-        let _ = document::set(
-            &mut doc,
-            "store.path",
-            Setting::Text(format!("ns-{id}.sqlite")),
-        );
-        let _ = document::set(
-            &mut doc,
-            "auth.signing_key_envs",
-            Setting::List(vec![format!("NS_SIGNING_KEY_{}", env_suffix(&id))]),
-        );
-        if let Err(e) = document::write(&path, &doc) {
-            return bad_request(e.to_string());
-        }
-        Response::json(
-            200,
-            &serde_json::json!({
-                "created": id,
-                "path": path.display().to_string(),
-                "warning": self.shared_with_many(),
-            }),
-        )
-    }
-
-    /// `ns-app serve` refuses more than one company under `serve.auth =
-    /// "shared"` (one token for everyone cannot say whose a caller is), and
-    /// the save gate judges one company at a time, so the set is checked
-    /// here. Said, not refused: the operator may be about to switch to `jwt`,
-    /// which is what the page offers next to it.
-    fn shared_with_many(&self) -> Option<String> {
-        let base = std::fs::read_to_string(self.config_path()).unwrap_or_default();
-        let auth = AppConfig::parse(&base).ok()?.serve.auth;
-        let companies = self.company_ids();
-        (auth == crate::config::AuthMode::Shared && companies.len() > 1).then(|| {
-            format!(
-                "ns-app serve will refuse to start: {} companies ({}) under serve.auth = \"shared\", \
-                 which serves one. Switch serve.auth to \"jwt\": each company's callers then \
-                 present a token signed with its own key.",
-                companies.len(),
-                companies.join(", ")
-            )
-        })
     }
 
     fn save_secret(&self, body: &[u8]) -> Response {
@@ -915,25 +617,12 @@ fn refuse_rename() -> Response {
     )
 }
 
-fn env_suffix(id: &str) -> String {
-    id.to_uppercase()
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-        .collect()
-}
-
 /// Every field's current value in this file, for the page to fill its forms in.
-/// A `[datastore]` as `tenant::resolve_datastore` reads it, or `None` when there is none or it
-/// does not check: a section that does not check is refused at save and named at startup, and the
+/// A `[datastore]` as `tenant::datastore_of` reads it, or `None` when there is none or it does
+/// not check: a section that does not check is refused at save and named at startup, and the
 /// survey only needs the key variables of one that would run.
-fn resolved_datastore(
-    base_text: &str,
-    overlay_text: Option<&str>,
-    id: &str,
-) -> Option<nsdatastore::DatastoreConfig> {
-    crate::tenant::datastore_of(base_text, overlay_text, id)
-        .ok()
-        .flatten()
+fn resolved_datastore(base_text: &str, id: &str) -> Option<nsdatastore::DatastoreConfig> {
+    crate::tenant::datastore_of(base_text, id).ok().flatten()
 }
 
 fn values_of(doc: &toml_edit::DocumentMut) -> serde_json::Value {
@@ -1551,20 +1240,14 @@ provider = \"ollama\"
         );
     }
 
-    /// S3: config.toml with `[[bots]]` saves beside a `tenants/` folder, which startup refuses but
-    /// these pages still edit; the bots are kept, and a save that breaks one is refused.
+    /// S3, S5h: config.toml with `[[bots]]` saves; the bots are kept, and a save that breaks one
+    /// is refused.
     #[tokio::test]
-    async fn admin_saves_config_with_bots_beside_a_tenants_folder() {
+    async fn admin_saves_config_with_bots() {
         let dir = tempfile::tempdir().expect("tempdir");
         let before = "[serve]\nmax_connections = 8\n\n[[bots]]\nid = \"sales\"\n\
                       persona_text = \"We sell.\"\n\n[[bots]]\nid = \"returns\"\n";
         std::fs::write(dir.path().join("config.toml"), before).expect("the config");
-        std::fs::create_dir(dir.path().join(crate::tenant::TENANT_DIR)).expect("tenants dir");
-        std::fs::write(
-            dir.path().join(crate::tenant::TENANT_DIR).join("acme.toml"),
-            "[persona]\ntext = \"acme\"\n",
-        )
-        .expect("the overlay");
         let admin = admin(dir.path());
 
         let saved = save(&admin, r#"{"values":{"serve.max_connections":"9"}}"#).await;
@@ -1653,93 +1336,6 @@ provider = \"ollama\"
         assert_eq!(saved.status, 200, "{}", body_text(&saved));
     }
 
-    /// A company's overlay is judged laid over the base, the way its engine
-    /// is built from it.
-    #[tokio::test]
-    async fn a_company_save_is_judged_merged_with_the_base() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        std::fs::write(
-            dir.path().join("config.toml"),
-            "[llm]\nprovider = \"ollama\"\n",
-        )
-        .expect("the config");
-        std::fs::create_dir(dir.path().join("tenants")).expect("tenants");
-        let overlay = "[store]\npath = \"ns-acme.sqlite\"\n";
-        std::fs::write(dir.path().join("tenants").join("acme.toml"), overlay).expect("overlay");
-        let admin = admin(dir.path());
-
-        let refused = save(
-            &admin,
-            r#"{"company":"acme","values":{"llm.provider":"nosuchprovider"}}"#,
-        )
-        .await;
-        assert_eq!(refused.status, 400);
-        assert_eq!(
-            std::fs::read_to_string(dir.path().join("tenants").join("acme.toml")).expect("reads"),
-            overlay
-        );
-
-        // A model on its own inherits the base's provider, which resolves.
-        let saved = save(
-            &admin,
-            r#"{"company":"acme","values":{"llm.emitter.model":"qwen2.5:7b"}}"#,
-        )
-        .await;
-        assert_eq!(saved.status, 200, "{}", body_text(&saved));
-    }
-
-    #[tokio::test]
-    async fn a_new_company_gets_its_own_store_and_its_own_key_variable() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let admin = admin(dir.path());
-        let created = route(
-            &admin,
-            &request(
-                "POST",
-                "/api/company",
-                Some("the-token"),
-                r#"{"id":"acme"}"#,
-            ),
-        )
-        .await;
-        assert_eq!(created.status, 200);
-
-        let text = std::fs::read_to_string(dir.path().join("tenants").join("acme.toml"))
-            .expect("the overlay");
-        // Two companies on one database is refused at startup naming both,
-        // so a new one never starts out sharing.
-        assert!(text.contains("ns-acme.sqlite"), "{text}");
-        assert!(text.contains("NS_SIGNING_KEY_ACME"), "{text}");
-
-        // And the same id twice is refused rather than overwriting.
-        let again = route(
-            &admin,
-            &request(
-                "POST",
-                "/api/company",
-                Some("the-token"),
-                r#"{"id":"acme"}"#,
-            ),
-        )
-        .await;
-        assert_eq!(again.status, 400);
-    }
-
-    #[tokio::test]
-    async fn a_company_id_that_could_not_be_a_session_segment_is_refused() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let admin = admin(dir.path());
-        for bad in ["a/b", "", "with space", "../escape"] {
-            let body = serde_json::json!({ "id": bad }).to_string();
-            let refused = route(
-                &admin,
-                &request("POST", "/api/company", Some("the-token"), &body),
-            )
-            .await;
-            assert_eq!(refused.status, 400, "{bad:?} was accepted");
-        }
-    }
-
     /// The rule the whole module exists to keep: what the page is told
     /// about a secret can be rendered anywhere.
     #[tokio::test]
@@ -1787,203 +1383,9 @@ provider = \"ollama\"
         std::env::remove_var("NS_TEST_ADMIN_STATE_KEY");
     }
 
-    /// Two overlays, one `[llm] api_key_env`.
-    fn two_companies_on_one_key(root: &Path) {
-        std::fs::write(
-            root.join("config.toml"),
-            "[llm]\nprovider = \"openrouter\"\napi_key_env = \"NS_TEST_ADMIN_HOUSE\"\n",
-        )
-        .expect("the config");
-        std::fs::create_dir_all(root.join("tenants")).expect("tenants");
-        for id in ["acme", "beta"] {
-            std::fs::write(
-                root.join("tenants").join(format!("{id}.toml")),
-                format!(
-                    "[store]\npath = \"ns-{id}.sqlite\"\n\
-                     [llm]\nprovider = \"groq\"\napi_key_env = \"NS_TEST_ADMIN_BOTH\"\n"
-                ),
-            )
-            .expect("the overlay");
-        }
-    }
-
-    /// T1.4 / H1. Two companies naming one key share the provider's quota
-    /// and, by the throttle's key of (base URL, key hash), one throttle.
-    /// The row names both, so it is never something to discover later.
+    /// UI-2, S5h. A Bot tab field saves into config.toml, the one file there is.
     #[tokio::test]
-    async fn a_key_two_companies_reference_says_so() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        two_companies_on_one_key(dir.path());
-        let admin = admin(dir.path());
-
-        let vault = route(&admin, &request("GET", "/api/vault", Some("the-token"), "")).await;
-        assert_eq!(vault.status, 200);
-        let answered: serde_json::Value =
-            serde_json::from_slice(&vault.body).expect("the vault is json");
-        let entries = answered["entries"].as_array().expect("entries");
-
-        let both = entries
-            .iter()
-            .find(|e| e["name"] == "NS_TEST_ADMIN_BOTH")
-            .expect("the shared entry");
-        assert_eq!(both["shared"], true, "{both}");
-        assert_eq!(both["companies"], serde_json::json!(["acme", "beta"]));
-
-        // The process's own key is named by nobody's overlay, so it is not
-        // shared however many companies the deployment has.
-        let house = entries
-            .iter()
-            .find(|e| e["name"] == "NS_TEST_ADMIN_HOUSE")
-            .expect("the process key");
-        assert_eq!(house["shared"], false, "{house}");
-    }
-
-    /// T1.2. Removing a key one company names is its own business; removing
-    /// one two companies name breaks the company that is not on the screen.
-    #[tokio::test]
-    async fn removing_a_key_two_companies_reference_is_refused_naming_both() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        two_companies_on_one_key(dir.path());
-        let admin = admin(dir.path());
-        secrets::set(dir.path(), "NS_TEST_ADMIN_BOTH", "shared-value").expect("sets");
-        secrets::set(dir.path(), "NS_TEST_ADMIN_HOUSE", "house-value").expect("sets");
-
-        let refused = route(
-            &admin,
-            &request(
-                "POST",
-                "/api/secret/remove",
-                Some("the-token"),
-                r#"{"name":"NS_TEST_ADMIN_BOTH"}"#,
-            ),
-        )
-        .await;
-        assert_eq!(refused.status, 400);
-        let said = String::from_utf8_lossy(&refused.body);
-        assert!(said.contains("acme") && said.contains("beta"), "{said}");
-        let text = std::fs::read_to_string(dir.path().join(secrets::SECRETS_FILE)).expect("reads");
-        assert!(text.contains("NS_TEST_ADMIN_BOTH"), "still there: {text}");
-
-        // The one only the process names is removable as it always was.
-        let removed = route(
-            &admin,
-            &request(
-                "POST",
-                "/api/secret/remove",
-                Some("the-token"),
-                r#"{"name":"NS_TEST_ADMIN_HOUSE"}"#,
-            ),
-        )
-        .await;
-        assert_eq!(removed.status, 200);
-        std::env::remove_var("NS_TEST_ADMIN_BOTH");
-        std::env::remove_var("NS_TEST_ADMIN_HOUSE");
-    }
-
-    /// T2.2. The config layer always allowed a company its own model; only
-    /// the page did not offer it. This is that gap closed, through the
-    /// route that would refuse a path the schema does not own.
-    #[tokio::test]
-    async fn a_company_can_be_given_its_own_model_and_its_own_key() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        std::fs::write(
-            dir.path().join("config.toml"),
-            "[llm]\nprovider = \"openrouter\"\nemitter = { model = \"house/model\" }\n",
-        )
-        .expect("the config");
-        let admin = admin(dir.path());
-        route(
-            &admin,
-            &request(
-                "POST",
-                "/api/company",
-                Some("the-token"),
-                r#"{"id":"acme"}"#,
-            ),
-        )
-        .await;
-
-        let saved = route(
-            &admin,
-            &request(
-                "POST",
-                "/api/settings",
-                Some("the-token"),
-                r#"{"company":"acme","values":{"llm.provider":"groq",
-                    "llm.api_key_env":"NS_LLM_API_KEY_ACME",
-                    "llm.emitter.model":"theirs/model"}}"#,
-            ),
-        )
-        .await;
-        assert_eq!(
-            saved.status,
-            200,
-            "{}",
-            String::from_utf8_lossy(&saved.body)
-        );
-
-        let text = std::fs::read_to_string(dir.path().join("tenants").join("acme.toml"))
-            .expect("the overlay");
-        assert!(text.contains("theirs/model"), "{text}");
-        assert!(text.contains("NS_LLM_API_KEY_ACME"), "{text}");
-
-        // And the list says it is theirs rather than the house's.
-        let state = route(&admin, &request("GET", "/api/state", Some("the-token"), "")).await;
-        let answered: serde_json::Value = serde_json::from_slice(&state.body).expect("json");
-        let acme = &answered["summaries"][0];
-        assert_eq!(acme["id"], "acme");
-        assert_eq!(acme["model"], "theirs/model");
-        assert_eq!(acme["own_model"], true);
-        // Its provider key, not set yet. Under `shared` (the default) its
-        // signing key is read by nothing, so it is neither missing nor a way in.
-        assert_eq!(acme["missing"], 1, "{acme}");
-        assert_eq!(acme["reach"], serde_json::json!([]));
-    }
-
-    /// UI-2, the other half: under `jwt` the signing key is how the company
-    /// is reached, so a missing one counts.
-    #[tokio::test]
-    async fn under_jwt_a_company_s_signing_key_counts_and_reaches_it() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        std::fs::write(
-            dir.path().join("config.toml"),
-            "[llm]\nprovider = \"openrouter\"\nemitter = { model = \"house/model\" }\n\
-             [serve]\nauth = \"jwt\"\n",
-        )
-        .expect("the config");
-        let admin = admin(dir.path());
-        let created = route(
-            &admin,
-            &request(
-                "POST",
-                "/api/company",
-                Some("the-token"),
-                r#"{"id":"acme"}"#,
-            ),
-        )
-        .await;
-        assert_eq!(created.status, 200);
-        let saved = save(
-            &admin,
-            r#"{"company":"acme","values":{"llm.provider":"groq",
-                "llm.api_key_env":"NS_LLM_API_KEY_ACME","llm.emitter.model":"theirs/model"}}"#,
-        )
-        .await;
-        assert_eq!(saved.status, 200, "{}", body_text(&saved));
-
-        let state = route(&admin, &request("GET", "/api/state", Some("the-token"), "")).await;
-        let answered: serde_json::Value = serde_json::from_slice(&state.body).expect("json");
-        assert_eq!(answered["auth"], "jwt");
-        let acme = &answered["summaries"][0];
-        assert_eq!(acme["missing"], 2, "{acme}");
-        assert_eq!(acme["reach"], serde_json::json!(["a token it signs"]));
-    }
-
-    /// UI-2. A Bot field is the company's: with a company chosen it writes
-    /// that company's file, and with no company at all it writes config.toml,
-    /// the process then being the one company.
-    #[tokio::test]
-    async fn a_bot_field_saves_to_the_company_file_or_without_one_to_config() {
+    async fn a_bot_tab_field_saves_to_config_toml() {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::create_dir_all(dir.path().join("personas")).expect("personas");
         std::fs::write(
@@ -1998,97 +1400,6 @@ provider = \"ollama\"
         assert_eq!(alone.status, 200, "{}", body_text(&alone));
         let config = std::fs::read_to_string(dir.path().join("config.toml")).expect("config");
         assert!(config.contains("house"), "{config}");
-
-        route(
-            &admin,
-            &request(
-                "POST",
-                "/api/company",
-                Some("the-token"),
-                r#"{"id":"acme"}"#,
-            ),
-        )
-        .await;
-        let theirs = save(
-            &admin,
-            r#"{"company":"acme","values":{"library.persona":"house",
-                "persona.text":"acme's bot"}}"#,
-        )
-        .await;
-        assert_eq!(theirs.status, 200, "{}", body_text(&theirs));
-        let overlay = std::fs::read_to_string(dir.path().join("tenants").join("acme.toml"))
-            .expect("the overlay");
-        assert!(overlay.contains("house"), "{overlay}");
-        assert!(overlay.contains("acme's bot"), "{overlay}");
-        let config = std::fs::read_to_string(dir.path().join("config.toml")).expect("config");
-        assert!(!config.contains("acme's bot"), "{config}");
-    }
-
-    /// UI-2. With companies, config.toml is every company's base: a field
-    /// that is each company's own is refused there, so a page that forgot the
-    /// company cannot hand one account to all of them. A process field is
-    /// refused in a company's file the same way.
-    #[tokio::test]
-    async fn each_file_takes_only_its_owner_s_fields() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let admin = admin(dir.path());
-        route(
-            &admin,
-            &request(
-                "POST",
-                "/api/company",
-                Some("the-token"),
-                r#"{"id":"acme"}"#,
-            ),
-        )
-        .await;
-        for body in [
-            r#"{"values":{"whatsapp.phone_number_id":"123"}}"#,
-            r#"{"values":{"auth.signing_key_envs":["NS_EVERYONE"]}}"#,
-            r#"{"company":"acme","values":{"serve.auth":"jwt"}}"#,
-            r#"{"company":"acme","values":{"engine.worker_slots":"2"}}"#,
-        ] {
-            let refused = save(&admin, body).await;
-            assert_eq!(refused.status, 400, "{body}");
-        }
-        let config = std::fs::read_to_string(dir.path().join("config.toml")).unwrap_or_default();
-        assert!(!config.contains("123"), "{config}");
-        // The process's defaults still save without a company.
-        let defaults = save(&admin, r#"{"values":{"persona.text":"house bot"}}"#).await;
-        assert_eq!(defaults.status, 200, "{}", body_text(&defaults));
-    }
-
-    /// UI-2. `ns-app serve` refuses more than one company under `shared`:
-    /// the second "Add company" says so, the first does not, and `jwt` is
-    /// quiet. The switch the page offers is a save that goes through.
-    #[tokio::test]
-    async fn a_second_company_under_shared_is_warned_about() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let admin = admin(dir.path());
-        let add = |id: &'static str| {
-            let admin = Arc::clone(&admin);
-            async move {
-                let body = format!(r#"{{"id":"{id}"}}"#);
-                let answered = route(
-                    &admin,
-                    &request("POST", "/api/company", Some("the-token"), &body),
-                )
-                .await;
-                assert_eq!(answered.status, 200, "{}", body_text(&answered));
-                serde_json::from_slice::<serde_json::Value>(&answered.body).expect("json")
-            }
-        };
-        let first = add("acme").await;
-        assert!(first["warning"].is_null(), "{first}");
-        let second = add("beta").await;
-        let warning = second["warning"].as_str().expect("a warning");
-        assert!(warning.contains("refuse"), "{warning}");
-        assert!(warning.contains("jwt"), "{warning}");
-
-        let switched = save(&admin, r#"{"values":{"serve.auth":"jwt"}}"#).await;
-        assert_eq!(switched.status, 200, "{}", body_text(&switched));
-        let third = add("gamma").await;
-        assert!(third["warning"].is_null(), "{third}");
     }
 
     /// S5d: flows in a bot's folder never stop startup (owner, 7 Dec). A bot with two of them,
@@ -2145,65 +1456,24 @@ provider = \"ollama\"
         crate::tenant::load_bots(&text, dir.path()).expect("loads with two flows in the folder");
     }
 
-    /// A company that asks for nothing of its own runs the process's model,
-    /// and the row says so rather than making it look chosen.
+    /// S5h: a page loaded before S5 sends `{company, values}`; that is refused, not written into
+    /// config.toml.
     #[tokio::test]
-    async fn a_company_without_its_own_model_shows_the_process_one_as_inherited() {
+    async fn a_save_naming_an_unknown_key_is_refused_and_writes_nothing() {
         let dir = tempfile::tempdir().expect("tempdir");
-        std::fs::write(
-            dir.path().join("config.toml"),
-            "[llm]\nprovider = \"openrouter\"\nemitter = { model = \"house/model\" }\n",
-        )
-        .expect("the config");
+        let before = "[llm]\nprovider = \"ollama\"\n";
+        std::fs::write(dir.path().join("config.toml"), before).expect("the config");
         let admin = admin(dir.path());
-        route(
+        let refused = save(
             &admin,
-            &request(
-                "POST",
-                "/api/company",
-                Some("the-token"),
-                r#"{"id":"acme"}"#,
-            ),
+            r#"{"company":"acme","values":{"llm.emitter.model":"theirs/model"}}"#,
         )
         .await;
-
-        let state = route(&admin, &request("GET", "/api/state", Some("the-token"), "")).await;
-        let answered: serde_json::Value = serde_json::from_slice(&state.body).expect("json");
-        let acme = &answered["summaries"][0];
-        assert_eq!(acme["model"], "house/model");
-        assert_eq!(acme["own_model"], false, "{acme}");
-    }
-
-    /// An overlay the loader refuses is reported as refused, rather than
-    /// shown with a plausible model it will never run. The page and startup
-    /// disagreeing is the failure this whole module exists to avoid.
-    #[tokio::test]
-    async fn a_company_whose_overlay_the_loader_refuses_says_so() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        std::fs::write(
-            dir.path().join("config.toml"),
-            "[llm]\nprovider = \"openrouter\"\nemitter = { model = \"house/model\" }\n",
-        )
-        .expect("the config");
-        std::fs::create_dir_all(dir.path().join("tenants")).expect("tenants");
-        // `http` is process-owned: a company that could move the endpoint
-        // could take another company's callers.
-        std::fs::write(
-            dir.path().join("tenants").join("acme.toml"),
-            "[http]\nlisten = \"0.0.0.0:9\"\n",
-        )
-        .expect("the overlay");
-        let admin = admin(dir.path());
-
-        let state = route(&admin, &request("GET", "/api/state", Some("the-token"), "")).await;
-        let answered: serde_json::Value = serde_json::from_slice(&state.body).expect("json");
-        let acme = &answered["summaries"][0];
-        assert!(acme["problem"].is_string(), "{acme}");
-        assert!(
-            acme["problem"].as_str().expect("text").contains("http"),
-            "{acme}"
+        assert_eq!(refused.status, 400, "{}", body_text(&refused));
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("config.toml")).expect("reads"),
+            before
         );
-        assert_eq!(acme["reach"], serde_json::json!([]));
     }
 
     /// S5g: saves that arrive together each read the file the last one wrote, so neither change
@@ -2292,21 +1562,16 @@ provider = \"ollama\"
     #[tokio::test]
     async fn a_library_reference_that_would_leave_the_directory_is_refused_at_the_save() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let admin = admin(dir.path());
-        route(
-            &admin,
-            &request(
-                "POST",
-                "/api/company",
-                Some("the-token"),
-                r#"{"id":"acme"}"#,
-            ),
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[llm]\nprovider = \"ollama\"\n",
         )
-        .await;
+        .expect("the config");
+        let admin = admin(dir.path());
 
         for body in [
-            r#"{"company":"acme","values":{"library.persona":"../../../secrets"}}"#,
-            r#"{"company":"acme","values":{"library.modules":["ok","../escape"]}}"#,
+            r#"{"values":{"library.persona":"../../../secrets"}}"#,
+            r#"{"values":{"library.modules":["ok","../escape"]}}"#,
         ] {
             let refused = route(
                 &admin,
@@ -2315,8 +1580,7 @@ provider = \"ollama\"
             .await;
             assert_eq!(refused.status, 400, "{body}");
         }
-        let text = std::fs::read_to_string(dir.path().join("tenants").join("acme.toml"))
-            .expect("the overlay");
+        let text = std::fs::read_to_string(dir.path().join("config.toml")).expect("config.toml");
         assert!(!text.contains(".."), "nothing was written: {text}");
     }
 
@@ -2351,65 +1615,6 @@ provider = \"ollama\"
         )
         .await;
         assert_eq!(escape.status, 400);
-    }
-
-    /// A company whose overlay is not a configuration at all still gets a
-    /// row. It is the one somebody has to open and fix, and a list built
-    /// only from the overlays that loaded would leave it with nothing to
-    /// click and no hint that it exists.
-    #[tokio::test]
-    async fn a_company_whose_overlay_does_not_parse_still_has_a_row() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        std::fs::write(
-            dir.path().join("config.toml"),
-            "[llm]\nprovider = \"openrouter\"\n",
-        )
-        .expect("the config");
-        std::fs::create_dir_all(dir.path().join("tenants")).expect("tenants");
-        // Valid TOML, and not a configuration.
-        std::fs::write(
-            dir.path().join("tenants").join("beta.toml"),
-            "[llm]\nprovider = 5\n",
-        )
-        .expect("the overlay");
-        let admin = admin(dir.path());
-
-        let state = route(&admin, &request("GET", "/api/state", Some("the-token"), "")).await;
-        let answered: serde_json::Value = serde_json::from_slice(&state.body).expect("json");
-        let rows = answered["summaries"].as_array().expect("summaries");
-        assert_eq!(
-            rows.len(),
-            1,
-            "the broken company still has a row: {rows:?}"
-        );
-        assert_eq!(rows[0]["id"], "beta");
-        assert!(rows[0]["problem"].is_string(), "{}", rows[0]);
-    }
-
-    /// A company that names a provider and no model runs that provider's
-    /// default, which is not the process's model. Calling it inherited
-    /// would print a caption naming a model the process does not run.
-    #[tokio::test]
-    async fn a_company_that_names_only_a_provider_is_not_called_inherited() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        std::fs::write(
-            dir.path().join("config.toml"),
-            "[llm]\nprovider = \"openrouter\"\n",
-        )
-        .expect("the config");
-        std::fs::create_dir_all(dir.path().join("tenants")).expect("tenants");
-        std::fs::write(
-            dir.path().join("tenants").join("acme.toml"),
-            "[llm]\nprovider = \"mistral\"\n",
-        )
-        .expect("the overlay");
-        let admin = admin(dir.path());
-
-        let state = route(&admin, &request("GET", "/api/state", Some("the-token"), "")).await;
-        let answered: serde_json::Value = serde_json::from_slice(&state.body).expect("json");
-        let acme = &answered["summaries"][0];
-        assert_eq!(acme["model"], "mistral-small-latest");
-        assert_eq!(acme["own_model"], true, "{acme}");
     }
 
     /// T2.4 / H3. The id is the first segment of every session id the
@@ -2509,23 +1714,6 @@ page_url = "https://www.shop.example"
             shop["referenced_by"][0]["path"], "datastore.source.key_env",
             "{shop}"
         );
-
-        // With a company, the base section is that company's, and its own key wins.
-        std::fs::create_dir_all(dir.path().join("tenants")).expect("tenants");
-        std::fs::write(
-            dir.path().join("tenants").join("acme.toml"),
-            "[store]\npath = \"ns-acme.sqlite\"\n[datastore]\nkey_env = \"NS_TEST_ADMIN_ACME_SEARCH\"\n",
-        )
-        .expect("the overlay");
-        let vault = route(&admin, &request("GET", "/api/vault", Some("the-token"), "")).await;
-        let answered: serde_json::Value = serde_json::from_slice(&vault.body).expect("json");
-        let theirs = vault_entry(&answered, "NS_TEST_ADMIN_ACME_SEARCH");
-        assert_eq!(theirs["companies"], serde_json::json!(["acme"]), "{theirs}");
-        assert_eq!(
-            theirs["used_for"],
-            serde_json::json!(["acme's product search key"]),
-            "{theirs}"
-        );
     }
 
     /// UI-4. A half-filled `[datastore]` is refused with the datastore crate's own message, the
@@ -2618,22 +1806,15 @@ page_url = "https://www.shop.example"
         assert!(!cfg.router.enabled, "{text}");
     }
 
-    /// UI-4. The router, pointer and recall are a company's and go to its file; `[models]` is the
-    /// process's and a company file never takes it.
+    /// UI-4, S5h. The router, pointer and recall save into config.toml, the one file there is.
     #[tokio::test]
-    async fn router_pointer_and_recall_save_to_the_company_file_and_models_does_not() {
+    async fn router_pointer_and_recall_save_to_config_toml() {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(
             dir.path().join("config.toml"),
             "[llm]\nprovider = \"ollama\"\n",
         )
         .expect("the config");
-        std::fs::create_dir_all(dir.path().join("tenants")).expect("tenants");
-        std::fs::write(
-            dir.path().join("tenants").join("acme.toml"),
-            "[store]\npath = \"ns-acme.sqlite\"\n",
-        )
-        .expect("the overlay");
         let admin = admin(dir.path());
 
         let saved = route(
@@ -2642,7 +1823,7 @@ page_url = "https://www.shop.example"
                 "POST",
                 "/api/settings",
                 Some("the-token"),
-                r#"{"company":"acme","values":{
+                r#"{"values":{
                     "router.enabled":false,
                     "pointer.addr":"127.0.0.1:7373",
                     "pointer.messages":true,
@@ -2657,38 +1838,9 @@ page_url = "https://www.shop.example"
             "{}",
             String::from_utf8_lossy(&saved.body)
         );
-        let theirs =
-            std::fs::read_to_string(dir.path().join("tenants").join("acme.toml")).expect("reads");
-        assert!(theirs.contains("addr = \"127.0.0.1:7373\""), "{theirs}");
-        assert!(theirs.contains("coarse_k = 12"), "{theirs}");
         let base = std::fs::read_to_string(dir.path().join("config.toml")).expect("reads");
-        assert!(!base.contains("pointer"), "{base}");
-
-        let refused = route(
-            &admin,
-            &request(
-                "POST",
-                "/api/settings",
-                Some("the-token"),
-                r#"{"company":"acme","values":{"models.enabled":true}}"#,
-            ),
-        )
-        .await;
-        assert_eq!(refused.status, 400);
-        let refused = route(
-            &admin,
-            &request(
-                "POST",
-                "/api/settings",
-                Some("the-token"),
-                r#"{"values":{"router.enabled":false}}"#,
-            ),
-        )
-        .await;
-        assert_eq!(
-            refused.status, 400,
-            "with a company, config.toml does not take a company's field"
-        );
+        assert!(base.contains("addr = \"127.0.0.1:7373\""), "{base}");
+        assert!(base.contains("coarse_k = 12"), "{base}");
     }
 
     /// The test chat's classifier key is in the Keys data though no config names it (U-D4).
@@ -2717,44 +1869,6 @@ page_url = "https://www.shop.example"
             "{jev}"
         );
         assert_eq!(jev["shared"], false, "{jev}");
-    }
-
-    /// The test chat reading a key a company names does not make that key shared: the line is a
-    /// listing, not an owner.
-    #[tokio::test]
-    async fn the_test_chat_line_does_not_make_a_company_key_shared() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        std::fs::write(
-            dir.path().join("config.toml"),
-            "[llm]\nprovider = \"ollama\"\n",
-        )
-        .expect("the config");
-        std::fs::create_dir_all(dir.path().join("tenants")).expect("tenants");
-        std::fs::write(
-            dir.path().join("tenants").join("acme.toml"),
-            "[store]\npath = \"ns-acme.sqlite\"\n\
-             [llm]\nprovider = \"openrouter\"\napi_key_env = \"OPENROUTER_API_KEY\"\n",
-        )
-        .expect("the overlay");
-        let admin = admin(dir.path());
-
-        let vault = route(&admin, &request("GET", "/api/vault", Some("the-token"), "")).await;
-        let answered: serde_json::Value =
-            serde_json::from_slice(&vault.body).expect("the vault is json");
-        let entries = answered["entries"].as_array().expect("entries");
-        let key = entries
-            .iter()
-            .find(|e| e["name"] == "OPENROUTER_API_KEY")
-            .expect("the key");
-        assert_eq!(key["companies"], serde_json::json!(["acme"]), "{key}");
-        assert_eq!(key["process"], false, "{key}");
-        assert_eq!(key["shared"], false, "{key}");
-        assert!(
-            key["used_for"]
-                .as_array()
-                .is_some_and(|u| u.iter().any(|w| w == "test chat classifier (Jev)")),
-            "{key}"
-        );
     }
 
     #[test]

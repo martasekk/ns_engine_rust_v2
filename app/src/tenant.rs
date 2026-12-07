@@ -7,27 +7,16 @@
 //! rather than two: a bad bot id, a missing persona, module or flow, and a catalogue section that
 //! does not check are all refused here, each naming the bot and the file, rather than silently
 //! defaulted.
-//!
-//! The company overlays (`tenants/<id>.toml`) are still read here, by `ns-app admin` alone.
 
 use crate::config::{AppConfig, EvolutionSection};
 use std::path::Path;
 
-/// Where the company overlays are, relative to the working directory. Only `ns-app admin` reads
-/// them; nothing that runs the config looks for the folder.
-// shortcut: company overlays only ns-app admin still reads; S5h deletes them.
-// Kept for the admin alone: PROCESS_OWNED, holds, load_one, load_overlay, overlay, names_a_library_persona, and the overlay
-// argument of resolve_datastore and datastore_of.
-pub(crate) const TENANT_DIR: &str = "tenants";
-
-/// The shared library, beside `tenants/`. A persona is prose; a module is a
+/// The shared library, beside `config.toml`. A persona is prose; a module is a
 /// file of `[[http_component]]` entries — literally the TOML you would
-/// otherwise paste into each company's overlay.
+/// otherwise paste into each bot's config.
 ///
-/// Files, and not a database, for the reason the overlays are files: a file
-/// is reviewable and diffable, and the answer that made the tenant set
-/// legible should not be given up the first time something else needs
-/// storing.
+/// Files, and not a database: a file is reviewable and diffable, as
+/// `config.toml` is.
 pub(crate) const PERSONA_DIR: &str = "personas";
 pub(crate) const MODULE_DIR: &str = "modules";
 /// Where each listed bot's own files live, relative to the working directory: `bots/<id>/`.
@@ -70,36 +59,6 @@ pub(crate) fn valid_library_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-/// The keys the process owns and an overlay may therefore not set, as dotted
-/// paths into the config. `[models]` is the local model service this box runs;
-/// everything under `[serve]` named here belongs to the one socket the
-/// process listens on — its address, the token it accepts, how it decides
-/// who a caller is, and how long a silent client has. A company that could
-/// set any of them could take the shard's other tenants off the air, or
-/// downgrade the whole listener to a shared token it knows (plan A6).
-///
-/// `[engine] shard_worker_slots` is the ceiling on turns running at once
-/// across every tenant (plan B6): a company sets how many turns *it* runs at
-/// once, but raising the shard's would spend the others' concurrency.
-///
-/// `[auth]` is absent: an overlay may still set it, though `serve` has read
-/// one key set from `config.toml` since S3. The wire trace has no config
-/// key at all — it is `NS_TRACE`, read by the process — so there is nothing
-/// here to refuse for it.
-///
-/// Since S3 only the admin's overlay check applies this list: a `[[bots]]`
-/// entry cannot carry a shared section at all (`BotSection` denies unknown
-/// fields).
-const PROCESS_OWNED: [&str; 7] = [
-    "http",
-    "models",
-    "serve.listen",
-    "serve.token_env",
-    "serve.auth",
-    "serve.hello_timeout_ms",
-    "engine.shard_worker_slots",
-];
-
 /// One bot, resolved: the id it is addressed by and the config a factory
 /// builds its engine from.
 pub(crate) struct BotConfig {
@@ -116,22 +75,6 @@ pub(crate) struct BotConfig {
 pub(crate) enum TenantError {
     /// The shared `config.toml` does not parse. No tenant is loadable.
     Base(String),
-    /// A tenant was named and its overlay is not there. Never defaulted: a
-    /// company whose file is missing would otherwise run on another
-    /// company's persona and another company's store.
-    Missing { tenant: String, path: String },
-    /// The overlay is not parseable TOML, or does not fit the config shape.
-    Malformed {
-        tenant: String,
-        path: String,
-        detail: String,
-    },
-    /// The overlay set a key the process owns.
-    ProcessOwned {
-        tenant: String,
-        path: String,
-        key: String,
-    },
     /// H5. The overlay names a persona or a module the library does not
     /// hold. Refused here rather than started without it: a company whose
     /// persona silently failed to load would answer in the base's voice,
@@ -189,21 +132,6 @@ impl std::fmt::Display for TenantError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Base(e) => write!(f, "config.toml: {e}"),
-            Self::Missing { tenant, path } => write!(
-                f,
-                "tenant {tenant:?}: {path} is missing — a tenant is its overlay, \
-                 and a missing one is refused rather than defaulted to the base config."
-            ),
-            Self::Malformed {
-                tenant,
-                path,
-                detail,
-            } => write!(f, "tenant {tenant:?}: {path}: {detail}"),
-            Self::ProcessOwned { tenant, path, key } => write!(
-                f,
-                "tenant {tenant:?}: {path}: {key} is owned by the process and cannot be \
-                 set per tenant."
-            ),
             Self::MissingFromLibrary {
                 tenant,
                 kind,
@@ -242,52 +170,6 @@ impl std::fmt::Display for TenantError {
 }
 
 impl std::error::Error for TenantError {}
-
-/// One tenant: the base config with `<dir>/<id>.toml` laid over it.
-pub(crate) fn load_one(base_text: &str, root: &Path, id: &str) -> Result<BotConfig, TenantError> {
-    let path = root.join(TENANT_DIR).join(format!("{id}.toml"));
-    let shown = path.display().to_string();
-    let overlay_text = std::fs::read_to_string(&path).map_err(|_| TenantError::Missing {
-        tenant: id.to_string(),
-        path: shown,
-    })?;
-    load_overlay(base_text, &overlay_text, root, id)
-}
-
-/// One tenant from an overlay already in hand: [`load_one`] after the read,
-/// and what the settings page runs on an overlay before it writes it.
-///
-/// The company's own flows (`tenants/<id>/flows/`) are not looked at here, only in [`load_one`]:
-/// a company whose flows keep it from starting can still have its settings saved, and startup is
-/// where it is refused (owner, 2 Dec 2026, flow-switching plan FS-1).
-pub(crate) fn load_overlay(
-    base_text: &str,
-    overlay_text: &str,
-    root: &Path,
-    id: &str,
-) -> Result<BotConfig, TenantError> {
-    let shown = root
-        .join(TENANT_DIR)
-        .join(format!("{id}.toml"))
-        .display()
-        .to_string();
-    let mut app = overlay(base_text, overlay_text, id, &shown)?;
-    // Whichever level asked for the persona is the level whose own `[persona] text` gets to
-    // override it.
-    let asked = if names_a_library_persona(overlay_text) {
-        overlay_text
-    } else {
-        base_text
-    };
-    resolve_library(&mut app, writes_its_own_persona(asked), root, None, id)?;
-    app.datastore = resolve_datastore(base_text, Some(overlay_text), id)?;
-    Ok(BotConfig {
-        id: id.to_string(),
-        whatsapp_numbers: own_number(&app),
-        web: true,
-        app,
-    })
-}
 
 /// A `[[bots]]` entry's `model` over config.toml's `[llm]` (single-company plan, S5b).
 ///
@@ -329,15 +211,13 @@ pub(crate) fn apply_bot_model(llm: &mut crate::config::LlmConfig, model: &str) {
 /// over it: a field left out takes the file's value, `modules` replaces `[library] modules`, and a
 /// bot that sets either persona field decides its persona, `persona_text` beating `persona`. Each
 /// listed bot gets its own learned and ledger files, `<stem>.<id>.<ext>` of `[evolution]`'s.
-///
-/// `tenants/` is not looked at.
 pub(crate) fn load_bots(base_text: &str, root: &Path) -> Result<Vec<BotConfig>, TenantError> {
     let mut base = AppConfig::parse(base_text).map_err(TenantError::Base)?;
     let bots = std::mem::take(&mut base.bots);
     if bots.is_empty() {
         let id = crate::DEFAULT_BOT;
         resolve_library(&mut base, writes_its_own_persona(base_text), root, None, id)?;
-        base.datastore = resolve_datastore(base_text, None, id)?;
+        base.datastore = datastore_of(base_text, id)?;
         // The implicit bot too learns only from its own sessions (`local/...`; S4).
         base.evolution.session_prefix = Some(format!("{id}/"));
         let whatsapp_numbers = own_number(&base);
@@ -376,7 +256,7 @@ pub(crate) fn load_bots(base_text: &str, root: &Path) -> Result<Vec<BotConfig>, 
         }
     }
     // One read of the shared catalogue: it is the same section for every bot.
-    let datastore = resolve_datastore(base_text, None, &bots[0].id)?;
+    let datastore = datastore_of(base_text, &bots[0].id)?;
     let base_keeps_its_persona = writes_its_own_persona(base_text);
     let mut set = Vec::with_capacity(bots.len());
     for (i, bot) in bots.into_iter().enumerate() {
@@ -543,29 +423,11 @@ fn with_bot_id(path: &str, id: &str) -> String {
     }
 }
 
-/// DS-7: the company's `[datastore]`, read by `crates/datastore`'s own code
-/// (plan Q12) from the base text and the overlay's, laid one over the other by
-/// [`datastore_of`]. `None` when neither file has the section.
-fn resolve_datastore(
-    base_text: &str,
-    overlay_text: Option<&str>,
-    id: &str,
-) -> Result<Option<nsdatastore::DatastoreConfig>, TenantError> {
-    let has_section =
-        |text: &str| toml::from_str::<toml::Table>(text).is_ok_and(|t| t.contains_key("datastore"));
-    if !has_section(base_text) && !overlay_text.is_some_and(has_section) {
-        return Ok(None);
-    }
-    datastore_of(base_text, overlay_text, id)
-}
-
-/// The `[datastore]` of the base text with the overlay's laid over it by
-/// [`merge`], read by `crates/datastore`'s own code. `None` when neither text
-/// has the section. `index_prefix` defaults to `local` for every company.
-/// A failure names the company `id`.
+/// DS-7: config.toml's `[datastore]`, read by `crates/datastore`'s own code
+/// (plan Q12). `None` when the file has no such section. `index_prefix`
+/// defaults to `local`. A failure names the bot `id`.
 pub(crate) fn datastore_of(
     base: &str,
-    overlay: Option<&str>,
     id: &str,
 ) -> Result<Option<nsdatastore::DatastoreConfig>, TenantError> {
     let fail = |detail: String| TenantError::Datastore {
@@ -577,18 +439,7 @@ pub(crate) fn datastore_of(
             .map_err(|e: toml::de::Error| fail(format!("{what}: {}", e.message())))?;
         Ok(whole.remove("datastore"))
     };
-    let mut merged = section_of(base, "config")?;
-    let over = match overlay {
-        Some(text) => section_of(text, "tenant overlay")?,
-        None => None,
-    };
-    if let Some(over) = over {
-        match &mut merged {
-            Some(slot) => merge(slot, over),
-            None => merged = Some(over),
-        }
-    }
-    let Some(section) = merged else {
+    let Some(section) = section_of(base, "config")? else {
         return Ok(None);
     };
     let mut whole = toml::Table::new();
@@ -780,18 +631,12 @@ pub(crate) fn check_module(text: &str) -> Result<usize, String> {
     Ok(module.http_components.len())
 }
 
-/// Whether this overlay writes a persona of its own, as opposed to
-/// inheriting the base's. Read off the overlay's own text for the reason in
-/// [`resolve_library`].
+/// Whether this text writes a persona of its own (`[persona] text`), as opposed to leaving it
+/// to the default. Read off the text itself for the reason in [`resolve_library`].
 fn writes_its_own_persona(text: &str) -> bool {
     reads(text, "persona", "text")
         .and_then(|v| v.as_str().map(|t| !t.trim().is_empty()))
         .unwrap_or(false)
-}
-
-/// Whether this level is the one that named a library persona.
-fn names_a_library_persona(text: &str) -> bool {
-    reads(text, "library", "persona").is_some()
 }
 
 fn reads(text: &str, table: &str, key: &str) -> Option<toml::Value> {
@@ -800,76 +645,6 @@ fn reads(text: &str, table: &str, key: &str) -> Option<toml::Value> {
         .get(table)?
         .get(key)
         .cloned()
-}
-
-/// The merge itself.
-///
-/// **Rule.** A key absent from the overlay keeps the base's value; a key
-/// present in the overlay replaces it. Tables merge key by key, recursively,
-/// so `[llm.emitter] model = ...` leaves the base's `[llm] base_url` alone.
-/// Every other value, arrays included, replaces wholesale: a tenant's
-/// `[[http_component]]` list is the tools that company has, not the shared
-/// list with more appended, and there is no way to remove an inherited
-/// element from a list you can only add to.
-fn overlay(
-    base_text: &str,
-    overlay_text: &str,
-    id: &str,
-    shown: &str,
-) -> Result<AppConfig, TenantError> {
-    let mut merged: toml::Value =
-        toml::from_str(base_text).map_err(|e| TenantError::Base(e.to_string()))?;
-    let over: toml::Value = toml::from_str(overlay_text).map_err(|e| TenantError::Malformed {
-        tenant: id.to_string(),
-        path: shown.to_string(),
-        detail: e.to_string(),
-    })?;
-    for key in PROCESS_OWNED {
-        if holds(&over, key) {
-            return Err(TenantError::ProcessOwned {
-                tenant: id.to_string(),
-                path: shown.to_string(),
-                key: key.to_string(),
-            });
-        }
-    }
-    merge(&mut merged, over);
-    merged
-        .try_into()
-        .map_err(|e: toml::de::Error| TenantError::Malformed {
-            tenant: id.to_string(),
-            path: shown.to_string(),
-            detail: e.to_string(),
-        })
-}
-
-/// Whether a dotted path is set in this document at all.
-fn holds(value: &toml::Value, dotted: &str) -> bool {
-    let mut cur = value;
-    for part in dotted.split('.') {
-        match cur.get(part) {
-            Some(next) => cur = next,
-            None => return false,
-        }
-    }
-    true
-}
-
-/// Tables key by key; everything else replaces.
-fn merge(base: &mut toml::Value, over: toml::Value) {
-    match (base, over) {
-        (toml::Value::Table(b), toml::Value::Table(o)) => {
-            for (k, v) in o {
-                match b.get_mut(&k) {
-                    Some(slot) => merge(slot, v),
-                    None => {
-                        b.insert(k, v);
-                    }
-                }
-            }
-        }
-        (slot, v) => *slot = v,
-    }
 }
 
 #[cfg(test)]
@@ -887,17 +662,6 @@ mod tests {
         base_url = "https://shared.example"
     "#;
 
-    /// Write a tenant set under a scratch root and hand back the root.
-    fn tenants(files: &[(&str, &str)]) -> tempfile::TempDir {
-        let dir = tempfile::tempdir().expect("tempdir");
-        std::fs::create_dir(dir.path().join(TENANT_DIR)).expect("tenants dir");
-        for (id, text) in files {
-            std::fs::write(dir.path().join(TENANT_DIR).join(format!("{id}.toml")), text)
-                .expect("overlay");
-        }
-        dir
-    }
-
     /// `base` with one `[[bots]]` entry per `(id, the entry's other lines)`.
     fn with_bots(base: &str, bots: &[(&str, &str)]) -> String {
         let mut text = base.to_string();
@@ -907,7 +671,7 @@ mod tests {
         text
     }
 
-    /// Put a file in the shared library beside `tenants/`.
+    /// Put a file in the shared library beside `config.toml`.
     fn library(root: &Path, kind: &str, name: &str, text: &str) {
         let dir = root.join(kind);
         std::fs::create_dir_all(&dir).expect("library dir");
@@ -1416,144 +1180,6 @@ mod tests {
         assert_eq!(set[0].app.serve.listen, default.serve.listen);
     }
 
-    /// The merge rule, in the direction that matters: what the overlay does
-    /// not mention it inherits, and a table it does mention keeps the base's
-    /// other keys.
-    #[test]
-    fn an_absent_overlay_key_keeps_the_base_value() {
-        let root = tenants(&[(
-            "acme",
-            "[persona]\ntext = \"acme's own persona\"\n[store]\npath = \"ns-acme.sqlite\"\n",
-        )]);
-        let set = [load_one(BASE, root.path(), "acme").expect("one overlay")];
-        assert_eq!(set.len(), 1);
-        let t = &set[0];
-        assert_eq!(t.id, "acme");
-        // Present: replaced.
-        assert_eq!(t.app.persona.text, "acme's own persona");
-        assert_eq!(t.app.store.path, "ns-acme.sqlite");
-        // Absent: the base's, not the serde default.
-        assert_eq!(t.app.memory.window_turns, 7);
-        assert_eq!(
-            t.app.llm.base_url.as_deref(),
-            Some("https://shared.example")
-        );
-    }
-
-    /// A tenant named with no overlay is refused, with the tenant and the
-    /// file in the message. Silently falling back to the base config would
-    /// run that company on another company's persona and store.
-    #[test]
-    fn a_missing_tenant_overlay_is_refused_by_name() {
-        let root = tenants(&[]);
-        let err = match load_one(BASE, root.path(), "acme") {
-            Err(e) => e.to_string(),
-            Ok(_) => panic!("a missing overlay must be refused"),
-        };
-        assert!(err.contains("acme"), "{err}");
-        assert!(err.contains("acme.toml"), "{err}");
-    }
-
-    /// The same for an overlay that is there and will not load, in both
-    /// senses: not TOML at all, and TOML of the wrong shape.
-    #[test]
-    fn a_malformed_tenant_overlay_is_refused_by_name() {
-        let root = tenants(&[("acme", "[persona\ntext = \"unclosed table header\"")]);
-        let err = match load_one(BASE, root.path(), "acme") {
-            Err(e) => e.to_string(),
-            Ok(_) => panic!("unparseable TOML must be refused"),
-        };
-        assert!(err.contains("acme"), "{err}");
-        assert!(err.contains("acme.toml"), "{err}");
-
-        let root = tenants(&[("beta", "[memory]\nwindow_turns = \"seven\"\n")]);
-        let err = match load_one(BASE, root.path(), "beta") {
-            Err(e) => e.to_string(),
-            Ok(_) => panic!("a wrongly typed key must be refused"),
-        };
-        assert!(err.contains("beta"), "{err}");
-        assert!(err.contains("beta.toml"), "{err}");
-        assert!(err.contains("window_turns"), "{err}");
-    }
-
-    /// What the process owns, an overlay may not move: a tenant that could
-    /// name the listen address could take the shard's other tenants off the
-    /// air, and `[models]` is this box's service, not this company's.
-    #[test]
-    fn an_overlay_naming_a_process_owned_key_is_refused() {
-        for (key, text) in [
-            ("serve.listen", "[serve]\nlisten = \"0.0.0.0:9999\"\n"),
-            ("models", "[models]\nenabled = true\n"),
-            ("serve.token_env", "[serve]\ntoken_env = \"ACME_TOKEN\"\n"),
-            ("serve.auth", "[serve]\nauth = \"shared\"\n"),
-            (
-                "serve.hello_timeout_ms",
-                "[serve]\nhello_timeout_ms = 60000\n",
-            ),
-        ] {
-            let root = tenants(&[("acme", text)]);
-            let err = match load_one(BASE, root.path(), "acme") {
-                Err(e) => e.to_string(),
-                Ok(_) => panic!("{key} is not overlayable"),
-            };
-            assert!(err.contains("acme"), "{err}");
-            assert!(err.contains(key), "{err}");
-        }
-    }
-
-    /// Plan A6, the one worth naming on its own. `serve.token_env` is the
-    /// variable the *listener* reads: an overlay that could point it
-    /// somewhere else would choose the token every other company's clients
-    /// must present. `[auth]` is the other side of the same line — the keys
-    /// that say who a caller is are the company's, and are overlayable.
-    #[test]
-    fn an_overlay_naming_serve_token_env_is_refused() {
-        let root = tenants(&[("acme", "[serve]\ntoken_env = \"ACME_TOKEN\"\n")]);
-        let err = match load_one(BASE, root.path(), "acme") {
-            Err(e) => e.to_string(),
-            Ok(_) => panic!("a tenant may not name the listener's token"),
-        };
-        assert!(err.contains("acme"), "{err}");
-        assert!(err.contains("serve.token_env"), "{err}");
-
-        let root = tenants(&[(
-            "acme",
-            "[store]\npath = \"ns-acme.sqlite\"\n\
-             [auth]\nsigning_key_envs = [\"ACME_SIGNING_KEY\"]\niat_floor = 1700000000\n",
-        )]);
-        let set = [load_one(BASE, root.path(), "acme").expect("[auth] is the company's")];
-        assert_eq!(set[0].app.auth.signing_key_envs, ["ACME_SIGNING_KEY"]);
-        assert_eq!(set[0].app.auth.iat_floor, 1_700_000_000);
-    }
-
-    /// Plan B6. A company sets how many turns *it* runs at once; the ceiling
-    /// for the whole shard is the process's, and an overlay that could raise
-    /// it would spend every other company's concurrency.
-    #[test]
-    fn an_overlay_naming_the_shard_cap_is_refused() {
-        let root = tenants(&[(
-            "acme",
-            "[engine]\nmax_iterations = 5\nmax_emit_retries = 3\nshard_worker_slots = 512\n",
-        )]);
-        let err = match load_one(BASE, root.path(), "acme") {
-            Err(e) => e.to_string(),
-            Ok(_) => panic!("a tenant may not set the shard's ceiling"),
-        };
-        assert!(err.contains("acme"), "{err}");
-        assert!(err.contains("engine.shard_worker_slots"), "{err}");
-
-        // Its own slots, both knobs, stay the company's to set.
-        let root = tenants(&[(
-            "acme",
-            "[store]\npath = \"ns-acme.sqlite\"\n\
-             [engine]\nmax_iterations = 5\nmax_emit_retries = 3\n\
-             worker_slots = 2\nserve_worker_slots = 7\n",
-        )]);
-        let set = [load_one(BASE, root.path(), "acme").expect("its own slots are overlayable")];
-        assert_eq!(set[0].app.engine.slots_for(false).unwrap(), 2);
-        assert_eq!(set[0].app.engine.slots_for(true).unwrap(), 7);
-    }
-
     // ---- DS-7: [datastore], read through crates/datastore ----
 
     const DATASTORE: &str = r#"
@@ -1597,57 +1223,6 @@ mod tests {
         let bare = tempfile::tempdir().expect("tempdir");
         let t = load_bots(BASE, bare.path()).expect("loads").remove(0);
         assert!(t.app.datastore.is_none());
-    }
-
-    #[test]
-    fn the_tenant_overlay_wins_over_the_base_datastore() {
-        let root = tenants(&[
-            (
-                "acme",
-                "[datastore]\nindex_prefix = \"acme_shop\"\nkeep_sold_days = 3\n\
-                 [datastore.source]\norder_lines = true\n",
-            ),
-            ("beta", "[persona]\ntext = \"beta\"\n"),
-        ]);
-        // One at a time: the two share the base's store path, which the set
-        // refuses and which is not what this test is about.
-        let base = format!("{BASE}{DATASTORE}");
-        let set = [
-            load_one(&base, root.path(), "acme").expect("acme loads"),
-            load_one(&base, root.path(), "beta").expect("beta loads"),
-        ];
-        let acme = set[0].app.datastore.as_ref().expect("acme's");
-        assert_eq!(acme.index_prefix.as_str(), "acme_shop");
-        assert_eq!(acme.keep_sold_days, 3);
-        // Absent from the overlay: the base's.
-        assert_eq!(acme.url, "http://127.0.0.1:7700");
-        let nsdatastore::SourceConfig::PrestaShop(source) = &acme.source;
-        assert_eq!(source.order_lines(), nsdatastore::OrderLines::On);
-        // A company with nothing to say about it gets the base's, on the default prefix.
-        let beta = set[1].app.datastore.as_ref().expect("beta's");
-        assert_eq!(beta.index_prefix.as_str(), "local");
-        assert_eq!(beta.keep_sold_days, 7);
-    }
-
-    #[test]
-    fn a_datastore_only_in_one_overlay_reaches_that_company_alone() {
-        let root = tenants(&[
-            ("acme", DATASTORE),
-            ("beta", "[persona]\ntext = \"beta\"\n"),
-        ]);
-        let set = [
-            load_one(BASE, root.path(), "acme").expect("acme loads"),
-            load_one(BASE, root.path(), "beta").expect("beta loads"),
-        ];
-        assert_eq!(
-            set[0]
-                .app
-                .datastore
-                .as_ref()
-                .map(|d| d.index_prefix.as_str()),
-            Some("local")
-        );
-        assert!(set[1].app.datastore.is_none());
     }
 
     #[test]

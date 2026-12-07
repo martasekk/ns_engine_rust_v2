@@ -41,10 +41,8 @@ pub(crate) enum Kind {
 
 /// Which file a field writes.
 ///
-/// Not the overlay loader's notion of process-owned (`tenant::PROCESS_OWNED`,
-/// seven keys a company file in `tenants/` may never set; these pages still
-/// write those files until S5): most `Process` fields here are the value in
-/// `config.toml` that every company file inherits unless it says otherwise. The allowlist is keyed by (owner, path), so the same path
+/// Every field is written into `config.toml` (S5h): most `Process` fields
+/// here are the value every bot shares. The allowlist is keyed by (owner, path), so the same path
 /// can be both: `llm.provider` as the company's own choice and as the
 /// default under it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -531,9 +529,8 @@ pub(crate) const SECTIONS: &[Section] = &[
             ),
         ],
     },
-    // `[datastore]` and `[router]` may be set in a company file: neither is in `tenant::PROCESS_OWNED`,
-    // and its `[datastore]` is laid over config.toml's key by key (`tenant::datastore_of`). At runtime
-    // every bot reads config.toml's one `[datastore]` (S3).
+    // `[datastore]` and `[router]` are config.toml's: every bot reads its one `[datastore]` (S3,
+    // `tenant::datastore_of`).
     Section {
         tab: Tab::Connectors,
         shown: Shown::Always,
@@ -892,8 +889,7 @@ pub(crate) const SECTIONS: &[Section] = &[
         )],
     },
     // `[recall]` is read by each engine (`factory.rs`, the engine's `recall_hybrid`); `[models]` is the
-    // one local model service this machine runs, which a company file may not set
-    // (`tenant::PROCESS_OWNED`).
+    // one local model service this machine runs.
     Section {
         tab: Tab::Advanced,
         shown: Shown::Always,

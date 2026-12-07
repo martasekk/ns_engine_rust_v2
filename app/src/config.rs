@@ -84,7 +84,7 @@ pub struct AppConfig {
     /// `[datastore]` — this company's searchable catalogue (public datastore
     /// plan, DS-7). Read by `nsdatastore::DatastoreConfig` and never by serde
     /// here, so the importer and the chatbot cannot read one section two ways
-    /// (Q12); filled in by `tenant::load_bots` and `tenant::load_overlay`, like
+    /// (Q12); filled in by `tenant::load_bots`, like
     /// `resolved_flow`. `None` means no catalogue tools.
     #[serde(skip)]
     pub datastore: Option<nsdatastore::DatastoreConfig>,
