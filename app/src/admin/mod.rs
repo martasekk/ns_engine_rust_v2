@@ -233,7 +233,8 @@ async fn route(admin: &Arc<Admin>, request: &Request) -> Response {
         ("POST", "/api/library") => admin.save_library(&request.body),
         ("POST", "/api/settings") => admin.save_settings(&request.body),
         ("POST", "/api/bot") => admin.add_bot(&request.body),
-        ("POST", "/api/company/rename") => refuse_rename(),
+        ("POST", "/api/bot/remove") => admin.remove_bot(&request.body),
+        ("POST", "/api/bot/rename") => refuse_rename(),
         ("POST", "/api/secret") => admin.save_secret(&request.body),
         ("POST", "/api/secret/remove") => admin.remove_secret(&request.body),
         _ => Response::refused(404),
@@ -609,6 +610,71 @@ impl Admin {
         )
     }
 
+    /// S5m: removes one `[[bots]]` entry. Its files stay on disk, listed in the reply, and adding
+    /// the id again picks them up. Removing the last one makes the process the one bot `local`
+    /// again, and its one WhatsApp number goes back to `[whatsapp] phone_number_id`. Whatever
+    /// the loader refuses afterwards is refused here, and nothing changes.
+    fn remove_bot(&self, body: &[u8]) -> Response {
+        let _saving = self.save_lock();
+        let Ok(request) = serde_json::from_slice::<BotRequest>(body) else {
+            return Response::refused(400);
+        };
+        let id = request.id.trim().to_string();
+        let path = self.config_path();
+        let mut doc = match document::read(&path) {
+            Ok(doc) => doc,
+            Err(e) => return bad_request(e.to_string()),
+        };
+        let base = match AppConfig::parse(&doc.to_string()) {
+            Ok(base) => base,
+            Err(e) => return bad_request(format!("config.toml: {e}")),
+        };
+        let removed = match document::remove_bot(&mut doc, &id) {
+            Ok(removed) => removed,
+            Err(e) => return bad_request(e.to_string()),
+        };
+        if document::bot_ids(&doc).is_empty() {
+            let numbers: Vec<String> = removed
+                .get("whatsapp_numbers")
+                .and_then(toml_edit::Item::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            match numbers.as_slice() {
+                [] => {}
+                [one] => {
+                    if let Err(e) = document::set(
+                        &mut doc,
+                        "whatsapp.phone_number_id",
+                        Setting::Text(one.clone()),
+                    ) {
+                        return bad_request(e.to_string());
+                    }
+                }
+                more => {
+                    return bad_request(format!(
+                        "{id} is the last bot and answers {} WhatsApp numbers; with no bots \
+                         config.toml answers one. Take the others off it first.",
+                        more.len()
+                    ))
+                }
+            }
+        }
+        if let Err(e) = self.would_start(&doc) {
+            return bad_request(e);
+        }
+        if let Err(e) = document::write(&path, &doc) {
+            return bad_request(e.to_string());
+        }
+        Response::json(
+            200,
+            &serde_json::json!({ "removed": id, "left_on_disk": left_by_bot(&self.root, &base, &id) }),
+        )
+    }
+
     fn save_secret(&self, body: &[u8]) -> Response {
         let _saving = self.save_lock();
         let Ok(request) = serde_json::from_slice::<SecretRequest>(body) else {
@@ -689,6 +755,26 @@ fn left_by_local(base: &AppConfig, id: &str) -> Vec<String> {
     left
 }
 
+/// What a removed bot leaves on disk (S5m): its learned file, its ledger and `bots/<id>/` when
+/// they are there, and always its conversations, kept in the one store under `<id>/`. Adding the
+/// id again picks all of it up.
+fn left_by_bot(root: &Path, base: &AppConfig, id: &str) -> Vec<String> {
+    let (learned, ledger) = crate::tenant::bot_paths(&base.evolution, id);
+    let mut left: Vec<String> = [learned, ledger]
+        .into_iter()
+        .filter(|p| root.join(p).exists())
+        .collect();
+    let own = crate::tenant::bot_flow_root(root, id);
+    if own.exists() {
+        left.push(format!("{}/{}/", crate::tenant::BOT_DIR, id));
+    }
+    left.push(format!(
+        "its conversations under {id}/, in {}",
+        base.store.path
+    ));
+    left
+}
+
 /// The flow-naming fields: their value names a directory under `flows/` or `bots/<id>/flows/`,
 /// joined onto a path like a persona's name is.
 const FLOW_PATHS: [&str; 4] = ["flow", "rest_flow", "library.flow", "library.rest_flow"];
@@ -756,21 +842,15 @@ fn bad_request(detail: String) -> Response {
     Response::json(400, &serde_json::json!({ "error": detail }))
 }
 
-/// H3. A company's id is the first segment of every session id it has ever
-/// had and the name of its store file, so a rename would leave its history
-/// addressed by a name nothing answers to. The route exists only to say
-/// that in words: the page does not offer the control, and a caller that
-/// went looking for it gets the reason rather than a bare 404.
-///
-/// Copying is not offered either — it would be the same id problem with an
-/// extra database, and the two companies would share every variable the
-/// copy inherited without either page saying so.
+/// H3, S5m (owner, 7 Dec: renaming changes only the name). A bot's id names its learned file,
+/// its ledger and `bots/<id>/`, starts every session id it has had, and is the token's `bot`
+/// claim, so changing it would leave all of that under a name nothing answers to. The route
+/// exists only to say that in words, and to point at the name, which is what Rename changes.
 fn refuse_rename() -> Response {
     bad_request(
-        "a company cannot be renamed: its id is the first segment of every session id it \
-         has ever had and the name of its store file, and neither of those follows. Add \
-         the new company and move the conversations deliberately, or keep the id and \
-         change what it is called on its persona."
+        "a bot's id cannot change: it names its learned file, its ledger and bots/<id>/, starts \
+         every session id it has had, and is what its tokens name. Rename changes its name \
+         instead (the name field), a label only this page shows."
             .to_string(),
     )
 }
@@ -925,6 +1005,8 @@ mod tests {
             ("POST", "/api/secret"),
             ("POST", "/api/secret/remove"),
             ("POST", "/api/bot"),
+            ("POST", "/api/bot/remove"),
+            ("POST", "/api/bot/rename"),
         ] {
             let refused = route(&admin, &request(method, path, None, "{}")).await;
             assert_eq!(refused.status, 401, "{method} {path}");
@@ -1625,6 +1707,98 @@ mod tests {
         assert_eq!(saved.status, 200, "{}", body_text(&saved));
     }
 
+    /// S5m: removing a bot deletes its entry alone; its learned file, ledger, own folder and
+    /// conversations stay, and the reply lists them.
+    #[tokio::test]
+    async fn removing_a_bot_leaves_its_files_and_says_which() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        bots_config(dir.path());
+        std::fs::write(dir.path().join("learned.returns.toml"), "").expect("learned");
+        std::fs::create_dir_all(dir.path().join("bots").join("returns").join("flows"))
+            .expect("its folder");
+        let admin = admin(dir.path());
+        let removed = post(&admin, "/api/bot/remove", r#"{"id":"returns"}"#).await;
+        assert_eq!(removed.status, 200, "{}", body_text(&removed));
+        let cfg = AppConfig::parse(&config_of(dir.path())).expect("loads");
+        let ids: Vec<&str> = cfg.bots.iter().map(|b| b.id.as_str()).collect();
+        assert_eq!(ids, ["sales"]);
+        assert!(dir.path().join("learned.returns.toml").is_file());
+        assert!(dir.path().join("bots").join("returns").is_dir());
+        let said = body_text(&removed);
+        assert!(said.contains("learned.returns.toml"), "{said}");
+        assert!(said.contains("bots/returns/"), "{said}");
+        assert!(said.contains("returns/"), "{said}");
+    }
+
+    /// S5m: the last bot may go: the process is the one bot `local` again, and its one WhatsApp
+    /// number goes back to `[whatsapp] phone_number_id`.
+    #[tokio::test]
+    async fn removing_the_last_bot_gives_the_number_back() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[llm]\nprovider = \"ollama\"\n[whatsapp]\naccess_token_env = \"WA_TOKEN\"\n\
+             app_secret_env = \"WA_SECRET\"\nsession_salt_env = \"WA_SALT\"\n\n\
+             [[bots]]\nid = \"sales\"\nwhatsapp_numbers = [\"1111\"]\n",
+        )
+        .expect("the config");
+        let admin = admin(dir.path());
+        let removed = post(&admin, "/api/bot/remove", r#"{"id":"sales"}"#).await;
+        assert_eq!(removed.status, 200, "{}", body_text(&removed));
+        let text = config_of(dir.path());
+        let cfg = AppConfig::parse(&text).expect("loads");
+        assert!(cfg.bots.is_empty(), "{text}");
+        assert_eq!(
+            cfg.whatsapp.expect("[whatsapp]").phone_number_id,
+            "1111",
+            "{text}"
+        );
+        let bots = crate::tenant::load_bots(&text, dir.path()).expect("the one bot loads");
+        assert_eq!(bots[0].id, crate::DEFAULT_BOT);
+    }
+
+    /// S5m: a remove that would leave `[whatsapp]` answering no number is refused, and nothing
+    /// changes.
+    #[tokio::test]
+    async fn a_remove_that_leaves_whatsapp_unanswered_is_refused_and_changes_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[llm]\nprovider = \"ollama\"\n[whatsapp]\naccess_token_env = \"WA_TOKEN\"\n\
+             app_secret_env = \"WA_SECRET\"\nsession_salt_env = \"WA_SALT\"\n\n\
+             [[bots]]\nid = \"sales\"\nwhatsapp_numbers = [\"1111\"]\n\n\
+             [[bots]]\nid = \"web_only\"\n",
+        )
+        .expect("the config");
+        let admin = admin(dir.path());
+        let before = config_of(dir.path());
+        let refused = post(&admin, "/api/bot/remove", r#"{"id":"sales"}"#).await;
+        assert_eq!(refused.status, 400);
+        assert!(
+            body_text(&refused).contains("whatsapp"),
+            "{}",
+            body_text(&refused)
+        );
+        assert_eq!(config_of(dir.path()), before);
+    }
+
+    /// S5m: a bot no entry lists cannot be removed; nothing changes.
+    #[tokio::test]
+    async fn an_unknown_bot_cannot_be_removed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        bots_config(dir.path());
+        let admin = admin(dir.path());
+        let before = config_of(dir.path());
+        let refused = post(&admin, "/api/bot/remove", r#"{"id":"nobody"}"#).await;
+        assert_eq!(refused.status, 400);
+        assert!(
+            body_text(&refused).contains("nobody"),
+            "{}",
+            body_text(&refused)
+        );
+        assert_eq!(config_of(dir.path()), before);
+    }
+
     /// S5i. The settings page writes config.toml only: it reads no company from the address or
     /// the state, sends none with a save, and offers no company to add or switch to.
     #[test]
@@ -2174,19 +2348,18 @@ provider = \"ollama\"
         assert_eq!(escape.status, 400);
     }
 
-    /// T2.4 / H3. The id is the first segment of every session id the
-    /// company has and the name of its store file. Neither follows a
-    /// rename, so there is no rename — and a caller that looks for one is
-    /// told why rather than given a 404 to guess at.
+    /// T2.4 / H3, S5m. A bot's id starts every session id it has had and names its learned
+    /// file; neither follows a change, so the id cannot change — and a caller that looks for a
+    /// way is told why, and pointed at the name, rather than given a 404 to guess at.
     #[tokio::test]
-    async fn a_company_cannot_be_renamed_and_the_refusal_says_why() {
+    async fn a_bot_s_id_cannot_be_changed_and_the_refusal_says_why() {
         let dir = tempfile::tempdir().expect("tempdir");
         let admin = admin(dir.path());
         let refused = route(
             &admin,
             &request(
                 "POST",
-                "/api/company/rename",
+                "/api/bot/rename",
                 Some("the-token"),
                 r#"{"id":"acme","to":"acme-gmbh"}"#,
             ),
@@ -2195,7 +2368,8 @@ provider = \"ollama\"
         assert_eq!(refused.status, 400);
         let said = String::from_utf8_lossy(&refused.body);
         assert!(said.contains("session id"), "{said}");
-        assert!(said.contains("store file"), "{said}");
+        assert!(said.contains("learned"), "{said}");
+        assert!(said.contains("name"), "{said}");
         // Not a setting either, so it cannot arrive through a save.
         assert!(schema::field_of(schema::Owner::Bot, "id").is_none());
     }

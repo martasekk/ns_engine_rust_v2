@@ -183,6 +183,25 @@ pub(crate) fn add_bot(doc: &mut DocumentMut, id: &str) -> Result<(), EditError> 
     Ok(())
 }
 
+/// Removes one `[[bots]]` entry (S5m), and the `bots` key with the last one. The others and every
+/// comment stay as written. Returns the entry removed.
+pub(crate) fn remove_bot(doc: &mut DocumentMut, id: &str) -> Result<Table, EditError> {
+    let bots = bots_mut(doc)?.ok_or_else(|| EditError::UnknownBot(id.to_string()))?;
+    let at = bots
+        .iter()
+        .position(|t| t.get("id").and_then(Item::as_str) == Some(id))
+        .ok_or_else(|| EditError::UnknownBot(id.to_string()))?;
+    let removed = bots
+        .get(at)
+        .cloned()
+        .ok_or_else(|| EditError::UnknownBot(id.to_string()))?;
+    bots.remove(at);
+    if bots.is_empty() {
+        doc.remove("bots");
+    }
+    Ok(removed)
+}
+
 /// The ids of config.toml's `[[bots]]`, in order; none for an inline array.
 pub(crate) fn bot_ids(doc: &DocumentMut) -> Vec<String> {
     doc.get("bots")
@@ -651,5 +670,26 @@ modules = [\"orders\"]
             set_bot(&mut d, "nobody", "model", Setting::Text("m".into())).expect_err("refused");
         assert!(err.to_string().contains("nobody"), "{err}");
         assert_eq!(d.to_string(), TWO_BOTS);
+    }
+
+    /// S5m: removing a bot takes its entry out and leaves the other bots and every comment; the
+    /// last one takes the `bots` key with it.
+    #[test]
+    fn removing_a_bot_keeps_the_others_and_the_comments() {
+        let mut d = doc(TWO_BOTS);
+        let removed = remove_bot(&mut d, "returns").expect("removed");
+        assert_eq!(removed.get("id").and_then(Item::as_str), Some("returns"));
+        let after = d.to_string();
+        assert!(after.contains("# The house model."), "{after}");
+        assert!(after.contains("# short on purpose"), "{after}");
+        assert!(after.contains("id = \"sales\""), "{after}");
+        assert!(!after.contains("returns"), "{after}");
+        remove_bot(&mut d, "sales").expect("the last");
+        let cfg = crate::config::AppConfig::parse(&d.to_string()).expect("loads");
+        assert!(cfg.bots.is_empty());
+        assert!(
+            remove_bot(&mut d, "sales").is_err(),
+            "no bot is left to remove"
+        );
     }
 }
