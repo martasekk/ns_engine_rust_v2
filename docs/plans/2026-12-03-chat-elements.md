@@ -496,6 +496,186 @@ WhatsApp's fallback (`cta_url` per product, or text). Not before DS-8's real-ind
   stays off until they are built and live-checked
 - [ ] CE-5 (WhatsApp). CE-0 not needed (C-D2 (a)); CE-6 later, with its own approval
 
+## CE-4b plan (drafted 7 Dec, waiting for the owner)
+
+State: **draft**. Findings 2, 3 and 4 of the 4 Dec live check, approved 7 Dec with the Log's options; C-D12 to C-D16
+below are what is still open. Code read on `main` at `83fe5c7` (line numbers are that commit's); nothing built or run.
+
+Scope: engine only, three files: `crates/engine/src/turn/elements.rs`, `crates/engine/src/turn/run.rs`,
+`crates/engine/tests/chat_elements.rs`. No public item, trait, dependency, config key or persisted format in any step:
+every new function is private to `nsengine::turn`, and no event kind or field is added. Out of scope: the pause
+rules in `nscore::flow`, the pages, WhatsApp (CE-5), `FlowDef::note`'s wording.
+
+Text above that this builds on and is now stale, read as corrected here:
+- "per company" in "A switch" and C-D10: `[chat]` is process-wide since the single-company work (read at
+  `app/src/factory.rs:656`); the test chat still turns elements on for itself (`app/src/admin/try_chat.rs:431`).
+  Session ids are `{bot}/{channel}/{subject}`; nothing here depends on their shape.
+- Design, Answers, "Recorded": a press's `UserSaid` is no longer the bare label (step 2).
+- Risks, "would need C-D9": step 3's line is worded so that it does not (C-D15).
+- The 4 Dec live checks ran luna; the owner's model is now OpenRouter `anthropic/claude-haiku-5.5`.
+
+### Decisions for the owner
+
+| # | Question | Recommended |
+|---|---|---|
+| C-D12 | Finding 2 names Continue. A form answered for a paused flow puts it back on the same way (`Meaning::Details { resumes: true }`) and swaps and nudges the same way | **The same rule for both**: no resume offer on a turn whose answer put a paused flow back on |
+| C-D13 | What a press is named after. Flows and actions have an id and no title: `order_status`, `forget_all` | **The id with `_` as a space**: "Not now (order status)", "Confirm (forget all)", so not the example's "forget everything". A `title` on flows and actions is a file-format and public-field change, not taken |
+| C-D14 | The form line's wording, and C-D9 | **Channel-neutral, no C-D9**: it says the details are asked for together, not that a form is drawn. True today on every channel (a channel that cannot draw the form prints "Please send: ...", `chat.rs:36`, `channel-http/src/hooks.rs:133`). CE-5 must keep that line for a form it does not draw, or take C-D9 then |
+| C-D15 | Six existing assertions change (listed in steps 1 and 2) | **Yes to each** |
+| C-D16 | The second pass's cascade (below) is not covered by finding 2 | **Leave it, look again in this live check**; a pause-rule change gets its own plan |
+
+Replay, for all three (as C-D8's fix): everything stays a pure function of the log, the flows and the labels, so new
+sessions replay clean. Test-chat sessions recorded before this diverge on replay: on `Offered` where a Continue met
+another waiting flow (step 1), and on `UserSaid` wherever Confirm, Cancel, Continue or Not now was pressed or typed
+as a number (step 2, wider than C-D8's). Production's switch was off, so no production log holds either. Step 3
+changes the prompt only: nothing `normalize` compares (`replay.rs:39-53` leaves `ModelCall` out).
+
+**The second pass's cascade (C-D16).** In conversation C nothing was pressed on the turn that went wrong: a typed
+general question left `order_status`, which waited for its own details, so the ordinary interrupt rule paused it
+(replacing the `returns` pause, one at a time) and offered it back, and the model wrote about the return. Step 1
+only acts on a turn that answered an element, so it covers conversation A's half (Continue, swap, nudge) and not
+this. Step 2 may help the text (the history then reads "Not now (returns)"), unproven. The cause is that Jev sends
+a how-to question to a flow with required details, which then waits. Options if the live check still shows it: (a) a
+flow that has stored nothing since it was put on ends instead of pausing when left, and the older pause is kept (a
+change to `FlowSet::decide` and the fold, replay changes for sets, own plan); (b) the flow's description and Jev's
+threshold, which is configuration.
+
+Invariants kept: with elements off nothing changes (step 1 needs an accepted answer, step 2 is inside `accept`, step
+3 is gated on `cfg.chat_elements`), so production prompts stay byte for byte; an answer's text is still composed from
+the engine's own offer and the log, never the client's words; `Fill.span` is untouched (details answers are not
+changed); one element per reply, Confirm, then Resume, then Details. No port is touched.
+
+Each step is one builder run and one commit on branch `ce-4b` (from `main`). Gate for each, after checking once for
+a running `cargo` or `rustc`: `cargo fmt -p ns-engine`, `cargo test -p ns-engine --target-dir ../t-ce4b -j 8`, then
+`node scripts/verify.mjs` with its output pasted. No existing assertion is edited beyond the six of C-D15; if another
+fails, stop and report. Step 1 leaves `Paused::turn_seen` (test harness) for step 3; nothing else is shared.
+
+### CE-4b-1. No resume offer on a turn that put a paused flow back on (finding 2)
+
+**Start here**
+- Read first (about 400 lines): `elements.rs:99-125` (`Meaning`), `:425-446` (`resume`); `run.rs:129-151`,
+  `:305-327`, `:840-860`, `:876-893`, `:1010-1025`, `:1318-1354` (`pause_nudge`); tests `chat_elements.rs:654-765`
+  (`Paused`), `:834-859`, `:1013-1052` (`Script`).
+- Edit, in order:
+  1. `elements.rs`, `impl Meaning`: `pub(super) fn resumes_a_paused_flow(&self) -> bool`, true for `Resume` and for
+     `Details { resumes: true, .. }` (only `Resume` if C-D12 is no).
+  2. `run.rs`: after `:151`, `let resumed = meaning.as_ref().is_some_and(elements::Meaning::resumes_a_paused_flow)`.
+     `pause_nudge` (`:1324`) gains `resumed: bool` and returns `None` first when it is set; its three callers
+     (`:311`, `:844`, `:879`) pass it. `elements::resume` and the fold are not touched.
+- Behaviour: on such a turn the note has no "was in the middle of" line and `nudged` is `None`, so `4b` (`:1010`)
+  falls through to `details_due`: the reply carries the resumed flow's form again when it has inputs (C-D8 as
+  amended, another element was shown since), else nothing. The flow that was left is still recorded `Interrupted`
+  and is still the pause for `PAUSE_TURNS` (3) turns, unoffered: its own form stays answerable, a typed return goes
+  through Jev, and the nudge for it can still come on a later turn that completes it. Simpler options not taken:
+  dropping only the buttons (the text would still ask the question), and not pausing the left flow at all (changes
+  `FlowDecided` and loses its answerable form).
+- Existing assertion changed (1): `continue_while_another_flow_waits_swaps_the_pause`, `:857`
+  `assert_eq!(reply.elements, vec![resume_pair("3-1")])` becomes `assert!(reply.elements.is_empty())`, and its doc
+  comment's "so the reply offers it back". Its decision and pause assertions stay.
+- New tests (set: a `form_flow` A and a `city_flow` B; A on with form `1-1`, a side question to B, pair `2-1`):
+  1. `continue_while_another_waits_shows_the_resumed_flows_form_and_no_second_pair`: Continue gives decision
+     `(A, Interrupted)`, pause B since 3, `reply.elements` is A's form as `3-1`, no guidance line of that turn
+     contains "was in the middle of" (through a new `Paused::turn_seen`, built like `Form::turn` with `Script`;
+     `Paused::turn` stays as it is). A typed turn 4 that Jev keeps on A carries no element. The session replays.
+     Catches: the question left in the text with its buttons gone; the nudge arriving one turn late.
+  2. `a_form_answered_for_a_paused_flow_while_another_waits_offers_nothing_back` (C-D12): the form `1-1` answered
+     on turn 3 instead; decision `(A, Interrupted)`, pause B since 3, no resume pair, both details remembered,
+     replays.
+  Must pass unchanged: `the_turn_that_pauses_a_flow_offers_continue_and_not_now`,
+  `a_form_answered_after_a_side_question_resumes_its_flow` (they catch the ordinary nudge being lost).
+- Stop: gate green, commit "CE-4b-1".
+
+### CE-4b-2. A press says what it answers (finding 3)
+
+**Start here**
+- Read first (about 340 lines): `elements.rs:78-125`, `:227-291` (`accept`), `:460-476` (`staged`); tests
+  `chat_elements.rs:76-137`, `:258-300`, `:343-358`, `:801-832`, `:861-912`.
+- Edit `elements.rs` only:
+  1. private `fn named(label: &str, id: &str) -> String`: `"{label} ({what})"` where `what` is `id` with `_` as a
+     space, trimmed; the bare label when `what` is empty.
+  2. `accept`, Resume arm (`:273`): the name is the offer's `flow`. Confirm arm (`:252`): the staged `Proposed` is
+     looked up once for both options; Confirm still returns `None` without it, Cancel is still accepted and falls
+     back to the bare label; the name is `proposal.action`.
+  3. `:288`: `said: named(&choice.label, ..)`. `accept_details` is not touched: a form or a detail choice already
+     says what it is, and `Fill.span` indexes that text.
+- Behaviour: the `UserSaid` of these four presses (and of a typed option number) reads "Not now (order status)",
+  "Continue (returns)", "Confirm (forget all)", "Cancel (forget all)". The label is the company's (`[chat.labels]`),
+  the name is the id, so a Czech label gives "Teď ne (order status)". Readers of that text: the model (window and
+  history), Jev's `turns_before` on the next turn, the press turn's recall query, the test chat's step ("answered:
+  Not now (order status)", `try_chat.rs:537`, no app change), the evolution pass's user texts. No format change;
+  the content of `UserSaid.text` changes for these presses. Not taken: saying it in the turn's note instead (the
+  Log's other option), since later turns and Jev would still read a bare label.
+- Existing assertions changed (5), all the recorded text of a press:
+  - `a_confirm_press_runs_the_staged_action_with_no_emitter_call_for_it`, `:289`: "Confirm" to "Confirm (wipe)"
+  - `a_cancel_press_cannot_confirm_even_when_the_model_proposes_it`, `:354`: "Cancel" to "Cancel (wipe)"
+  - `continue_puts_the_paused_flow_back_without_asking_the_classifier`, `:826`: "Continue" to "Continue (weather)"
+  - `not_now_keeps_what_is_on_asks_nothing_and_offers_nothing_again`, `:879`: "Not now" to "Not now (weather)"
+  - `a_typed_number_answers_the_live_choice`, the table at `:888-889` read at `:901`: the same two texts
+  Not changed: `:387` and `:453` (a late or switched-off press is the client's text), `:1274`, `:1437`, `:1456`
+  (details answers), `engine/src/replay.rs:632-663` (hand-built events).
+- New tests:
+  1. `a_press_is_recorded_with_the_flow_or_action_it_answers`: Czech labels (`czech()`), the four presses, and a
+     flow id with an underscore; asserts each `UserSaid`. Catches: a name taken from the client, a label lost.
+  2. a unit test of `named` in `elements.rs` (`#[cfg(test)]`): an empty id gives the bare label.
+  Replay is covered by tests that already end in a replay: `a_recorded_confirm_press_replays_with_no_divergence` and
+  `asks_again_and_replays` in the four tests above.
+- Stop: gate green, commit "CE-4b-2".
+
+### CE-4b-3. A form turn's note names what the form asks for (finding 4)
+
+**Start here**
+- Read first (about 430 lines): `run.rs:305-327`, `:840-899`, `:992-1036` (`4b`), `:1407-1450` (`flow_note`),
+  `:1476-1505` (`details_due`); `elements.rs:161-214`; tests `chat_elements.rs:963-981`, `:1013-1052`, `:1076-1124`,
+  `:1231-1258`.
+- Edit, in order:
+  1. `elements.rs`: `pub(super) fn form_line(offer: &Offer) -> Option<String>`: `None` unless the shape is a `Form`
+     with fields; else the line, with each field's label in the form's order.
+  2. `run.rs`: a free `fn last_shown(events) -> Vec<Offer>` taken from `:1001-1009`, used by `4b` and by a new
+     method `form_due(&self, events, turn, decided, offer, nudged: bool) -> Option<String>`: `None` when
+     `!self.cfg.chat_elements` or `nudged`; else `details_due(&fold(events), &last_shown(events), turn, decided,
+     offer)` through `form_line`.
+  3. `flow_note` (`:1412`) gains `form: Option<String>`, added after the flow's own lines and before the nudge. The
+     three places that build the note (`:322`, `:853`, `:888`) pass `form_due` for the offer, `decided` and `nudged`
+     they already hold.
+- The line (C-D14): "Under this reply the customer is asked for these together: Email, Order number, Reason. In this
+  reply ask for them together in one short sentence, not one at a time." A single choice detail gets no line: the
+  model asks for that one detail anyway. `FlowDef::note` ("one at a time") is not changed: it is `core`, and also
+  the prompt with elements off.
+- Why the line and the element agree: the reply is the emitter call's own answer, and each call reads the note as
+  last built; the note is rebuilt wherever `flow_offer` or `decided` change (`:305`, `:842`, `:877`), and nothing
+  after the last rebuild appends an `Offered`. Where `4b` picks Confirm instead, the turn settled `Verbatim`
+  (`tools.rs:101`, `builtins.rs:609-614`), so no model wrote under the line. Cost: one more `fold` per note build,
+  linear in one session's events, as each iteration already does.
+- Existing assertions changed: none found (the guidance is only read with `contains`, `:1405-1411`).
+- New tests (`Form` harness, whose `Script` records each call's guidance):
+  1. `a_form_turn_tells_the_model_what_the_form_asks_for`: turn 1's guidance has the line with "Order number,
+     Email" and the reply carries that form; turn 2 ("hmm", no form again) has no such line.
+  2. `the_form_line_follows_a_detail_stored_in_the_turn`: the script stores one role, then answers; the last call's
+     line names exactly the fields of `reply.elements[0]`. Catches: the note and `4b` drifting apart.
+  3. `a_single_choice_detail_and_a_switch_off_get_no_form_line`.
+  4. with `Paused::turn_seen`: a turn that offers a paused flow back has the nudge and no form line; a Continue
+     turn's last guidance names the resumed flow's fields (conversation A, end to end).
+- Stop: gate green, commit "CE-4b-3".
+
+### CE-4b-4. Live check, then the docs commit
+
+The admin test chat on this build, model OpenRouter `anthropic/claude-haiku-5.5`, Jev as on 4 Dec, the editor's
+`returns` and `order_status` inputs as then; screenshots under `target/ce4b-live/`. Only a real model can show:
+- conversation A (return request, "Where do I find my order number?", Continue): one reply about the return, the
+  `returns` form live under it, no second pair; the step reads "answered: Continue (returns)";
+- conversation C (Not now, then a general question): the reply reads the press right, and what the cascade of C-D16
+  looks like now;
+- `forget_all` with Confirm and with Cancel: the reply is about that action and in the conversation's language,
+  and the model does not repeat the bracket oddly;
+- the first form turn: the text asks for all three details together, and still stores a detail typed in text.
+Then one docs commit: this plan's Log, Progress and the C-D rows, `docs/plans/README.md`, `docs/flows-spec.md:80-82`
+(Continue no longer offers the left flow back). Production's switch stays the owner's call (C-D10).
+
+Not verified: nothing was compiled or run, so the test lists come from reading and from a grep of `crates/` and
+`app/` for the labels; how the evolution pass's repeat check (`evolution/src/evaluate.rs:146`) reads the same press
+twice; whether test-chat sessions reach the evolution pass at all; that `proposal.action` is always the name the
+tool ran under (it is the raw `Proposed`, before the alias repairs); how Haiku 5.5 words a reply under the new line.
+
 ## Log
 
 - 2026-12-03. Draft, from the owner's question. Code read on `main` at `312ae8a`, `one-app-ui` at `5af0751`

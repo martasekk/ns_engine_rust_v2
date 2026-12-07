@@ -197,3 +197,13 @@ Live: the owner's case ("I want to return my coffee" from the general bot) on th
   - Result: the switching behaved as designed on all three: general, then returns, then order status, each at 1.000, so 0.7 was not tested near the line. Not usable as a quality check of the bot: `openrouter/free` leaked a tool call as text and stalled one turn for minutes. A turn in the test chat still has no time limit (noted 2 Dec).
   - Left: a run on a paid model the owner names, and a set of messages written by someone else (FS-2's limit); then the D4 decision (hosted Jev for real customer text) before production can switch flows.
 - 2026-12-02. **Merged into main** on the owner's "Merge into main", as a fast-forward (main had not moved since `33439d3`). Left: a live run on a paid model, and D4 before production switches flows.
+- 2026-12-07. **D4: Jev's data terms looked up** (one web research agent; pages as of 7 Dec, not re-read here).
+  TypeSafe's privacy policy (updated 19 Nov 2025): no training on prompts, retention only "as long as reasonably
+  necessary", hosted in the United States, no subprocessors named, no DPA published (privacy@typesafe.ai).
+  OpenRouter (policy 2 Dec 2026): no training on inputs; a per-request `provider.zdr: true` routes only to
+  zero-retention endpoints; an Article 28 DPA with SCCs (26 Aug 2026), apparently for enterprise customers; its
+  default retention period is not stated. Not found: whether OpenRouter lists TypeSafe as zero-retention, any EU
+  processing (jev-1.14 is "not currently available through EU in-region routing"). Reading: **unknown** until the
+  owner (1) checks the jev-1.14 model page's Privacy section on OpenRouter for the ZDR flag, (2) gets a DPA and a
+  retention period from TypeSafe, (3) confirms OpenRouter's DPA on the current plan. Until then D4 stays a
+  conditional yes and switching runs only in the test chat.
