@@ -232,6 +232,7 @@ async fn route(admin: &Arc<Admin>, request: &Request) -> Response {
         ("GET", "/api/library") => admin.library(),
         ("POST", "/api/library") => admin.save_library(&request.body),
         ("POST", "/api/settings") => admin.save_settings(&request.body),
+        ("POST", "/api/bot") => admin.add_bot(&request.body),
         ("POST", "/api/company/rename") => refuse_rename(),
         ("POST", "/api/secret") => admin.save_secret(&request.body),
         ("POST", "/api/secret/remove") => admin.remove_secret(&request.body),
@@ -292,7 +293,16 @@ fn authorised(admin: &Arc<Admin>, request: &Request) -> bool {
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SaveRequest {
+    /// S5l: the `[[bots]]` entry this is for; absent, config.toml's own tables.
+    #[serde(default)]
+    bot: Option<String>,
     values: std::collections::HashMap<String, serde_json::Value>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BotRequest {
+    id: String,
 }
 
 #[derive(serde::Deserialize)]
@@ -353,7 +363,14 @@ impl Admin {
                 },
                 // S5d: the bots config.toml lists, for the Flows tab's picker.
                 "bots": survey.base.bots.iter()
-                    .map(|b| serde_json::json!({ "id": b.id }))
+                    .map(|b| {
+                        // The display name (S5l), only when the entry has one.
+                        let mut row = serde_json::json!({ "id": b.id });
+                        if let Some(name) = b.name.as_deref().filter(|n| !n.trim().is_empty()) {
+                            row["name"] = serde_json::json!(name);
+                        }
+                        row
+                    })
                     .collect::<Vec<_>>(),
                 "secrets": secrets::status(&self.root, &survey.named),
                 "secretsFile": secrets::SECRETS_FILE,
@@ -465,9 +482,12 @@ impl Admin {
         let Ok(save) = serde_json::from_slice::<SaveRequest>(body) else {
             return Response::refused(400);
         };
-        // config.toml's own tables (S5k). A bot's keys go into its `[[bots]]` entry, by their own
-        // route, so a bot path such as `model` can never land as a top-level key here.
-        let owners = [schema::Owner::Config];
+        // config.toml's own tables, or with `bot` one `[[bots]]` entry's keys (S5l): a bot path such
+        // as `model` never lands as a top-level key, nor a config path inside an entry.
+        let owner = match save.bot {
+            Some(_) => schema::Owner::Bot,
+            None => schema::Owner::Config,
+        };
         let path = self.config_path();
         let mut doc = match document::read(&path) {
             Ok(doc) => doc,
@@ -476,18 +496,23 @@ impl Admin {
         for (field_path, value) in &save.values {
             // The schema is the allowlist, not a hint: a path nobody drew a
             // control for is a caller writing keys of its own choosing.
-            let Some(field) = owners
-                .iter()
-                .find_map(|owner| schema::field_of(*owner, field_path))
-            else {
-                return bad_request(format!(
-                    "{field_path} is not a setting this page owns in config.toml"
-                ));
+            let Some(field) = schema::field_of(owner, field_path) else {
+                return bad_request(match &save.bot {
+                    Some(id) => format!("{field_path} is not a key of a bot's entry ({id})"),
+                    None => format!("{field_path} is not a setting this page owns in config.toml"),
+                });
             };
-            let setting = match to_setting(field, value) {
+            let setting = match owner {
+                schema::Owner::Bot => to_bot_setting(field, value),
+                schema::Owner::Config => to_setting(field, value),
+            };
+            let setting = match setting {
                 Ok(setting) => setting,
                 Err(e) => return bad_request(e),
             };
+            if let Err(e) = a_usable_name(field, &setting) {
+                return bad_request(e);
+            }
             // A library field's *value* is a file name, which makes it the
             // one place on this page where an accepted key can still carry
             // a path. The loader refuses it too — this is so the operator
@@ -495,7 +520,11 @@ impl Admin {
             if let Err(e) = library_names_are_usable(field, &setting) {
                 return bad_request(e);
             }
-            if let Err(e) = document::set(&mut doc, field_path, setting) {
+            let set = match &save.bot {
+                Some(id) => document::set_bot(&mut doc, id, field_path, setting),
+                None => document::set(&mut doc, field_path, setting),
+            };
+            if let Err(e) = set {
                 return bad_request(e.to_string());
             }
         }
@@ -510,6 +539,73 @@ impl Admin {
         Response::json(
             200,
             &serde_json::json!({ "saved": path.display().to_string() }),
+        )
+    }
+
+    /// S5l: a new `[[bots]]` entry, holding its id alone. The first one turns the process from
+    /// the one bot `local` into a listed set: it takes `[whatsapp] phone_number_id` in the same
+    /// write (a listed set reads numbers from the entries), and the reply says what `local` leaves
+    /// behind, which the page has already said before asking.
+    fn add_bot(&self, body: &[u8]) -> Response {
+        let _saving = self.save_lock();
+        let Ok(request) = serde_json::from_slice::<BotRequest>(body) else {
+            return Response::refused(400);
+        };
+        let id = request.id.trim().to_string();
+        if !crate::tenant::valid_library_name(&id) {
+            return bad_request(format!(
+                "{id:?} is not usable as a bot id: letters, digits, dashes and underscores, 1 to \
+                 64 of them, because it names the bot's files and starts every session id it has"
+            ));
+        }
+        let path = self.config_path();
+        let mut doc = match document::read(&path) {
+            Ok(doc) => doc,
+            Err(e) => return bad_request(e.to_string()),
+        };
+        let ids = document::bot_ids(&doc);
+        if let Some(taken) = ids.iter().find(|known| known.eq_ignore_ascii_case(&id)) {
+            return bad_request(format!(
+                "{id:?} is taken: config.toml already has the bot {taken:?}, and ids are told \
+                 apart ignoring case"
+            ));
+        }
+        let first = ids.is_empty();
+        let base = match AppConfig::parse(&doc.to_string()) {
+            Ok(base) => base,
+            Err(e) => return bad_request(format!("config.toml: {e}")),
+        };
+        if let Err(e) = document::add_bot(&mut doc, &id) {
+            return bad_request(e.to_string());
+        }
+        if first {
+            if let Some(Setting::Text(number)) = document::get(&doc, "whatsapp.phone_number_id") {
+                if !number.trim().is_empty() {
+                    let moved = document::set(&mut doc, "whatsapp.phone_number_id", Setting::Unset)
+                        .and_then(|()| {
+                            document::set_bot(
+                                &mut doc,
+                                &id,
+                                "whatsapp_numbers",
+                                Setting::List(vec![number.trim().to_string()]),
+                            )
+                        });
+                    if let Err(e) = moved {
+                        return bad_request(e.to_string());
+                    }
+                }
+            }
+        }
+        if let Err(e) = self.would_start(&doc) {
+            return bad_request(e);
+        }
+        if let Err(e) = document::write(&path, &doc) {
+            return bad_request(e.to_string());
+        }
+        let leaves_behind = first.then(|| left_by_local(&base, &id));
+        Response::json(
+            200,
+            &serde_json::json!({ "added": id, "leaves_behind": leaves_behind }),
         )
     }
 
@@ -568,6 +664,71 @@ impl Admin {
     }
 }
 
+/// What the one bot `local` leaves behind when the first `[[bots]]` entry is added (S5l): its
+/// learned rules and ledger, read by no listed bot (each has its own), and its conversations,
+/// learned from by no bot unless the new one is `local` too.
+fn left_by_local(base: &AppConfig, id: &str) -> Vec<String> {
+    let (learned, ledger) = crate::tenant::bot_paths(&base.evolution, id);
+    let mut left = vec![
+        format!(
+            "{}: the rules learned so far; {id} learns into {learned}",
+            base.evolution.learned_path
+        ),
+        format!(
+            "{}: the evolution ledger; {id} keeps {ledger}",
+            base.evolution.ledger_path
+        ),
+    ];
+    if id != crate::DEFAULT_BOT {
+        left.push(format!(
+            "the conversations under {}/: no bot learns from them (a bot with id {} would)",
+            crate::DEFAULT_BOT,
+            crate::DEFAULT_BOT
+        ));
+    }
+    left
+}
+
+/// The flow-naming fields: their value names a directory under `flows/` or `bots/<id>/flows/`,
+/// joined onto a path like a persona's name is.
+const FLOW_PATHS: [&str; 4] = ["flow", "rest_flow", "library.flow", "library.rest_flow"];
+
+/// A bot's name is a label (S5l): at most 64 characters, none of them a control character.
+/// Every other field passes.
+fn a_usable_name(field: &schema::Field, setting: &Setting) -> Result<(), String> {
+    if field.owner != schema::Owner::Bot || field.path != "name" {
+        return Ok(());
+    }
+    if let Setting::Text(name) = setting {
+        if name.chars().count() > 64 || name.chars().any(char::is_control) {
+            return Err(
+                "a name is at most 64 characters, with no line breaks or other control \
+                 characters"
+                    .to_string(),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A bot's value as the page sent it (S5l). The same as [`to_setting`], except a bot's
+/// `modules` keeps three states: `null` removes the key (the bot takes config.toml's list), and an
+/// array is written as it is, an empty one included (`[]` is no modules at all).
+fn to_bot_setting(field: &schema::Field, value: &serde_json::Value) -> Result<Setting, String> {
+    if field.kind == schema::Kind::ModuleRefs {
+        if let serde_json::Value::Array(items) = value {
+            return Ok(Setting::List(
+                items
+                    .iter()
+                    .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                    .filter(|s| !s.is_empty())
+                    .collect(),
+            ));
+        }
+    }
+    to_setting(field, value)
+}
+
 /// A `[library]` field carries a name that becomes a file name, so its
 /// value is checked the way the loader checks it. Every other field's value
 /// is only ever a value.
@@ -575,13 +736,16 @@ fn library_names_are_usable(field: &schema::Field, setting: &Setting) -> Result<
     let names: Vec<&String> = match (field.kind, setting) {
         (schema::Kind::PersonaRef, Setting::Text(name)) => vec![name],
         (schema::Kind::ModuleRefs, Setting::List(names)) => names.iter().collect(),
+        (schema::Kind::Text, Setting::Text(name)) if FLOW_PATHS.contains(&field.path) => {
+            vec![name]
+        }
         _ => return Ok(()),
     };
     for name in names {
         if !library::valid_name(name) {
             return Err(format!(
                 "{name:?} is not usable as a library name: letters, digits, dashes and \
-                 underscores, because it names a file under personas/ or modules/"
+                 underscores, because it names a file under personas/, modules/ or flows/"
             ));
         }
     }
@@ -760,7 +924,7 @@ mod tests {
             ("POST", "/api/settings"),
             ("POST", "/api/secret"),
             ("POST", "/api/secret/remove"),
-            ("POST", "/api/company"),
+            ("POST", "/api/bot"),
         ] {
             let refused = route(&admin, &request(method, path, None, "{}")).await;
             assert_eq!(refused.status, 401, "{method} {path}");
@@ -1154,6 +1318,311 @@ mod tests {
         assert!(kept.contains("NS_TEST_S5J_NOW"), "{kept}");
         let removed = remove("NS_TEST_S5J_SPARE").await;
         assert_eq!(removed.status, 200, "{}", body_text(&removed));
+    }
+
+    /// S5l: posts `body` to `path` with the token.
+    async fn post(admin: &Arc<Admin>, path: &str, body: &str) -> Response {
+        route(admin, &request("POST", path, Some("the-token"), body)).await
+    }
+
+    fn config_of(dir: &Path) -> String {
+        std::fs::read_to_string(dir.join("config.toml")).expect("config.toml")
+    }
+
+    /// S5l: two listed bots on a local provider.
+    fn bots_config(dir: &Path) {
+        std::fs::write(
+            dir.join("config.toml"),
+            "# the house\n[llm]\nprovider = \"ollama\"\n\n\
+             [[bots]]\nid = \"sales\"\npersona_text = \"We sell.\"\n\n\
+             [[bots]]\nid = \"returns\"\nmodules = []\n",
+        )
+        .expect("the config");
+    }
+
+    /// S5l: a new bot is a `[[bots]]` entry; an id already taken, ignoring case, is refused and
+    /// nothing is written.
+    #[tokio::test]
+    async fn a_new_bot_is_a_bots_entry_and_a_taken_id_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        bots_config(dir.path());
+        let admin = admin(dir.path());
+        let added = post(&admin, "/api/bot", r#"{"id":"support"}"#).await;
+        assert_eq!(added.status, 200, "{}", body_text(&added));
+        let cfg = AppConfig::parse(&config_of(dir.path())).expect("loads");
+        let ids: Vec<&str> = cfg.bots.iter().map(|b| b.id.as_str()).collect();
+        assert_eq!(ids, ["sales", "returns", "support"]);
+        let before = config_of(dir.path());
+        let taken = post(&admin, "/api/bot", r#"{"id":"Sales"}"#).await;
+        assert_eq!(taken.status, 400);
+        assert!(body_text(&taken).contains("taken"), "{}", body_text(&taken));
+        assert_eq!(config_of(dir.path()), before);
+    }
+
+    /// S5l: an id that could not be a file name is refused before anything is written.
+    #[tokio::test]
+    async fn a_bot_id_that_is_not_a_file_name_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        bots_config(dir.path());
+        let admin = admin(dir.path());
+        let before = config_of(dir.path());
+        for bad in ["", "../escape", "a/b", "with space", "dotted.name"] {
+            let body = serde_json::json!({ "id": bad }).to_string();
+            let refused = post(&admin, "/api/bot", &body).await;
+            assert_eq!(refused.status, 400, "{bad:?}");
+        }
+        assert_eq!(config_of(dir.path()), before);
+    }
+
+    /// S5l: the first bot takes `[whatsapp] phone_number_id` in the same write, so the listed set
+    /// still answers the number.
+    #[tokio::test]
+    async fn the_first_bot_takes_the_whatsapp_number_in_the_same_write() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[llm]\nprovider = \"ollama\"\n[whatsapp]\nphone_number_id = \"1111\"\n\
+             access_token_env = \"WA_TOKEN\"\napp_secret_env = \"WA_SECRET\"\n\
+             session_salt_env = \"WA_SALT\"\n",
+        )
+        .expect("the config");
+        let admin = admin(dir.path());
+        let added = post(&admin, "/api/bot", r#"{"id":"sales"}"#).await;
+        assert_eq!(added.status, 200, "{}", body_text(&added));
+        let text = config_of(dir.path());
+        let cfg = AppConfig::parse(&text).expect("loads");
+        assert_eq!(cfg.bots[0].whatsapp_numbers, ["1111"], "{text}");
+        assert!(
+            cfg.whatsapp
+                .as_ref()
+                .is_some_and(|w| w.phone_number_id.is_empty()),
+            "{text}"
+        );
+        crate::tenant::load_bots(&text, dir.path()).expect("the set loads");
+    }
+
+    /// S5l: adding the first bot says what the one bot `local` leaves behind: its learned rules,
+    /// its ledger and, unless the new bot is `local`, its conversations.
+    #[tokio::test]
+    async fn adding_the_first_bot_says_what_it_leaves_behind() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[llm]\nprovider = \"ollama\"\n",
+        )
+        .expect("the config");
+        let admin = admin(dir.path());
+        let added = post(&admin, "/api/bot", r#"{"id":"sales"}"#).await;
+        assert_eq!(added.status, 200, "{}", body_text(&added));
+        let said = serde_json::from_slice::<serde_json::Value>(&added.body).expect("json")
+            ["leaves_behind"]
+            .to_string();
+        assert!(said.contains("learned.toml"), "{said}");
+        assert!(said.contains("learned.sales.toml"), "{said}");
+        assert!(said.contains("local/"), "{said}");
+        let second = post(&admin, "/api/bot", r#"{"id":"returns"}"#).await;
+        let second: serde_json::Value = serde_json::from_slice(&second.body).expect("json");
+        assert!(second["leaves_behind"].is_null(), "{second}");
+    }
+
+    /// S5l: a bot field saves into that bot's entry; a config.toml field is refused there, and a
+    /// bot key is refused without a bot.
+    #[tokio::test]
+    async fn a_bot_field_saves_into_its_entry_and_a_company_field_is_refused_there() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        bots_config(dir.path());
+        let admin = admin(dir.path());
+        let saved = post(
+            &admin,
+            "/api/settings",
+            r#"{"bot":"returns","values":{"persona_text":"We take things back."}}"#,
+        )
+        .await;
+        assert_eq!(saved.status, 200, "{}", body_text(&saved));
+        let cfg = AppConfig::parse(&config_of(dir.path())).expect("loads");
+        assert_eq!(
+            cfg.bots[1].persona_text.as_deref(),
+            Some("We take things back.")
+        );
+        assert_eq!(cfg.bots[0].persona_text.as_deref(), Some("We sell."));
+        let before = config_of(dir.path());
+        let refused = post(
+            &admin,
+            "/api/settings",
+            r#"{"bot":"returns","values":{"llm.provider":"groq"}}"#,
+        )
+        .await;
+        assert_eq!(refused.status, 400);
+        let refused = post(&admin, "/api/settings", r#"{"values":{"model":"m"}}"#).await;
+        assert_eq!(refused.status, 400);
+        let unknown = post(
+            &admin,
+            "/api/settings",
+            r#"{"bot":"nobody","values":{"model":"m"}}"#,
+        )
+        .await;
+        assert_eq!(unknown.status, 400);
+        assert_eq!(config_of(dir.path()), before);
+    }
+
+    /// S5l: a bot save that would not load is refused and changes nothing.
+    #[tokio::test]
+    async fn a_bot_save_that_would_not_load_changes_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        bots_config(dir.path());
+        let admin = admin(dir.path());
+        let before = config_of(dir.path());
+        let refused = post(
+            &admin,
+            "/api/settings",
+            r#"{"bot":"sales","values":{"flow":"no_such_flow"}}"#,
+        )
+        .await;
+        assert_eq!(refused.status, 400);
+        assert!(
+            body_text(&refused).contains("no_such_flow"),
+            "{}",
+            body_text(&refused)
+        );
+        assert_eq!(config_of(dir.path()), before);
+    }
+
+    /// S5l: a bot's `modules` keeps three states: `[]` is written (no modules), `null` removes the
+    /// key (config.toml's list).
+    #[tokio::test]
+    async fn a_bot_s_empty_module_list_is_written_and_null_removes_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        bots_config(dir.path());
+        let admin = admin(dir.path());
+        let saved = post(
+            &admin,
+            "/api/settings",
+            r#"{"bot":"sales","values":{"modules":[]}}"#,
+        )
+        .await;
+        assert_eq!(saved.status, 200, "{}", body_text(&saved));
+        let cfg = AppConfig::parse(&config_of(dir.path())).expect("loads");
+        assert_eq!(cfg.bots[0].modules, Some(Vec::new()));
+        let cleared = post(
+            &admin,
+            "/api/settings",
+            r#"{"bot":"returns","values":{"modules":null}}"#,
+        )
+        .await;
+        assert_eq!(cleared.status, 200, "{}", body_text(&cleared));
+        let cfg = AppConfig::parse(&config_of(dir.path())).expect("loads");
+        assert_eq!(cfg.bots[1].modules, None);
+        assert_eq!(
+            cfg.bots[0].modules,
+            Some(Vec::new()),
+            "the other bot kept its []"
+        );
+    }
+
+    /// S5l: a bot can be given its own model, and the bot's engine resolves it.
+    #[tokio::test]
+    async fn a_bot_can_be_given_its_own_model() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        bots_config(dir.path());
+        let admin = admin(dir.path());
+        let saved = post(
+            &admin,
+            "/api/settings",
+            r#"{"bot":"sales","values":{"model":"qwen2.5:7b"}}"#,
+        )
+        .await;
+        assert_eq!(saved.status, 200, "{}", body_text(&saved));
+        let text = config_of(dir.path());
+        let bots = crate::tenant::load_bots(&text, dir.path()).expect("loads");
+        let model = |i: usize| {
+            bots[i]
+                .app
+                .llm
+                .role(crate::config::Role::Emitter)
+                .expect("resolves")
+                .model
+        };
+        assert_eq!(model(0), "qwen2.5:7b");
+        assert_ne!(model(1), "qwen2.5:7b", "the other bot keeps config.toml's");
+    }
+
+    /// S5l: a bot's persona, modules and flow are file names; one holding `..` is refused at the
+    /// save and config.toml is left as it was.
+    #[tokio::test]
+    async fn a_bot_reference_that_would_leave_the_directory_is_refused_at_the_save() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        bots_config(dir.path());
+        let admin = admin(dir.path());
+        let before = config_of(dir.path());
+        for body in [
+            r#"{"bot":"sales","values":{"persona":"../../../secrets"}}"#,
+            r#"{"bot":"sales","values":{"modules":["ok","../escape"]}}"#,
+            r#"{"bot":"sales","values":{"flow":"../elsewhere"}}"#,
+            r#"{"bot":"sales","values":{"rest_flow":"../elsewhere"}}"#,
+        ] {
+            let refused = post(&admin, "/api/settings", body).await;
+            assert_eq!(refused.status, 400, "{body}");
+        }
+        assert_eq!(config_of(dir.path()), before);
+    }
+
+    /// S5l (owner, 7 Dec): renaming a bot changes only its name: the entry's `name`, nothing
+    /// else, and no file.
+    #[tokio::test]
+    async fn renaming_a_bot_changes_only_its_name() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        bots_config(dir.path());
+        std::fs::create_dir_all(dir.path().join("bots").join("sales").join("flows"))
+            .expect("its folder");
+        let admin = admin(dir.path());
+        let before = config_of(dir.path());
+        let saved = post(
+            &admin,
+            "/api/settings",
+            r#"{"bot":"sales","values":{"name":"Sales desk"}}"#,
+        )
+        .await;
+        assert_eq!(saved.status, 200, "{}", body_text(&saved));
+        let after = config_of(dir.path());
+        assert_eq!(
+            after,
+            before.replace(
+                "persona_text = \"We sell.\"\n",
+                "persona_text = \"We sell.\"\nname = \"Sales desk\"\n"
+            )
+        );
+        let cfg = AppConfig::parse(&after).expect("loads");
+        assert_eq!(cfg.bots[0].id, "sales");
+        assert!(dir.path().join("bots").join("sales").join("flows").is_dir());
+        let state = route(&admin, &request("GET", "/api/state", Some("the-token"), "")).await;
+        let state: serde_json::Value = serde_json::from_slice(&state.body).expect("json");
+        assert_eq!(
+            state["bots"][0],
+            serde_json::json!({ "id": "sales", "name": "Sales desk" })
+        );
+    }
+
+    /// S5l: a name is a label of at most 64 characters with no control characters.
+    #[tokio::test]
+    async fn a_name_too_long_or_with_a_control_character_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        bots_config(dir.path());
+        let admin = admin(dir.path());
+        let before = config_of(dir.path());
+        for name in [
+            "x".repeat(65),
+            "two\nlines".to_string(),
+            "tab\there".to_string(),
+        ] {
+            let body =
+                serde_json::json!({ "bot": "sales", "values": { "name": name } }).to_string();
+            let refused = post(&admin, "/api/settings", &body).await;
+            assert_eq!(refused.status, 400, "{name:?}");
+        }
+        assert_eq!(config_of(dir.path()), before);
+        let fits = serde_json::json!({ "bot": "sales", "values": { "name": "é".repeat(64) } });
+        let saved = post(&admin, "/api/settings", &fits.to_string()).await;
+        assert_eq!(saved.status, 200, "{}", body_text(&saved));
     }
 
     /// S5i. The settings page writes config.toml only: it reads no company from the address or

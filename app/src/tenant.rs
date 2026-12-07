@@ -404,7 +404,7 @@ fn unanswered_whatsapp() -> TenantError {
 /// `learned.toml` is `learned.sales.toml`. Derived even for one listed bot, so adding a second
 /// does not move the first one's rules; ids are unique ignoring case and hold no `.`, so two bots
 /// cannot land on one file.
-fn bot_paths(e: &EvolutionSection, id: &str) -> (String, String) {
+pub(crate) fn bot_paths(e: &EvolutionSection, id: &str) -> (String, String) {
     (
         with_bot_id(&e.learned_path, id),
         with_bot_id(&e.ledger_path, id),

@@ -139,6 +139,11 @@ pub struct BotSection {
     /// is set; `NS_MODEL` still overrides it.
     #[serde(default)]
     pub model: Option<String>,
+    /// A label for the admin page (owner, 7 Dec: renaming a bot changes only this). Blank shows
+    /// the id. Never sent to the model, so a customer never sees it: the persona says what the bot
+    /// calls itself. The id, which names its files, sessions and tokens, never changes.
+    #[serde(default)]
+    pub name: Option<String>,
 }
 
 /// The startup line for a catalogue behind the router: the chat tier carries

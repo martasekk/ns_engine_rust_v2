@@ -215,6 +215,20 @@ pub(crate) const SECTIONS: &[Section] = &[
     Section {
         tab: Tab::Bot,
         shown: Shown::Bots,
+        title: "This bot's name",
+        note: "A label for this page; customers never see it. The id beside it names the bot's \
+               files, conversations and tokens, so it never changes.",
+        fields: &[bot_field(
+            "name",
+            "Name",
+            Kind::Text,
+            "At most 64 characters. Empty: the page shows the id.",
+            "the id",
+        )],
+    },
+    Section {
+        tab: Tab::Bot,
+        shown: Shown::Bots,
         title: "This bot's model",
         note: "Left empty, the bot runs on the model above. \"model-id\" changes only the model; \
                \"provider:model-id\" also takes that provider's endpoint and key variable.",
@@ -1258,9 +1272,8 @@ mod tests {
             seen += 1;
         }
         assert_eq!(
-            seen, 8,
-            "model, persona, persona_text, modules, flow, rest_flow, \
-                             whatsapp_numbers, web"
+            seen, 9,
+            "name, model, persona, persona_text, modules, flow, rest_flow, whatsapp_numbers, web"
         );
     }
 
