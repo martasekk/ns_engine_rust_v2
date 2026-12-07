@@ -345,16 +345,12 @@ impl Admin {
                 // config.toml and of each company's file, every path of both.
                 "sections": schema::SECTIONS,
                 "process": { "values": survey.process_values },
-                // Until S5j drops them, the shapes the settings page still reads.
-                "company": { "values": {} },
                 // How a client proves who it is: the page shows the shared
                 // token or the signing keys by it.
                 "auth": match survey.base.serve.auth {
                     crate::config::AuthMode::Shared => "shared",
                     crate::config::AuthMode::Jwt => "jwt",
                 },
-                "companies": [],
-                "summaries": [],
                 // S5d: the bots config.toml lists, for the Flows tab's picker.
                 "bots": survey.base.bots.iter()
                     .map(|b| serde_json::json!({ "id": b.id }))
@@ -436,8 +432,7 @@ impl Admin {
         let mut base = AppConfig::parse(&base_text).map_err(|e| e.to_string())?;
         base.datastore = resolved_datastore(&base_text, crate::DEFAULT_BOT);
         let doc = document::read(&self.config_path()).map_err(|e| e.to_string())?;
-        // S5j passes each bot's model.
-        let named = schema::variables_named(&base, &[]);
+        let named = schema::variables_named(&base);
         Ok(Survey {
             process_values: values_of(&doc),
             base,
@@ -537,16 +532,10 @@ impl Admin {
         let Ok(request) = serde_json::from_slice::<SecretRequest>(body) else {
             return Response::refused(400);
         };
-        // Removing a key one company names breaks that company, and the
-        // operator doing it is looking at its row. Removing one that *two*
-        // companies name breaks a company that is not on the screen, so it
-        // is refused and both are named: the fix is to give one of them its
-        // own entry first.
-        //
-        // A survey that cannot be built is a refusal, not a licence: if one
-        // tenant file is unreadable this cannot tell whether the key is
-        // shared, and guessing "it is not" is the guess that breaks a
-        // company.
+        // S5j: under jwt `ns-app serve` does not start without every key `[auth]` names
+        // (`factory::signing_keys`), so removing one is refused, naming why. Any other key goes:
+        // a key a setting names shows as missing on its card. A config that does not read is a
+        // refusal, not a licence: this cannot tell what it names.
         let survey = match self.survey() {
             Ok(survey) => survey,
             Err(e) => {
@@ -557,14 +546,18 @@ impl Admin {
                 ))
             }
         };
-        let sharing = secrets::owners_referencing(&survey.named, &request.name);
-        if sharing.len() > 1 {
+        if survey.base.serve.auth == crate::config::AuthMode::Jwt
+            && survey
+                .base
+                .auth
+                .signing_key_envs
+                .iter()
+                .any(|env| env.trim() == request.name)
+        {
             return bad_request(format!(
-                "{} is the key {} {} use — removing it would stop the one you are not \
-                 looking at. Give one of them its own variable first.",
-                request.name,
-                sharing.join(" and "),
-                if sharing.len() == 2 { "both" } else { "all" }
+                "{} is a signing key [auth] names, and under serve.auth = \"jwt\" ns-app serve \
+                 does not start without it. Take it out of [auth] signing_key_envs first.",
+                request.name
             ));
         }
         match secrets::remove(&self.root, &request.name) {
@@ -1091,6 +1084,75 @@ mod tests {
             "a bot is chosen by ?bot="
         );
         assert!(!html.contains("<iframe"), "no editor in a frame");
+    }
+
+    /// S5j: under jwt the keys tokens are signed with are config.toml's, listed on the Keys tab as
+    /// the current and the previous one; removing one `[auth]` names is refused, since serve does
+    /// not start without it, and a key nothing needs still goes.
+    #[tokio::test]
+    async fn under_jwt_the_signing_keys_are_in_the_keys_tab() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[llm]\nprovider = \"ollama\"\n[serve]\nauth = \"jwt\"\n\
+             [auth]\nsigning_key_envs = [\"NS_TEST_S5J_NOW\", \"NS_TEST_S5J_BEFORE\"]\n",
+        )
+        .expect("the config");
+        let admin = admin(dir.path());
+        for name in ["NS_TEST_S5J_NOW", "NS_TEST_S5J_SPARE"] {
+            let set = route(
+                &admin,
+                &request(
+                    "POST",
+                    "/api/secret",
+                    Some("the-token"),
+                    &serde_json::json!({ "name": name, "value": "v" }).to_string(),
+                ),
+            )
+            .await;
+            assert_eq!(set.status, 200, "{}", body_text(&set));
+        }
+        let vault = route(&admin, &request("GET", "/api/vault", Some("the-token"), "")).await;
+        let answered: serde_json::Value = serde_json::from_slice(&vault.body).expect("json");
+        let now = vault_entry(&answered, "NS_TEST_S5J_NOW");
+        assert_eq!(
+            now["used_for"],
+            serde_json::json!(["the current signing key"]),
+            "{now}"
+        );
+        assert_eq!(
+            now["referenced_by"][0]["path"], "auth.signing_key_envs",
+            "{now}"
+        );
+        let before = vault_entry(&answered, "NS_TEST_S5J_BEFORE");
+        assert_eq!(
+            before["used_for"],
+            serde_json::json!(["the previous signing key"]),
+            "{before}"
+        );
+
+        let remove = |name: &str| {
+            let admin = admin.clone();
+            let body = serde_json::json!({ "name": name }).to_string();
+            async move {
+                route(
+                    &admin,
+                    &request("POST", "/api/secret/remove", Some("the-token"), &body),
+                )
+                .await
+            }
+        };
+        let refused = remove("NS_TEST_S5J_NOW").await;
+        assert_eq!(refused.status, 400);
+        assert!(
+            body_text(&refused).contains("signing key"),
+            "{}",
+            body_text(&refused)
+        );
+        let kept = std::fs::read_to_string(dir.path().join(".env")).expect(".env");
+        assert!(kept.contains("NS_TEST_S5J_NOW"), "{kept}");
+        let removed = remove("NS_TEST_S5J_SPARE").await;
+        assert_eq!(removed.status, 200, "{}", body_text(&removed));
     }
 
     /// S5i. The settings page writes config.toml only: it reads no company from the address or
@@ -1733,7 +1795,6 @@ page_url = "https://www.shop.example"
             search["referenced_by"][0]["path"], "datastore.key_env",
             "{search}"
         );
-        assert_eq!(search["process"], true, "{search}");
         let shop = vault_entry(&answered, "NS_TEST_ADMIN_SHOP_KEY");
         assert_eq!(
             shop["referenced_by"][0]["path"], "datastore.source.key_env",
@@ -1893,7 +1954,6 @@ page_url = "https://www.shop.example"
             serde_json::json!(["test chat classifier (Jev)"]),
             "{jev}"
         );
-        assert_eq!(jev["shared"], false, "{jev}");
     }
 
     #[test]

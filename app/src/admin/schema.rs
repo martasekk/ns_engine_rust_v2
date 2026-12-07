@@ -1014,22 +1014,19 @@ pub(crate) fn fields() -> impl Iterator<Item = &'static Field> {
     SECTIONS.iter().flat_map(|s| s.fields.iter())
 }
 
-/// Every variable this configuration names, and what it is for.
+/// Every variable config.toml names, with what it is for and the path naming it (S5j): its own
+/// sections, and the provider key each bot's own `model` reaches for when that is not config.toml's.
 ///
 /// Built by reading the config rather than by listing the environment: a
 /// page that showed every variable on the machine would be a way to learn
 /// what else is running on it.
-pub(crate) fn variables_named(
-    base: &AppConfig,
-    companies: &[(String, AppConfig)],
-) -> Vec<Reference> {
+pub(crate) fn variables_named(base: &AppConfig) -> Vec<Reference> {
     let mut named: Vec<Reference> = Vec::new();
-    let mut note = |name: Option<&str>, what: &str, path: &str, company: Option<&str>| {
+    let mut note = |name: Option<&str>, what: &str, path: &str| {
         if let Some(name) = name.map(str::trim).filter(|n| !n.is_empty()) {
             named.push(Reference {
                 name: name.to_string(),
                 used_for: what.to_string(),
-                company: company.map(str::to_string),
                 path: path.to_string(),
             });
         }
@@ -1046,7 +1043,6 @@ pub(crate) fn variables_named(
                         Some(&target.api_key_env),
                         &format!("the {}'s provider key", target.role.as_str()),
                         key_path(&base.llm, target.role),
-                        None,
                     );
                 }
             }
@@ -1056,24 +1052,58 @@ pub(crate) fn variables_named(
             base.llm.api_key_env.as_deref(),
             "the provider key",
             "llm.api_key_env",
-            None,
         ),
+    }
+    // S5j: a bot whose own `model` moves it to another provider reaches for that provider's key;
+    // one that stays on config.toml's provider uses config.toml's key, listed above.
+    let shared_key = base
+        .llm
+        .role(crate::config::Role::Emitter)
+        .ok()
+        .map(|t| t.api_key_env);
+    for bot in &base.bots {
+        let Some(model) = bot
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+        else {
+            continue;
+        };
+        let mut llm = base.llm.clone();
+        crate::tenant::apply_bot_model(&mut llm, model);
+        if let Ok(target) = llm.role(crate::config::Role::Emitter) {
+            if !target.local && Some(&target.api_key_env) != shared_key.as_ref() {
+                note(
+                    Some(&target.api_key_env),
+                    &format!("{}'s provider key", bot.id),
+                    &format!("bots.{}.model", bot.id),
+                );
+            }
+        }
     }
     if base.serve.auth == crate::config::AuthMode::Shared {
         note(
             Some(&base.serve.token_env),
             "the shared socket token",
             "serve.token_env",
-            None,
+        );
+    }
+    // S5j: the keys tokens are signed with. `ns-app serve` reads them under jwt
+    // (`factory::signing_keys`); listed either way, so a switch to jwt finds them.
+    for (index, env) in base.auth.signing_key_envs.iter().enumerate() {
+        let which = if index == 0 { "current" } else { "previous" };
+        note(
+            Some(env),
+            &format!("the {which} signing key"),
+            "auth.signing_key_envs",
         );
     }
     note(
         Some(&base.http.whatsapp_verify_token_env),
         "the WhatsApp verification token",
         "http.whatsapp_verify_token_env",
-        None,
     );
-    // With no company the process is the one company, and its WhatsApp account is in config.toml.
     if let Some(whatsapp) = &base.whatsapp {
         for (name, what, path) in [
             (
@@ -1092,7 +1122,7 @@ pub(crate) fn variables_named(
                 "whatsapp.session_salt_env",
             ),
         ] {
-            note(Some(name), what, path, None);
+            note(Some(name), what, path);
         }
     }
     if let Some(pointer) = &base.pointer {
@@ -1100,62 +1130,13 @@ pub(crate) fn variables_named(
             Some(&pointer.token_env),
             "the pointer agent's token",
             "pointer.token_env",
-            None,
         );
     }
     // Resolved by the caller the way the runtime resolves it (`AppConfig.datastore` is not read by
-    // serde): config.toml's own only while there is no company, each company's merged with it.
+    // serde).
     if let Some(datastore) = &base.datastore {
         for (name, what, path) in datastore_keys(datastore) {
-            note(Some(&name), what, path, None);
-        }
-    }
-
-    for (id, company) in companies {
-        if let Some(pointer) = &company.pointer {
-            note(
-                Some(&pointer.token_env),
-                &format!("{id}'s pointer agent token"),
-                "pointer.token_env",
-                Some(id),
-            );
-        }
-        if let Some(datastore) = &company.datastore {
-            for (name, what, path) in datastore_keys(datastore) {
-                note(Some(&name), &format!("{id}'s {what}"), path, Some(id));
-            }
-        }
-        for (index, env) in company.auth.signing_key_envs.iter().enumerate() {
-            let which = if index == 0 { "current" } else { "previous" };
-            note(
-                Some(env),
-                &format!("{id}'s {which} signing key"),
-                "auth.signing_key_envs",
-                Some(id),
-            );
-        }
-        if let Some(whatsapp) = &company.whatsapp {
-            note(
-                Some(&whatsapp.access_token_env),
-                &format!("{id}'s WhatsApp access token"),
-                "whatsapp.access_token_env",
-                Some(id),
-            );
-            note(
-                Some(&whatsapp.app_secret_env),
-                &format!("{id}'s WhatsApp app secret"),
-                "whatsapp.app_secret_env",
-                Some(id),
-            );
-            note(
-                Some(&whatsapp.session_salt_env),
-                &format!("{id}'s WhatsApp session salt"),
-                "whatsapp.session_salt_env",
-                Some(id),
-            );
-        }
-        for (name, used_for, path) in company_provider_keys(id, &company.llm) {
-            note(Some(&name), &used_for, &path, Some(id));
+            note(Some(&name), what, path);
         }
     }
     named
@@ -1204,87 +1185,14 @@ pub(crate) fn test_chat_variables() -> Vec<Reference> {
     vec![Reference {
         name: super::try_chat::JEV_KEY_ENV.to_string(),
         used_for: "test chat classifier (Jev)".to_string(),
-        company: None,
         path: super::secrets::TEST_CHAT_PATH.to_string(),
     }]
-}
-
-/// Which key a company's own `[llm]` reaches for, and nothing more.
-///
-/// Only what the overlay actually says. A company with no `[llm]` of its own
-/// runs on the process's provider and the process's key, and reporting that
-/// as *its* key would hang a phantom reference on every company's row — and
-/// make a key look shared the moment a second company existed.
-fn company_provider_keys(
-    id: &str,
-    llm: &crate::config::LlmConfig,
-) -> Vec<(String, String, String)> {
-    if !picks_a_provider(llm) {
-        return Vec::new();
-    }
-    let mut keys: Vec<(String, String, String)> = Vec::new();
-    let mut note = |name: String, path: &str| {
-        if !name.trim().is_empty() && !keys.iter().any(|(known, _, _)| known == &name) {
-            keys.push((name, format!("{id}'s provider key"), path.to_string()));
-        }
-    };
-    match llm.roles() {
-        Ok(targets) => {
-            for target in targets {
-                if !target.local {
-                    note(target.api_key_env.clone(), key_path(llm, target.role));
-                }
-            }
-        }
-        // Named a provider but no model the resolver can place. The
-        // provider still decides the key, and that is the half of it worth
-        // showing — the other half is the company's missing model, which the
-        // company list reports on its own.
-        Err(_) => {
-            if let Some(env) = llm.api_key_env.clone() {
-                note(env, "llm.api_key_env");
-            } else if let Some(preset) = chosen_preset(llm).filter(|p| !p.local) {
-                note(preset.api_key_env.to_string(), "llm.provider");
-            }
-        }
-    }
-    keys
-}
-
-/// Whether this `[llm]` says anything at all about which provider — and so
-/// which key variable — its calls use.
-///
-/// There are four ways to say it and they are easy to count as three. A
-/// `provider:model` prefix reads least like a provider choice and is the one
-/// that gets missed: miss it and the company's real key appears in no row,
-/// can never be seen as shared, and counts as nothing missing on a company
-/// that cannot make a single request.
-fn picks_a_provider(llm: &crate::config::LlmConfig) -> bool {
-    llm.provider.is_some()
-        || llm.base_url.is_some()
-        || llm.api_key_env.is_some()
-        || llm.emitter.api_key_env.is_some()
-        || llm.summarizer.api_key_env.is_some()
-        || has_prefix(&llm.emitter.model)
-        || has_prefix(&llm.summarizer.model)
 }
 
 fn has_prefix(model: &Option<String>) -> bool {
     model
         .as_deref()
         .is_some_and(|spec| nsllm::provider::split_model(spec).0.is_some())
-}
-
-fn chosen_preset(llm: &crate::config::LlmConfig) -> Option<&'static nsllm::provider::Provider> {
-    llm.provider
-        .as_deref()
-        .and_then(nsllm::provider::find)
-        .or_else(|| {
-            llm.emitter
-                .model
-                .as_deref()
-                .and_then(|spec| nsllm::provider::split_model(spec).0)
-        })
 }
 
 /// The control that decided the key a role resolved to, so the page can
@@ -1417,7 +1325,7 @@ mod tests {
              app_secret_env = \"WA_SECRET\"\nsession_salt_env = \"WA_SALT\"\n",
         )
         .expect("parses");
-        let named = variables_named(&base, &[]);
+        let named = variables_named(&base);
         for (name, path) in [
             ("WA_TOKEN", "whatsapp.access_token_env"),
             ("WA_SECRET", "whatsapp.app_secret_env"),
@@ -1428,7 +1336,6 @@ mod tests {
                 .find(|r| r.name == name)
                 .unwrap_or_else(|| panic!("{name} is named: {named:?}"));
             assert_eq!(found.path, path);
-            assert_eq!(found.company, None, "the process's own");
         }
     }
 
@@ -1436,25 +1343,23 @@ mod tests {
     #[test]
     fn the_test_chat_names_its_classifier_key() {
         let listed = test_chat_variables();
-        assert!(listed.iter().any(|r| r.name == "OPENROUTER_API_KEY"
-            && r.used_for == "test chat classifier (Jev)"
-            && r.company.is_none()));
+        assert!(listed
+            .iter()
+            .any(|r| r.name == "OPENROUTER_API_KEY" && r.used_for == "test chat classifier (Jev)"));
     }
 
     #[test]
     fn the_variables_listed_are_the_ones_the_config_names() {
+        // S5j: the signing keys and the WhatsApp account are config.toml's own.
         let base = AppConfig::parse(
             "[llm]\nprovider = \"openrouter\"\napi_key_env = \"MY_KEY\"\n\
-             [serve]\nauth = \"shared\"\ntoken_env = \"MY_SOCKET_TOKEN\"\n",
-        )
-        .expect("parses");
-        let acme = AppConfig::parse(
-            "[auth]\nsigning_key_envs = [\"ACME_NOW\", \"ACME_BEFORE\"]\n\
+             [serve]\nauth = \"shared\"\ntoken_env = \"MY_SOCKET_TOKEN\"\n\
+             [auth]\nsigning_key_envs = [\"ACME_NOW\", \"ACME_BEFORE\"]\n\
              [whatsapp]\nphone_number_id = \"1\"\naccess_token_env = \"ACME_WA_TOKEN\"\n\
              app_secret_env = \"ACME_WA_SECRET\"\nsession_salt_env = \"ACME_WA_SALT\"\n",
         )
         .expect("parses");
-        let named = variables_named(&base, &[("acme".to_string(), acme)]);
+        let named = variables_named(&base);
         let names: Vec<&str> = named.iter().map(|r| r.name.as_str()).collect();
 
         assert!(names.contains(&"MY_KEY"), "{names:?}");
@@ -1466,6 +1371,7 @@ mod tests {
             .find(|r| r.name == "ACME_NOW")
             .expect("current");
         assert!(current.used_for.contains("current"), "{current:?}");
+        assert_eq!(current.used_for, "the current signing key");
         let previous = named
             .iter()
             .find(|r| r.name == "ACME_BEFORE")
@@ -1473,59 +1379,59 @@ mod tests {
         assert!(previous.used_for.contains("previous"), "{previous:?}");
     }
 
-    /// T1.1. Every entry says where it is named, and whose it is — the two
-    /// things that turn a list of variables into something an operator can
-    /// act on without opening a file.
+    /// T1.1. Every entry says where it is named — what turns a list of
+    /// variables into something an operator can act on without opening a file.
     #[test]
-    fn every_reference_carries_its_path_and_its_owner() {
-        let base = AppConfig::parse("[llm]\nprovider = \"openrouter\"\napi_key_env = \"MY_KEY\"\n")
-            .expect("parses");
-        let acme = AppConfig::parse("[auth]\nsigning_key_envs = [\"ACME_NOW\"]\n").expect("parses");
-        let named = variables_named(&base, &[("acme".to_string(), acme)]);
+    fn every_reference_carries_its_path() {
+        let base = AppConfig::parse(
+            "[llm]\nprovider = \"openrouter\"\napi_key_env = \"MY_KEY\"\n\
+             [auth]\nsigning_key_envs = [\"ACME_NOW\"]\n",
+        )
+        .expect("parses");
+        let named = variables_named(&base);
 
         let process = named.iter().find(|r| r.name == "MY_KEY").expect("the key");
         assert_eq!(process.path, "llm.api_key_env");
-        assert_eq!(process.company, None, "the process's own");
 
         let theirs = named.iter().find(|r| r.name == "ACME_NOW").expect("theirs");
         assert_eq!(theirs.path, "auth.signing_key_envs");
-        assert_eq!(theirs.company.as_deref(), Some("acme"));
     }
 
-    /// A company with no `[llm]` of its own is not a company referencing
-    /// the process's key: it would make that key look shared as soon as a
-    /// second company existed, and sharing is the one thing this page must
-    /// not cry wolf about.
+    /// S5j. A bot's `provider:model` picks a provider, and a provider brings a
+    /// key variable with it. Missing it would leave the bot's real key in no
+    /// row at all, on a bot that cannot make a single request.
     #[test]
-    fn a_company_without_its_own_provider_references_no_key() {
-        let base =
-            AppConfig::parse("[llm]\nprovider = \"openrouter\"\napi_key_env = \"SHARED_KEY\"\n")
-                .expect("parses");
-        let plain = AppConfig::parse("[store]\npath = \"ns-acme.sqlite\"\n").expect("parses");
-        let named = variables_named(&base, &[("acme".to_string(), plain)]);
-        assert!(
-            !named.iter().any(|r| r.company.is_some()),
-            "a company claimed a key it never named: {named:?}"
-        );
-    }
-
-    /// A `provider:model` prefix picks a provider, and a provider brings a
-    /// key variable with it. Missing it would leave the company's real key
-    /// in no row at all — unlistable, never shared, and counted as nothing
-    /// missing on a company that cannot make a single request.
-    #[test]
-    fn a_company_that_picks_its_provider_in_the_model_prefix_still_names_a_key() {
-        let base = AppConfig::parse("[llm]\napi_key_env = \"HOUSE_KEY\"\n").expect("parses");
-        let acme = AppConfig::parse("[llm.emitter]\nmodel = \"mistral:mistral-small-latest\"\n")
-            .expect("parses");
-        let named = variables_named(&base, &[("acme".to_string(), acme)]);
+    fn a_bot_that_picks_its_provider_in_its_model_names_a_key() {
+        let base = AppConfig::parse(
+            "[llm]\napi_key_env = \"HOUSE_KEY\"\n\
+             [[bots]]\nid = \"acme\"\nmodel = \"mistral:mistral-small-latest\"\n",
+        )
+        .expect("parses");
+        let named = variables_named(&base);
+        // The row points at the control that actually chose it.
         let theirs = named
             .iter()
-            .find(|r| r.company.as_deref() == Some("acme"))
+            .find(|r| r.path == "bots.acme.model")
             .expect("acme names a key through the prefix");
         assert_eq!(theirs.name, "MISTRAL_API_KEY");
-        // And the row points at the control that actually chose it.
-        assert_eq!(theirs.path, "llm.emitter.model");
+    }
+
+    /// S5j. A bot with no model, or one on config.toml's own provider, runs on
+    /// config.toml's key, already listed: it names no key of its own.
+    #[test]
+    fn a_bot_without_a_model_names_no_key_of_its_own() {
+        let base = AppConfig::parse(
+            "[llm]\nprovider = \"openrouter\"\napi_key_env = \"HOUSE_KEY\"\n\
+             [[bots]]\nid = \"plain\"\n\
+             [[bots]]\nid = \"same\"\nmodel = \"house/other-model\"\n",
+        )
+        .expect("parses");
+        let named = variables_named(&base);
+        assert!(
+            !named.iter().any(|r| r.path.starts_with("bots.")),
+            "{named:?}"
+        );
+        assert!(named.iter().any(|r| r.name == "HOUSE_KEY"), "{named:?}");
     }
 
     /// The prefix beats `[llm] api_key_env` in the resolver, so it has to
@@ -1537,7 +1443,7 @@ mod tests {
             "[llm]\napi_key_env = \"HOUSE_KEY\"\n[llm.emitter]\nmodel = \"mistral:m\"\n",
         )
         .expect("parses");
-        let named = variables_named(&base, &[]);
+        let named = variables_named(&base);
         let emitter = named
             .iter()
             .find(|r| r.used_for.contains("emitter"))
@@ -1546,29 +1452,12 @@ mod tests {
         assert_eq!(emitter.path, "llm.emitter.model");
     }
 
-    /// T2.2's half of the vault: a company that names its own key is a
-    /// reference like any other, and the row can say whose it is.
-    #[test]
-    fn a_company_with_its_own_key_is_a_reference_of_its_own() {
-        let base = AppConfig::parse("[llm]\napi_key_env = \"SHARED_KEY\"\n").expect("parses");
-        let acme =
-            AppConfig::parse("[llm]\nprovider = \"groq\"\napi_key_env = \"ACME_PROVIDER_KEY\"\n")
-                .expect("parses");
-        let named = variables_named(&base, &[("acme".to_string(), acme)]);
-        let theirs = named
-            .iter()
-            .find(|r| r.name == "ACME_PROVIDER_KEY")
-            .expect("the company's own key");
-        assert_eq!(theirs.company.as_deref(), Some("acme"));
-        assert_eq!(theirs.path, "llm.api_key_env");
-    }
-
     /// A local server needs no key, so naming one on the page would be a
     /// box nobody has to fill in and everybody would try to.
     #[test]
     fn a_local_provider_names_no_key() {
         let base = AppConfig::parse("[llm]\nprovider = \"ollama\"\n").expect("parses");
-        let named = variables_named(&base, &[]);
+        let named = variables_named(&base);
         let names: Vec<&str> = named.iter().map(|r| r.name.as_str()).collect();
         assert!(
             !names.iter().any(|n| n.contains("API_KEY")),
