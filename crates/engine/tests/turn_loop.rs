@@ -4080,7 +4080,7 @@ async fn one_slot_serializes_across_sessions() {
 
 // ---------------------------------------------------------------------------
 // Plan continue-polymorphic-pearl Part B, B1: a ceiling several dispatchers
-// share. One dispatcher per tenant gives each tenant its own `worker_slots`
+// share. One dispatcher per bot gives each bot its own `worker_slots`
 // pool and the process no bound at all; `ShardSlots` is the outer one.
 
 /// Holds every turn inside the emitter until the gate is opened, counting
@@ -4120,10 +4120,10 @@ impl Emitter for GateEmitter {
     }
 }
 
-/// One tenant's dispatcher: its own engine, its own store, its own channel,
-/// its own worker slots — everything B1 will give a tenant except the shard
+/// One bot's dispatcher: its own engine, its own store, its own channel,
+/// its own worker slots — everything B1 will give a bot except the shard
 /// ceiling, which the caller adds.
-fn tenant_dispatcher(
+fn bot_dispatcher(
     emitter: Box<dyn Emitter>,
     store: Arc<InMemoryStore>,
     channel: Arc<dyn Channel>,
@@ -4142,7 +4142,7 @@ fn tenant_dispatcher(
     Dispatcher::new(Arc::new(engine), channel, slots)
 }
 
-/// Two tenants, two dispatchers, two worker slots each — four turns that
+/// Two bots, two dispatchers, two worker slots each — four turns that
 /// could be in flight at once — under a shard that allows one. Each turn
 /// announces its arrival and parks; the caller observes that it is the
 /// *only* one in flight before letting it go, so a second turn starting
@@ -4161,7 +4161,7 @@ async fn one_turn_at_a_time_across_two_dispatchers(shard: ShardSlots) {
                 .into_iter()
                 .collect(),
         )));
-        let d = tenant_dispatcher(
+        let d = bot_dispatcher(
             Box::new(GateEmitter {
                 in_flight: in_flight.clone(),
                 high_water: high_water.clone(),
@@ -4233,7 +4233,7 @@ async fn a_dispatcher_with_no_shard_cap_behaves_exactly_as_before() {
         on_sent: "b",
         release: release_a.clone(),
     });
-    let d = tenant_dispatcher(
+    let d = bot_dispatcher(
         Box::new(ParkedEmitter { release_a }),
         store.clone(),
         channel,
@@ -5913,10 +5913,10 @@ async fn the_default_engine_names_the_global_scope() {
 }
 
 // ---------------------------------------------------------------------------
-// Plan 2026-09-13 (many tenants at once) Phase 0: the property the tenant
+// Plan 2026-09-13 (many bots at once) Phase 0: the property the bot
 // boundary rests on, and the hazard it has to survive.
 
-/// T0.2. D4 puts one store behind each tenant, so isolation is a property of
+/// T0.2. D4 puts one store behind each bot, so isolation is a property of
 /// the store handle rather than of a key threaded through every call site.
 /// Two engines over two `InMemoryStore`s, one turn each under the *same*
 /// session id — the worst case, since a shared id is what a mapping function
@@ -6032,7 +6032,7 @@ impl Emitter for ParkedUntilFailure {
     }
 }
 
-/// A `SessionsChannel` whose `send` fails for one session — one tenant's
+/// A `SessionsChannel` whose `send` fails for one session — one bot's
 /// widget gone, the rest of the shard fine.
 struct SendFailsFor {
     script: SessionsChannel,
@@ -6051,7 +6051,7 @@ impl Channel for SendFailsFor {
     }
 }
 
-/// T0.4, hazard H2: *a turn error ends the process, taking every other tenant
+/// T0.4, hazard H2: *a turn error ends the process, taking every other bot
 /// with it*. Today's behaviour, asserted so that changing it is a visible
 /// decision — `Dispatcher::reap` turns any `EngineError` from a session task
 /// into the return value of `run`, and dropping the `JoinSet` on the way out
@@ -6128,7 +6128,7 @@ async fn a_failing_turn_ends_the_whole_dispatcher() {
 }
 
 // ---------------------------------------------------------------------------
-// Plan 2026-09-13 (many tenants at once) Phase 2: failure isolation. The
+// Plan 2026-09-13 (many bots at once) Phase 2: failure isolation. The
 // dispatcher's `TurnFailure` policy, read once per failed session, and what
 // each of `EngineError`'s three variants costs under it.
 
@@ -6290,7 +6290,7 @@ impl MemoryStore for AppendFailsFor {
 
 /// T2.1, D7: `EngineError::Store` is fatal for the shard under *both*
 /// policies. Isolating it would be isolating the one failure that is not one
-/// tenant's — every other session here writes to a store too — so `Isolate`
+/// bot's — every other session here writes to a store too — so `Isolate`
 /// answers a store failure exactly as `Fatal` does.
 #[tokio::test]
 async fn a_store_error_still_ends_the_run() {
@@ -6320,12 +6320,12 @@ async fn a_store_error_still_ends_the_run() {
 }
 
 /// T2.1: `EngineError::RequestCap` is not a fault — it is a metered run
-/// reaching its ceiling — so it ends this tenant's dispatcher and nothing
-/// wider. Under `Isolate` that is one tenant of a shard, which is why the
+/// reaching its ceiling — so it ends this bot's dispatcher and nothing
+/// wider. Under `Isolate` that is one bot of a shard, which is why the
 /// cap must *not* be classified as one session's failure: a cap is the
-/// tenant's, and leaving the other sessions running would spend past it.
+/// bot's, and leaving the other sessions running would spend past it.
 #[tokio::test]
-async fn a_request_cap_ends_one_tenant_and_not_the_shard() {
+async fn a_request_cap_ends_one_bot_and_not_the_shard() {
     let store = Arc::new(InMemoryStore::new());
     let records = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let mut b = HarnessBuilder::new();
@@ -6356,7 +6356,7 @@ async fn a_request_cap_ends_one_tenant_and_not_the_shard() {
     )
     .await
     .expect("the cap must end the dispatcher rather than hang")
-    .expect_err("a spent cap ends this tenant's dispatcher");
+    .expect_err("a spent cap ends this bot's dispatcher");
     assert!(
         matches!(err, nsengine::turn::EngineError::RequestCap { .. }),
         "the cap is what `run` returns, got: {err:?}"

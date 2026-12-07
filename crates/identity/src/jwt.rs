@@ -286,7 +286,7 @@ mod tests {
     /// The attack the two bounds above exist to stop, end to end.
     ///
     /// Someone holds the signing key for a moment and mints a token dated a
-    /// century out. The tenant notices, rotates the key, and sets the floor to
+    /// century out. The bot notices, rotates the key, and sets the floor to
     /// the moment of the breach. The old key is still accepted — that is what
     /// rotation means — so the signature still matches, the token is not
     /// expired, and the floor cannot touch it because the floor only refuses
@@ -373,7 +373,7 @@ mod tests {
     fn a_subject_containing_a_separator_is_refused() {
         let v = verifier(acme(None, 0));
         // Signed by the real key: only the charset rule stands between this
-        // token and the session id of every other subject of this tenant.
+        // token and the session id of every other subject of this bot.
         for sub in ["web/u2", "u2/web/u3", "../u2", "u 2", "u\u{0}2"] {
             let token = mint(
                 KEY,

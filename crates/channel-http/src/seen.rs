@@ -8,7 +8,7 @@
 //!
 //! So the set is persistent, not in memory: a retry outlives a restart, and
 //! a seen-set that did not would let the first delivery after every deploy
-//! run twice. It is a file of one `tenant\tmessage-id` per line, appended on
+//! run twice. It is a file of one `bot\tmessage-id` per line, appended on
 //! each accepted message and read back at startup — a table would be a
 //! better answer at a hundred shards, and this is the answer that is
 //! reviewable with `cat` and deletable with `rm`.

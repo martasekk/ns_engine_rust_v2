@@ -13,7 +13,7 @@
 //! platform and this shard know. The company is then taken from *inside the
 //! verified payload* — the business account the message was addressed to —
 //! and never from anything the sender chose. An adapter that reads the
-//! tenant from an unverified field has handed one company's conversation to
+//! bot from an unverified field has handed one company's conversation to
 //! whoever asked for it.
 //!
 //! An adapter is therefore both halves of one platform: the resolver at the
@@ -32,7 +32,7 @@ pub struct Arrival {
     /// query parameter.
     pub bot: String,
     /// Already shaped `<bot>/<channel>/<subject>` by the adapter, with
-    /// the subject an opaque per-tenant hash. A phone number must never
+    /// the subject an opaque per-bot hash. A phone number must never
     /// become a session id or a fact scope key (plan T6.4).
     pub session: SessionId,
     pub text: String,
@@ -63,7 +63,7 @@ pub struct ReplyTo {
 
 /// Why a delivery was not accepted. Like `nsidentity::Denied`, these say
 /// exactly what happened *in a log line* and are never echoed to the caller:
-/// telling a forger whether the signature or the tenant was wrong hands them
+/// telling a forger whether the signature or the bot was wrong hands them
 /// an oracle.
 #[derive(Debug, thiserror::Error)]
 pub enum Rejected {

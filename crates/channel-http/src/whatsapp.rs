@@ -364,9 +364,9 @@ mod tests {
     }
 
     #[test]
-    fn two_tenants_on_one_endpoint_are_separated_by_phone_number_id() {
+    fn two_bots_on_one_endpoint_are_separated_by_phone_number_id() {
         let wa = shard();
-        for (number, secret, tenant) in [
+        for (number, secret, bot) in [
             ("111", "acme-secret", "acme"),
             ("222", "acme-secret", "globex"),
         ] {
@@ -375,12 +375,12 @@ mod tests {
                 .accept(&signed(secret, &body), body.as_bytes())
                 .expect("accepted");
             assert_eq!(arrivals.len(), 1);
-            assert_eq!(arrivals[0].bot, tenant);
+            assert_eq!(arrivals[0].bot, bot);
             assert!(
                 arrivals[0]
                     .session
                     .0
-                    .starts_with(&format!("{tenant}/whatsapp/")),
+                    .starts_with(&format!("{bot}/whatsapp/")),
                 "{}",
                 arrivals[0].session.0
             );

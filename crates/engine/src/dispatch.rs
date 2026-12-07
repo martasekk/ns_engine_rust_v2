@@ -43,14 +43,14 @@ use crate::turn::{Engine, EngineError};
 /// never a drop: the `WithDesktop` rule.
 const MAILBOX_DEPTH: usize = 16;
 
-/// What a dispatcher does with a turn that failed (plan
-/// `docs/plans/archive/2026-09-13-multi-tenant-runtime.md` Phase 2, T2.1).
+/// What a dispatcher does with a turn that failed (the archived runtime
+/// plan of 13 Sep 2026, Phase 2, T2.1).
 ///
 /// One process used to serve one conversation, so any failure was the
-/// process's failure. A shard serving many tenants needs the question asked
+/// process's failure. A shard serving many bots needs the question asked
 /// once, at the one place a session's failure is seen: hazard H2 is that
-/// today one tenant's widget disappearing mid-reply ends a process serving
-/// every other tenant.
+/// today one bot's widget disappearing mid-reply ends a process serving
+/// every other bot.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum TurnFailure {
     /// The CLI's, and the default: a failed turn ends the run, and a panic
@@ -77,11 +77,11 @@ impl TurnFailure {
     fn verdict(self, e: &EngineError) -> Verdict {
         match e {
             // The disk is gone. Fatal for the shard under either policy:
-            // every other tenant here writes to a store too.
+            // every other bot here writes to a store too.
             EngineError::Store(_) => Verdict::EndTheRun,
             // Not a fault at all - a metered run reaching its ceiling. It
-            // ends this tenant's dispatcher and nothing wider, which under
-            // `Isolate` is one tenant of the shard rather than the shard.
+            // ends this bot's dispatcher and nothing wider, which under
+            // `Isolate` is one bot of the shard rather than the shard.
             EngineError::RequestCap { .. } => Verdict::EndTheRun,
             // H2 itself: one session's connection went away.
             EngineError::Channel(_) => match self {
@@ -96,23 +96,23 @@ impl TurnFailure {
 /// dispatcher in it (plan `.claude/plans/continue-polymorphic-pearl.md`
 /// Part B, B1).
 ///
-/// One dispatcher per tenant means one `worker_slots` pool per tenant, so N
-/// tenants bound N turns each and the process nothing at all. This is the
+/// One dispatcher per bot means one `worker_slots` pool per bot, so N
+/// bots bound N turns each and the process nothing at all. This is the
 /// missing outer bound: clone it into every dispatcher on the shard and the
 /// turns in flight across all of them cannot exceed it.
 ///
 /// # The acquisition order is the safety property
 ///
-/// A turn takes its tenant's permit **first** and the shard's **second**,
+/// A turn takes its bot's permit **first** and the shard's **second**,
 /// never the other way round. That order is total, so the wait-for graph has
-/// no cycle: a task may hold a tenant permit while waiting for a shard
-/// permit, but nothing holding a shard permit ever waits for a tenant one.
-/// Reverse it anywhere and two tenants deadlock, each holding what the other
+/// no cycle: a task may hold a bot permit while waiting for a shard
+/// permit, but nothing holding a shard permit ever waits for a bot one.
+/// Reverse it anywhere and two bots deadlock, each holding what the other
 /// waits for.
 ///
 /// The order is the *type's* to enforce, not this paragraph's:
-/// [`ShardSlots::acquire`] takes the tenant permit by reference, so a shard
-/// permit is unobtainable without a tenant permit in hand, and the borrow
+/// [`ShardSlots::acquire`] takes the bot permit by reference, so a shard
+/// permit is unobtainable without a bot permit in hand, and the borrow
 /// keeps that permit held for at least the whole wait.
 #[derive(Clone)]
 pub struct ShardSlots(Arc<Semaphore>);
@@ -124,7 +124,7 @@ impl ShardSlots {
         Self(Arc::new(Semaphore::new(slots.max(1))))
     }
 
-    /// A shard permit, given the tenant permit already held. `held` is never
+    /// A shard permit, given the bot permit already held. `held` is never
     /// read — it is the proof of order documented on the type.
     async fn acquire<'a>(&'a self, held: &SemaphorePermit<'_>) -> SemaphorePermit<'a> {
         let _ = held;
@@ -642,7 +642,7 @@ async fn session_turns(
                     .expect("the slot semaphore is never closed");
                 // Second, and only ever second: the order the whole
                 // deadlock-freedom argument on `ShardSlots` rests on, which
-                // is why this takes the tenant permit it already holds.
+                // is why this takes the bot permit it already holds.
                 let shard_permit = match &shared.shard {
                     Some(shard) => Some(shard.acquire(&permit).await),
                     None => None,
@@ -656,7 +656,7 @@ async fn session_turns(
                 shared.turns_since_pass.fetch_add(1, Ordering::SeqCst);
                 // Released in the reverse of the order they were taken, and
                 // both before the reply goes out: a send that blocks holds
-                // up neither this tenant's slots nor the shard's.
+                // up neither this bot's slots nor the shard's.
                 drop(shard_permit);
                 drop(permit);
                 if let Err(e) = shared

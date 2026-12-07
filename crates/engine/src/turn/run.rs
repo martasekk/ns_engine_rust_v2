@@ -1564,7 +1564,7 @@ impl Engine {
 
     /// The same run, answering a failed turn the way `policy` says (plan
     /// 2026-09-13 Phase 2, T2.1). `run` is `Fatal`, the CLI's and today's;
-    /// a shard hosting many tenants runs each of its tenants under
+    /// a shard hosting many bots runs each of its bots under
     /// `Isolate`.
     pub async fn run_with_policy(
         self,

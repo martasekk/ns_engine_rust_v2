@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 pub const LOCK_SUFFIX: &str = ".datastore.lock";
 
 /// The lock file of the company whose indexes start with `prefix`, beside
-/// the config file `config`. Named by the prefix, not the tenant: two tenants
+/// the config file `config`. Named by the prefix, not the bot: two bots
 /// sharing one prefix write the same indexes and must share one lock.
 pub fn lock_path(config: &Path, prefix: &IndexUid) -> PathBuf {
     config_dir(config).join(format!("{}{LOCK_SUFFIX}", prefix.as_str()))

@@ -54,7 +54,7 @@ pub(crate) struct Sink {
 ///
 /// Holding this is what makes a session reachable. Dropping it removes that
 /// one sink and leaves every other window on the same session alone, which
-/// is the whole of "a second tab is not an impostor" (multi-tenant plan
+/// is the whole of "a second tab is not an impostor" (runtime plan
 /// Phase 5, hazard H7) — and it is a guard rather than a method pair so that
 /// a connection task ending on any path, including a panic, still lets go.
 pub struct SinkHandle {
