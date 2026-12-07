@@ -16,8 +16,7 @@ use std::path::Path;
 /// Where the company overlays are, relative to the working directory. Only `ns-app admin` reads
 /// them; nothing that runs the config looks for the folder.
 // shortcut: company overlays only ns-app admin still reads; S5h deletes them.
-// Kept for the admin alone: PROCESS_OWNED, holds, load_one, load_overlay, company_config,
-// company_flow_root, resolve_own_flows, overlay, names_a_library_persona, and the overlay
+// Kept for the admin alone: PROCESS_OWNED, holds, load_one, load_overlay, overlay, names_a_library_persona, and the overlay
 // argument of resolve_datastore and datastore_of.
 pub(crate) const TENANT_DIR: &str = "tenants";
 
@@ -160,9 +159,6 @@ pub(crate) enum TenantError {
         name: String,
         detail: String,
     },
-    /// The company's own flow folder holds what it cannot run yet: more than one flow, or a flow
-    /// beside a shared `[library] flow`, or a folder that cannot be read.
-    CompanyFlows { tenant: String, detail: String },
     /// A library name that is not usable as a file name. Refused before it
     /// is joined onto a directory, because the join is what would turn
     /// `../../secrets` into a file read.
@@ -229,7 +225,6 @@ impl std::fmt::Display for TenantError {
                 name,
                 detail,
             } => write!(f, "tenant {tenant:?}: flow {name:?}: {detail}"),
-            Self::CompanyFlows { tenant, detail } => write!(f, "tenant {tenant:?}: {detail}"),
             Self::BadLibraryName { tenant, kind, name } => write!(
                 f,
                 "tenant {tenant:?}: {name:?} is not usable as a {kind} name — letters, \
@@ -256,9 +251,7 @@ pub(crate) fn load_one(base_text: &str, root: &Path, id: &str) -> Result<BotConf
         tenant: id.to_string(),
         path: shown,
     })?;
-    let mut tenant = load_overlay(base_text, &overlay_text, root, id)?;
-    resolve_own_flows(&mut tenant.app, root, id)?;
-    Ok(tenant)
+    load_overlay(base_text, &overlay_text, root, id)
 }
 
 /// One tenant from an overlay already in hand: [`load_one`] after the read,
@@ -770,95 +763,6 @@ fn validated(
     })
 }
 
-/// The company's own flows, in `tenants/<id>/flows/` (flow-switching plan, D1). One runs on every
-/// turn, as a `[library] flow` does. More than one needs the flow classifier, which is not built
-/// yet, so the company is refused by name rather than started on a flow picked for it (D5).
-// shortcut: at most one own flow per company, until FS-5 of docs/plans/2026-12-02-flow-switching.md
-// switches between them.
-fn resolve_own_flows(app: &mut AppConfig, root: &Path, id: &str) -> Result<(), TenantError> {
-    let own_root = company_flow_root(root, id);
-    let refuse = |detail: String| TenantError::CompanyFlows {
-        tenant: id.to_string(),
-        detail,
-    };
-    // The newest version of each flow, without the disabled ones: those are kept, not run (D2).
-    let mut own = Vec::new();
-    for summary in crate::flowlib::list(&own_root).map_err(refuse)? {
-        match crate::flowlib::load(&own_root, &summary.id, None) {
-            Ok(Some(flow)) if !flow.disabled => own.push(flow),
-            Ok(_) => {}
-            Err(detail) => {
-                return Err(TenantError::MalformedFlow {
-                    tenant: id.to_string(),
-                    name: summary.id,
-                    detail,
-                })
-            }
-        }
-    }
-    if own.is_empty() {
-        return Ok(());
-    }
-    let folder = own_root
-        .join(crate::flowlib::FLOW_DIR)
-        .display()
-        .to_string();
-    let names = own
-        .iter()
-        .map(|f| f.id.as_str())
-        .collect::<Vec<_>>()
-        .join(", ");
-    if let Some(shared) = &app.library.flow {
-        return Err(refuse(format!(
-            "[library] flow names the shared flow {shared:?}, and {folder} holds flows of its own \
-             ({names}). Only one can run: take the [library] flow line out, or remove the folder."
-        )));
-    }
-    if own.len() > 1 {
-        return Err(refuse(format!(
-            "{folder} holds {} flows ({names}). Until flow switching is built \
-             (docs/plans/2026-12-02-flow-switching.md), a company runs at most one: delete the others \
-             or move them out.",
-            own.len()
-        )));
-    }
-    if let Some(flow) = own.pop() {
-        let name = flow.id.clone();
-        app.resolved_flow = Some(validated(flow, id, name)?);
-    }
-    Ok(())
-}
-
-/// Where a company's own files beyond its overlay live: `tenants/<id>/`. Its flows are in
-/// `tenants/<id>/flows/`, laid out as the shared `flows/` is.
-pub(crate) fn company_flow_root(root: &Path, id: &str) -> std::path::PathBuf {
-    root.join(TENANT_DIR).join(id)
-}
-
-/// A company's config, the base with its overlay laid over it, without resolving its library. The
-/// flow editor's test chat reads its model from this, so a company whose flows stop it from
-/// starting can still be tried.
-pub(crate) fn company_config(
-    base_text: &str,
-    root: &Path,
-    id: &str,
-) -> Result<AppConfig, TenantError> {
-    if !valid_library_name(id) {
-        return Err(TenantError::BadLibraryName {
-            tenant: id.to_string(),
-            kind: "company",
-            name: id.to_string(),
-        });
-    }
-    let path = root.join(TENANT_DIR).join(format!("{id}.toml"));
-    let shown = path.display().to_string();
-    let overlay_text = std::fs::read_to_string(&path).map_err(|_| TenantError::Missing {
-        tenant: id.to_string(),
-        path: shown.clone(),
-    })?;
-    overlay(base_text, &overlay_text, id, &shown)
-}
-
 /// Whether this text is a module file, and how many components it holds.
 ///
 /// The settings page writes library files, and a module that does not parse
@@ -1254,73 +1158,6 @@ mod tests {
             crate::flowlib::put(&bot_flow_root(root, "acme"), &off).expect("own, off");
         });
         assert!(set[0].app.resolved_flow.is_none());
-    }
-
-    /// FS-1 (D5). Two flows and no classifier yet: the company does not start, and the message names it.
-    #[test]
-    fn a_company_with_two_flows_does_not_start_yet() {
-        let root = tenants(&[("acme", "")]);
-        let acme = company_flow_root(root.path(), "acme");
-        crate::flowlib::put(&acme, &named_flow("orders", 1)).expect("orders");
-        crate::flowlib::put(&acme, &named_flow("returns", 1)).expect("returns");
-        let err = load_one(BASE, root.path(), "acme")
-            .err()
-            .expect("two flows are refused");
-        let text = err.to_string();
-        assert!(
-            text.contains("acme") && text.contains("orders") && text.contains("returns"),
-            "got {text}"
-        );
-    }
-
-    /// FS-3 (D2). A disabled flow is kept on disk and not run, so it does not count towards D5.
-    #[test]
-    fn a_disabled_flow_does_not_count() {
-        let root = tenants(&[("acme", "")]);
-        let acme = company_flow_root(root.path(), "acme");
-        crate::flowlib::put(&acme, &named_flow("orders", 1)).expect("orders");
-        let mut off = named_flow("returns", 1);
-        off.disabled = true;
-        crate::flowlib::put(&acme, &off).expect("returns, disabled");
-        let set = [load_one(BASE, root.path(), "acme").expect("one flow runs")];
-        let flow = set[0].app.resolved_flow.as_ref().expect("orders runs");
-        assert_eq!(flow.id, "orders");
-    }
-
-    /// FS-1. A shared `[library] flow` and flows of its own: refused, since only one can run.
-    #[test]
-    fn a_shared_flow_and_an_own_flow_are_refused_together() {
-        let root = tenants(&[("acme", "[library]\nflow = \"trip\"\n")]);
-        crate::flowlib::put(root.path(), &a_flow(1, &[])).expect("shared trip");
-        let acme = company_flow_root(root.path(), "acme");
-        crate::flowlib::put(&acme, &named_flow("orders", 1)).expect("own orders");
-        let err = load_one(BASE, root.path(), "acme")
-            .err()
-            .expect("both are refused");
-        let text = err.to_string();
-        assert!(
-            text.contains("trip") && text.contains("orders"),
-            "got {text}"
-        );
-    }
-
-    /// FS-1. The model a company runs on is the base with its overlay, even when its flows would stop it.
-    #[test]
-    fn a_company_config_without_its_library() {
-        let root = tenants(&[("acme", "[llm.emitter]\nmodel = \"acme-model\"\n")]);
-        let acme = company_flow_root(root.path(), "acme");
-        crate::flowlib::put(&acme, &named_flow("orders", 1)).expect("orders");
-        crate::flowlib::put(&acme, &named_flow("returns", 1)).expect("returns");
-        let app = company_config(BASE, root.path(), "acme").expect("the config merges");
-        let target = app
-            .llm
-            .role(crate::config::Role::Emitter)
-            .expect("an emitter");
-        assert_eq!(target.model, "acme-model");
-        assert!(
-            company_config(BASE, root.path(), "nobody").is_err(),
-            "no overlay, no company"
-        );
     }
 
     /// D5. Modules add; they do not replace. A company keeps the components

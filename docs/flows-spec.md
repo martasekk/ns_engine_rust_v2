@@ -23,8 +23,8 @@ one chunk at a time (log: `docs/haiku-trial-log.md`).
   even when it is the one named: the bot starts on no flow. Flows in a bot's folder that it does not name are
   not run and never stop startup. With no `[[bots]]`, the one bot `local` reads the shared library only.
   Restart to pick up an edit, as for personas.
-- **A company's own flows** in `tenants/<company>/flows/` (FS-1) are not read by `ns-app serve` or the
-  terminal since S3; the admin's Flows tab still edits them until S5d moves it to `bots/<bot>/flows/`.
+- **A bot's own flows** are edited from the Flows tab with the bot chosen (`?bot=<id>`, since S5d). The
+  `tenants/<company>/flows/` folders of FS-1 are read by nothing.
 - **Description, disabled, and the general bot** (FS-3). A flow may carry `description` (what it handles, in a
   sentence) and `disabled` (kept, not run). Both are left out of the file when empty or false, so v1 files
   round-trip unchanged. A disabled flow does not count towards the one-flow limit. In the engine,
@@ -143,11 +143,12 @@ newtypes, so the JSON is identical).
 `<id>` must pass `valid_library_name` (tenant.rs); otherwise 400. (Validate is not under `/api/flows/` so
 that no flow id is reserved.)
 
-Every `/api/flows…` and `/api/try/…` endpoint takes an optional `?company=<id>`: the flows are then that
-company's own (`tenants/<id>/flows/`, which nothing runs since S3), and the test chat answers with that
-company's model. A company id that
-is not a usable name is 400; one with no `tenants/<id>.toml` is 404. The page reads the same parameter from its
-own address (`/flows?company=<id>`), which is how the settings page embeds it.
+Every `/api/flows…` and `/api/try/…` endpoint takes an optional `?bot=<id>` (since S5d): the flows are then
+that bot's own (`bots/<id>/flows/`, read before the shared library when the bot names a flow), and the test
+chat answers with that bot's model (`config.toml` with the bot's `model`) and its rest flow. An id that is not
+a usable name is 400; one no `[[bots]]` entry lists is 404, `local` included when there are none. `?company=`,
+from a page loaded before S5, is 400. Saving a bot's flow that has a shared namesake says the bot's one now
+stands in for it. The page reads the same parameter from its own address (`/flows?bot=<id>`).
 
 ## Chunks
 

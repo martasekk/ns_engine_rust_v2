@@ -1,9 +1,9 @@
 //! The Flows page's test chat: the operator types as a customer and watches one flow drive real engine
 //! turns against a made-up shop. Each chat has its own in-memory store and its own copy of the sample
-//! shop, and the sample shop's three tools are the only tools it has. It never builds the company's
+//! shop, and the sample shop's three tools are the only tools it has. It never builds a bot's
 //! configured tools, so it cannot reach a real shop or anything else the config names. The model is
-//! the company's emitter (`config.toml` with `tenants/<id>.toml` over it) when the page names a
-//! company with `?company=`, and the base config's otherwise.
+//! the bot's emitter (`config.toml` with the bot's own `model`) when the page names a bot with
+//! `?bot=`, and config.toml's otherwise.
 //!
 //! The flow is the one the page sends with each request, saved or not, so an edit can be tried before
 //! it is saved.
@@ -179,29 +179,48 @@ impl Chats {
 
 /// The company's rest flow (`[library] rest_flow`, flow handoffs plan H-D8), or `None`: the general
 /// bot. A config that does not read has none; the model's own read reports that error.
-pub(super) fn rest_flow(root: &Path, company: Option<&str>) -> Option<String> {
-    company
-        .and_then(|c| model_config(root, Some(c)).ok())
+pub(super) fn rest_flow(root: &Path, bot: Option<&str>) -> Option<String> {
+    bot.and_then(|c| model_config(root, Some(c)).ok())
         .and_then(|cfg| cfg.library.rest_flow)
         .filter(|id| !id.trim().is_empty())
 }
 
-/// The config a test chat's model comes from: `config.toml` in the admin's folder, with the company's
-/// overlay laid over it when one is named. The company's library is not resolved, so a company whose
-/// flows keep it from starting can still be tried here.
-fn model_config(root: &Path, company: Option<&str>) -> Result<AppConfig, TryError> {
+/// The config a test chat's model comes from: `config.toml` in the admin's folder, with the named
+/// bot's own `model` (S5b) and `rest_flow` laid over it. The bot's library is not resolved, so a
+/// bot whose flows keep it from starting can still be tried here.
+fn model_config(root: &Path, bot: Option<&str>) -> Result<AppConfig, TryError> {
     // A folder with no config.toml runs on the defaults, as `ns-app` itself does.
     let text = std::fs::read_to_string(root.join("config.toml")).unwrap_or_default();
-    match company {
-        None => AppConfig::parse(&text).map_err(|e| TryError::Model(format!("config.toml: {e}"))),
-        Some(id) => crate::tenant::company_config(&text, root, id)
-            .map_err(|e| TryError::Model(e.to_string())),
+    let mut cfg =
+        AppConfig::parse(&text).map_err(|e| TryError::Model(format!("config.toml: {e}")))?;
+    let Some(id) = bot else {
+        return Ok(cfg);
+    };
+    let entry = cfg
+        .bots
+        .iter()
+        .find(|b| b.id == id)
+        .ok_or_else(|| TryError::Model(format!("config.toml has no [[bots]] entry {id:?}")))?;
+    let model = entry
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(str::to_string);
+    if let Some(rest) = entry.rest_flow.clone() {
+        cfg.library.rest_flow = Some(rest);
     }
+    if let Some(model) = model {
+        let shared = cfg.llm.clone();
+        crate::tenant::apply_bot_model(&mut cfg.llm, &model);
+        cfg.shared_llm = Some(shared);
+    }
+    Ok(cfg)
 }
 
 /// The emitter `cfg` names, with the same overrides `main` applies.
 fn configured_model(mut cfg: AppConfig) -> Result<Model, TryError> {
-    cfg.llm.apply_overrides(
+    cfg.apply_llm_overrides(
         crate::env_override("NS_PROVIDER"),
         crate::env_override("NS_MODEL"),
     );
@@ -239,13 +258,13 @@ pub(super) async fn route(admin: &super::Admin, request: &Request) -> Option<Res
         Ok(root) => root,
         Err(refused) => return Some(refused),
     };
-    let company = request.query("company");
+    let bot = request.query("bot");
     let result = match request.path() {
-        "/api/try/turn" => turn(admin, company.as_deref(), &flow_root, &request.body).await,
+        "/api/try/turn" => turn(admin, bot.as_deref(), &flow_root, &request.body).await,
         "/api/try/state" => {
             state(
                 admin,
-                company.as_deref().map(|c| (c, flow_root.as_path())),
+                bot.as_deref().map(|c| (c, flow_root.as_path())),
                 &request.body,
             )
             .await
@@ -253,7 +272,7 @@ pub(super) async fn route(admin: &super::Admin, request: &Request) -> Option<Res
         "/api/try/reset" => reset(admin, &request.body).await,
         "/api/try/shop" => shop(admin, &request.body).await,
         "/api/try/seed" => seed(&flow_root),
-        "/api/try/setup" => Ok(setup(admin, company.as_deref())),
+        "/api/try/setup" => Ok(setup(admin, bot.as_deref())),
         _ => return None,
     };
     Some(match result {
@@ -670,7 +689,7 @@ fn answer_of(body: &serde_json::Value) -> Result<Option<Answer>, TryError> {
 
 async fn turn(
     admin: &super::Admin,
-    company: Option<&str>,
+    bot: Option<&str>,
     flow_root: &Path,
     bytes: &[u8],
 ) -> Result<serde_json::Value, TryError> {
@@ -685,10 +704,10 @@ async fn turn(
         .ok_or_else(|| TryError::BadRequest("`text` is empty".into()))?
         .to_string();
     let answer = answer_of(&body)?;
-    let config = model_config(&admin.root, company)?;
-    let rest = company.and_then(|_| config.library.rest_flow.clone());
+    let config = model_config(&admin.root, bot)?;
+    let rest = bot.and_then(|_| config.library.rest_flow.clone());
     let labels = config.chat.labels.clone();
-    let set = flows_for(company.map(|c| (c, flow_root)), &flow, rest)?;
+    let set = flows_for(bot.map(|c| (c, flow_root)), &flow, rest)?;
     let model = (admin.chats.model)(config)?;
     let describe = model.describe.clone();
     let classifier = (admin.chats.classifier)();
@@ -777,11 +796,11 @@ async fn turn(
 /// startup; and the company's rest flow, `rest`. In the shared library's editor, the open flow alone,
 /// on even when it is switched off, since trying it is the point.
 fn flows_for(
-    company: Option<(&str, &Path)>,
+    bot: Option<(&str, &Path)>,
     open: &FlowDef,
     rest: Option<String>,
 ) -> Result<FlowSet, TryError> {
-    let Some((_, root)) = company else {
+    let Some((_, root)) = bot else {
         let mut alone = open.clone();
         alone.disabled = false;
         return FlowSet::new(vec![alone]).map_err(|e| TryError::InvalidFlow(vec![e.to_string()]));
@@ -876,14 +895,14 @@ async fn run_state(
 /// The flow's view of the chat, and optionally one detail set or cleared by hand first (no model call).
 async fn state(
     admin: &super::Admin,
-    company: Option<(&str, &Path)>,
+    bot: Option<(&str, &Path)>,
     bytes: &[u8],
 ) -> Result<serde_json::Value, TryError> {
     let body = body(bytes)?;
     let id = chat_id(&body)?;
     let flow = flow_of(&body)?;
-    let rest = rest_flow(&admin.root, company.map(|(c, _)| c));
-    let flows = flows_for(company, &flow, rest)?;
+    let rest = rest_flow(&admin.root, bot.map(|(c, _)| c));
+    let flows = flows_for(bot, &flow, rest)?;
     let chat = admin.chats.chat(&id).await;
     // tokio Mutex held across the store's awaits on purpose: a hand edit never lands mid-turn.
     let _serial = chat.turn.lock().await;
@@ -944,13 +963,13 @@ async fn shop(admin: &super::Admin, bytes: &[u8]) -> Result<serde_json::Value, T
 /// What the company map draws around the flows (flow-editor plan, section 8): the tools a test chat
 /// registers, the confidence a flow switch needs, in thousandths, whether a classifier is set, and
 /// the company's rest flow (flow handoffs plan; left out when it is the general bot).
-fn setup(admin: &super::Admin, company: Option<&str>) -> serde_json::Value {
+fn setup(admin: &super::Admin, bot: Option<&str>) -> serde_json::Value {
     let mut out = serde_json::json!({
         "tools": SAMPLE_TOOL_NAMES,
         "min_confidence": EngineConfig::default().flow_min_confidence.get(),
         "classifier": (admin.chats.classifier)().is_some(),
     });
-    if let Some(rest) = rest_flow(&admin.root, company) {
+    if let Some(rest) = rest_flow(&admin.root, bot) {
         out["rest"] = serde_json::json!(rest);
     }
     out
@@ -998,13 +1017,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("config.toml"),
-            "[llm]\nprovider = \"ollama\"\n[llm.emitter]\nmodel = \"base-model\"\n",
-        )
-        .unwrap();
-        std::fs::create_dir_all(dir.path().join("tenants")).unwrap();
-        std::fs::write(
-            dir.path().join("tenants").join("acme.toml"),
-            "[llm.emitter]\nmodel = \"acme-model\"\n",
+            "[llm]\nprovider = \"ollama\"\n[llm.emitter]\nmodel = \"base-model\"\n\
+             [[bots]]\nid = \"acme\"\nmodel = \"acme-model\"\n",
         )
         .unwrap();
         let model_of = |company: Option<&str>| {
@@ -1013,6 +1027,28 @@ mod tests {
         };
         assert_eq!(model_of(Some("acme")), "acme-model");
         assert_eq!(model_of(None), "base-model");
+    }
+
+    /// S5d. A bot's own `rest_flow` beats `[library] rest_flow`; a bot without one takes the
+    /// library's; the shared library's editor has none.
+    #[test]
+    fn a_bot_s_rest_flow_beats_the_library_s() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[library]\nrest_flow = \"triage\"\n\
+             [[bots]]\nid = \"acme\"\nrest_flow = \"lookup\"\n[[bots]]\nid = \"beta\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            rest_flow(dir.path(), Some("acme")).as_deref(),
+            Some("lookup")
+        );
+        assert_eq!(
+            rest_flow(dir.path(), Some("beta")).as_deref(),
+            Some("triage")
+        );
+        assert_eq!(rest_flow(dir.path(), None), None);
     }
 
     fn admin(root: &Path, model: ModelFactory) -> Arc<super::super::Admin> {
@@ -1462,9 +1498,8 @@ mod tests {
 
     /// A company `acme` whose folder holds every sample flow.
     fn company_with_samples(root: &Path) {
-        std::fs::create_dir_all(root.join("tenants")).unwrap();
-        std::fs::write(root.join("tenants").join("acme.toml"), "").unwrap();
-        let own = crate::tenant::company_flow_root(root, "acme");
+        std::fs::write(root.join("config.toml"), "[[bots]]\nid = \"acme\"\n").unwrap();
+        let own = crate::tenant::bot_flow_root(root, "acme");
         for (_, text) in SAMPLE_FLOWS {
             crate::flowlib::put(&own, &serde_json::from_str(text).unwrap()).unwrap();
         }
@@ -1485,7 +1520,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         company_with_samples(dir.path());
         let with = admin_with(dir.path(), always(0, 0, 1000));
-        let out = json_of(&post(&with, "/api/try/setup?company=acme", serde_json::json!({})).await);
+        let out = json_of(&post(&with, "/api/try/setup?bot=acme", serde_json::json!({})).await);
         assert_eq!(
             out,
             serde_json::json!({
@@ -1495,21 +1530,9 @@ mod tests {
             })
         );
         let without = admin_with(dir.path(), Arc::new(|| None));
-        let out = json_of(
-            &post(
-                &without,
-                "/api/try/setup?company=acme",
-                serde_json::json!({}),
-            )
-            .await,
-        );
+        let out = json_of(&post(&without, "/api/try/setup?bot=acme", serde_json::json!({})).await);
         assert_eq!(out["classifier"], false);
-        let missing = post(
-            &without,
-            "/api/try/setup?company=nope",
-            serde_json::json!({}),
-        )
-        .await;
+        let missing = post(&without, "/api/try/setup?bot=nope", serde_json::json!({})).await;
         assert_eq!(missing.status, 404);
     }
 
@@ -1556,7 +1579,7 @@ mod tests {
         ] {
             let response = post(
                 &admin,
-                "/api/try/turn?company=acme",
+                "/api/try/turn?bot=acme",
                 serde_json::json!({ "chat": "pause", "flow": order_flow(), "text": text }),
             )
             .await;
@@ -1597,7 +1620,7 @@ mod tests {
         // The editor has order_status open; the classifier sends the customer to returns.
         let response = post(
             &admin,
-            "/api/try/turn?company=acme",
+            "/api/try/turn?bot=acme",
             serde_json::json!({ "chat": "set", "flow": order_flow(), "text": "Chci vrátit kávu." }),
         )
         .await;
@@ -1640,7 +1663,7 @@ mod tests {
         let admin = admin_with(dir.path(), Arc::new(|| None));
         let response = post(
             &admin,
-            "/api/try/turn?company=acme",
+            "/api/try/turn?bot=acme",
             serde_json::json!({ "chat": "gen", "flow": order_flow(), "text": "Dobrý den" }),
         )
         .await;
@@ -1752,13 +1775,12 @@ mod tests {
     /// Company `acme` resting on `lookup`: `lookup` finds the customer, then hands off to `orders`;
     /// `orders` checks an order, then goes back to `lookup`, forgetting the email. Returns `lookup`.
     fn company_with_a_loop(root: &Path) -> serde_json::Value {
-        std::fs::create_dir_all(root.join("tenants")).unwrap();
         std::fs::write(
-            root.join("tenants").join("acme.toml"),
-            "[library]\nrest_flow = \"lookup\"\n",
+            root.join("config.toml"),
+            "[[bots]]\nid = \"acme\"\nrest_flow = \"lookup\"\n",
         )
         .unwrap();
-        let own = crate::tenant::company_flow_root(root, "acme");
+        let own = crate::tenant::bot_flow_root(root, "acme");
         let lookup = edge_flow(
             "lookup",
             serde_json::json!({ "email": "customer.email" }),
@@ -1788,7 +1810,7 @@ mod tests {
     ) {
         let response = post(
             admin,
-            "/api/try/state?company=acme",
+            "/api/try/state?bot=acme",
             serde_json::json!({ "chat": chat, "flow": flow, "set": { "key": key, "value": value } }),
         )
         .await;
@@ -1807,7 +1829,7 @@ mod tests {
     ) -> serde_json::Value {
         let response = post(
             admin,
-            "/api/try/turn?company=acme",
+            "/api/try/turn?bot=acme",
             serde_json::json!({ "chat": chat, "flow": flow, "text": "dobrý den" }),
         )
         .await;
@@ -1830,8 +1852,7 @@ mod tests {
             token: "the-token".into(),
             chats: Chats::with_model(scripted_turns(vec![])),
         });
-        let setup =
-            json_of(&post(&admin, "/api/try/setup?company=acme", serde_json::json!({})).await);
+        let setup = json_of(&post(&admin, "/api/try/setup?bot=acme", serde_json::json!({})).await);
         assert_eq!(setup["rest"], "lookup");
         let out = turn_ok(&admin, "rest", &lookup).await;
         assert_eq!(out["rest"], "lookup");
@@ -1940,8 +1961,8 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             company_with_samples(dir.path());
             std::fs::write(
-                dir.path().join("tenants").join("acme.toml"),
-                "[library]\nrest_flow = \"triage\"\n",
+                dir.path().join("config.toml"),
+                "[[bots]]\nid = \"acme\"\nrest_flow = \"triage\"\n",
             )
             .unwrap();
             let args = serde_json::json!({ "order_number": order, "email": email, "reason": "too bitter" });

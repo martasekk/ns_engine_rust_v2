@@ -14,8 +14,8 @@ pub(super) fn route(admin: &super::Admin, request: &Request) -> Option<Response>
     if !ours && path != "/api/validate-flow" {
         return None;
     }
-    // A company's own flows, or the shared library (`?company=`, flow-switching plan D1).
-    let company = request.query("company");
+    // A bot's own flows, or the shared library (`?bot=`, S5d).
+    let bot = request.query("bot");
     let root_buf = if ours {
         match super::flow_root(admin, request) {
             Ok(root) => root,
@@ -80,8 +80,8 @@ pub(super) fn route(admin: &super::Admin, request: &Request) -> Option<Response>
         ("POST", [_]) => save_flow(
             root,
             id,
-            company.as_deref(),
-            super::try_chat::rest_flow(&admin.root, company.as_deref()),
+            bot.as_deref().map(|b| (b, admin.root.as_path())),
+            super::try_chat::rest_flow(&admin.root, bot.as_deref()),
             &request.body,
         ),
         ("GET", [_, _]) => match flowlib::versions(root, id) {
@@ -126,7 +126,8 @@ fn get_flow(root: &std::path::Path, id: &str, request: &Request) -> Response {
 fn save_flow(
     root: &std::path::Path,
     id: &str,
-    company: Option<&str>,
+    // The bot whose folder `root` is, and the shared library's root beside it.
+    bot: Option<(&str, &std::path::Path)>,
     rest: Option<String>,
     body: &[u8],
 ) -> Response {
@@ -182,26 +183,19 @@ fn save_flow(
         return server_error(e);
     }
     let mut warnings = report.warnings;
-    let note = match company {
-        None => "saved; restart ns-app for companies running this flow to pick it up".to_string(),
-        Some(company) => {
-            // D5 of the flow-switching plan: until the classifier switches between them, a company
-            // with more than one flow does not start. Said at the save that makes it so.
-            // Flows kept but switched off do not run, so they do not count (FS-6).
-            let off = flowlib::switched_off(root).map(|o| o.len()).unwrap_or(0);
-            let count = flowlib::list(root)
-                .map(|flows| flows.len().saturating_sub(off))
-                .unwrap_or(0);
-            if count > 1 {
+    let note = match bot {
+        None => "saved; restart ns-app for bots running this flow to pick it up".to_string(),
+        Some((bot, library)) => {
+            // S5c: a bot's own flow is read before the shared one of that name, so saving one
+            // here changes what this bot runs wherever it names that flow. Said at the save.
+            if flowlib::versions(library, id).is_ok_and(|v| !v.is_empty()) {
                 warnings.push(format!(
-                    "{company} now runs {count} flows. The test chat switches between them; ns-app \
-                     does not start {company} with more than one until switching is cleared for \
-                     production (its Settings still save). To get back to one, switch the others off \
-                     (\"about\" in the editor) or delete their folders in tenants/{company}/flows/"
+                    "{bot}'s own flow {id} now stands in for the shared flow {id}: wherever {bot} \
+                     names {id}, it runs this one"
                 ));
             }
             warnings.extend(graph_warnings(root, rest));
-            format!("saved; restart ns-app for {company} to pick it up")
+            format!("saved; restart ns-app for {bot} to pick it up")
         }
     };
     Response::json(
@@ -867,28 +861,27 @@ mod tests {
         .to_string()
     }
 
-    /// A company `acme` the admin can save flows for.
-    fn company(root: &Path) {
-        std::fs::create_dir_all(root.join("tenants")).expect("tenants");
-        std::fs::write(root.join("tenants").join("acme.toml"), "").expect("acme.toml");
+    /// A bot `acme` the admin can save flows for: a `[[bots]]` entry of config.toml.
+    fn acme_bot(root: &Path) {
+        std::fs::write(root.join("config.toml"), "[[bots]]\nid = \"acme\"\n").expect("config.toml");
     }
 
     #[tokio::test]
     async fn an_edge_survives_a_save_and_a_load() {
         let dir = tempfile::tempdir().expect("tempdir");
-        company(dir.path());
+        acme_bot(dir.path());
         let a = admin(dir.path());
         let then = json!([{"on": "refused", "when": {"when": "role_is", "value": {"role": "email", "any_of": ["x@example.com"]}},
             "to": "rest"}, {"to": "other", "forget": ["email"]}]);
         let r = call(
             &a,
             "POST",
-            "/api/flows/one?company=acme",
+            "/api/flows/one?bot=acme",
             &with_edges("one", 1, then.clone()),
         )
         .await;
         assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
-        let r = call(&a, "GET", "/api/flows/one?company=acme", "").await;
+        let r = call(&a, "GET", "/api/flows/one?bot=acme", "").await;
         assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
         assert_eq!(json_of(&r)["actions"][0]["then"], then);
     }
@@ -898,7 +891,7 @@ mod tests {
     #[tokio::test]
     async fn a_loop_that_forgets_nothing_warns_at_the_save() {
         let dir = tempfile::tempdir().expect("tempdir");
-        company(dir.path());
+        acme_bot(dir.path());
         let a = admin(dir.path());
         let warnings = |r: &Response| -> Vec<String> {
             json_of(r)["warnings"]
@@ -911,7 +904,7 @@ mod tests {
         let r = call(
             &a,
             "POST",
-            "/api/flows/one?company=acme",
+            "/api/flows/one?bot=acme",
             &with_edges("one", 1, json!([{"to": "two"}])),
         )
         .await;
@@ -924,7 +917,7 @@ mod tests {
         let r = call(
             &a,
             "POST",
-            "/api/flows/two?company=acme",
+            "/api/flows/two?bot=acme",
             &with_edges("two", 1, json!([{"to": "one"}])),
         )
         .await;
@@ -934,12 +927,56 @@ mod tests {
         let r = call(
             &a,
             "POST",
-            "/api/flows/two?company=acme",
+            "/api/flows/two?bot=acme",
             &with_edges("two", 2, json!([{"to": "one", "forget": ["email"]}])),
         )
         .await;
         assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
         assert_eq!(loops(&warnings(&r)), 0, "{:?}", warnings(&r));
+    }
+
+    /// S5d: saving a bot's own flow that has a shared flow of that name says the bot's one now
+    /// stands in for it (a bot reads its own folder first, S5c); one with no shared namesake does not.
+    #[tokio::test]
+    async fn a_bot_flow_that_stands_in_for_a_shared_one_says_so() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        acme_bot(dir.path());
+        let a = admin(dir.path());
+        let shared = call(
+            &a,
+            "POST",
+            "/api/flows/one",
+            &with_edges("one", 1, json!([])),
+        )
+        .await;
+        assert_eq!(
+            shared.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&shared.body)
+        );
+        let said = |r: &Response| json_of(r)["warnings"].to_string();
+        let own = call(
+            &a,
+            "POST",
+            "/api/flows/one?bot=acme",
+            &with_edges("one", 1, json!([])),
+        )
+        .await;
+        assert_eq!(own.status, 200, "{}", String::from_utf8_lossy(&own.body));
+        assert!(
+            said(&own).contains("stands in for the shared flow one"),
+            "{}",
+            said(&own)
+        );
+        let alone = call(
+            &a,
+            "POST",
+            "/api/flows/two?bot=acme",
+            &with_edges("two", 1, json!([])),
+        )
+        .await;
+        assert!(!said(&alone).contains("stands in"), "{}", said(&alone));
     }
 
     #[tokio::test]

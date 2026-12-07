@@ -237,30 +237,39 @@ async fn route(admin: &Arc<Admin>, request: &Request) -> Response {
     }
 }
 
-/// Where the flows a request is about live. `?company=<id>` names a company, whose flows are in
-/// `tenants/<id>/flows/` (flow-switching plan, D1); without it, the shared library `flows/` that
-/// `[library] flow` names from. A company is refused unless `tenants/<id>.toml` is there, so a
-/// typo cannot start a folder nobody runs.
+/// Where the flows a request is about live (S5d). `?bot=<id>` names a `[[bots]]` entry of
+/// `config.toml`, whose own flows are in `bots/<id>/flows/`; without it, the shared library
+/// `flows/` that `[library] flow` names from. A bot no entry lists is refused, so a typo cannot
+/// start a folder nobody runs, and `?company=` from a page loaded before S5 is refused rather than
+/// read as the shared library.
 fn flow_root(admin: &Admin, request: &Request) -> Result<PathBuf, Response> {
-    let Some(id) = request.query("company") else {
+    if request.query("company").is_some() {
+        return Err(bad_request(
+            "?company= is no longer read: flows belong to a bot (?bot=<id>) or to the shared \
+             library (neither). Reload the page."
+                .to_string(),
+        ));
+    }
+    let Some(id) = request.query("bot") else {
         return Ok(admin.root.clone());
     };
     if !crate::tenant::valid_library_name(&id) {
         return Err(bad_request(format!(
-            "{id:?} is not a usable company id: letters, digits, - and _ only"
+            "{id:?} is not a usable bot id: letters, digits, - and _ only"
         )));
     }
-    let overlay = admin
-        .root
-        .join(crate::tenant::TENANT_DIR)
-        .join(format!("{id}.toml"));
-    if !overlay.is_file() {
+    // A folder with no config.toml lists no bots, as `ns-app` itself reads it.
+    let text = std::fs::read_to_string(admin.root.join("config.toml")).unwrap_or_default();
+    let config = AppConfig::parse(&text).map_err(|e| bad_request(format!("config.toml: {e}")))?;
+    if !config.bots.iter().any(|b| b.id == id) {
         return Err(Response::json(
             404,
-            &serde_json::json!({ "error": format!("no company {id}: {} is not there", overlay.display()) }),
+            &serde_json::json!({
+                "error": format!("no bot {id}: config.toml has no [[bots]] entry with that id")
+            }),
         ));
     }
-    Ok(crate::tenant::company_flow_root(&admin.root, &id))
+    Ok(crate::tenant::bot_flow_root(&admin.root, &id))
 }
 
 /// Constant-time, because a comparison that stops at the first wrong byte
@@ -456,6 +465,10 @@ impl Admin {
                 },
                 "companies": survey.companies,
                 "summaries": survey.summaries,
+                // S5d: the bots config.toml lists, for the Flows tab's picker.
+                "bots": survey.base.bots.iter()
+                    .map(|b| serde_json::json!({ "id": b.id }))
+                    .collect::<Vec<_>>(),
                 // Per company, name → the modules that group may reach.
                 // Nothing enforces it yet; the page says so.
                 "groups": survey.configs.iter()
@@ -1210,7 +1223,7 @@ mod tests {
     async fn flows_with_a_company_serves_the_shell() {
         let dir = tempfile::tempdir().expect("tempdir");
         let admin = admin(dir.path());
-        let page = route(&admin, &request("GET", "/flows?company=acme", None, "")).await;
+        let page = route(&admin, &request("GET", "/flows?bot=acme", None, "")).await;
         assert_eq!(page.status, 200);
         assert_eq!(page.content_type, "text/html; charset=utf-8");
         assert_eq!(page.body, SHELL.as_bytes());
@@ -1227,63 +1240,22 @@ mod tests {
         .to_string()
     }
 
-    /// Two companies, each with `tenants/<id>.toml`.
-    fn two_companies() -> tempfile::TempDir {
+    /// Two bots, `acme` and `beta`, as `[[bots]]` entries of config.toml.
+    fn two_bots() -> tempfile::TempDir {
         let dir = tempfile::tempdir().expect("tempdir");
-        std::fs::create_dir_all(dir.path().join("tenants")).expect("tenants/");
-        for id in ["acme", "beta"] {
-            std::fs::write(dir.path().join("tenants").join(format!("{id}.toml")), "")
-                .expect("overlay");
-        }
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[[bots]]\nid = \"acme\"\n[[bots]]\nid = \"beta\"\n",
+        )
+        .expect("config.toml");
         dir
     }
 
-    /// FS-6. A flow kept but switched off does not count towards "this company now has two flows".
+    /// S5d. A bot's flows are its own: the same id saved for two bots is two files, in
+    /// `bots/<id>/flows/`, and each bot's list shows only its own.
     #[tokio::test]
-    async fn a_switched_off_flow_does_not_count_in_the_save_warning() {
-        let dir = two_companies();
-        let admin = admin(dir.path());
-        let save = |id: &'static str, body: String| {
-            let admin = admin.clone();
-            async move {
-                route(
-                    &admin,
-                    &request(
-                        "POST",
-                        &format!("/api/flows/{id}?company=acme"),
-                        Some("the-token"),
-                        &body,
-                    ),
-                )
-                .await
-            }
-        };
-        assert_eq!(save("orders", flow_body("orders", 1)).await.status, 200);
-        let mut off: serde_json::Value = serde_json::from_str(&flow_body("returns", 1)).unwrap();
-        off["disabled"] = serde_json::json!(true);
-        let saved = save("returns", off.to_string()).await;
-        assert_eq!(saved.status, 200);
-        let body: serde_json::Value = serde_json::from_slice(&saved.body).unwrap();
-        assert!(
-            !body["warnings"].to_string().contains("now runs"),
-            "{}",
-            body["warnings"]
-        );
-        // A second flow that does run is warned about.
-        let saved = save("extra", flow_body("extra", 1)).await;
-        let body: serde_json::Value = serde_json::from_slice(&saved.body).unwrap();
-        assert!(
-            body["warnings"].to_string().contains("now runs 2 flows"),
-            "{}",
-            body["warnings"]
-        );
-    }
-
-    /// FS-1 (D1). A company's flows are its own: the same id saved for two companies is two files,
-    /// and each company's list shows only its own.
-    #[tokio::test]
-    async fn each_company_saves_and_lists_its_own_flows() {
-        let dir = two_companies();
+    async fn each_bot_saves_and_lists_its_own_flows() {
+        let dir = two_bots();
         let admin = admin(dir.path());
         let call = |method: &'static str, path: String, body: String| {
             let admin = admin.clone();
@@ -1291,7 +1263,7 @@ mod tests {
         };
         let saved = call(
             "POST",
-            "/api/flows/orders?company=acme".into(),
+            "/api/flows/orders?bot=acme".into(),
             flow_body("orders", 1),
         )
         .await;
@@ -1303,14 +1275,14 @@ mod tests {
         );
         let saved = call(
             "POST",
-            "/api/flows/orders?company=beta".into(),
+            "/api/flows/orders?bot=beta".into(),
             flow_body("orders", 1),
         )
         .await;
         assert_eq!(saved.status, 200, "beta's v1 is not acme's v1");
         let saved = call(
             "POST",
-            "/api/flows/returns?company=acme".into(),
+            "/api/flows/returns?bot=acme".into(),
             flow_body("returns", 1),
         )
         .await;
@@ -1318,7 +1290,7 @@ mod tests {
         for id in ["acme", "beta"] {
             assert!(dir
                 .path()
-                .join("tenants")
+                .join("bots")
                 .join(id)
                 .join("flows")
                 .join("orders")
@@ -1338,9 +1310,9 @@ mod tests {
                 .map(|f| f["id"].as_str().unwrap_or_default().to_string())
                 .collect()
         };
-        let acme = call("GET", "/api/flows?company=acme".into(), String::new()).await;
+        let acme = call("GET", "/api/flows?bot=acme".into(), String::new()).await;
         assert_eq!(listed(acme), ["orders", "returns"]);
-        let beta = call("GET", "/api/flows?company=beta".into(), String::new()).await;
+        let beta = call("GET", "/api/flows?bot=beta".into(), String::new()).await;
         assert_eq!(listed(beta), ["orders"]);
         let shared = call("GET", "/api/flows".into(), String::new()).await;
         assert!(
@@ -1349,45 +1321,107 @@ mod tests {
         );
     }
 
-    /// FS-1. A company that has no overlay, or a name that is not one, is refused before any file is touched.
+    /// S5d. A bot no `[[bots]]` entry lists, or a name that is not one, is refused before any file
+    /// is touched.
     #[tokio::test]
-    async fn flows_of_an_unknown_company_are_refused() {
-        let dir = two_companies();
+    async fn flows_of_an_unknown_bot_are_refused() {
+        let dir = two_bots();
         let admin = admin(dir.path());
         for (method, path, body) in [
-            ("GET", "/api/flows?company=nobody", String::new()),
+            ("GET", "/api/flows?bot=nobody", String::new()),
             (
                 "POST",
-                "/api/flows/orders?company=nobody",
+                "/api/flows/orders?bot=nobody",
                 flow_body("orders", 1),
             ),
-            ("POST", "/api/try/seed?company=nobody", "{}".to_string()),
+            ("POST", "/api/try/seed?bot=nobody", "{}".to_string()),
         ] {
             let refused = route(&admin, &request(method, path, Some("the-token"), &body)).await;
             assert_eq!(refused.status, 404, "{method} {path}");
         }
         let bad = route(
             &admin,
-            &request("GET", "/api/flows?company=..%2Facme", Some("the-token"), ""),
+            &request("GET", "/api/flows?bot=..%2Facme", Some("the-token"), ""),
         )
         .await;
         assert_eq!(bad.status, 400);
-        assert!(!dir.path().join("tenants").join("nobody").exists());
+        assert!(!dir.path().join("bots").join("nobody").exists());
     }
 
-    /// FS-1. "load sample flows" in a company's editor writes into that company's folder.
+    /// S5d. `?company=` from a page loaded before S5 is refused, on the flow routes and the test
+    /// chat alike, rather than read as the shared library; nothing is written.
     #[tokio::test]
-    async fn sample_flows_load_into_the_company() {
-        let dir = two_companies();
+    async fn a_request_naming_a_company_is_refused() {
+        let dir = two_bots();
+        let admin = admin(dir.path());
+        for (method, path, body) in [
+            ("GET", "/api/flows?company=acme", String::new()),
+            (
+                "POST",
+                "/api/flows/orders?company=acme",
+                flow_body("orders", 1),
+            ),
+            ("POST", "/api/try/seed?company=acme", "{}".to_string()),
+        ] {
+            let refused = route(&admin, &request(method, path, Some("the-token"), &body)).await;
+            assert_eq!(refused.status, 400, "{method} {path}");
+            assert!(
+                body_text(&refused).contains("?bot="),
+                "{}",
+                body_text(&refused)
+            );
+        }
+        assert!(
+            !dir.path().join("flows").exists(),
+            "nothing in the shared library"
+        );
+        assert!(
+            !dir.path().join("bots").exists(),
+            "nothing in a bot's folder"
+        );
+    }
+
+    /// S5d. With no `[[bots]]` the one bot `local` has no folder of its own: its flows are the
+    /// shared library's, and `?bot=local` is refused like any id no entry lists.
+    #[tokio::test]
+    async fn a_bot_named_in_no_bots_entry_has_no_flow_folder() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let admin = admin(dir.path());
+        let refused = route(
+            &admin,
+            &request("GET", "/api/flows?bot=local", Some("the-token"), ""),
+        )
+        .await;
+        assert_eq!(refused.status, 404);
+        assert!(
+            body_text(&refused).contains("[[bots]]"),
+            "{}",
+            body_text(&refused)
+        );
+        assert!(!dir.path().join("bots").exists());
+    }
+
+    /// S5d. `/api/state` lists config.toml's bots as objects with an id, in the order listed.
+    #[tokio::test]
+    async fn the_state_lists_bots_as_objects_with_an_id() {
+        let dir = two_bots();
+        let admin = admin(dir.path());
+        let state = route(&admin, &request("GET", "/api/state", Some("the-token"), "")).await;
+        let answered: serde_json::Value = serde_json::from_slice(&state.body).expect("json");
+        assert_eq!(
+            answered["bots"],
+            serde_json::json!([{ "id": "acme" }, { "id": "beta" }])
+        );
+    }
+
+    /// S5d. "load sample flows" in a bot's editor writes into that bot's folder.
+    #[tokio::test]
+    async fn sample_flows_load_into_the_bot() {
+        let dir = two_bots();
         let admin = admin(dir.path());
         let seeded = route(
             &admin,
-            &request(
-                "POST",
-                "/api/try/seed?company=acme",
-                Some("the-token"),
-                "{}",
-            ),
+            &request("POST", "/api/try/seed?bot=acme", Some("the-token"), "{}"),
         )
         .await;
         assert_eq!(
@@ -1396,10 +1430,10 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&seeded.body)
         );
-        let acme = dir.path().join("tenants").join("acme").join("flows");
+        let acme = dir.path().join("bots").join("acme").join("flows");
         assert!(acme.join("order_status").join("1.json").is_file());
         assert!(acme.join("returns").join("1.json").is_file());
-        assert!(!dir.path().join("tenants").join("beta").exists());
+        assert!(!dir.path().join("bots").join("beta").exists());
     }
 
     /// FS-1, UI-1. The company's flow editor is the shell's Flows tab, and
@@ -2081,33 +2115,24 @@ provider = \"ollama\"
         assert!(third["warning"].is_null(), "{third}");
     }
 
-    /// FS-1, owner 2 Dec: a company whose flows keep it from starting (two of them, D5) can still
-    /// have its settings saved. The refusal stays where it belongs, at startup, and the list says it.
+    /// S5d: flows in a bot's folder never stop startup (owner, 7 Dec). A bot with two of them,
+    /// neither named, saves its settings, and config.toml still loads.
     #[tokio::test]
-    async fn a_company_with_two_flows_can_still_save_its_settings() {
+    async fn a_bot_with_two_flows_in_its_folder_saves_and_still_loads() {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(
             dir.path().join("config.toml"),
-            "[llm]\nprovider = \"openrouter\"\nemitter = { model = \"house/model\" }\n",
+            "[llm]\nprovider = \"openrouter\"\n[llm.emitter]\nmodel = \"house/model\"\n\
+             [[bots]]\nid = \"acme\"\n",
         )
         .expect("the config");
         let admin = admin(dir.path());
-        route(
-            &admin,
-            &request(
-                "POST",
-                "/api/company",
-                Some("the-token"),
-                r#"{"id":"acme"}"#,
-            ),
-        )
-        .await;
         for id in ["orders", "returns"] {
             let saved = route(
                 &admin,
                 &request(
                     "POST",
-                    &format!("/api/flows/{id}?company=acme"),
+                    &format!("/api/flows/{id}?bot=acme"),
                     Some("the-token"),
                     &flow_body(id, 1),
                 ),
@@ -2127,7 +2152,7 @@ provider = \"ollama\"
                 "POST",
                 "/api/settings",
                 Some("the-token"),
-                r#"{"company":"acme","values":{"llm.emitter.model":"theirs/model"}}"#,
+                r#"{"values":{"llm.emitter.model":"theirs/model"}}"#,
             ),
         )
         .await;
@@ -2137,17 +2162,11 @@ provider = \"ollama\"
             "{}",
             String::from_utf8_lossy(&saved.body)
         );
-        let text = std::fs::read_to_string(dir.path().join("tenants").join("acme.toml"))
-            .expect("the overlay");
+        let text = std::fs::read_to_string(dir.path().join("config.toml")).expect("config.toml");
         assert!(text.contains("theirs/model"), "{text}");
 
-        // Startup still refuses it, and the company list still says why.
-        let state = route(&admin, &request("GET", "/api/state", Some("the-token"), "")).await;
-        let answered: serde_json::Value = serde_json::from_slice(&state.body).expect("json");
-        let problem = answered["summaries"][0]["problem"]
-            .as_str()
-            .expect("a problem");
-        assert!(problem.contains("2 flows"), "{problem}");
+        // The folder does not stop startup: the saved file loads.
+        crate::tenant::load_bots(&text, dir.path()).expect("loads with two flows in the folder");
     }
 
     /// A company that asks for nothing of its own runs the process's model,
