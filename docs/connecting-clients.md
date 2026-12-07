@@ -294,8 +294,9 @@ seconds later. Three things follow, and each is handled at the edge:
 1. **The sender's id is not a credential.** Anyone can write a phone number
    into a JSON body. What is verified is the HMAC-SHA256 over the **raw**
    bytes — before the body is parsed, because a body that has been through a
-   JSON round trip will not hash. The company is then taken from the business
-   account id *inside that verified payload*, never from a header, a query
+   JSON round trip will not hash. It is made with the company's one app
+   secret. The bot is then taken from the business number id *inside that
+   verified payload*, never from a header, a query
    parameter or anything the sender chose.
 2. **A retry must not run the turn twice.** Platforms retry anything they did
    not get a `200` for (Meta, for up to seven days) and may batch several
@@ -345,7 +346,9 @@ list is refused at startup, naming both.
 
 **A phone number never becomes a session id.** The subject is
 `HMAC(the account's salt, customer id)`, so the id the engine sees, stores
-facts under and writes into its log is opaque. The number itself exists only in the
+facts under and writes into its log is opaque. The company has one salt, so a customer
+writing to the sales number and to the returns number is one subject, and the two bots
+share that customer's facts. The number itself exists only in the
 reply path, in memory, while the conversation is live.
 
 **The send window.** Meta allows free-form business messages only inside a

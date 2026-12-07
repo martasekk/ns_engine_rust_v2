@@ -7,18 +7,17 @@
 //!
 //! - **The sender's id is not a credential.** `from` is a phone number in a
 //!   JSON body; anyone can type one. What is verified is the HMAC-SHA256
-//!   over the raw body in `X-Hub-Signature-256`, and the company is taken
-//!   from the *business* phone number id inside that verified payload.
-//! - **A secret proves one account, not any account.** A shard serving two
-//!   companies with their own Meta apps holds two secrets, and the signature
-//!   is checked against all of them — so after the payload is parsed, the
-//!   account it names must be the one whose secret matched. Without that
-//!   check, any company on the shard could sign a message claiming to be any
-//!   other.
+//!   over the raw body in `X-Hub-Signature-256`, made with the company's one
+//!   app secret, and the bot is taken from the *business* phone number id
+//!   inside that verified payload.
+//! - **One account, several numbers.** The company has one Meta app: one
+//!   secret, one access token, one salt. Each business number it lists is
+//!   routed to one bot (sales, returns), and a number nobody lists is refused.
 //! - **A phone number must not become a session id.** The subject is
-//!   `HMAC(tenant salt, wa_id)`, so the id the engine sees, stores facts
-//!   under and writes into its log is opaque and does not survive being
-//!   moved to another company. The number itself lives only in the reply
+//!   `HMAC(company salt, wa_id)`, so the id the engine sees, stores facts
+//!   under and writes into its log is opaque. The salt is the company's one,
+//!   so one customer is one subject on every bot's number, and the bots share
+//!   what they learn about them. The number itself lives only in the reply
 //!   path, in memory, for as long as the conversation is live (plan T6.4).
 //! - **There is no connection to reply on.** A reply is a `POST` to
 //!   Graph with the company's own access token.
@@ -44,36 +43,41 @@ pub const DEFAULT_GRAPH_VERSION: &str = "v21.0";
 /// The channel segment in a session id: `<bot>/whatsapp/<subject>`.
 pub const CHANNEL: &str = "whatsapp";
 
-/// One business account this shard answers for, and the company it belongs
-/// to.
+/// The company's one business account: what every number it lists shares.
 #[derive(Debug, Clone)]
 pub struct Account {
-    /// Meta's id for the business number. The only thing in a delivery that
-    /// says which company it is for, and it is inside the signed payload.
-    pub phone_number_id: String,
-    pub bot: String,
     /// The token replies are sent with. Never logged.
     pub access_token: String,
-    /// The app secret Meta signs this account's deliveries with.
+    /// The app secret Meta signs every delivery with.
     pub app_secret: String,
-    /// Per-company, so the same customer talking to two companies on this
-    /// shard is two unrelated subjects. Never logged, never derived from the
-    /// tenant id.
+    /// The company's one salt, so a customer is one subject on every bot's
+    /// number. Never logged, never derived from a bot id.
     pub session_salt: String,
+}
+
+/// One business number of the account, and the bot it reaches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Number {
+    /// Meta's id for the business number. The only thing in a delivery that
+    /// says which bot it is for, and it is inside the signed payload.
+    pub phone_number_id: String,
+    pub bot: String,
 }
 
 #[derive(Debug, Clone)]
 pub struct WhatsApp {
-    accounts: Vec<Account>,
+    account: Account,
+    numbers: Vec<Number>,
     /// Echoed back during Meta's one-off `GET` handshake.
     verify_token: String,
     graph_version: String,
 }
 
 impl WhatsApp {
-    pub fn new(accounts: Vec<Account>, verify_token: String) -> WhatsApp {
+    pub fn new(account: Account, numbers: Vec<Number>, verify_token: String) -> WhatsApp {
         WhatsApp {
-            accounts,
+            account,
+            numbers,
             verify_token,
             graph_version: DEFAULT_GRAPH_VERSION.to_string(),
         }
@@ -84,10 +88,10 @@ impl WhatsApp {
         self
     }
 
-    fn account(&self, phone_number_id: &str) -> Option<&Account> {
-        self.accounts
+    fn number(&self, phone_number_id: &str) -> Option<&Number> {
+        self.numbers
             .iter()
-            .find(|a| a.phone_number_id == phone_number_id)
+            .find(|n| n.phone_number_id == phone_number_id)
     }
 }
 
@@ -106,19 +110,13 @@ impl Platform for WhatsApp {
         let presented = signature
             .strip_prefix("sha256=")
             .ok_or(Rejected::BadSignature)?;
-        if self.accounts.is_empty() {
+        // An empty key is one anybody can sign with.
+        if self.account.app_secret.is_empty() {
             return Err(Rejected::NoSecret);
         }
-        // Which secrets match. Checked before the body is parsed, and kept,
-        // because a signature proves the account whose secret made it and
-        // not merely that *somebody* on this shard made it.
-        let signed_by: Vec<&str> = self
-            .accounts
-            .iter()
-            .filter(|a| ct_eq_hex(presented, &hex(&hmac_sha256(a.app_secret.as_bytes(), raw))))
-            .map(|a| a.phone_number_id.as_str())
-            .collect();
-        if signed_by.is_empty() {
+        // Checked before the body is parsed: nothing unsigned is read.
+        let expected = hex(&hmac_sha256(self.account.app_secret.as_bytes(), raw));
+        if !ct_eq_hex(presented, &expected) {
             return Err(Rejected::BadSignature);
         }
 
@@ -133,17 +131,11 @@ impl Platform for WhatsApp {
                     // route on, and nothing a customer said.
                     continue;
                 };
-                let Some(account) = self.account(&metadata.phone_number_id) else {
+                let Some(number) = self.number(&metadata.phone_number_id) else {
                     return Err(Rejected::UnknownAccount {
                         account: metadata.phone_number_id,
                     });
                 };
-                // The account named must be the one whose secret signed
-                // this. Otherwise one company on the shard could speak as
-                // another simply by naming its number.
-                if !signed_by.contains(&account.phone_number_id.as_str()) {
-                    return Err(Rejected::BadSignature);
-                }
                 for message in value.messages {
                     // Text only for now. A photo or a location is a message
                     // this engine has no turn for, and guessing at a
@@ -153,19 +145,19 @@ impl Platform for WhatsApp {
                     };
                     let at = message.timestamp.parse::<u64>().unwrap_or(0);
                     arrivals.push(Arrival {
-                        bot: account.bot.clone(),
-                        session: session_for(account, &message.from),
+                        bot: number.bot.clone(),
+                        session: session_for(&self.account, &number.bot, &message.from),
                         text,
                         message_id: message.id,
                         at,
                         reply_to: ReplyTo {
                             url: format!(
                                 "https://graph.facebook.com/{}/{}/messages",
-                                self.graph_version, account.phone_number_id
+                                self.graph_version, number.phone_number_id
                             ),
                             headers: vec![(
                                 "authorization".into(),
-                                format!("Bearer {}", account.access_token),
+                                format!("Bearer {}", self.account.access_token),
                             )],
                             to: message.from,
                         },
@@ -209,10 +201,10 @@ impl Platform for WhatsApp {
     }
 }
 
-/// `<tenant>/whatsapp/<opaque>`, where the opaque part is the customer id
-/// under this company's salt. Two companies on one shard therefore see two
-/// unrelated subjects for the same person, and neither sees the number.
-fn session_for(account: &Account, customer_id: &str) -> SessionId {
+/// `<bot>/whatsapp/<opaque>`, where the opaque part is the customer id under
+/// the company's one salt: the same subject on every bot's number, and no bot
+/// sees the number.
+fn session_for(account: &Account, bot: &str, customer_id: &str) -> SessionId {
     let digest = hex(&hmac_sha256(
         account.session_salt.as_bytes(),
         customer_id.as_bytes(),
@@ -221,7 +213,7 @@ fn session_for(account: &Account, customer_id: &str) -> SessionId {
     // collide, short enough to read in a log line, and `[0-9a-f]` is inside
     // the charset a session segment may use (`nsidentity::valid_claim`).
     let subject: String = digest.chars().take(32).collect();
-    SessionId(format!("{}/{CHANNEL}/{subject}", account.bot))
+    SessionId(format!("{bot}/{CHANNEL}/{subject}"))
 }
 
 fn hex(bytes: &[u8; 32]) -> String {
@@ -298,13 +290,19 @@ mod tests {
     use super::*;
     use crate::platform::MockReplyTransport;
 
-    fn account(tenant: &str, number: &str, secret: &str) -> Account {
+    /// The company's one account: every number below shares it.
+    fn account() -> Account {
         Account {
+            access_token: "acme-token".into(),
+            app_secret: "acme-secret".into(),
+            session_salt: "acme-salt".into(),
+        }
+    }
+
+    fn number(bot: &str, number: &str) -> Number {
+        Number {
             phone_number_id: number.into(),
-            bot: tenant.into(),
-            access_token: format!("{tenant}-token"),
-            app_secret: secret.into(),
-            session_salt: format!("{tenant}-salt"),
+            bot: bot.into(),
         }
     }
 
@@ -344,10 +342,8 @@ mod tests {
 
     fn shard() -> WhatsApp {
         WhatsApp::new(
-            vec![
-                account("acme", "111", "acme-secret"),
-                account("globex", "222", "globex-secret"),
-            ],
+            account(),
+            vec![number("acme", "111"), number("globex", "222")],
             "verify-me".into(),
         )
     }
@@ -367,26 +363,12 @@ mod tests {
         assert!(matches!(err, Rejected::Unsigned), "{err:?}");
     }
 
-    /// The signature must prove *this* account, not any account the shard
-    /// happens to hold a secret for. Without the check, a company on the
-    /// shard could sign a payload naming another company's number and speak
-    /// as it.
-    #[test]
-    fn a_payload_signed_by_another_tenants_secret_is_refused() {
-        let wa = shard();
-        let body = delivery("111", "15551234", "wamid.1", "1700000000", "hello");
-        let err = wa
-            .accept(&signed("globex-secret", &body), body.as_bytes())
-            .expect_err("refused");
-        assert!(matches!(err, Rejected::BadSignature), "{err:?}");
-    }
-
     #[test]
     fn two_tenants_on_one_endpoint_are_separated_by_phone_number_id() {
         let wa = shard();
         for (number, secret, tenant) in [
             ("111", "acme-secret", "acme"),
-            ("222", "globex-secret", "globex"),
+            ("222", "acme-secret", "globex"),
         ] {
             let body = delivery(number, "15551234", "wamid.1", "1700000000", "hello");
             let arrivals = wa
@@ -422,22 +404,66 @@ mod tests {
         // The reply path is the one place it exists, and it is in memory.
         assert_eq!(arrivals[0].reply_to.to, number);
 
-        // The same person at another company is another subject entirely.
+        // The same person on another bot's number is the same subject.
         let other = delivery("222", number, "wamid.2", "1700000000", "hello");
         let theirs = wa
-            .accept(&signed("globex-secret", &other), other.as_bytes())
+            .accept(&signed("acme-secret", &other), other.as_bytes())
             .expect("accepted");
         let a = session.rsplit('/').next().expect("a subject");
         let b = theirs[0].session.0.rsplit('/').next().expect("a subject");
-        assert_ne!(a, b, "one salt per company");
+        assert_eq!(a, b, "one customer is one subject on every bot's number");
+    }
+
+    /// S4e: one salt for the company, so a customer writing to the sales number and to the
+    /// returns number is one subject under two bots (and so one fact scope,
+    /// `whatsapp/<subject>`); another customer is another subject.
+    #[test]
+    fn two_bots_numbers_give_one_customer_one_subject() {
+        let wa = WhatsApp::new(
+            account(),
+            vec![number("sales", "111"), number("returns", "222")],
+            "v".into(),
+        );
+        let session = |to: &str, from: &str| {
+            let body = delivery(to, from, "wamid.1", "1700000000", "hello");
+            let arrivals = wa
+                .accept(&signed("acme-secret", &body), body.as_bytes())
+                .expect("accepted");
+            arrivals[0].session.0.clone()
+        };
+        let sales = session("111", "15551234567");
+        let returns = session("222", "15551234567");
+        let (sales_bot, sales_subject) = sales.split_once('/').expect("a bot segment");
+        let (returns_bot, returns_subject) = returns.split_once('/').expect("a bot segment");
+        assert_eq!((sales_bot, returns_bot), ("sales", "returns"));
+        assert_eq!(sales_subject, returns_subject, "{sales} vs {returns}");
+        assert_ne!(session("222", "15559999999"), returns, "another customer");
+    }
+
+    /// An empty app secret is a key anybody can sign with, so nothing is accepted under it.
+    #[test]
+    fn an_account_without_a_secret_refuses_every_delivery() {
+        let wa = WhatsApp::new(
+            Account {
+                app_secret: String::new(),
+                ..account()
+            },
+            vec![number("acme", "111")],
+            "v".into(),
+        );
+        let body = delivery("111", "15551234", "wamid.1", "1700000000", "hello");
+        let err = wa
+            .accept(&signed("", &body), body.as_bytes())
+            .expect_err("refused");
+        assert!(matches!(err, Rejected::NoSecret), "{err:?}");
     }
 
     #[test]
     fn a_delivery_naming_an_account_nobody_configured_is_refused() {
-        let wa = WhatsApp::new(vec![account("acme", "111", "s")], "v".into());
+        let wa = WhatsApp::new(account(), vec![number("acme", "111")], "v".into());
         let body = delivery("999", "15551234", "wamid.1", "1700000000", "hello");
         let err = wa
-            .accept(&signed("s", &body), body.as_bytes())
+            .accept(&signed("acme-secret", &body), body.as_bytes())
             .expect_err("refused");
         assert!(matches!(err, Rejected::UnknownAccount { .. }), "{err:?}");
     }

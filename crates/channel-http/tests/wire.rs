@@ -15,7 +15,7 @@ use std::time::Duration;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
 use nschannel_http::platform::MockReplyTransport;
-use nschannel_http::whatsapp::{Account, WhatsApp};
+use nschannel_http::whatsapp::{Account, Number, WhatsApp};
 use nschannel_http::{HttpChannel, HttpConfig, Origins, PlatformEndpoint, SeenIds};
 use nschannel_hub::{BotChannel, Hub};
 use nscore::{Channel, Incoming};
@@ -580,12 +580,14 @@ const WA_SECRET: &str = "acme-app-secret";
 fn whatsapp() -> (Arc<PlatformEndpoint>, Arc<MockReplyTransport>) {
     let transport = MockReplyTransport::new(vec![]);
     let adapter = WhatsApp::new(
-        vec![Account {
-            phone_number_id: "111".into(),
-            bot: "acme".into(),
+        Account {
             access_token: "acme-graph-token".into(),
             app_secret: WA_SECRET.into(),
             session_salt: "acme-salt".into(),
+        },
+        vec![Number {
+            phone_number_id: "111".into(),
+            bot: "acme".into(),
         }],
         "verify-me".into(),
     );

@@ -263,10 +263,9 @@ pub(crate) fn shard_platforms(
     set: &[BotConfig],
     http: &crate::config::HttpSection,
 ) -> Result<Vec<Arc<nschannel_http::PlatformEndpoint>>, StartupError> {
-    let accounts = whatsapp_accounts(set)?;
-    if accounts.is_empty() {
+    let Some((account, numbers)) = whatsapp_account(set)? else {
         return Ok(Vec::new());
-    }
+    };
     let graph_version = set
         .first()
         .and_then(|t| t.app.whatsapp.as_ref())
@@ -289,7 +288,7 @@ pub(crate) fn shard_platforms(
                 "[http] whatsapp_verify_token_env names {verify_env}, which is unset"
             ))
         })?;
-    let adapter = nschannel_http::whatsapp::WhatsApp::new(accounts, verify_token)
+    let adapter = nschannel_http::whatsapp::WhatsApp::new(account, numbers, verify_token)
         .with_graph_version(graph_version);
     let seen = match http.seen_path.trim() {
         // Deliberately in memory: the operator has said they would rather
@@ -304,13 +303,20 @@ pub(crate) fn shard_platforms(
     )])
 }
 
-/// One WhatsApp account per (bot, number), each with the shared `[whatsapp]`
-/// secrets (`set[0]`'s copy: every bot parses the same config.toml).
-fn whatsapp_accounts(
+/// The company's one WhatsApp account, from the shared `[whatsapp]` secrets
+/// (`set[0]`'s copy: every bot parses the same config.toml), and each number a
+/// bot lists, routed to that bot. `None` when no bot lists a number.
+fn whatsapp_account(
     set: &[BotConfig],
-) -> Result<Vec<nschannel_http::whatsapp::Account>, StartupError> {
+) -> Result<
+    Option<(
+        nschannel_http::whatsapp::Account,
+        Vec<nschannel_http::whatsapp::Number>,
+    )>,
+    StartupError,
+> {
     let Some(first) = set.iter().find(|t| !t.whatsapp_numbers.is_empty()) else {
-        return Ok(Vec::new());
+        return Ok(None);
     };
     let Some(cfg) = set.first().and_then(|t| t.app.whatsapp.as_ref()) else {
         return Err(StartupError::Config(format!(
@@ -332,32 +338,31 @@ fn whatsapp_accounts(
                 ))
             })
     };
-    let access_token = secret(&cfg.access_token_env)?;
-    let app_secret = secret(&cfg.app_secret_env)?;
-    let session_salt = secret(&cfg.session_salt_env)?;
-    let mut accounts: Vec<nschannel_http::whatsapp::Account> = Vec::new();
+    let account = nschannel_http::whatsapp::Account {
+        access_token: secret(&cfg.access_token_env)?,
+        app_secret: secret(&cfg.app_secret_env)?,
+        session_salt: secret(&cfg.session_salt_env)?,
+    };
+    let mut numbers: Vec<nschannel_http::whatsapp::Number> = Vec::new();
     for bot in set {
         for number in &bot.whatsapp_numbers {
             // Two bots on one business number would each receive the other's
             // customers. `load_bots` refuses it already; refused here too, with
             // both named, so no set reaches the adapter with it.
-            if let Some(other) = accounts.iter().find(|a| &a.phone_number_id == number) {
+            if let Some(other) = numbers.iter().find(|n| &n.phone_number_id == number) {
                 return Err(StartupError::Config(format!(
                     "bots {:?} and {:?} both claim WhatsApp number {number}: a delivery for it \
                      could only be given to one of them",
                     other.bot, bot.id
                 )));
             }
-            accounts.push(nschannel_http::whatsapp::Account {
+            numbers.push(nschannel_http::whatsapp::Number {
                 phone_number_id: number.clone(),
                 bot: bot.id.clone(),
-                access_token: access_token.clone(),
-                app_secret: app_secret.clone(),
-                session_salt: session_salt.clone(),
             });
         }
     }
-    Ok(accounts)
+    Ok(Some((account, numbers)))
 }
 
 /// Plan A6: shared auth on an address other machines can reach, refused
@@ -1419,10 +1424,12 @@ mod tests {
         let set = crate::tenant::load_bots(config, root.path()).expect("loads");
         assert_eq!(set[0].whatsapp_numbers, ["1111", "3333"]);
         assert!(set[0].web && !set[1].web && set[2].web);
-        let routes: Vec<(String, String)> = whatsapp_accounts(&set)
-            .expect("the accounts")
+        let (_account, numbers) = whatsapp_account(&set)
+            .expect("the account")
+            .expect("numbers are listed");
+        let routes: Vec<(String, String)> = numbers
             .into_iter()
-            .map(|a| (a.phone_number_id, a.bot))
+            .map(|n| (n.phone_number_id, n.bot))
             .collect();
         let route = |n: &str, b: &str| (n.to_string(), b.to_string());
         assert_eq!(
