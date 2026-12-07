@@ -79,7 +79,10 @@ one chunk at a time (log: `docs/haiku-trial-log.md`).
   - with `[chat] elements` on (`docs/plans/2026-12-03-chat-elements.md`, CE-2b), the turn that asks whether to go
     back also carries continue / not now buttons. A press, or the option's number typed on its own, is decided in
     code with nothing asked, recorded `answered`: continue puts the paused flow back on (a flow on that still waits
-    is `interrupted` instead and becomes the new pause); not now leaves what is on, and the pause runs out.
+    is `interrupted` instead and becomes the new pause); not now leaves what is on, and the pause runs out. Since CE-4b (7 Dec): a turn whose answer put a paused flow
+    back on (continue, or a form answered for it) offers nothing back, even when the flow it left is waiting; a
+    press reaches the model as its label and what it answers ("Not now (order status)", "Confirm (forget all)"); and
+    a turn that shows a form tells the model which details the customer is asked for together.
 - **Inputs** (since 4 Dec 2026, `docs/plans/2026-12-03-chat-elements.md`, CE-1). A flow may carry `inputs`, what
   kind of value a detail takes, by role; left out of the file when empty, so v1 files round-trip unchanged:
   `"inputs": {"email": {"label": "Email", "input": {"type": "email"}}, "reason": {"label": "Reason", "input":
