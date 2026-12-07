@@ -103,22 +103,21 @@ pub(crate) async fn serve_shard(mut set: Vec<bots::BotConfig>, max_requests: Opt
     // engine drains that one queue rather than one per transport. It is also
     // the shutdown — the last way in closed, not the first.
     let hub = nschannel_hub::Hub::new();
-    // The platforms this shard answers webhooks for, read while the ports
-    // are still free: a bot whose WhatsApp secrets are missing is a
-    // named refusal here rather than one that fails every delivery Meta
-    // sends it.
+    // The platforms this shard answers webhooks for, read while the ports are still free. A
+    // number claimed twice stops the start; a WhatsApp account not finished yet only keeps its
+    // webhook closed, said here, and everything else serves (S5 review).
     let platforms = match factory::shard_platforms(&set, &process.app.http) {
-        Ok(platforms) => platforms,
+        Ok(platforms) => {
+            if let Some(why) = &platforms.whatsapp_closed {
+                eprintln!(
+                    "ns-app serve: WhatsApp is not answered yet: {why}. Every other way in \
+                     serves; finish the setup and restart to open the webhook."
+                );
+            }
+            platforms.endpoints
+        }
         Err(e) => e.exit(),
     };
-    if !platforms.is_empty() && !process.app.http.enabled() {
-        factory::StartupError::Config(
-            "a [whatsapp] account is configured but [http] listen is empty: a platform has \
-             nowhere to deliver to"
-                .into(),
-        )
-        .exit()
-    }
     // The catalogue's keys, also while the ports are free, so a missing key
     // is refused by name instead of failing a build below. One `[datastore]`
     // serves every bot.
@@ -210,6 +209,12 @@ pub(crate) async fn serve_shard(mut set: Vec<bots::BotConfig>, max_requests: Opt
         let id = bot.id.clone();
         runs.spawn(async move { (id, run.await) });
     }
+    let ids: Vec<&str> = set.iter().map(|b| b.id.as_str()).collect();
+    println!(
+        "serving {} on {addr} — one session per connection, facts scoped per session  ·  \
+         `ns-app providers` lists the backends",
+        ids.join(", ")
+    );
     let outcome = run_all(runs).await;
     // Held until every dispatcher is done: each is a way in, and dropping the
     // last of them is what shuts the hub down.

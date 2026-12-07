@@ -247,6 +247,15 @@ pub(crate) fn signing_keys(cfg: &AppConfig, bots: &str) -> Result<SigningKeys, S
     })
 }
 
+/// The webhook endpoints `serve` opens, and why the WhatsApp one is closed when it is.
+pub(crate) struct Platforms {
+    pub(crate) endpoints: Vec<Arc<nschannel_http::PlatformEndpoint>>,
+    /// Set when bots list WhatsApp numbers but the account is not ready to answer them: the
+    /// webhook stays closed, everything else serves, and this says what to finish (S5 review,
+    /// owner: "it should serve even with it").
+    pub(crate) whatsapp_closed: Option<String>,
+}
+
 /// The platforms this process answers webhooks for.
 ///
 /// The endpoint is the process's - one URL, one verification token, one file
@@ -256,38 +265,56 @@ pub(crate) fn signing_keys(cfg: &AppConfig, bots: &str) -> Result<SigningKeys, S
 /// number inside its own signed payload, so each number reaches the one bot
 /// that lists it.
 ///
-/// No bot with a number opens no endpoint; secrets that are not exported are
-/// a named refusal rather than an account that would fail every signature at
-/// run time.
+/// No bot with a number opens no endpoint. A number claimed twice is refused: that is a mistake
+/// in the file. An account that is not finished yet (a secret or the verification token unset,
+/// no verification variable named) is not: the endpoint stays closed, named in
+/// [`Platforms::whatsapp_closed`], and every other way in serves. Meta delivers nothing to an
+/// endpoint that cannot answer its verification, so a closed one loses no message.
 pub(crate) fn shard_platforms(
     set: &[BotConfig],
     http: &crate::config::HttpSection,
-) -> Result<Vec<Arc<nschannel_http::PlatformEndpoint>>, StartupError> {
+) -> Result<Platforms, StartupError> {
+    let closed = |why: String| Platforms {
+        endpoints: Vec::new(),
+        whatsapp_closed: Some(why),
+    };
     let Some((account, numbers)) = whatsapp_account(set)? else {
-        return Ok(Vec::new());
+        return Ok(Platforms {
+            endpoints: Vec::new(),
+            whatsapp_closed: None,
+        });
+    };
+    let account = match account {
+        Ok(account) => account,
+        Err(why) => return Ok(closed(why)),
     };
     let graph_version = set
         .first()
         .and_then(|t| t.app.whatsapp.as_ref())
         .map(|w| w.graph_version.clone())
         .unwrap_or_else(crate::config::default_graph_version);
-    let verify_env = http.whatsapp_verify_token_env.trim();
-    if verify_env.is_empty() {
-        return Err(StartupError::Config(
-            "a [whatsapp] account is configured but [http] whatsapp_verify_token_env names no \
-             variable: Meta will not deliver to an endpoint that cannot answer its verification"
-                .into(),
+    if !http.enabled() {
+        return Ok(closed(
+            "[http] listen is empty, so a platform has nowhere to deliver to".to_string(),
         ));
     }
-    let verify_token = std::env::var(verify_env)
+    let verify_env = http.whatsapp_verify_token_env.trim();
+    if verify_env.is_empty() {
+        return Ok(closed(
+            "[http] whatsapp_verify_token_env names no variable, and Meta does not deliver to an \
+             endpoint that cannot answer its verification"
+                .to_string(),
+        ));
+    }
+    let Some(verify_token) = std::env::var(verify_env)
         .ok()
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
-        .ok_or_else(|| {
-            StartupError::Config(format!(
-                "[http] whatsapp_verify_token_env names {verify_env}, which is unset"
-            ))
-        })?;
+    else {
+        return Ok(closed(format!(
+            "[http] whatsapp_verify_token_env names {verify_env}, which is unset"
+        )));
+    };
     let adapter = nschannel_http::whatsapp::WhatsApp::new(account, numbers, verify_token)
         .with_graph_version(graph_version);
     let seen = match http.seen_path.trim() {
@@ -296,25 +323,27 @@ pub(crate) fn shard_platforms(
         "" => nschannel_http::SeenIds::in_memory(),
         path => nschannel_http::SeenIds::open(path),
     };
-    Ok(vec![nschannel_http::PlatformEndpoint::new(
-        Arc::new(adapter),
-        Arc::new(nschannel_http::platform::ReqwestReplyTransport::new()),
-        seen,
-    )])
+    Ok(Platforms {
+        endpoints: vec![nschannel_http::PlatformEndpoint::new(
+            Arc::new(adapter),
+            Arc::new(nschannel_http::platform::ReqwestReplyTransport::new()),
+            seen,
+        )],
+        whatsapp_closed: None,
+    })
 }
 
-/// The bot's one WhatsApp account, from the shared `[whatsapp]` secrets
+/// The account (or why it is not ready) and the numbers routed to their bots.
+type WhatsAppSetup = (
+    Result<nschannel_http::whatsapp::Account, String>,
+    Vec<nschannel_http::whatsapp::Number>,
+);
+
+/// The deployment's one WhatsApp account, from the shared `[whatsapp]` secrets
 /// (`set[0]`'s copy: every bot parses the same config.toml), and each number a
-/// bot lists, routed to that bot. `None` when no bot lists a number.
-fn whatsapp_account(
-    set: &[BotConfig],
-) -> Result<
-    Option<(
-        nschannel_http::whatsapp::Account,
-        Vec<nschannel_http::whatsapp::Number>,
-    )>,
-    StartupError,
-> {
+/// bot lists, routed to that bot. `None` when no bot lists a number. The account is `Err` with
+/// the reason when a secret it needs is unset; the numbers are checked either way.
+fn whatsapp_account(set: &[BotConfig]) -> Result<Option<WhatsAppSetup>, StartupError> {
     let Some(first) = set.iter().find(|t| !t.whatsapp_numbers.is_empty()) else {
         return Ok(None);
     };
@@ -324,24 +353,6 @@ fn whatsapp_account(
              account's secrets from",
             first.id
         )));
-    };
-    let secret = |env: &str| -> Result<String, StartupError> {
-        std::env::var(env)
-            .ok()
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-            .ok_or_else(|| {
-                StartupError::Config(format!(
-                    "bot {:?} answers WhatsApp but [whatsapp] names {env}, which is unset: an \
-                     account whose secrets are missing would refuse every delivery Meta sent it",
-                    first.id
-                ))
-            })
-    };
-    let account = nschannel_http::whatsapp::Account {
-        access_token: secret(&cfg.access_token_env)?,
-        app_secret: secret(&cfg.app_secret_env)?,
-        session_salt: secret(&cfg.session_salt_env)?,
     };
     let mut numbers: Vec<nschannel_http::whatsapp::Number> = Vec::new();
     for bot in set {
@@ -362,6 +373,26 @@ fn whatsapp_account(
             });
         }
     }
+    let secret = |env: &str| -> Result<String, String> {
+        std::env::var(env)
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| {
+                format!(
+                    "bot {:?} answers WhatsApp but [whatsapp] names {env}, which is unset: an \
+                     account whose secrets are missing would refuse every delivery Meta sent it",
+                    first.id
+                )
+            })
+    };
+    let account = (|| {
+        Ok(nschannel_http::whatsapp::Account {
+            access_token: secret(&cfg.access_token_env)?,
+            app_secret: secret(&cfg.app_secret_env)?,
+            session_salt: secret(&cfg.session_salt_env)?,
+        })
+    })();
     Ok(Some((account, numbers)))
 }
 
@@ -658,7 +689,12 @@ pub(crate) async fn build_engine(
         labels: cfg.chat.labels.clone(),
     };
     let engine = Arc::new(Engine::new(parts, engine_cfg));
-    println!("ns-harness — {}", emitter_target.describe());
+    // Under serve, one line per bot, naming it: bots may run different models (S5b). The line
+    // saying where they are served is serve's, once, after every engine is built.
+    match serve_addr {
+        Some(_) => println!("ns-harness — {}: {}", bot.id, emitter_target.describe()),
+        None => println!("ns-harness — {}", emitter_target.describe()),
+    }
     if !cfg.engine.confirm_irreversible {
         // Said out loud because it is the one thing a glance at the process
         // cannot tell you, and because the gate it names is the one that would
@@ -670,12 +706,8 @@ pub(crate) async fn build_engine(
              input for 5s, or use the badge's pie menu)."
         );
     }
-    match serve_addr {
-        Some(addr) => println!(
-            "serving on {addr} — one session per connection, facts scoped per session  ·  \
-             `ns-app providers` lists the backends"
-        ),
-        None => println!("type text, /quit to exit  ·  `ns-app providers` lists the backends"),
+    if serve_addr.is_none() {
+        println!("type text, /quit to exit  ·  `ns-app providers` lists the backends");
     }
     Ok(BuiltBot {
         engine,
@@ -1203,7 +1235,8 @@ mod tests {
         let set = serve_fixture(root.path(), addr, &["acme"]);
         let platforms = shard_platforms(&set, &http_with_verify("NS_TEST_WA_VERIFY_NONE"))
             .expect("nothing to configure");
-        assert!(platforms.is_empty());
+        assert!(platforms.endpoints.is_empty());
+        assert!(platforms.whatsapp_closed.is_none(), "nothing to close");
     }
 
     #[test]
@@ -1225,48 +1258,58 @@ mod tests {
         assert_eq!(
             shard_platforms(&set, &http_with_verify("NS_TEST_WA_VERIFY_DUP"))
                 .expect("two accounts, one endpoint")
+                .endpoints
                 .len(),
             1,
             "one endpoint serves every bot on the platform"
         );
     }
 
+    /// S5 review (owner, 7 Dec: "it should serve even with it"): an account whose secret is
+    /// unset is not ready, not wrong. Serve starts with the webhook closed, naming the variable.
     #[test]
-    fn a_whatsapp_account_whose_secret_is_unset_is_refused_by_name() {
+    fn a_whatsapp_account_whose_secret_is_unset_serves_with_the_webhook_closed() {
         let root = tempfile::tempdir().expect("tempdir");
         let set = whatsapp_fixture(root.path(), "secret", &[("acme", "111")]);
         std::env::remove_var("NS_TEST_WA_SECRET_SECRET_ACME");
-        let err = match shard_platforms(&set, &http_with_verify("NS_TEST_WA_VERIFY_SECRET")) {
-            Err(e) => e.to_string(),
-            Ok(_) => panic!("an account with no secret would refuse every delivery"),
-        };
-        assert!(err.contains("acme"), "{err}");
-        assert!(err.contains("NS_TEST_WA_SECRET_SECRET_ACME"), "{err}");
+        let platforms = shard_platforms(&set, &http_with_verify("NS_TEST_WA_VERIFY_SECRET"))
+            .expect("an unfinished account does not stop serve");
+        assert!(platforms.endpoints.is_empty(), "no endpoint opens");
+        let why = platforms
+            .whatsapp_closed
+            .expect("the closed webhook is named");
+        assert!(why.contains("acme"), "{why}");
+        assert!(why.contains("NS_TEST_WA_SECRET_SECRET_ACME"), "{why}");
     }
 
-    /// Meta will not deliver to an endpoint that cannot answer its
-    /// verification handshake, so a shard that could never be subscribed to
-    /// says so at startup rather than waiting silently for traffic.
+    /// Meta will not deliver to an endpoint that cannot answer its verification handshake, so
+    /// without a verification token the webhook stays closed and says so; serve starts (S5
+    /// review). Without `[http] listen` the same.
     #[test]
-    fn a_platform_with_no_verification_token_is_refused_at_startup() {
+    fn a_platform_with_no_verification_token_serves_with_the_webhook_closed() {
         let root = tempfile::tempdir().expect("tempdir");
         let set = whatsapp_fixture(root.path(), "verify", &[("acme", "111")]);
         let mut http = http_with_verify("NS_TEST_WA_VERIFY_MISSING");
         http.whatsapp_verify_token_env = String::new();
-        let err = match shard_platforms(&set, &http) {
-            Err(e) => e.to_string(),
-            Ok(_) => panic!("an endpoint Meta cannot verify must be refused"),
+        let closed = |http: &crate::config::HttpSection| {
+            let platforms = shard_platforms(&set, http).expect("serve starts");
+            assert!(platforms.endpoints.is_empty(), "no endpoint opens");
+            platforms.whatsapp_closed.expect("the reason is given")
         };
-        assert!(err.contains("whatsapp_verify_token_env"), "{err}");
+        let why = closed(&http);
+        assert!(why.contains("whatsapp_verify_token_env"), "{why}");
 
-        // Named but unset is the same refusal, with the variable in it.
+        // Named but unset is the same, with the variable in it.
         http.whatsapp_verify_token_env = "NS_TEST_WA_VERIFY_UNSET".into();
         std::env::remove_var("NS_TEST_WA_VERIFY_UNSET");
-        let err = match shard_platforms(&set, &http) {
-            Err(e) => e.to_string(),
-            Ok(_) => panic!("an unset verification token must be refused"),
-        };
-        assert!(err.contains("NS_TEST_WA_VERIFY_UNSET"), "{err}");
+        let why = closed(&http);
+        assert!(why.contains("NS_TEST_WA_VERIFY_UNSET"), "{why}");
+
+        // Nowhere to deliver to.
+        let mut http = http_with_verify("NS_TEST_WA_VERIFY_NOLISTEN");
+        http.listen = String::new();
+        let why = closed(&http);
+        assert!(why.contains("[http] listen"), "{why}");
     }
 
     /// One bot's side of a listener the caller has bound: what `serve`
@@ -1483,6 +1526,7 @@ mod tests {
         assert_eq!(
             shard_platforms(&set, &http_with_verify("NS_TEST_S3C_WA_VERIFY"))
                 .expect("one endpoint")
+                .endpoints
                 .len(),
             1
         );

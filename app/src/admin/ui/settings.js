@@ -342,13 +342,17 @@ function botsSection() {
       } }, "Rename"),
       el("button", { class: "quiet", onclick: async (e) => {
         e.stopPropagation();
-        const ok = window.confirm("Remove " + b.id + "? Its entry leaves config.toml. Its learned " +
+        const own = Object.keys(b.values || {}).filter((k) => b.values[k] !== null);
+        const ok = window.confirm("Remove " + b.id + "? Its entry leaves config.toml" +
+          (own.length ? ", and with it its own settings (" + own.join(", ") + "), which adding " +
+            b.id + " again does not bring back" : "") + ". Its learned " +
           "rules, its ledger, bots/" + b.id + "/ and its conversations stay on disk, and adding " +
           b.id + " again picks them up. Restart ns-app serve afterwards.");
         if (!ok) return;
         try {
           const out = await api("/api/bot/remove", { id: b.id });
-          savedLines["bots"] = "Removed " + b.id + "; left on disk: " + out.left_on_disk.join("; ");
+          savedLines["bots"] = "Removed " + b.id + "; left on disk: " + out.left_on_disk.join("; ") +
+            ((out.settings_gone || []).length ? ". Gone with its entry: " + out.settings_gone.join(", ") : "");
           if (b.id === chosenBot) window.nsShell.switchBot(""); else await load();
         } catch (err) { fail(err); }
       } }, "Remove")))));

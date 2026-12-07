@@ -776,7 +776,17 @@ impl Admin {
         }
         Response::json(
             200,
-            &serde_json::json!({ "removed": id, "left_on_disk": left_by_bot(&self.root, &base, &id) }),
+            &serde_json::json!({
+                "removed": id,
+                "left_on_disk": left_by_bot(&self.root, &base, &id),
+                // S5 review: what went with the entry and does not come back when the id is added
+                // again, so the admin is not told only what stays.
+                "settings_gone": removed
+                    .iter()
+                    .map(|(key, _)| key)
+                    .filter(|key| *key != "id")
+                    .collect::<Vec<_>>(),
+            }),
         )
     }
 
@@ -1894,6 +1904,34 @@ mod tests {
         assert!(said.contains("learned.returns.toml"), "{said}");
         assert!(said.contains("bots/returns/"), "{said}");
         assert!(said.contains("returns/"), "{said}");
+    }
+
+    /// S5 review: the reply also names the settings that left with the entry, which adding the id
+    /// again does not bring back, and only those.
+    #[tokio::test]
+    async fn removing_a_bot_says_which_settings_go_with_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[llm]\nprovider = \"ollama\"\n\n[[bots]]\nid = \"sales\"\n\n\
+             [[bots]]\nid = \"returns\"\nname = \"Returns desk\"\nmodules = []\n",
+        )
+        .expect("the config");
+        let admin = admin(dir.path());
+        let removed = post(&admin, "/api/bot/remove", r#"{"id":"returns"}"#).await;
+        assert_eq!(removed.status, 200, "{}", body_text(&removed));
+        let reply: serde_json::Value = serde_json::from_slice(&removed.body).expect("JSON");
+        assert_eq!(
+            reply["settings_gone"],
+            serde_json::json!(["name", "modules"])
+        );
+        let bare = post(&admin, "/api/bot/remove", r#"{"id":"sales"}"#).await;
+        let reply: serde_json::Value = serde_json::from_slice(&bare.body).expect("JSON");
+        assert_eq!(
+            reply["settings_gone"],
+            serde_json::json!([]),
+            "an id alone loses nothing"
+        );
     }
 
     /// S5m: the last bot may go: the process is the one bot `local` again, and its one WhatsApp
