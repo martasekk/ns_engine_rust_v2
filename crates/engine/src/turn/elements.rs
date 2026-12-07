@@ -122,6 +122,14 @@ impl Meaning {
             Meaning::Resume { .. } | Meaning::NotNow | Meaning::Details { .. }
         )
     }
+
+    /// Whether the answer put a paused flow back on, so the turn offers nothing to resume.
+    pub(super) fn resumes_a_paused_flow(&self) -> bool {
+        matches!(
+            self,
+            Meaning::Resume { .. } | Meaning::Details { resumes: true, .. }
+        )
+    }
 }
 
 /// One detail the engine writes from an answer: the flow's slot, the checked value, and where in
@@ -213,6 +221,24 @@ pub(super) fn details_offer(turn: u32, flow: &FlowDef, missing: &[String]) -> Op
     })
 }
 
+/// The note line for a form under this reply (CE-4b, finding 4): the fields' labels in the form's
+/// order, so the model asks for them together. Channel-neutral: it says the details are asked for
+/// together, not that a form is drawn. `None` unless the offer is a form with fields (one choice
+/// detail needs no line: the model asks for that one anyway).
+pub(super) fn form_line(offer: &Offer) -> Option<String> {
+    let Shape::Form { fields } = &offer.element.shape else {
+        return None;
+    };
+    if fields.is_empty() {
+        return None;
+    }
+    let labels: Vec<&str> = fields.iter().map(|f| f.label.as_str()).collect();
+    Some(format!(
+        "Under this reply the customer is asked for these together: {}. In this reply ask for them together in one short sentence, not one at a time.",
+        labels.join(", ")
+    ))
+}
+
 /// Whether a details offer is still answerable: it is its flow's latest (the fold keeps no other),
 /// its flow is on or the live pause, and that flow still waits for one of the roles it asks for.
 fn details_live(offer: &Offer, at: &DetailsAt<'_>) -> bool {
@@ -248,6 +274,8 @@ pub(super) fn accept(
         return None;
     };
     let choice = options.iter().find(|c| &c.id == picked)?;
+    // What the press answers, for the recorded text: the flow, or the staged action.
+    let mut what = String::new();
     let meaning = match &offer.purpose {
         Purpose::Confirm { pending } => {
             // The same rule the typed "yes" meets: the staged action is still the one pending,
@@ -257,9 +285,13 @@ pub(super) fn accept(
             if !live {
                 return None;
             }
+            let proposed = staged(events, *pending);
+            if let Some((_, proposal)) = &proposed {
+                what.clone_from(&proposal.action);
+            }
             match choice.id.as_str() {
                 CONFIRM => {
-                    let (proposal_of, proposal) = staged(events, *pending)?;
+                    let (proposal_of, proposal) = proposed?;
                     Meaning::Confirm {
                         pending: *pending,
                         proposal_of,
@@ -275,6 +307,7 @@ pub(super) fn accept(
             if state.paused.as_ref().is_none_or(|p| &p.flow != flow) {
                 return None;
             }
+            what.clone_from(flow);
             match choice.id.as_str() {
                 CONTINUE => Meaning::Resume { flow: flow.clone() },
                 NOT_NOW => Meaning::NotNow,
@@ -285,9 +318,21 @@ pub(super) fn accept(
     };
     Some(Accepted {
         answer: answer.clone(),
-        said: choice.label.clone(),
+        said: named(&choice.label, &what),
         meaning,
     })
+}
+
+/// A press as the log keeps it: "Not now (order status)", the label and the id of what it answers
+/// with `_` as a space; the bare label when there is no id.
+fn named(label: &str, id: &str) -> String {
+    let what = id.replace('_', " ");
+    let what = what.trim();
+    if what.is_empty() {
+        label.to_string()
+    } else {
+        format!("{label} ({what})")
+    }
 }
 
 /// A details answer: a choice or a form, for the roles its offer asks for that the flow still
@@ -473,4 +518,16 @@ fn staged(events: &[Event], pending: EventId) -> Option<(EventId, Proposal)> {
             EventKind::Proposed { proposal } => Some((proposal_of, proposal.clone())),
             _ => None,
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::named;
+
+    #[test]
+    fn a_press_without_an_id_is_the_bare_label() {
+        assert_eq!(named("Cancel", ""), "Cancel");
+        assert_eq!(named("Cancel", "_"), "Cancel");
+        assert_eq!(named("Not now", "order_status"), "Not now (order status)");
+    }
 }

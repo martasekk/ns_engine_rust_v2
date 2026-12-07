@@ -494,11 +494,13 @@ WhatsApp's fallback (`cta_url` per product, or text). Not before DS-8's real-ind
   Continue answered; 3: a press's readable form names what it answers, e.g. "Not now (order status)"; 4: a note
   line on form turns names the form's fields). To build as CE-4b, with its own short plan; the production switch
   stays off until they are built and live-checked
+- [ ] CE-4b (findings 2 to 4): built 7 Dec on branch `ce4b` (`4abef6b`, `0a4acfb`, `d39267e`), `verify` green; the
+  live check (CE-4b-4) is not run yet
 - [ ] CE-5 (WhatsApp). CE-0 not needed (C-D2 (a)); CE-6 later, with its own approval
 
-## CE-4b plan (drafted 7 Dec, waiting for the owner)
+## CE-4b plan (drafted 7 Dec, approved by the owner 7 Dec as recommended)
 
-State: **draft**. Findings 2, 3 and 4 of the 4 Dec live check, approved 7 Dec with the Log's options; C-D12 to C-D16
+State: **approved 7 Dec** (owner: "Approve as recommended": C-D12 to C-D16 as recommended, the six assertion edits of C-D15), building on branch `ce4b`. Findings 2, 3 and 4 of the 4 Dec live check, approved 7 Dec with the Log's options; C-D12 to C-D16
 below are what is still open. Code read on `main` at `83fe5c7` (line numbers are that commit's); nothing built or run.
 
 Scope: engine only, three files: `crates/engine/src/turn/elements.rs`, `crates/engine/src/turn/run.rs`,
@@ -1010,3 +1012,21 @@ tool ran under (it is the raw `Proposed`, before the alias repairs); how Haiku 5
     `recall_eval::tests::a_working_encoder_gives_a_clean_hybrid_arm` (`OverBudget` on a time budget while two other
     cargo builds loaded the machine, as on 4 Dec in CE-3); a full `cargo test --workspace` straight after passed it
     (1685 passed, 0 failed, 8 ignored) and the second verify run passed every step in 42s.
+- 2026-12-07. **CE-4b built** (owner: "Approve as recommended", C-D12 to C-D16). Three commits on `ce4b`, each
+  with `node scripts/verify.mjs` green (last: 1718 passed, 0 failed):
+  - `4abef6b` finding 2: `Meaning::resumes_a_paused_flow` (Continue, or a form answered for a paused flow, C-D12);
+    `pause_nudge` offers nothing on such a turn. Approved edit: `continue_while_another_flow_waits_swaps_the_pause`
+    now expects no elements. New: `continue_while_another_waits_shows_the_resumed_flows_form_and_no_second_pair`,
+    `a_form_answered_for_a_paused_flow_while_another_waits_offers_nothing_back`. Without the fix all three fail
+    (checked by stashing the source change).
+  - `0a4acfb` finding 3: a press is recorded as `named(label, what)`, the flow for Continue / Not now and the staged
+    action for Confirm / Cancel, `_` as a space (C-D13). Approved edits: the five C-D15 tests. New:
+    `a_press_is_recorded_with_the_flow_or_action_it_answers` (Czech labels), unit `a_press_without_an_id_is_the_bare_label`.
+    Nothing outside the engine matches a recorded press against a bare label (grep of engine, evolution, app).
+  - `d39267e` finding 4: `elements::form_line` and `Engine::form_due` add one note line on a form turn: "Under this
+    reply the customer is asked for these together: <labels>. In this reply ask for them together in one short
+    sentence, not one at a time." (C-D14). No assertion changed; four new tests.
+  - Not run: the live check (CE-4b-4). Its setup (admin test chat with `returns` inputs added in the editor) lived in
+    the `tenants/` company deleted 7 Dec on the owner's word, and the admin's company pages are what S5 replaces.
+    Production's switch stays off (C-D10). Old test-chat sessions diverge on replay (`Offered`, and `UserSaid` for
+    every recorded press); no production log is affected.

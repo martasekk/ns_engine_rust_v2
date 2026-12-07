@@ -286,7 +286,7 @@ async fn a_confirm_press_runs_the_staged_action_with_no_emitter_call_for_it() {
         ]
     );
     let turn2 = of_turn(&events, 2);
-    assert!(matches!(&turn2[0].kind, EventKind::UserSaid { text } if text == "Confirm"));
+    assert!(matches!(&turn2[0].kind, EventKind::UserSaid { text } if text == "Confirm (wipe)"));
     let pending = events
         .iter()
         .find(|e| matches!(e.kind, EventKind::PendingConfirmation { .. }))
@@ -351,7 +351,7 @@ async fn a_cancel_press_cannot_confirm_even_when_the_model_proposes_it() {
 
     let events = store.load(&sid).await.unwrap();
     let turn2 = of_turn(&events, 2);
-    assert!(matches!(&turn2[0].kind, EventKind::UserSaid { text } if text == "Cancel"));
+    assert!(matches!(&turn2[0].kind, EventKind::UserSaid { text } if text == "Cancel (wipe)"));
     assert!(matches!(
         &turn2[1].kind,
         EventKind::Answered { typed: None, .. }
@@ -659,6 +659,7 @@ struct Paused {
     flows: Arc<FlowSet>,
     sid: SessionId,
     elements: bool,
+    labels: Labels,
 }
 
 impl Paused {
@@ -670,6 +671,7 @@ impl Paused {
             flows: weather_and_travel(),
             sid: SessionId("paused".into()),
             elements,
+            labels: Labels::default(),
         }
     }
 
@@ -692,12 +694,49 @@ impl Paused {
             flow_classifier: Some(self.jev.clone() as Arc<dyn TurnClassifier>),
             router: Some(self.router.clone() as Arc<dyn Router>),
             chat_elements: self.elements,
+            labels: self.labels.clone(),
             ..EngineConfig::default()
         };
         engine(cfg, vec![], &self.store)
             .run_turn_full(incoming)
             .await
             .unwrap()
+    }
+
+    /// `turn`, the emitter a `Script` that plays nothing: the reply and the guidance lines each
+    /// emitter call of the turn saw.
+    async fn turn_seen(&self, incoming: Incoming, jev: Option<&str>) -> (chat::Reply, Vec<String>) {
+        if let Some(top) = jev {
+            self.jev.answers.lock().unwrap().push_back(says(top));
+        }
+        let seen: Seen = Arc::default();
+        let mut b = HarnessBuilder::new();
+        b.set_emitter(Box::new(Script {
+            steps: Mutex::new(Default::default()),
+            seen: seen.clone(),
+        }));
+        b.set_memory(self.store.clone());
+        b.set_channel(Box::new(NullChannel));
+        b.set_consolidator(Box::new(NoopConsolidator));
+        b.add_tool(Arc::new(EchoTool::new()));
+        let cfg = EngineConfig {
+            flows: Some(self.flows.clone()),
+            flow_classifier: Some(self.jev.clone() as Arc<dyn TurnClassifier>),
+            router: Some(self.router.clone() as Arc<dyn Router>),
+            chat_elements: self.elements,
+            ..EngineConfig::default()
+        };
+        let reply = Engine::with_clock(b.build().unwrap(), cfg, Box::new(|| Timestamp(42)))
+            .run_turn_full(incoming)
+            .await
+            .unwrap();
+        let lines = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .flat_map(|(_, guidance)| guidance.clone())
+            .collect();
+        (reply, lines)
     }
 
     async fn typed(&self, text: &str, jev: Option<&str>) -> chat::Reply {
@@ -823,7 +862,7 @@ async fn continue_puts_the_paused_flow_back_without_asking_the_classifier() {
     assert_eq!(chat.router.0.lock().unwrap().len(), routed_before);
     let events = chat.events().await;
     let turn3 = of_turn(&events, 3);
-    assert!(matches!(&turn3[0].kind, EventKind::UserSaid { text } if text == "Continue"));
+    assert!(matches!(&turn3[0].kind, EventKind::UserSaid { text } if text == "Continue (weather)"));
     assert!(matches!(
         &turn3[1].kind,
         EventKind::Answered { typed: None, .. }
@@ -832,7 +871,7 @@ async fn continue_puts_the_paused_flow_back_without_asking_the_classifier() {
 }
 
 /// Continue while another flow waits leaves that one as the classifier's return would: interrupted,
-/// and paused in its turn, so the reply offers it back. One element, never two.
+/// and paused in its turn, unoffered: the turn put a flow back on, so no resume pair goes out.
 #[tokio::test]
 async fn continue_while_another_flow_waits_swaps_the_pause() {
     let (chat, _) = Paused::interrupted_by(true, "travel").await;
@@ -854,8 +893,99 @@ async fn continue_while_another_flow_waits_swaps_the_pause() {
             since: 3
         })
     );
-    assert_eq!(reply.elements, vec![resume_pair("3-1")]);
+    assert!(reply.elements.is_empty());
     chat.asks_again_and_replays().await;
+}
+
+/// A form flow A and a city flow B: A on with its form `1-1`, a side question Jev reads as B
+/// (turn 2, which pauses A and offers it back as `2-1`).
+async fn form_paused_for_a_waiting_flow() -> Paused {
+    let chat = Paused {
+        flows: Arc::new(FlowSet::new(vec![form_flow("travel"), city_flow("weather")]).unwrap()),
+        ..Paused::new(true)
+    };
+    chat.typed("I want to book a trip", Some("travel")).await;
+    let side = chat.typed("and the weather?", Some("weather")).await;
+    assert_eq!(side.elements, vec![resume_pair("2-1")]);
+    chat
+}
+
+fn is_form(reply: &chat::Reply, id: &str) -> bool {
+    matches!(
+        &reply.elements[..],
+        [Element { id: got, shape: Shape::Form { .. } }] if got.0 == id
+    )
+}
+
+#[tokio::test]
+async fn continue_while_another_waits_shows_the_resumed_flows_form_and_no_second_pair() {
+    let chat = form_paused_for_a_waiting_flow().await;
+    let (reply, lines) = chat
+        .turn_seen(press(&chat.sid, "2-1", "continue", "Continue"), None)
+        .await;
+
+    assert_eq!(
+        chat.decision(3).await,
+        (Some("travel".into()), FlowWhy::Interrupted)
+    );
+    assert_eq!(
+        chat.paused().await,
+        Some(nscore::flow::Pause {
+            flow: "weather".into(),
+            since: 3
+        })
+    );
+    assert!(is_form(&reply, "3-1"), "{:?}", reply.elements);
+    assert!(
+        !lines.iter().any(|l| l.contains("was in the middle of")),
+        "{lines:?}"
+    );
+    let (typed, _) = chat
+        .turn_seen(
+            Incoming::text(chat.sid.clone(), "and the order?".into()),
+            Some("travel"),
+        )
+        .await;
+    assert!(typed.elements.is_empty(), "{:?}", typed.elements);
+    chat.replays().await;
+}
+
+#[tokio::test]
+async fn a_form_answered_for_a_paused_flow_while_another_waits_offers_nothing_back() {
+    let chat = form_paused_for_a_waiting_flow().await;
+    let reply = chat
+        .turn(
+            form_answer(
+                &chat.sid,
+                "1-1",
+                &[("order", "ZR-1001"), ("email", "jana@example.com")],
+            ),
+            None,
+        )
+        .await;
+
+    assert_eq!(
+        chat.decision(3).await,
+        (Some("travel".into()), FlowWhy::Interrupted)
+    );
+    assert_eq!(
+        chat.paused().await,
+        Some(nscore::flow::Pause {
+            flow: "weather".into(),
+            since: 3
+        })
+    );
+    assert!(
+        !reply
+            .elements
+            .iter()
+            .any(|e| matches!(e.shape, Shape::Choices { .. })),
+        "{:?}",
+        reply.elements
+    );
+    let events = chat.events().await;
+    assert_eq!(remembered(&events, 3), ["order.number", "customer.email"]);
+    chat.replays().await;
 }
 
 #[tokio::test]
@@ -876,7 +1006,7 @@ async fn not_now_keeps_what_is_on_asks_nothing_and_offers_nothing_again() {
     assert!(reply.elements.is_empty(), "the nudge does not come again");
     let events = chat.events().await;
     assert!(
-        matches!(&of_turn(&events, 3)[0].kind, EventKind::UserSaid { text } if text == "Not now")
+        matches!(&of_turn(&events, 3)[0].kind, EventKind::UserSaid { text } if text == "Not now (weather)")
     );
     chat.asks_again_and_replays().await;
 }
@@ -885,8 +1015,8 @@ async fn not_now_keeps_what_is_on_asks_nothing_and_offers_nothing_again() {
 #[tokio::test]
 async fn a_typed_number_answers_the_live_choice() {
     for (typed, choice, on, label) in [
-        ("1", "continue", Some("weather"), "Continue"),
-        (" 2. ", "not_now", None, "Not now"),
+        ("1", "continue", Some("weather"), "Continue (weather)"),
+        (" 2. ", "not_now", None, "Not now (weather)"),
     ] {
         let (chat, _) = Paused::interrupted_by(true, "general").await;
         chat.typed(typed, None).await;
@@ -907,6 +1037,81 @@ async fn a_typed_number_answers_the_live_choice() {
             other => panic!("{typed:?}: expected Answered, got {other:?}"),
         }
         chat.asks_again_and_replays().await;
+    }
+}
+
+/// What a press is recorded as: the company's label and, in brackets, the flow or action it answers
+/// (its id with `_` as a space), never the client's text.
+#[tokio::test]
+async fn a_press_is_recorded_with_the_flow_or_action_it_answers() {
+    let labels = Labels {
+        resume: "Pokračovat".into(),
+        not_now: "Teď ne".into(),
+        ..czech()
+    };
+    let user_said = |events: &[Event], turn: u32| match &of_turn(events, turn)[0].kind {
+        EventKind::UserSaid { text } => text.clone(),
+        other => panic!("expected UserSaid, got {other:?}"),
+    };
+
+    // Continue and Not now, for a flow whose id has an underscore.
+    for (choice, want) in [
+        ("continue", "Pokračovat (order status)"),
+        ("not_now", "Teď ne (order status)"),
+    ] {
+        let chat = Paused {
+            flows: Arc::new(
+                FlowSet::new(vec![city_flow("order_status"), city_flow("returns")]).unwrap(),
+            ),
+            labels: labels.clone(),
+            ..Paused::new(true)
+        };
+        let says_of = |top: &str| {
+            router::Classification::new(
+                [("general", 50), ("order_status", 50), ("returns", 50)]
+                    .into_iter()
+                    .map(|(k, v)| {
+                        (
+                            k.to_string(),
+                            Permille::new(if k == top { 900 } else { v }).unwrap(),
+                        )
+                    })
+                    .collect(),
+            )
+            .unwrap()
+        };
+        chat.jev
+            .answers
+            .lock()
+            .unwrap()
+            .push_back(says_of("order_status"));
+        chat.typed("where is my order?", None).await;
+        chat.jev
+            .answers
+            .lock()
+            .unwrap()
+            .push_back(says_of("general"));
+        let side = chat.typed("how do returns work?", None).await;
+        assert_eq!(side.elements.len(), 1, "the pause is offered back");
+        chat.pressed("2-1", choice, "whatever the client sent")
+            .await;
+        assert_eq!(user_said(&chat.events().await, 3), want);
+    }
+
+    // Confirm and Cancel, for the staged action.
+    for (choice, want) in [("confirm", "Potvrdit (wipe)"), ("cancel", "Zrušit (wipe)")] {
+        let store = Arc::new(InMemoryStore::new());
+        let sid = SessionId("czech press".into());
+        let cfg = || EngineConfig {
+            labels: czech(),
+            ..on()
+        };
+        staged(cfg(), &store, &sid).await;
+        engine(cfg(), vec![], &store)
+            .run_turn(press(&sid, "1-1", choice, "whatever the client sent"))
+            .await
+            .unwrap();
+        assert_eq!(user_said(&store.load(&sid).await.unwrap(), 2), want);
     }
 }
 
@@ -1658,4 +1863,130 @@ async fn a_spelling_variant_of_a_detail_key_is_checked_and_stored_under_the_slot
         chat.fact("customer.email").await.unwrap().value,
         serde_json::json!("jana@example.com")
     );
+}
+
+/// The form line of a note (CE-4b, finding 4), if the guidance has one.
+fn form_line(guidance: &[String]) -> Option<&String> {
+    guidance
+        .iter()
+        .find(|l| l.contains("asked for these together"))
+}
+
+fn form_labels(element: &Element) -> Vec<String> {
+    match &element.shape {
+        Shape::Form { fields } => fields.iter().map(|f| f.label.clone()).collect(),
+        other => panic!("not a form: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_form_turn_tells_the_model_what_the_form_asks_for() {
+    let chat = Form::new(form_flow("returns"));
+    let (first, seen) = chat
+        .turn(
+            Incoming::text(chat.sid.clone(), "I want to send something back".into()),
+            &[],
+        )
+        .await;
+    assert!(is_form(&first, "1-1"), "{:?}", first.elements);
+    let guidance = &seen.last().unwrap().1;
+    let line = form_line(guidance).unwrap_or_else(|| panic!("no form line: {guidance:?}"));
+    assert!(
+        line.lines().any(|l| l
+            == "Under this reply the customer is asked for these together: Order number, Email. \
+                In this reply ask for them together in one short sentence, not one at a time."),
+        "{line}"
+    );
+
+    let (quiet, seen) = chat
+        .turn(Incoming::text(chat.sid.clone(), "hmm".into()), &[])
+        .await;
+    assert!(quiet.elements.is_empty(), "{:?}", quiet.elements);
+    assert!(form_line(&seen.last().unwrap().1).is_none());
+}
+
+#[tokio::test]
+async fn the_form_line_follows_a_detail_stored_in_the_turn() {
+    let chat = Form::new(form_flow("returns"));
+    let (reply, seen) = chat
+        .turn(
+            Incoming::text(chat.sid.clone(), "it is order ZR-1001".into()),
+            &[(
+                "remember_fact",
+                serde_json::json!({"key": "order.number", "value": "ZR-1001"}),
+            )],
+        )
+        .await;
+    assert_eq!(reply.elements.len(), 1);
+    let labels = form_labels(&reply.elements[0]);
+    assert_eq!(labels, ["Email"]);
+    let guidance = &seen.last().unwrap().1;
+    let line = form_line(guidance).unwrap_or_else(|| panic!("no form line: {guidance:?}"));
+    assert!(
+        line.contains(&format!("together: {}.", labels.join(", "))),
+        "{line}"
+    );
+}
+
+#[tokio::test]
+async fn a_single_choice_detail_and_a_switch_off_get_no_form_line() {
+    let chat = Form::new(choice_flow());
+    let (reply, seen) = chat
+        .turn(
+            Incoming::text(chat.sid.clone(), "I want to send something back".into()),
+            &[],
+        )
+        .await;
+    assert!(matches!(reply.elements[0].shape, Shape::Choices { .. }));
+    assert!(form_line(&seen.last().unwrap().1).is_none());
+
+    let off = Paused {
+        flows: Arc::new(FlowSet::new(vec![form_flow("travel"), city_flow("weather")]).unwrap()),
+        ..Paused::new(false)
+    };
+    let (reply, lines) = off
+        .turn_seen(
+            Incoming::text(off.sid.clone(), "I want to book a trip".into()),
+            Some("travel"),
+        )
+        .await;
+    assert!(reply.elements.is_empty());
+    assert!(form_line(&lines).is_none(), "{lines:?}");
+}
+
+#[tokio::test]
+async fn a_nudge_turn_has_no_form_line_and_a_continue_turn_names_the_resumed_form() {
+    let chat = Paused {
+        flows: Arc::new(FlowSet::new(vec![form_flow("travel"), city_flow("weather")]).unwrap()),
+        ..Paused::new(true)
+    };
+    let (first, lines) = chat
+        .turn_seen(
+            Incoming::text(chat.sid.clone(), "I want to book a trip".into()),
+            Some("travel"),
+        )
+        .await;
+    assert!(is_form(&first, "1-1"), "{:?}", first.elements);
+    assert!(form_line(&lines).is_some(), "{lines:?}");
+
+    let (side, lines) = chat
+        .turn_seen(
+            Incoming::text(chat.sid.clone(), "and the weather?".into()),
+            Some("weather"),
+        )
+        .await;
+    assert_eq!(side.elements, vec![resume_pair("2-1")]);
+    assert!(
+        lines.iter().any(|l| l.contains("was in the middle of")),
+        "{lines:?}"
+    );
+    assert!(form_line(&lines).is_none(), "{lines:?}");
+
+    let (back, lines) = chat
+        .turn_seen(press(&chat.sid, "2-1", "continue", "Continue"), None)
+        .await;
+    assert!(is_form(&back, "3-1"), "{:?}", back.elements);
+    let line = form_line(&lines).unwrap_or_else(|| panic!("no form line: {lines:?}"));
+    assert!(line.contains("together: Order number, Email."), "{line}");
+    assert!(!lines.iter().any(|l| l.contains("was in the middle of")));
 }

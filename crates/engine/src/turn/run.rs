@@ -149,6 +149,10 @@ impl Engine {
             Some(elements::Meaning::Details { invalid, .. }) => invalid.clone(),
             _ => Vec::new(),
         };
+        // An answer that put a paused flow back on: nothing offers a flow back this turn.
+        let resumed = meaning
+            .as_ref()
+            .is_some_and(elements::Meaning::resumes_a_paused_flow);
 
         // M7 Phase 3: what kind of turn this is, decided once and before any
         // model call, from the message and this turn's own history only.
@@ -314,15 +318,24 @@ impl Engine {
                 turn,
                 decided.as_deref(),
                 paused_at_start.as_ref(),
+                resumed,
             )
             .await;
         // The paused flow the latest note offers back, if it does: the continue / not now pair goes
         // under the reply on exactly the turns the note asks the question.
         let mut nudged = nudge.as_ref().map(|(flow, _)| flow.clone());
+        let form = self.form_due(
+            log.events(),
+            turn,
+            decided.as_deref(),
+            flow_offer.as_ref(),
+            nudged.is_some(),
+        );
         let mut flow_note = self.flow_note(
             flow_offer.as_ref(),
             decided.as_deref(),
             nudge.map(|(_, line)| line),
+            form,
             &answer_lines,
         );
 
@@ -847,13 +860,22 @@ impl Engine {
                                         turn,
                                         decided.as_deref(),
                                         paused_at_start.as_ref(),
+                                        resumed,
                                     )
                                     .await;
                                 nudged = nudge.as_ref().map(|(flow, _)| flow.clone());
+                                let form = self.form_due(
+                                    log.events(),
+                                    turn,
+                                    decided.as_deref(),
+                                    Some(&fresh),
+                                    nudged.is_some(),
+                                );
                                 flow_note = self.flow_note(
                                     Some(&fresh),
                                     decided.as_deref(),
                                     nudge.map(|(_, line)| line),
+                                    form,
                                     &answer_lines,
                                 );
                                 flow_offer = Some(fresh);
@@ -882,13 +904,22 @@ impl Engine {
                                     turn,
                                     decided.as_deref(),
                                     paused_at_start.as_ref(),
+                                    resumed,
                                 )
                                 .await;
                             nudged = nudge.as_ref().map(|(flow, _)| flow.clone());
+                            let form = self.form_due(
+                                log.events(),
+                                turn,
+                                decided.as_deref(),
+                                Some(&fresh),
+                                nudged.is_some(),
+                            );
                             let note = self.flow_note(
                                 Some(&fresh),
                                 decided.as_deref(),
                                 nudge.map(|(_, line)| line),
+                                form,
                                 &answer_lines,
                             );
                             if flow_offer.as_ref() != Some(&fresh) || note != flow_note {
@@ -996,17 +1027,7 @@ impl Engine {
         let mut elements = Vec::new();
         if self.cfg.chat_elements {
             let after = fold(log.events());
-            // The element the customer saw last: the offers of the latest `Offered` before this
-            // reply. A page greys every element once a later one is shown.
-            let last_shown: Vec<nscore::chat::Offer> = log
-                .events()
-                .iter()
-                .rev()
-                .find_map(|e| match &e.kind {
-                    EventKind::Offered { offers } => Some(offers.clone()),
-                    _ => None,
-                })
-                .unwrap_or_default();
+            let last_shown = last_shown(log.events());
             let offer = match after
                 .pending_confirmation
                 .filter(|_| after.pending_turn == Some(turn))
@@ -1328,7 +1349,12 @@ impl Engine {
         turn: u32,
         decided: Option<&str>,
         at_start: Option<&PausedNeeds>,
+        resumed: bool,
     ) -> Option<(String, String)> {
+        // The turn put a paused flow back on: no offer back, whatever else waits.
+        if resumed {
+            return None;
+        }
         let now = self.paused_needs(events, scope, turn, decided).await?;
         let completed_now = now.missing.is_empty()
             && at_start.is_some_and(|s| s.flow == now.flow && !s.missing.is_empty());
@@ -1414,6 +1440,7 @@ impl Engine {
         offer: Option<&nscore::flow::FlowOffer>,
         decided: Option<&str>,
         nudge: Option<String>,
+        form: Option<String>,
         answer_lines: &[String],
     ) -> Option<String> {
         let offer = offer?;
@@ -1444,9 +1471,28 @@ impl Engine {
                 lines
             }
         };
+        lines.extend(form);
         lines.extend(nudge);
         lines.extend(answer_lines.iter().cloned());
         (!lines.is_empty()).then(|| lines.join("\n"))
+    }
+
+    /// The note line for the form this reply will carry (`4b` picks the same offer), so the model
+    /// asks for the details together. `None` with elements off, or when the note offers a paused
+    /// flow back (that offer goes under the reply instead).
+    fn form_due(
+        &self,
+        events: &[nscore::Event],
+        turn: u32,
+        decided: Option<&str>,
+        offer: Option<&nscore::flow::FlowOffer>,
+        nudged: bool,
+    ) -> Option<String> {
+        if !self.cfg.chat_elements || nudged {
+            return None;
+        }
+        let due = self.details_due(&fold(events), &last_shown(events), turn, decided, offer)?;
+        elements::form_line(&due)
     }
 
     /// The facts `scope` holds as the turn begins, read only with chat elements on and a flow to
@@ -1567,6 +1613,19 @@ fn edge_outcome(outcome: &nscore::ToolOutcome) -> Option<nscore::flow::EdgeOn> {
 
 /// With chat elements on, a line for each missing role of `flow` whose input is a choice: its
 /// options, so the model stores an id (`remember_fact` maps a label it stores to the id anyway).
+/// The element the customer saw last: the offers of the latest `Offered` in `events`. A page
+/// greys every element once a later one is shown.
+fn last_shown(events: &[nscore::Event]) -> Vec<nscore::chat::Offer> {
+    events
+        .iter()
+        .rev()
+        .find_map(|e| match &e.kind {
+            EventKind::Offered { offers } => Some(offers.clone()),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
 fn choice_hints(flow: &nscore::flow::FlowDef, missing: &[String]) -> Vec<String> {
     missing
         .iter()
