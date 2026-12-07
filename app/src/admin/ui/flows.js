@@ -110,8 +110,28 @@ async function boot() {
     list.appendChild(div);
     return div;
   };
-  for (const f of body.flows)
-    row(f.id, 'v' + f.latest_version + ((body.off || []).includes(f.id) ? ' · off' : '')).onclick = () => { if (okToDiscard()) open(f.id); };
+  // S5o: the default flow is marked; a bot's other flows offer "make default".
+  for (const f of body.flows) {
+    const off = (body.off || []).includes(f.id);
+    const isDefault = f.id === body.default;
+    const div = row(f.id, 'v' + f.latest_version + (off ? ' · off' : '') + (isDefault ? ' · default' : ''));
+    div.onclick = () => { if (okToDiscard()) open(f.id); };
+    if (BOT && !isDefault && !off) {
+      const make = document.createElement('button');
+      make.className = 'quiet';
+      make.textContent = 'make default';
+      make.title = 'the flow ' + BOT + ' runs on every turn (its flow key in config.toml)';
+      make.onclick = (e) => { e.stopPropagation(); makeDefault(f.id); };
+      div.appendChild(make);
+    }
+  }
+  if (BOT && body.warning) {
+    const warn = document.createElement('div');
+    warn.className = 'muted';
+    warn.style.cssText = 'margin-top:6px; color: var(--err)';
+    warn.textContent = body.warning;
+    list.appendChild(warn);
+  }
   // A new flow is not on disk until its first save, so the server's list cannot show it as the open one.
   if (flow && latest === null && !body.flows.some(f => f.id === selectedId)) row(selectedId, 'not saved');
   if (!list.children.length) {
@@ -169,6 +189,17 @@ async function restFlowPicker(ids) {
     const out = await res.json().catch(() => ({}));
     said.textContent = res.ok ? 'saved: restart ns-app for it to take effect' : (out.error || 'not saved (' + res.status + ')');
   };
+}
+
+// S5o: makes `id` the bot's default flow, the one ns-app runs: its flow key in config.toml.
+async function makeDefault(id) {
+  const res = await fetch('/api/settings', { method: 'POST',
+    headers: { 'authorization': 'Bearer ' + token(), 'content-type': 'application/json' },
+    body: JSON.stringify({ bot: BOT, values: { flow: id } }) });
+  const out = await res.json().catch(() => ({}));
+  report({ errors: res.ok ? [] : [out.error || ('not saved (' + res.status + ')')], warnings: [] },
+    res.ok ? id + ' is now ' + BOT + '\'s default flow: restart ns-app for it to take effect' : undefined);
+  boot();
 }
 
 // Loads without asking: callers that act on a click check okToDiscard() first.
@@ -1753,7 +1784,8 @@ async function save() {
   const { status, body } = await api(`/api/flows/${flow.id}`,
     { method: 'POST', body: JSON.stringify(flow) });
   if (status === 200) {
-    report({ errors: [], warnings: body.warnings }, `saved as v${body.saved.version} — restart ns-app to run it`);
+    report({ errors: [], warnings: body.warnings },
+      `saved as v${body.saved.version} — restart ns-app to run it` + (body.default ? ' · ' + body.default : ''));
     open(flow.id);
   } else if (status === 409) {
     latest = body.latest_version;

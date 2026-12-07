@@ -520,6 +520,9 @@ impl Admin {
                     "model": model,
                     "reach": reach,
                     "problem": problem,
+                    // S5o: never a refusal, a warning beside the row.
+                    "flows_without_default": flows_without_default(&self.root, base, id),
+                    "flow_warning": flow_warning(&self.root, base, id),
                 });
                 // The display name (S5l), only when the entry has one.
                 if let Some(name) = entry.name.as_deref().filter(|n| !n.trim().is_empty()) {
@@ -700,6 +703,18 @@ impl Admin {
         )
     }
 
+    /// S5o: writes `flow = "<flow>"` into the bot's entry, under the save lock and through the
+    /// load check, as a save of that key from the page would.
+    fn make_default(&self, bot: &str, flow: &str) -> Result<(), String> {
+        let _saving = self.save_lock();
+        let path = self.config_path();
+        let mut doc = document::read(&path).map_err(|e| e.to_string())?;
+        document::set_bot(&mut doc, bot, "flow", Setting::Text(flow.to_string()))
+            .map_err(|e| e.to_string())?;
+        self.would_start(&doc)?;
+        document::write(&path, &doc).map_err(|e| e.to_string())
+    }
+
     /// S5m: removes one `[[bots]]` entry. Its files stay on disk, listed in the reply, and adding
     /// the id again picks them up. Removing the last one makes the process the one bot `local`
     /// again, and its one WhatsApp number goes back to `[whatsapp] phone_number_id`. Whatever
@@ -843,6 +858,59 @@ fn left_by_local(base: &AppConfig, id: &str) -> Vec<String> {
         ));
     }
     left
+}
+
+/// config.toml as parsed, or its defaults when it does not read: the flow list still draws, and
+/// the save that follows says what is wrong with the file.
+fn config_toml(root: &Path) -> AppConfig {
+    let text = std::fs::read_to_string(root.join("config.toml")).unwrap_or_default();
+    AppConfig::parse(&text).unwrap_or_default()
+}
+
+/// The flow a bot runs (S5o): its own `flow`, else config.toml's `[library] flow`; for the shared
+/// library (no bot), config.toml's. None when neither names one.
+fn default_flow(config: &AppConfig, bot: Option<&str>) -> Option<String> {
+    let own = bot
+        .and_then(|id| config.bots.iter().find(|b| b.id == id))
+        .and_then(|b| b.flow.clone());
+    own.or_else(|| config.library.flow.clone())
+        .filter(|f| !f.trim().is_empty())
+}
+
+/// What the flow list and the bot's row warn about (S5o): flows in its folder and no default, so
+/// ns-app runs none of them; or a default that is switched off, so ns-app runs no flow. Never a
+/// refusal: what is in a folder does not stop startup.
+fn flow_warning(root: &Path, config: &AppConfig, bot: &str) -> Option<String> {
+    let own = crate::tenant::bot_flow_root(root, bot);
+    match default_flow(config, Some(bot)) {
+        None => {
+            let n = crate::flowlib::list(&own).map(|f| f.len()).unwrap_or(0);
+            (n > 0).then(|| {
+                format!(
+                    "{n} flow{} and no default: ns-app runs none of {}. Make one the default.",
+                    if n == 1 { "" } else { "s" },
+                    if n == 1 { "it" } else { "them" }
+                )
+            })
+        }
+        Some(flow) => {
+            let found = match crate::flowlib::load(&own, &flow, None) {
+                Ok(Some(found)) => Some(found),
+                _ => crate::flowlib::load(root, &flow, None).ok().flatten(),
+            };
+            found
+                .filter(|f| f.disabled)
+                .map(|_| format!("its default {flow} is switched off: ns-app runs no flow"))
+        }
+    }
+}
+
+/// How many flows a bot keeps in its folder while it has no default (S5o), for its row.
+fn flows_without_default(root: &Path, config: &AppConfig, bot: &str) -> usize {
+    if default_flow(config, Some(bot)).is_some() {
+        return 0;
+    }
+    crate::flowlib::list(&crate::tenant::bot_flow_root(root, bot)).map_or(0, |f| f.len())
 }
 
 /// What a removed bot leaves on disk (S5m): its learned file, its ledger and `bots/<id>/` when
@@ -2007,6 +2075,76 @@ mod tests {
         let state = rows(&admin).await;
         assert!(state["botsWarning"].is_null(), "{state}");
         assert_eq!(state["bots"][1]["reach"], serde_json::json!([]));
+    }
+
+    /// S5o (owner, 7 Dec): a bot with flows in its folder and no default is warned about on the
+    /// flow list and its row; never refused: config.toml still loads.
+    #[tokio::test]
+    async fn a_bot_with_flows_and_no_default_is_warned_about_not_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        bots_config(dir.path());
+        let own = crate::tenant::bot_flow_root(dir.path(), "sales");
+        for id in ["a", "b"] {
+            crate::flowlib::put(
+                &own,
+                &serde_json::from_str(&flow_body(id, 1)).expect("flow"),
+            )
+            .expect("put by hand");
+        }
+        let admin = admin(dir.path());
+        let listed = route(
+            &admin,
+            &request("GET", "/api/flows?bot=sales", Some("the-token"), ""),
+        )
+        .await;
+        let listed: serde_json::Value = serde_json::from_slice(&listed.body).expect("json");
+        let said = listed["warning"].as_str().expect("a warning");
+        assert!(said.contains("2 flows and no default"), "{said}");
+        let state = rows(&admin).await;
+        assert_eq!(state["bots"][0]["flows_without_default"], 2);
+        assert!(state["bots"][0]["flow_warning"].is_string(), "{state}");
+        assert!(state["bots"][1]["flow_warning"].is_null(), "{state}");
+        crate::tenant::load_bots(&config_of(dir.path()), dir.path()).expect("still loads");
+    }
+
+    /// S5o (owner's answer c): a switched-off default is warned about, and a switched-off flow
+    /// saved first into an empty folder is never made the default.
+    #[tokio::test]
+    async fn a_switched_off_default_is_warned_about_and_never_made_default() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        bots_config(dir.path());
+        let admin = admin(dir.path());
+        let mut off: serde_json::Value =
+            serde_json::from_str(&flow_body("quiet", 1)).expect("flow");
+        off["disabled"] = serde_json::json!(true);
+        let saved = route(
+            &admin,
+            &request(
+                "POST",
+                "/api/flows/quiet?bot=sales",
+                Some("the-token"),
+                &off.to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(saved.status, 200, "{}", body_text(&saved));
+        let cfg = AppConfig::parse(&config_of(dir.path())).expect("loads");
+        assert_eq!(cfg.bots[0].flow, None, "not made the default");
+        // Named by hand, it is warned about and the bot still starts, on no flow.
+        let named = post(
+            &admin,
+            "/api/settings",
+            r#"{"bot":"sales","values":{"flow":"quiet"}}"#,
+        )
+        .await;
+        assert_eq!(named.status, 200, "{}", body_text(&named));
+        let state = rows(&admin).await;
+        let said = state["bots"][0]["flow_warning"]
+            .as_str()
+            .expect("a warning");
+        assert!(said.contains("switched off"), "{said}");
+        let bots = crate::tenant::load_bots(&config_of(dir.path()), dir.path()).expect("loads");
+        assert!(bots[0].app.resolved_flow.is_none());
     }
 
     /// S5i. The settings page writes config.toml only: it reads no company from the address or

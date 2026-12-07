@@ -30,14 +30,32 @@ pub(super) fn route(admin: &super::Admin, request: &Request) -> Option<Response>
             // With `?off=1`, also `off`: the flows kept but not run (FS-6), so the page can count the
             // others. Asked for, rather than always sent, so the list's shape stays what it was.
             let with_off = request.query("off").is_some();
+            // S5o: the default flow (the bot's `flow`, else config.toml's `[library] flow`) and
+            // what is worth warning about it, with or without `?off=1`.
+            let config = super::config_toml(&admin.root);
+            let default = super::default_flow(&config, bot.as_deref());
+            let warning = bot
+                .as_deref()
+                .and_then(|b| super::flow_warning(&admin.root, &config, b));
+            // Added only when there is one, so the list's shape stays what it was without.
+            let extras = |mut body: serde_json::Value| {
+                if let Some(default) = &default {
+                    body["default"] = serde_json::json!(default);
+                }
+                if let Some(warning) = &warning {
+                    body["warning"] = serde_json::json!(warning);
+                }
+                body
+            };
             return Some(match flowlib::list(root) {
                 Ok(flows) if with_off => match flowlib::switched_off(root) {
-                    Ok(off) => {
-                        Response::json(200, &serde_json::json!({ "flows": flows, "off": off }))
-                    }
+                    Ok(off) => Response::json(
+                        200,
+                        &extras(serde_json::json!({ "flows": flows, "off": off })),
+                    ),
                     Err(e) => server_error(e),
                 },
-                Ok(flows) => Response::json(200, &serde_json::json!({ "flows": flows })),
+                Ok(flows) => Response::json(200, &extras(serde_json::json!({ "flows": flows }))),
                 Err(e) => server_error(e),
             });
         }
@@ -77,13 +95,34 @@ pub(super) fn route(admin: &super::Admin, request: &Request) -> Option<Response>
     }
     Some(match (method, segments.as_slice()) {
         ("GET", [_]) => get_flow(root, id, request),
-        ("POST", [_]) => save_flow(
-            root,
-            id,
-            bot.as_deref().map(|b| (b, admin.root.as_path())),
-            super::try_chat::rest_flow(&admin.root, bot.as_deref()),
-            &request.body,
-        ),
+        ("POST", [_]) => {
+            // S5o (owner's answer c): the first flow saved into an empty bot folder becomes the
+            // bot's default, when it has none, own or inherited, and is not switched off.
+            let was_empty = flowlib::list(root).is_ok_and(|flows| flows.is_empty());
+            let mut saved = save_flow(
+                root,
+                id,
+                bot.as_deref().map(|b| (b, admin.root.as_path())),
+                super::try_chat::rest_flow(&admin.root, bot.as_deref()),
+                &request.body,
+            );
+            if let (Some(bot), true, 200) = (bot.as_deref(), was_empty, saved.status) {
+                let config = super::config_toml(&admin.root);
+                let off =
+                    flowlib::load(root, id, None).is_ok_and(|f| f.is_some_and(|f| f.disabled));
+                if super::default_flow(&config, Some(bot)).is_none() && !off {
+                    let said = match admin.make_default(bot, id) {
+                        Ok(()) => format!("{id} is now {bot}'s default flow, the one ns-app runs"),
+                        Err(e) => format!("saved, but not made {bot}'s default: {e}"),
+                    };
+                    if let Ok(mut body) = serde_json::from_slice::<serde_json::Value>(&saved.body) {
+                        body["default"] = serde_json::json!(said);
+                        saved = Response::json(200, &body);
+                    }
+                }
+            }
+            saved
+        }
         ("GET", [_, _]) => match flowlib::versions(root, id) {
             Ok(versions) => Response::json(200, &serde_json::json!({ "versions": versions })),
             Err(e) => server_error(e),
@@ -978,6 +1017,130 @@ mod tests {
         )
         .await;
         assert!(!said(&alone).contains("stands in"), "{}", said(&alone));
+    }
+
+    fn config(root: &Path) -> String {
+        std::fs::read_to_string(root.join("config.toml")).expect("config.toml")
+    }
+
+    /// S5o (owner's answer c): the first flow saved into a bot's empty folder, while it has no
+    /// default, becomes its default in the same request, and the reply says so.
+    #[tokio::test]
+    async fn the_first_flow_saved_for_a_bot_becomes_its_default() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        acme_bot(dir.path());
+        let a = admin(dir.path());
+        let r = call(
+            &a,
+            "POST",
+            "/api/flows/one?bot=acme",
+            &with_edges("one", 1, json!([])),
+        )
+        .await;
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+        assert!(json_of(&r)["default"]
+            .as_str()
+            .is_some_and(|s| s.contains("default")));
+        let cfg = crate::config::AppConfig::parse(&config(dir.path())).expect("loads");
+        assert_eq!(cfg.bots[0].flow.as_deref(), Some("one"));
+        crate::tenant::load_bots(&config(dir.path()), dir.path()).expect("and it runs");
+    }
+
+    /// S5o: a second flow, or a bot that already has a default, moves nothing.
+    #[tokio::test]
+    async fn a_second_flow_does_not_move_the_default() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        acme_bot(dir.path());
+        let a = admin(dir.path());
+        call(
+            &a,
+            "POST",
+            "/api/flows/one?bot=acme",
+            &with_edges("one", 1, json!([])),
+        )
+        .await;
+        let r = call(
+            &a,
+            "POST",
+            "/api/flows/two?bot=acme",
+            &with_edges("two", 1, json!([])),
+        )
+        .await;
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+        assert!(json_of(&r)["default"].is_null(), "{}", json_of(&r));
+        let cfg = crate::config::AppConfig::parse(&config(dir.path())).expect("loads");
+        assert_eq!(cfg.bots[0].flow.as_deref(), Some("one"));
+    }
+
+    /// S5o: the list names the default, the bot's own or the one it inherits from config.toml.
+    #[tokio::test]
+    async fn the_flow_list_names_the_default_own_or_inherited() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[library]\nflow = \"shared\"\n[[bots]]\nid = \"acme\"\n[[bots]]\nid = \"beta\"\nflow = \"mine\"\n",
+        )
+        .expect("config.toml");
+        let a = admin(dir.path());
+        let acme = call(&a, "GET", "/api/flows?bot=acme", "").await;
+        assert_eq!(json_of(&acme)["default"], "shared", "inherited");
+        let beta = call(&a, "GET", "/api/flows?bot=beta&off=1", "").await;
+        assert_eq!(json_of(&beta)["default"], "mine", "its own");
+        let library = call(&a, "GET", "/api/flows", "").await;
+        assert_eq!(json_of(&library)["default"], "shared");
+    }
+
+    /// S5o: "make default" is a save of the bot's flow key.
+    #[tokio::test]
+    async fn making_a_flow_the_default_writes_the_bot_s_flow_key() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        acme_bot(dir.path());
+        let a = admin(dir.path());
+        call(
+            &a,
+            "POST",
+            "/api/flows/one?bot=acme",
+            &with_edges("one", 1, json!([])),
+        )
+        .await;
+        call(
+            &a,
+            "POST",
+            "/api/flows/two?bot=acme",
+            &with_edges("two", 1, json!([])),
+        )
+        .await;
+        let r = call(
+            &a,
+            "POST",
+            "/api/settings",
+            r#"{"bot":"acme","values":{"flow":"two"}}"#,
+        )
+        .await;
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+        let cfg = crate::config::AppConfig::parse(&config(dir.path())).expect("loads");
+        assert_eq!(cfg.bots[0].flow.as_deref(), Some("two"));
+        let listed = call(&a, "GET", "/api/flows?bot=acme", "").await;
+        assert_eq!(json_of(&listed)["default"], "two");
+    }
+
+    /// S5o: a default naming a flow in neither the bot's folder nor the library is refused at
+    /// the save, as startup would refuse it.
+    #[tokio::test]
+    async fn a_default_naming_no_flow_is_refused_at_the_save() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        acme_bot(dir.path());
+        let a = admin(dir.path());
+        let before = config(dir.path());
+        let r = call(
+            &a,
+            "POST",
+            "/api/settings",
+            r#"{"bot":"acme","values":{"flow":"nowhere"}}"#,
+        )
+        .await;
+        assert_eq!(r.status, 400);
+        assert_eq!(config(dir.path()), before);
     }
 
     #[tokio::test]
