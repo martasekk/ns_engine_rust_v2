@@ -1830,6 +1830,29 @@ mod tests {
     use super::*;
     use nscore::*;
 
+    /// RQ-6(b): the store's fact search goes through `nscore::lexical_rank`, so a query
+    /// typed without diacritics finds the fact stored with them, and the stored value is
+    /// returned untouched.
+    #[tokio::test]
+    async fn search_facts_matches_across_diacritics() {
+        let (_dir, store) = tmp_store();
+        store
+            .put_fact(Fact {
+                key: "user.city".into(),
+                value: serde_json::json!("Plzeň"),
+                scope: "global".into(),
+                ..Fact::default()
+            })
+            .await
+            .unwrap();
+        let hits = store
+            .search_facts("global", "z Plzne ne, z Plzen", 5)
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].value, serde_json::json!("Plzeň"));
+    }
+
     fn tmp_store() -> (tempfile::TempDir, SqliteStore) {
         let dir = tempfile::tempdir().unwrap();
         let store = SqliteStore::open(&dir.path().join("t.sqlite")).unwrap();
