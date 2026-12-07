@@ -12,9 +12,9 @@ use tokio::net::{TcpListener, TcpStream};
 
 use crate::wire::{write_replies, Text, HELLO_MAX, HELLO_TIMEOUT};
 
-/// The company a shared-token connection speaks for. One process, one
-/// token, one tenant: the shared token cannot tell two companies apart.
-const SHARED_TENANT: &str = "local";
+/// The bot a shared-token connection speaks for. One process, one
+/// token, one bot: the shared token cannot tell two bots apart.
+const SHARED_BOT: &str = "local";
 
 /// Why `bind` refused to start. Each is a mistake that would otherwise fail
 /// silently and permanently: a server with no token answers anyone who finds
@@ -49,7 +49,7 @@ struct Listen {
 
 /// The listener itself: one socket, and the hub behind it. Dropping it
 /// closes this way in, and — when it is the last one open — shuts the hub
-/// down, so every [`TenantChannel`](crate::TenantChannel) reports closed once its own queue has
+/// down, so every [`BotChannel`](crate::BotChannel) reports closed once its own queue has
 /// drained.
 pub struct TcpChannel {
     local_addr: SocketAddr,
@@ -149,7 +149,7 @@ impl TcpChannel {
         if token.is_empty() {
             return Err(BindError::EmptyToken);
         }
-        let auth = Arc::new(SharedTokenResolver::new(token, SHARED_TENANT));
+        let auth = Arc::new(SharedTokenResolver::new(token, SHARED_BOT));
         Self::bind(listen, auth, max_connections, allow_remote).await
     }
 
@@ -288,8 +288,8 @@ async fn connection(listen: &Listen, stream: TcpStream, peer: SocketAddr) {
     // The company is the resolver's too, and it is the queue this
     // connection's messages will join. No queue can exist for a company
     // the resolver does not know.
-    let (tenant, session) = match listen.resolver.resolve(hello).await {
-        Ok(identity) => (identity.tenant, identity.session),
+    let (bot, session) = match listen.resolver.resolve(hello).await {
+        Ok(identity) => (identity.bot, identity.session),
         Err(denied) => {
             eprintln!("tcp: {peer}: refused ({denied})");
             return;
@@ -347,7 +347,7 @@ async fn connection(listen: &Listen, stream: TcpStream, peer: SocketAddr) {
         };
         // Looked up now rather than at the hello, so this waits on the
         // queue this company has at this moment and holds up nobody else.
-        let Some(tx) = listen.hub.sender_for(&tenant) else {
+        let Some(tx) = listen.hub.sender_for(&bot) else {
             // The hub has gone, or this company has no queue (in production
             // the resolver only yields companies opened at startup); either
             // way nothing would read this.

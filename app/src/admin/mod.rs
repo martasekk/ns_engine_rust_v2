@@ -599,7 +599,7 @@ impl Admin {
             }
         }
         if companies.is_empty() {
-            base.datastore = resolved_datastore(&base_text, None, crate::DEFAULT_TENANT);
+            base.datastore = resolved_datastore(&base_text, None, crate::DEFAULT_BOT);
         }
         let doc = document::read(&self.config_path()).map_err(|e| e.to_string())?;
         // Deliberately the overlays *alone*: a merged config inherits the

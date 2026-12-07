@@ -46,8 +46,8 @@ pub(crate) async fn one_message(
         token,
         session: body.session,
     };
-    let (tenant, session) = match serve.resolver.resolve(hello).await {
-        Ok(identity) => (identity.tenant, identity.session),
+    let (bot, session) = match serve.resolver.resolve(hello).await {
+        Ok(identity) => (identity.bot, identity.session),
         Err(denied) => {
             eprintln!("http: {peer}: refused ({denied})");
             return Response::refused(401);
@@ -57,7 +57,7 @@ pub(crate) async fn one_message(
     // Attached *before* the message is enqueued: a turn that answers
     // quickly must not answer into a session nobody is holding yet.
     let (_held, mut replies) = serve.hub.attach(&session);
-    let Some(tx) = serve.hub.sender_for(&tenant) else {
+    let Some(tx) = serve.hub.sender_for(&bot) else {
         // The shard is shutting down, or this company has no queue (the
         // resolver only yields companies opened at startup, so in production
         // it is the shutdown). Retryable, and said so.

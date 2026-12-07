@@ -8,9 +8,9 @@ use std::time::Duration;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
-use nschannel_tcp::{BindError, TcpChannel, TenantChannel, HELLO_MAX, INBOUND_DEPTH};
+use nschannel_tcp::{BindError, BotChannel, TcpChannel, HELLO_MAX, INBOUND_DEPTH};
 use nscore::{Channel, ChannelError, Incoming, SessionId};
-use nsidentity::{hmac_sha256, Hello, Hs256Verifier, IdentityResolver, TenantAuth};
+use nsidentity::{hmac_sha256, Hello, Hs256Verifier, IdentityResolver, SigningKeys};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
@@ -100,11 +100,11 @@ fn b64u(bytes: &[u8]) -> String {
 }
 
 /// A token this tenant's own backend would have minted.
-fn token(key: &[u8], iss: &str, sub: &str) -> String {
+fn token(key: &[u8], bot: &str, sub: &str) -> String {
     let header = b64u(br#"{"alg":"HS256","typ":"JWT"}"#);
     let payload = b64u(
         format!(
-            r#"{{"iss":"{iss}","sub":"{sub}","iat":{},"exp":{}}}"#,
+            r#"{{"bot":"{bot}","sub":"{sub}","iat":{},"exp":{}}}"#,
             NOW_SECS - 60,
             NOW_SECS + 600
         )
@@ -114,34 +114,28 @@ fn token(key: &[u8], iss: &str, sub: &str) -> String {
     format!("{signed}.{}", b64u(&hmac_sha256(key, signed.as_bytes())))
 }
 
-/// A resolver that verifies tokens, one signing key per named tenant.
-fn verifier(tenants: &[(&str, &[u8])]) -> Arc<dyn IdentityResolver<Hello>> {
-    let table = tenants
-        .iter()
-        .map(|(name, key)| {
-            (
-                name.to_string(),
-                TenantAuth {
-                    current: key.to_vec(),
-                    previous: None,
-                    iat_floor: 0,
-                },
-            )
-        })
-        .collect();
-    Arc::new(Hs256Verifier::with_clock(table, Box::new(|| NOW_SECS)))
+/// A resolver that verifies tokens signed with the one company key, for the
+/// bots named.
+fn verifier(key: &[u8], bots: &[&str]) -> Arc<dyn IdentityResolver<Hello>> {
+    let keys = SigningKeys {
+        current: key.to_vec(),
+        previous: None,
+        iat_floor: 0,
+    };
+    let bots = bots.iter().map(|b| b.to_string()).collect();
+    Arc::new(Hs256Verifier::with_clock(keys, bots, Box::new(|| NOW_SECS)))
 }
 
-/// A listener whose clients must present a token of tenant `acme`.
+/// A listener whose clients must present a token naming bot `acme`.
 async fn bound_jwt(key: &[u8]) -> Arc<TcpChannel> {
-    TcpChannel::bind("127.0.0.1:0", verifier(&[("acme", key)]), 8, false)
+    TcpChannel::bind("127.0.0.1:0", verifier(key, &["acme"]), 8, false)
         .await
         .expect("bind loopback")
 }
 
 /// True when nothing reaches this company's engine within `QUIET`: its
 /// queue was opened and is still empty.
-async fn nothing_received(ch: &TenantChannel) -> bool {
+async fn nothing_received(ch: &BotChannel) -> bool {
     timeout(QUIET, ch.recv()).await.is_err()
 }
 
@@ -149,24 +143,19 @@ fn sid(s: &str) -> SessionId {
     SessionId(s.into())
 }
 
+/// The company's one signing key, whichever bot a token names.
 const ACME: &[u8] = b"acme-signing-key";
-const BETA: &[u8] = b"beta-signing-key";
 
-/// A listener two companies present tokens to.
+/// A listener two bots' clients present tokens to.
 async fn bound_two() -> Arc<TcpChannel> {
-    TcpChannel::bind(
-        "127.0.0.1:0",
-        verifier(&[("acme", ACME), ("beta", BETA)]),
-        8,
-        false,
-    )
-    .await
-    .expect("bind loopback")
+    TcpChannel::bind("127.0.0.1:0", verifier(ACME, &["acme", "beta"]), 8, false)
+        .await
+        .expect("bind loopback")
 }
 
 /// What `serve` does at startup for each company: open its queue, before
 /// any client speaks, and keep the channel its engine drains.
-fn open(ch: &TcpChannel, tenant: &str) -> Arc<TenantChannel> {
+fn open(ch: &TcpChannel, tenant: &str) -> Arc<BotChannel> {
     ch.hub()
         .open(tenant)
         .expect("an open hub opens each company once")
@@ -185,7 +174,7 @@ async fn wait_queued(ch: &TcpChannel, tenant: &str) {
     .expect("a message queued in time");
 }
 
-async fn tenant_recv(ch: &TenantChannel) -> Incoming {
+async fn bot_recv(ch: &BotChannel) -> Incoming {
     timeout(T, ch.recv())
         .await
         .expect("recv in time")
@@ -216,10 +205,10 @@ async fn one_tenants_flood_does_not_delay_another() {
     });
 
     let mut beta_client = Client::connect(ch.local_addr()).await;
-    beta_client.hello(&token(BETA, "beta", "u1"), "").await;
+    beta_client.hello(&token(ACME, "beta", "u1"), "").await;
     beta_client.say("from beta").await;
 
-    let incoming = tenant_recv(&beta).await;
+    let incoming = bot_recv(&beta).await;
     assert_eq!(incoming.session, sid("beta/web/u1"));
     assert_eq!(incoming.text, "from beta");
     beta.send(&sid("beta/web/u1"), "for beta").await.unwrap();
@@ -236,7 +225,7 @@ async fn one_tenants_flood_does_not_delay_another() {
     // And nothing of acme's was dropped to let beta past: its queue is
     // full of it, and drains when its engine finally reads.
     for _ in 0..INBOUND_DEPTH {
-        assert_eq!(tenant_recv(&acme).await.session, sid("acme/web/u1"));
+        assert_eq!(bot_recv(&acme).await.session, sid("acme/web/u1"));
     }
     flood.abort();
 }
@@ -254,7 +243,7 @@ async fn listener_shutdown_unblocks_a_connection_stalled_on_a_full_tenant_queue(
 
     // The engine's side: it takes the queue, reads one message and then
     // stops, so everything after this piles up and stays there.
-    assert_eq!(tenant_recv(&acme).await.text, "first");
+    assert_eq!(bot_recv(&acme).await.text, "first");
 
     // Enough to fill the queue and then the socket buffers behind it. The
     // client stopping mid-write is the proof that its connection is where
@@ -300,7 +289,7 @@ async fn a_companys_messages_reach_its_opened_queue_in_order() {
     }
 
     for i in 0..3 {
-        assert_eq!(tenant_recv(&acme).await.text, format!("m{i}"));
+        assert_eq!(bot_recv(&acme).await.text, format!("m{i}"));
     }
 }
 
@@ -316,7 +305,7 @@ async fn dropping_the_listener_closes_every_tenant_channel_after_it_drains() {
     a.hello(&token(ACME, "acme", "u1"), "").await;
     a.say("from acme").await;
     let mut b = Client::connect(ch.local_addr()).await;
-    b.hello(&token(BETA, "beta", "u1"), "").await;
+    b.hello(&token(ACME, "beta", "u1"), "").await;
     b.say("from beta").await;
 
     wait_queued(&ch, "acme").await;
@@ -324,7 +313,7 @@ async fn dropping_the_listener_closes_every_tenant_channel_after_it_drains() {
     drop(ch);
 
     for (name, tenant) in [("acme", &acme), ("beta", &beta)] {
-        let incoming = tenant_recv(tenant).await;
+        let incoming = bot_recv(tenant).await;
         assert_eq!(
             incoming.text,
             format!("from {name}"),
@@ -352,22 +341,22 @@ async fn two_sessions_each_receive_only_their_own_replies() {
     a.say("from a").await;
     b.say("from b").await;
 
-    let mut got = [tenant_recv(&local).await, tenant_recv(&local).await];
+    let mut got = [bot_recv(&local).await, bot_recv(&local).await];
     got.sort_by(|x, y| x.session.0.cmp(&y.session.0));
-    assert_eq!(got[0].session, sid("a"));
+    assert_eq!(got[0].session, sid("local/shared/a"));
     assert_eq!(got[0].text, "from a");
-    assert_eq!(got[1].session, sid("b"));
+    assert_eq!(got[1].session, sid("local/shared/b"));
     assert_eq!(got[1].text, "from b");
 
-    local.send(&sid("b"), "rb").await.unwrap();
-    local.send(&sid("a"), "ra").await.unwrap();
+    local.send(&sid("local/shared/b"), "rb").await.unwrap();
+    local.send(&sid("local/shared/a"), "ra").await.unwrap();
     assert_eq!(
         a.read().await.as_deref(),
-        Some(r#"{"session":"a","text":"ra"}"#)
+        Some(r#"{"session":"local/shared/a","text":"ra"}"#)
     );
     assert_eq!(
         b.read().await.as_deref(),
-        Some(r#"{"session":"b","text":"rb"}"#)
+        Some(r#"{"session":"local/shared/b","text":"rb"}"#)
     );
     assert!(a.quiet().await, "b's reply never reached a");
     assert!(b.quiet().await, "a's reply never reached b");
@@ -411,8 +400,8 @@ async fn the_connection_past_the_cap_is_closed_and_the_others_keep_working() {
     one.say("1").await;
     two.say("2").await;
     // Both are live: their messages came through.
-    tenant_recv(&local).await;
-    tenant_recv(&local).await;
+    bot_recv(&local).await;
+    bot_recv(&local).await;
 
     let mut three = Client::connect(addr).await;
     assert_eq!(
@@ -422,11 +411,11 @@ async fn the_connection_past_the_cap_is_closed_and_the_others_keep_working() {
     );
 
     one.say("still here").await;
-    assert_eq!(tenant_recv(&local).await.text, "still here");
-    local.send(&sid("two"), "yes").await.unwrap();
+    assert_eq!(bot_recv(&local).await.text, "still here");
+    local.send(&sid("local/shared/two"), "yes").await.unwrap();
     assert_eq!(
         two.read().await.as_deref(),
-        Some(r#"{"session":"two","text":"yes"}"#)
+        Some(r#"{"session":"local/shared/two","text":"yes"}"#)
     );
 
     // `one` leaves; its slot is released when the server notices, so a
@@ -438,7 +427,7 @@ async fn the_connection_past_the_cap_is_closed_and_the_others_keep_working() {
         four.hello("t0k", "four").await;
         four.say("4").await;
         if let Ok(Ok(incoming)) = timeout(QUIET, local.recv()).await {
-            assert_eq!(incoming.session, sid("four"));
+            assert_eq!(incoming.session, sid("local/shared/four"));
             admitted = true;
             break;
         }
@@ -455,13 +444,19 @@ async fn a_reply_to_a_departed_session_is_dropped_without_panic() {
     let mut c = Client::connect(ch.local_addr()).await;
     c.hello("t0k", "gone").await;
     c.say("hi").await;
-    assert_eq!(tenant_recv(&local).await.session, sid("gone"));
+    assert_eq!(bot_recv(&local).await.session, sid("local/shared/gone"));
     drop(c);
     // Let the connection task see the EOF and release the session.
     tokio::time::sleep(Duration::from_millis(100)).await;
     // Reported as reaching nobody rather than passed off as sent.
-    assert!(local.send(&sid("gone"), "too late").await.is_err());
-    assert!(local.send(&sid("never"), "nobody").await.is_err());
+    assert!(local
+        .send(&sid("local/shared/gone"), "too late")
+        .await
+        .is_err());
+    assert!(local
+        .send(&sid("local/shared/never"), "nobody")
+        .await
+        .is_err());
 }
 
 /// (e) `bind` refuses an empty token and a non-loopback address unless
@@ -492,7 +487,7 @@ async fn bind_refuses_an_empty_token_and_a_non_loopback_address_unless_allowed()
     );
 
     // With a resolver that does prove something, `allow_remote` binds it.
-    let ch = TcpChannel::bind("0.0.0.0:0", verifier(&[]), 2, true)
+    let ch = TcpChannel::bind("0.0.0.0:0", verifier(ACME, &[]), 2, true)
         .await
         .expect("allow_remote binds it");
     assert!(!ch.local_addr().ip().is_loopback());
@@ -517,22 +512,22 @@ async fn two_connections_on_one_session_both_receive_the_reply() {
     tab.say("from the tab").await;
     // The message proves the hello was processed, so this connection holds
     // its session by the time the reply goes out.
-    assert_eq!(tenant_recv(&local).await.text, "from the tab");
+    assert_eq!(bot_recv(&local).await.text, "from the tab");
 
     let mut phone = Client::connect(ch.local_addr()).await;
     phone.hello("t0k", "s").await;
     phone.say("from the phone").await;
-    assert_eq!(tenant_recv(&local).await.text, "from the phone");
+    assert_eq!(bot_recv(&local).await.text, "from the phone");
 
-    local.send(&sid("s"), "reply").await.unwrap();
+    local.send(&sid("local/shared/s"), "reply").await.unwrap();
     assert_eq!(
         tab.read().await.as_deref(),
-        Some(r#"{"session":"s","text":"reply"}"#),
+        Some(r#"{"session":"local/shared/s","text":"reply"}"#),
         "the first connection was not displaced"
     );
     assert_eq!(
         phone.read().await.as_deref(),
-        Some(r#"{"session":"s","text":"reply"}"#)
+        Some(r#"{"session":"local/shared/s","text":"reply"}"#)
     );
 }
 
@@ -548,19 +543,19 @@ async fn closing_one_of_two_connections_leaves_the_other_serving() {
     staying.hello("t0k", "s").await;
     leaving.say("1").await;
     staying.say("2").await;
-    tenant_recv(&local).await;
-    tenant_recv(&local).await;
+    bot_recv(&local).await;
+    bot_recv(&local).await;
 
     drop(leaving);
     // Let the connection task see the EOF and release its own entry.
     tokio::time::sleep(Duration::from_millis(100)).await;
 
     staying.say("still here").await;
-    assert_eq!(tenant_recv(&local).await.text, "still here");
-    local.send(&sid("s"), "reply").await.unwrap();
+    assert_eq!(bot_recv(&local).await.text, "still here");
+    local.send(&sid("local/shared/s"), "reply").await.unwrap();
     assert_eq!(
         staying.read().await.as_deref(),
-        Some(r#"{"session":"s","text":"reply"}"#),
+        Some(r#"{"session":"local/shared/s","text":"reply"}"#),
         "the survivor still holds the session"
     );
 }
@@ -581,8 +576,8 @@ async fn a_stalled_connection_does_not_delay_the_other_holder_of_its_session() {
     reading.hello("t0k", "s").await;
     stalled.say("1").await;
     reading.say("2").await;
-    tenant_recv(&local).await;
-    tenant_recv(&local).await;
+    bot_recv(&local).await;
+    bot_recv(&local).await;
     // `stalled` never calls `read` from here on.
 
     // Wedge it. The timeout is what a blocking send would trip on; the
@@ -592,7 +587,7 @@ async fn a_stalled_connection_does_not_delay_the_other_holder_of_its_session() {
         for _ in 0..FLOOD {
             // Once both windows are full a send reports that nobody took
             // it; what this test is about is that it returns at once.
-            let _ = local.send(&sid("s"), &bulk).await;
+            let _ = local.send(&sid("local/shared/s"), &bulk).await;
         }
     })
     .await
@@ -604,10 +599,10 @@ async fn a_stalled_connection_does_not_delay_the_other_holder_of_its_session() {
 
     // The wedged peer is still in the map, still full. The other window
     // gets this one anyway, and promptly.
-    local.send(&sid("s"), "after").await.unwrap();
+    local.send(&sid("local/shared/s"), "after").await.unwrap();
     assert_eq!(
         reading.read().await.as_deref(),
-        Some(r#"{"session":"s","text":"after"}"#),
+        Some(r#"{"session":"local/shared/s","text":"after"}"#),
         "the stalled window did not cost the other one its reply"
     );
 }
@@ -624,16 +619,19 @@ async fn a_malformed_line_is_ignored_and_the_connection_stays() {
     c.line("").await;
     c.line("plain words").await;
     c.say("after").await;
-    assert_eq!(tenant_recv(&local).await.text, "after");
+    assert_eq!(bot_recv(&local).await.text, "after");
     assert!(
         nothing_received(&local).await,
         "only the well-formed line came through"
     );
 
-    local.send(&sid("m"), "two\nlines").await.unwrap();
+    local
+        .send(&sid("local/shared/m"), "two\nlines")
+        .await
+        .unwrap();
     assert_eq!(
         c.read().await.as_deref(),
-        Some(r#"{"session":"m","text":"two\nlines"}"#)
+        Some(r#"{"session":"local/shared/m","text":"two\nlines"}"#)
     );
 }
 
@@ -649,7 +647,7 @@ async fn a_client_cannot_choose_its_session_id() {
     c.hello(&token(KEY, "acme", "u1"), "acme/web/victim").await;
     c.say("hello").await;
 
-    let incoming = tenant_recv(&acme).await;
+    let incoming = bot_recv(&acme).await;
     assert_eq!(
         incoming.session,
         sid("acme/web/u1"),
@@ -684,14 +682,14 @@ async fn a_jwt_hello_derives_its_session_and_ignores_the_clients_session_field()
         .line(&serde_json::json!({"token": token(KEY, "acme", "u1")}).to_string())
         .await;
     without.say("no session field").await;
-    assert_eq!(tenant_recv(&acme).await.session, sid("acme/web/u1"));
+    assert_eq!(bot_recv(&acme).await.session, sid("acme/web/u1"));
 
     // A second subject of the same tenant is a different session, derived
     // the same way.
     let mut other = Client::connect(ch.local_addr()).await;
     other.hello(&token(KEY, "acme", "u2"), "acme/web/u1").await;
     other.say("from u2").await;
-    let incoming = tenant_recv(&acme).await;
+    let incoming = bot_recv(&acme).await;
     assert_eq!(incoming.session, sid("acme/web/u2"));
     assert_eq!(incoming.text, "from u2");
 
@@ -703,47 +701,38 @@ async fn a_jwt_hello_derives_its_session_and_ignores_the_clients_session_field()
     assert!(other.quiet().await, "u2 did not receive u1's reply");
 }
 
-/// (A4) One tenant's key is not another's: a token signed by the wrong
-/// tenant's key is closed, and two tenants' subjects land on session ids
-/// that cannot collide.
+/// (A4, S4b-1) A token reaches only the bot it names: one signed with a key
+/// that is not the company's is closed, and two bots' subjects land on
+/// session ids that cannot collide.
 #[tokio::test]
-async fn a_token_for_one_tenant_cannot_reach_another() {
-    const ACME: &[u8] = b"acme-signing-key";
-    const OTHER: &[u8] = b"other-signing-key";
-    let ch = TcpChannel::bind(
-        "127.0.0.1:0",
-        verifier(&[("acme", ACME), ("other", OTHER)]),
-        8,
-        false,
-    )
-    .await
-    .expect("bind loopback");
+async fn a_token_reaches_only_the_bot_it_names() {
+    const NOT_OURS: &[u8] = b"other-signing-key";
+    let ch = TcpChannel::bind("127.0.0.1:0", verifier(ACME, &["acme", "other"]), 8, false)
+        .await
+        .expect("bind loopback");
     let acme_tenant = open(&ch, "acme");
     let other_tenant = open(&ch, "other");
 
-    // Tenant `other`'s key, claiming to be tenant `acme`.
+    // A key that is not the company's, naming bot `acme`.
     let mut forged = Client::connect(ch.local_addr()).await;
     forged
-        .hello(&token(OTHER, "acme", "u1"), "acme/web/u1")
+        .hello(&token(NOT_OURS, "acme", "u1"), "acme/web/u1")
         .await;
     forged.say("must never arrive").await;
     assert_eq!(forged.read().await, None, "closed, nothing sent");
     assert!(nothing_received(&acme_tenant).await);
     assert!(nothing_received(&other_tenant).await);
 
-    // The same subject name under each tenant is two distinct sessions.
+    // The same subject name under each bot is two distinct sessions.
     let mut a = Client::connect(ch.local_addr()).await;
     a.hello(&token(ACME, "acme", "u1"), "").await;
     a.say("from acme").await;
-    assert_eq!(tenant_recv(&acme_tenant).await.session, sid("acme/web/u1"));
+    assert_eq!(bot_recv(&acme_tenant).await.session, sid("acme/web/u1"));
 
     let mut b = Client::connect(ch.local_addr()).await;
-    b.hello(&token(OTHER, "other", "u1"), "").await;
+    b.hello(&token(ACME, "other", "u1"), "").await;
     b.say("from other").await;
-    assert_eq!(
-        tenant_recv(&other_tenant).await.session,
-        sid("other/web/u1")
-    );
+    assert_eq!(bot_recv(&other_tenant).await.session, sid("other/web/u1"));
 
     acme_tenant
         .send(&sid("acme/web/u1"), "for acme")
@@ -788,7 +777,7 @@ async fn a_silent_connection_is_dropped_at_the_hello_deadline() {
         // Nothing reaches the queue until somebody gets in, so a message
         // arriving is what says one did.
         if let Ok(Ok(incoming)) = timeout(QUIET, local.recv()).await {
-            assert_eq!(incoming.session, sid("s"));
+            assert_eq!(incoming.session, sid("local/shared/s"));
             spoke = Some(c);
             break;
         }
@@ -818,8 +807,8 @@ async fn an_oversized_hello_is_refused_without_buffering_it() {
     let session = "y".repeat(HELLO_MAX as usize - 100);
     fits.hello("t0k", &session).await;
     fits.say("arrives").await;
-    let incoming = tenant_recv(&local).await;
-    assert_eq!(incoming.session, sid(&session));
+    let incoming = bot_recv(&local).await;
+    assert_eq!(incoming.session, sid(&format!("local/shared/{session}")));
     assert_eq!(incoming.text, "arrives");
 }
 
@@ -964,24 +953,24 @@ async fn a_reply_with_elements_reaches_two_connections_in_the_shared_shape() {
     phone.hello("t0k", "s").await;
     tab.say("one").await;
     phone.say("two").await;
-    tenant_recv(&local).await;
-    tenant_recv(&local).await;
+    bot_recv(&local).await;
+    bot_recv(&local).await;
 
     for (reply, line) in [
-        (choices_reply(), choices_line("s")),
-        (form_reply(), form_line("s")),
+        (choices_reply(), choices_line("local/shared/s")),
+        (form_reply(), form_line("local/shared/s")),
     ] {
         local
-            .send_reply(&sid("s"), &reply, &Labels::default())
+            .send_reply(&sid("local/shared/s"), &reply, &Labels::default())
             .await
             .unwrap();
         assert_eq!(tab.read().await, Some(line.clone()));
         assert_eq!(phone.read().await, Some(line));
     }
-    local.send(&sid("s"), "plain").await.unwrap();
+    local.send(&sid("local/shared/s"), "plain").await.unwrap();
     assert_eq!(
         tab.read().await.as_deref(),
-        Some(r#"{"session":"s","text":"plain"}"#)
+        Some(r#"{"session":"local/shared/s","text":"plain"}"#)
     );
 }
 
@@ -993,10 +982,10 @@ async fn an_answer_line_reaches_the_engine_with_its_answer() {
     c.hello("t0k", "s").await;
     c.line(PRESS).await;
     c.line(FILLED).await;
-    let pressed = tenant_recv(&local).await;
+    let pressed = bot_recv(&local).await;
     assert_eq!(pressed.text, "Continue");
     assert_eq!(pressed.answer, Some(press_answer()));
-    let filled = tenant_recv(&local).await;
+    let filled = bot_recv(&local).await;
     assert_eq!(filled.text, "Order number: ZR-1001");
     assert_eq!(filled.answer, Some(filled_answer()));
 }
@@ -1012,12 +1001,15 @@ async fn a_malformed_answer_line_is_ignored_and_the_connection_stays() {
         c.line(line).await;
     }
     c.say("after").await;
-    let after = tenant_recv(&local).await;
+    let after = bot_recv(&local).await;
     assert_eq!(after.text, "after");
     assert_eq!(after.answer, None);
-    local.send(&sid("s"), "still here").await.unwrap();
+    local
+        .send(&sid("local/shared/s"), "still here")
+        .await
+        .unwrap();
     assert_eq!(
         c.read().await.as_deref(),
-        Some(r#"{"session":"s","text":"still here"}"#)
+        Some(r#"{"session":"local/shared/s","text":"still here"}"#)
     );
 }

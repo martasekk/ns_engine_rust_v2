@@ -2196,9 +2196,9 @@ const SCORE_USAGE: &str = "usage: ns-app eval-recall --score [<dir>] [--verdicts
 /// (`factory.rs`, `scope_for`): the seeded facts must sit in it.
 const LIVE_SCOPE: &str = "global";
 
-/// The tenant id the live engine is built under. Names nothing on disk:
+/// The bot id the live engine is built under. Names nothing on disk:
 /// the store path is replaced per question.
-const LIVE_TENANT: &str = "recall-eval";
+const LIVE_BOT: &str = "recall-eval";
 
 /// The request ceiling of each question's engine (`--max-requests`), which
 /// also keeps the idle evolution pass off (`idle_pass_allowed`). A question
@@ -2385,7 +2385,7 @@ pub enum LiveError {
         source: toml::de::Error,
     },
     #[error("the config was refused: {0}")]
-    Tenant(String),
+    Bot(String),
     #[error("the engine was not built: {0}")]
     Startup(String),
     #[error(
@@ -2589,10 +2589,10 @@ async fn run_live_inner(args: &LiveArgs) -> Result<(), LiveError> {
     let cwd = std::env::current_dir().map_err(RunError::from)?;
     check_config_folder(&root, &cwd)?;
     let env = LiveEnv::from_process();
-    live_tenant(&text, &root, None, &env)?;
+    live_bot(&text, &root, None, &env)?;
     let fixture = parse_fixture(SHIPPED_FIXTURE).map_err(RunError::from)?;
     let spent = record_live(&fixture, args.first, &args.out, |db: PathBuf| {
-        let tenant = live_tenant(&text, &root, Some(&db), &env);
+        let tenant = live_bot(&text, &root, Some(&db), &env);
         async move {
             let tenant = tenant?;
             let mode = crate::factory::Mode::Cli {
@@ -2698,28 +2698,28 @@ fn refuse_for_live(cfg: &crate::config::AppConfig, env: &LiveEnv) -> Result<(), 
 /// The config as `main` resolves it for the terminal (a `tenants/` folder
 /// refused, then the bots, narrowed to its one bot; then `NS_PROVIDER` /
 /// `NS_MODEL`), checked by [`refuse_for_live`], with its store moved to `db`.
-/// With no `[[bots]]` the bot is named [`LIVE_TENANT`], as before.
-fn live_tenant(
+/// With no `[[bots]]` the bot is named [`LIVE_BOT`], as before.
+fn live_bot(
     text: &str,
     root: &Path,
     db: Option<&Path>,
     env: &LiveEnv,
-) -> Result<crate::tenant::TenantConfig, LiveError> {
-    crate::tenant::refuse_legacy_tenants(root).map_err(|e| LiveError::Tenant(e.to_string()))?;
-    let set = crate::tenant::load_bots(text, root).map_err(|e| LiveError::Tenant(e.to_string()))?;
+) -> Result<crate::tenant::BotConfig, LiveError> {
+    crate::tenant::refuse_legacy_tenants(root).map_err(|e| LiveError::Bot(e.to_string()))?;
+    let set = crate::tenant::load_bots(text, root).map_err(|e| LiveError::Bot(e.to_string()))?;
     // `--live` has no `--bot` flag, so more than one bot is refused rather than the first taken.
     if set.len() > 1 {
         let ids: Vec<&str> = set.iter().map(|t| t.id.as_str()).collect();
-        return Err(LiveError::Tenant(format!(
+        return Err(LiveError::Bot(format!(
             "{} bots are configured ({}) - eval-recall --live runs one bot.",
             set.len(),
             ids.join(", ")
         )));
     }
     let mut tenant =
-        crate::serve::pick_bot(set, None).map_err(|e| LiveError::Tenant(e.to_string()))?;
-    if tenant.app.bots.is_empty() && tenant.id == crate::DEFAULT_TENANT {
-        tenant.id = LIVE_TENANT.to_string();
+        crate::serve::pick_bot(set, None).map_err(|e| LiveError::Bot(e.to_string()))?;
+    if tenant.app.bots.is_empty() && tenant.id == crate::DEFAULT_BOT {
+        tenant.id = LIVE_BOT.to_string();
     }
     tenant
         .app
@@ -5365,7 +5365,7 @@ answers = [["odesláno"], ["PPL"]]
     fn live_tenant_applies_the_tenant_overlay() {
         let env = LiveEnv::default();
         let plain = live_root(LIVE_BASE, &[]);
-        let base = live_tenant(LIVE_BASE, plain.path(), None, &env).unwrap();
+        let base = live_bot(LIVE_BASE, plain.path(), None, &env).unwrap();
         assert_eq!(base.app.persona.text, "the base persona");
 
         // S3: the company's own settings are a `[[bots]]` entry now, not a `tenants/` overlay.
@@ -5373,7 +5373,7 @@ answers = [["odesláno"], ["PPL"]]
             format!("{LIVE_BASE}[[bots]]\nid = \"shop\"\npersona_text = \"the shop persona\"\n");
         let shop = live_root(&shop_text, &[]);
         let db = shop.path().join("q-live.sqlite");
-        let tenant = live_tenant(&shop_text, shop.path(), Some(&db), &env).unwrap();
+        let tenant = live_bot(&shop_text, shop.path(), Some(&db), &env).unwrap();
         assert_eq!(tenant.id, "shop");
         assert_eq!(tenant.app.persona.text, "the shop persona");
         assert_eq!(tenant.app.store.path, db.display().to_string());
@@ -5381,8 +5381,8 @@ answers = [["odesláno"], ["PPL"]]
         let two_text = format!("{LIVE_BASE}[[bots]]\nid = \"one\"\n[[bots]]\nid = \"two\"\n");
         let two = live_root(&two_text, &[]);
         assert!(matches!(
-            live_tenant(&two_text, two.path(), None, &env),
-            Err(LiveError::Tenant(_))
+            live_bot(&two_text, two.path(), None, &env),
+            Err(LiveError::Bot(_))
         ));
     }
 
@@ -5391,10 +5391,8 @@ answers = [["odesláno"], ["PPL"]]
     fn live_refuses_a_tenants_folder() {
         let env = LiveEnv::default();
         let root = live_root(LIVE_BASE, &[("shop", "[persona]\ntext = \"shop\"\n")]);
-        let refused = live_tenant(LIVE_BASE, root.path(), None, &env)
-            .err()
-            .unwrap();
-        assert!(matches!(refused, LiveError::Tenant(_)), "{refused}");
+        let refused = live_bot(LIVE_BASE, root.path(), None, &env).err().unwrap();
+        assert!(matches!(refused, LiveError::Bot(_)), "{refused}");
         assert!(
             refused.to_string().contains("tenants/ is no longer read"),
             "{refused}"
@@ -5426,13 +5424,13 @@ answers = [["odesláno"], ["PPL"]]
         let env = LiveEnv::default();
         let hybrid = "[models]\nenabled = true\n[recall]\nhybrid = true\n";
         let root = live_root(hybrid, &[]);
-        let refused = live_tenant(hybrid, root.path(), None, &env).err().unwrap();
+        let refused = live_bot(hybrid, root.path(), None, &env).err().unwrap();
         assert!(matches!(refused, LiveError::HybridRecall), "{refused}");
         assert!(refused.to_string().contains("lexical"), "{refused}");
 
         let inert = "[recall]\nhybrid = true\n";
         let root = live_root(inert, &[]);
-        live_tenant(inert, root.path(), None, &env).unwrap();
+        live_bot(inert, root.path(), None, &env).unwrap();
     }
 
     /// The hosted encoder turns hybrid recall on without `[models]`, so
@@ -5444,13 +5442,13 @@ answers = [["odesláno"], ["PPL"]]
         let hosted = "[recall]\nhybrid = true\nencoder = \"remote\"\n\
                       embed_model = \"baai/bge-m3\"\nrerank_model = \"cohere/rerank-4-fast\"\n";
         let root = live_root(hosted, &[]);
-        let refused = live_tenant(hosted, root.path(), None, &env).err().unwrap();
+        let refused = live_bot(hosted, root.path(), None, &env).err().unwrap();
         assert!(matches!(refused, LiveError::HybridRecall), "{refused}");
 
         let off = "[recall]\nhybrid = false\nencoder = \"remote\"\n\
                    embed_model = \"baai/bge-m3\"\nrerank_model = \"cohere/rerank-4-fast\"\n";
         let root = live_root(off, &[]);
-        live_tenant(off, root.path(), None, &env).unwrap();
+        live_bot(off, root.path(), None, &env).unwrap();
     }
 
     /// HTTP tools, from the base or an overlay, a `[pointer]` desktop and
@@ -5467,7 +5465,7 @@ side_effect = "Pure"
 args_schema = { type = "object", properties = { product = { type = "string" } }, required = ["product"] }
 "#;
         let root = live_root(tool, &[]);
-        let refused = live_tenant(tool, root.path(), None, &env).err().unwrap();
+        let refused = live_bot(tool, root.path(), None, &env).err().unwrap();
         assert!(matches!(refused, LiveError::ReachesOutside(_)), "{refused}");
         let said = refused.to_string();
         assert!(said.contains("check_stock"), "{said}");
@@ -5480,13 +5478,13 @@ args_schema = { type = "object", properties = { product = { type = "string" } },
         std::fs::create_dir(&modules).unwrap();
         std::fs::write(modules.join("stock.toml"), tool).unwrap();
         assert!(matches!(
-            live_tenant(&shop_text, root.path(), None, &env),
+            live_bot(&shop_text, root.path(), None, &env),
             Err(LiveError::ReachesOutside(_))
         ));
 
         let pointer = "[pointer]\naddr = \"desktop.local:7373\"\n";
         let root = live_root(pointer, &[]);
-        let refused = live_tenant(pointer, root.path(), None, &env).err().unwrap();
+        let refused = live_bot(pointer, root.path(), None, &env).err().unwrap();
         assert!(
             refused.to_string().contains("desktop.local:7373"),
             "{refused}"
@@ -5498,7 +5496,7 @@ args_schema = { type = "object", properties = { product = { type = "string" } },
             ..LiveEnv::default()
         };
         assert!(matches!(
-            live_tenant(LIVE_BASE, root.path(), None, &from_env),
+            live_bot(LIVE_BASE, root.path(), None, &from_env),
             Err(LiveError::ReachesOutside(_))
         ));
     }

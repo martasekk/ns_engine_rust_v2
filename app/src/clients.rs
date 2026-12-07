@@ -44,9 +44,9 @@ fn throttle_for(target: &RoleTarget, key: &str) -> Arc<nsllm::client::Throttle> 
 /// belongs to travels with the client that writes it, so a process serving
 /// two companies cannot put the second one's prompts in the first one's
 /// file. All that is left here is the check.
-pub(crate) fn check_trace_dir(tenant: &str) -> Result<(), String> {
+pub(crate) fn check_trace_dir(bot: &str) -> Result<(), String> {
     if let Some(raw) = env_override("NS_TRACE") {
-        trace_path(&raw, Some(tenant))?;
+        trace_path(&raw, Some(bot))?;
     }
     Ok(())
 }
@@ -58,8 +58,8 @@ pub(crate) fn check_trace_dir(tenant: &str) -> Result<(), String> {
 /// it: one process serving twenty companies into one file would interleave
 /// every company's prompts, a disclosure the first operator to open it would
 /// cause by accident (multi-tenant plan H10).
-pub(crate) fn trace_path(raw: &str, tenant: Option<&str>) -> Result<String, String> {
-    let Some(tenant) = tenant else {
+pub(crate) fn trace_path(raw: &str, bot: Option<&str>) -> Result<String, String> {
+    let Some(bot) = bot else {
         return Ok(raw.to_string());
     };
     let dir = std::path::Path::new(raw);
@@ -69,25 +69,25 @@ pub(crate) fn trace_path(raw: &str, tenant: Option<&str>) -> Result<String, Stri
         ));
     }
     std::fs::create_dir_all(dir).map_err(|e| format!("NS_TRACE={raw}: {e}"))?;
-    Ok(dir.join(format!("{tenant}.jsonl")).to_string_lossy().into())
+    Ok(dir.join(format!("{bot}.jsonl")).to_string_lossy().into())
 }
 
 /// The wire log for one tenant, opened once per path when NS_TRACE names
 /// one. A path that cannot be opened is fatal: a trace the user asked for
 /// and did not get would let them debug against a file that is silently
 /// never written.
-fn trace_sink(tenant: Option<&str>) -> Option<Arc<nsllm::trace::Trace>> {
-    trace_sink_from(env_override("NS_TRACE"), tenant)
+fn trace_sink(bot: Option<&str>) -> Option<Arc<nsllm::trace::Trace>> {
+    trace_sink_from(env_override("NS_TRACE"), bot)
 }
 
 /// The same, with NS_TRACE's value handed in: the registry is keyed by the
 /// resolved path, so two tenants under one directory are two sinks and the
 /// same tenant asked twice is one (plan B7).
-fn trace_sink_from(raw: Option<String>, tenant: Option<&str>) -> Option<Arc<nsllm::trace::Trace>> {
+fn trace_sink_from(raw: Option<String>, bot: Option<&str>) -> Option<Arc<nsllm::trace::Trace>> {
     type Sinks = std::sync::Mutex<std::collections::HashMap<String, Arc<nsllm::trace::Trace>>>;
     static SINKS: std::sync::OnceLock<Sinks> = std::sync::OnceLock::new();
     let raw = raw?;
-    let path = trace_path(&raw, tenant).unwrap_or_else(|e| {
+    let path = trace_path(&raw, bot).unwrap_or_else(|e| {
         eprintln!("{e}");
         std::process::exit(1);
     });
@@ -116,7 +116,7 @@ pub(crate) fn client_for(
     key: &str,
     // Whose trace file this client's requests land in. `None` is the
     // terminal: NS_TRACE is the file it names (plan B7).
-    tenant: Option<&str>,
+    bot: Option<&str>,
 ) -> nsllm::client::OpenRouterClient {
     let c = nsllm::client::OpenRouterClient::new(transport, key.to_string())
         .with_throttle(throttle_for(target, key));
@@ -124,7 +124,7 @@ pub(crate) fn client_for(
         Some(url) => c.with_base_url(url.clone()),
         None => c,
     };
-    match trace_sink(tenant) {
+    match trace_sink(bot) {
         Some(trace) => c.with_trace(trace, target.role.as_str()),
         None => c,
     }

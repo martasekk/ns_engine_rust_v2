@@ -728,7 +728,7 @@ where
 }
 
 /// [auth] — the signing material `auth = "jwt"` verifies against: one key
-/// set for every web bot (S3), a token's `iss` naming the bot it reaches.
+/// set for every web bot (S3), a token's `bot` claim naming the bot it reaches.
 ///
 /// The keys themselves are never in the file, for the reason no other
 /// credential here is: `signing_key_envs` names the variables they are read
@@ -1749,8 +1749,8 @@ pub struct EvolutionSection {
     #[serde(default = "default_embed_backfill_batches")]
     pub embed_backfill_batches: usize,
     /// Single-company plan S3: the start of the session ids this bot's pass learns from
-    /// (`"sales/"`). Never read from the file: `tenant::load_bots` sets it when two or more bots
-    /// share the store, and leaves it `None` (every session) for one bot.
+    /// (`"sales/"`). Never read from the file: `tenant::load_bots` sets it for every bot, one
+    /// alone included (S4: every session id starts with its bot). `None` mines every session.
     #[serde(skip)]
     pub session_prefix: Option<String>,
     /// Whether this bot's pass also runs the store-wide steps (fact fitness, consolidation,
@@ -1834,8 +1834,10 @@ impl EvolutionSection {
             spend: false,
             fact_stale_days,
             // The CLI maps every session to one scope (M6 §15), so digests
-            // are written under it. A multi-user channel replaces this with
-            // the same mapping `scope_for` applies.
+            // are written under it. Serve reads digests under each turn's fact
+            // scope, so it finds none of these.
+            // shortcut: serve has no cross-session digest recall; upgrade by
+            // passing a scope mapping to `write_session_digests` (ns-evolution).
             digest_scope: "global".into(),
             evaluate: nsevolution::evaluate::EvaluateConfig {
                 reask_jaccard: self.reask_jaccard,

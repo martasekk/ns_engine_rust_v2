@@ -16,8 +16,8 @@ impl IdentityResolver<Hello> for Hs256Verifier {
     async fn resolve(&self, arrival: Hello) -> Result<Identity, Denied> {
         let claims = self.verify(&arrival.token)?;
         Ok(Identity {
-            session: session_id(&claims.iss, &claims.sub),
-            tenant: claims.iss,
+            session: session_id(&claims.bot, &claims.sub),
+            bot: claims.bot,
             trust: Trust::Verified,
         })
     }
@@ -29,17 +29,18 @@ impl IdentityResolver<Hello> for Hs256Verifier {
 
 /// One token for everybody, for loopback development and the existing tests.
 /// It proves nothing, so it is the only resolver that lets a client name its
-/// own session.
+/// own session: the client's id becomes the last segment of
+/// `{bot}/shared/{client id}`.
 pub struct SharedTokenResolver {
     token: String,
-    tenant: String,
+    bot: String,
 }
 
 impl SharedTokenResolver {
-    pub fn new(token: impl Into<String>, tenant: impl Into<String>) -> Self {
+    pub fn new(token: impl Into<String>, bot: impl Into<String>) -> Self {
         Self {
             token: token.into(),
-            tenant: tenant.into(),
+            bot: bot.into(),
         }
     }
 }
@@ -49,7 +50,7 @@ impl IdentityResolver<Hello> for SharedTokenResolver {
     async fn resolve(&self, arrival: Hello) -> Result<Identity, Denied> {
         if !ct_eq(self.token.as_bytes(), arrival.token.as_bytes()) {
             return Err(Denied::WrongSharedToken {
-                tenant: self.tenant.clone(),
+                bot: self.bot.clone(),
             });
         }
         // The client is the only thing that can name a session under this
@@ -62,9 +63,14 @@ impl IdentityResolver<Hello> for SharedTokenResolver {
             .ok_or(Denied::Malformed(
                 "the shared token needs a session id in the hello",
             ))?;
+        // The server names the bot segment, and the `shared` channel segment
+        // keeps an anonymous client's session (and so its fact scope) apart
+        // from every verified `web/...` and `whatsapp/...` one. No charset
+        // check: the client id is everything after `{bot}/shared/`, and nothing
+        // reads past the first `/` to route or scope it.
         Ok(Identity {
-            tenant: self.tenant.clone(),
-            session: SessionId(session),
+            session: SessionId(format!("{}/shared/{session}", self.bot)),
+            bot: self.bot.clone(),
             trust: Trust::Anonymous,
         })
     }
@@ -107,7 +113,7 @@ mod tests {
         assert_eq!(
             id,
             Identity {
-                tenant: "acme".into(),
+                bot: "acme".into(),
                 session: SessionId("acme/web/u1".into()),
                 trust: Trust::Verified,
             }
@@ -138,8 +144,8 @@ mod tests {
         assert_eq!(
             id,
             Identity {
-                tenant: "local".into(),
-                session: SessionId("a".into()),
+                bot: "local".into(),
+                session: SessionId("local/shared/a".into()),
                 trust: Trust::Anonymous,
             }
         );

@@ -84,8 +84,8 @@ impl SeenIds {
     /// One call decides and records, because two — a check and a later mark
     /// — is a window in which a retry arriving beside the original runs the
     /// turn twice, which is the whole thing this exists to prevent.
-    pub fn first_time(&self, tenant: &str, message_id: &str) -> bool {
-        let key = format!("{tenant}\t{message_id}");
+    pub fn first_time(&self, bot: &str, message_id: &str) -> bool {
+        let key = format!("{bot}\t{message_id}");
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         if state.ids.contains(&key) {
             return false;

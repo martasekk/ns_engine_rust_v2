@@ -17,7 +17,7 @@
   element is only greyed out here once a later reply carries one.
 
   The token is minted by your back end, never in the page: an HS256 JWT
-  signed with that company's key, `iss` the tenant id, `sub` an opaque
+  signed with the company's key, `bot` the bot's id, `sub` an opaque
   subject that is not an email address or a phone number, with `iat` and
   `exp`. In a real widget you would fetch it from your own session endpoint
   on load, and the visitor would never see it.

@@ -10,9 +10,9 @@ use serde::{Deserialize, Serialize};
 /// Who a connection speaks for, once what it presented has been checked.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Identity {
-    /// The company the session belongs to. Also the first segment of the
-    /// session id, so two companies cannot collide in one flat namespace.
-    pub tenant: String,
+    /// The bot the session belongs to. Also the first segment of the
+    /// session id, so two bots cannot collide in one flat namespace.
+    pub bot: String,
     pub session: SessionId,
     pub trust: Trust,
 }
@@ -22,14 +22,18 @@ pub struct Identity {
 pub enum Trust {
     /// Nobody proved anything: loopback development, or a shared token.
     Anonymous,
-    /// A credential signed by the tenant's own key checked out.
+    /// A credential signed by the company's key checked out.
     Verified,
 }
 
-/// The registered JWT claims this harness reads. `iss` is the tenant.
+/// The JWT claims this harness reads. `bot` names the bot the token reaches.
+///
+/// No `iss`: one key set per process already proves who issued the token.
+/// Unknown fields are not denied, so a token that also carries `iss` parses
+/// and the `iss` is ignored; one without `bot` does not parse.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Claims {
-    pub iss: String,
+    pub bot: String,
     pub sub: String,
     /// Issued at, unix seconds.
     pub iat: u64,
@@ -41,7 +45,7 @@ pub struct Claims {
 ///
 /// These variants exist to say precisely what went wrong *in a log line*. A
 /// caller must never echo one to a client, nor render one into a wire error:
-/// telling an attacker whether the tenant is unknown, the signature wrong or
+/// telling an attacker whether the bot is unknown, the signature wrong or
 /// the token merely stale hands them an oracle. Log the `Denied` and send back
 /// one flat refusal.
 #[derive(Debug, thiserror::Error)]
@@ -50,20 +54,20 @@ pub enum Denied {
     Malformed(&'static str),
     #[error("unsupported algorithm {alg:?}: only HS256 is accepted")]
     UnsupportedAlgorithm { alg: String },
-    #[error("no signing key configured for tenant {tenant:?}")]
-    UnknownTenant { tenant: String },
-    #[error("signature matches no active key of tenant {tenant:?}")]
-    BadSignature { tenant: String },
+    #[error("token names bot {bot:?}, which is not served here")]
+    UnknownBot { bot: String },
+    #[error("signature matches no active signing key (token names bot {bot:?})")]
+    BadSignature { bot: String },
     #[error("expired at {exp}, now {now} (unix seconds)")]
     Expired { exp: u64, now: u64 },
-    #[error("issued at {iat}, before tenant floor {floor} (unix seconds)")]
+    #[error("issued at {iat}, before the revocation floor {floor} (unix seconds)")]
     IssuedBeforeFloor { iat: u64, floor: u64 },
     #[error("issued at {iat}, ahead of now {now} by more than {skew}s (unix seconds)")]
     IssuedInTheFuture { iat: u64, now: u64, skew: u64 },
     #[error("claims a life of {lifetime}s, more than the {max}s a token may hold")]
     LifetimeTooLong { lifetime: u64, max: u64 },
-    #[error("presented token does not match the shared token of tenant {tenant:?}")]
-    WrongSharedToken { tenant: String },
+    #[error("presented token does not match the shared token of bot {bot:?}")]
+    WrongSharedToken { bot: String },
 }
 
 /// Turns one channel's arrival into an identity.
@@ -108,9 +112,9 @@ pub struct Hello {
 ///
 /// `/` is the namespace separator, which is exactly why [`valid_claim`] refuses
 /// a claim containing one: a `sub` of `"b/web/c"` would otherwise let a token
-/// for tenant `a` name the session of any subject it liked.
-pub fn session_id(iss: &str, sub: &str) -> SessionId {
-    SessionId(format!("{iss}/web/{sub}"))
+/// for bot `a` name the session of any subject it liked.
+pub fn session_id(bot: &str, sub: &str) -> SessionId {
+    SessionId(format!("{bot}/web/{sub}"))
 }
 
 /// `[A-Za-z0-9_.:-]{1,64}`, the charset a claim may use to become part of a

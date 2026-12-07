@@ -74,16 +74,28 @@ signing_key_envs = ["NS_SIGNING_KEY_ACME"]   # named, never held in the file
 
 A field a bot leaves out takes the value `config.toml` has (`[persona] text`, `[library]`). Every
 bot shares the rest of the file: one `[store]`, one `[llm]`, one `[auth]`. Each bot learns into its
-own files, `learned.<id>.toml` and `evolution-ledger.<id>.json` beside the `[evolution]` paths. With
-two or more bots each bot learns only from its own sessions, the ones whose id starts with `<id>/`,
-and the first bot alone runs the upkeep of the shared store (fact fitness counted over every
-session, fact consolidation, session digests, the embeddings backfill). Terminal and shared-auth
-sessions carry no bot id yet, so with two or more bots no bot learns from them; one bot learns from
-every session. `ns-app evolve --bot <id>` runs one bot's pass by hand (default: the first). With
+own files, `learned.<id>.toml` and `evolution-ledger.<id>.json` beside the `[evolution]` paths. Every
+session id starts with its bot (`<id>/web/...`, `<id>/whatsapp/...`, `<id>/shared/...` for a
+shared-auth client, `<id>/cli/...` for the terminal), and each bot, one alone included, learns only
+from its own sessions, the ones whose id starts with `<id>/`. The first bot alone runs the upkeep of
+the shared store (fact fitness counted over every session, fact consolidation, session digests, the
+embeddings backfill). Sessions stored before ids carried a bot (plain `cli`, a shared-auth client's
+raw id) are mined by no bot. The terminal's `--session` (or `NS_SESSION`) names only the last
+segment, so the default terminal session of bot `local` is `local/cli/cli`. `ns-app evolve --bot <id>` runs one bot's pass by hand (default: the first). With
 no `[[bots]]` the process is one bot called `local`, built from `config.toml` alone.
 
+**What bots share about a customer.** Under `serve`, a fact is stored under the session id without
+its bot (`sales/web/u1` keeps its facts under `web/u1`), so every bot reads what another learned
+about the same customer on the same channel: the returns bot finds the order number the sales bot
+was told. Conversations stay apart: each bot's log, rolling summary and active flow belong to its
+own session. The channel is part of the scope, so a web user and a WhatsApp customer never share
+facts, nor do two customers. Forgetting is shared too: when one bot forgets a fact about a
+customer (the model's `forget_fact`, or a flow hand-off with `forget`), the other bots no longer
+see it either. Session digests are still written under `global`, which serve never
+reads, so serve has no recall of earlier conversations yet.
+
 One `[auth]` is one key set: under `auth = "jwt"` every bot is verified against the same keys, and a
-token's `iss` names the bot it talks to. A bot with `web = false` has no row in that table, so no
+token's `bot` claim names the bot it talks to. A bot with `web = false` is not in serve's web list, so no
 web or TCP token reaches it (and `ns-app token` will not mint one); it is reached only by its
 WhatsApp numbers. Under `auth = "shared"` exactly one bot may be a web bot.
 
@@ -145,10 +157,12 @@ library serves both and changing transport is changing how you connect.
 
 **The session is the server's to decide, never the client's to claim.** Under
 `auth = "jwt"` the session id is derived from the credential
-(`<bot>/<channel>/<subject>`, the bot being the token's `iss`) and the `session` field is ignored. A client
+(`<bot>/<channel>/<subject>`, the bot being the token's `bot` claim) and the `session` field is ignored. A client
 cannot name itself into somebody else's conversation, and a second window
 presenting the same credential *joins* the conversation rather than
-displacing the first.
+displacing the first. Under `auth = "shared"`, which proves nothing, the client's
+`session` field names only the last segment: the server makes it `<bot>/shared/<what it named>`,
+so an anonymous client never lands in a verified `web` or `whatsapp` conversation.
 
 A refused hello is closed with nothing explained — a caller that failed it
 learns only that it failed. The log line says which refusal it was.
@@ -217,10 +231,10 @@ A complete page, with the reconnect and the close codes handled, is
 to be read and thrown away rather than served from here.
 
 **Where the token comes from.** The company's own back end mints it: an
-HS256 JWT signed with the key `[auth] signing_key_envs` names (one key set for every bot), `iss`
+HS256 JWT signed with the key `[auth] signing_key_envs` names (one key set for every bot), `bot`
 the id of the bot it talks to, `sub`
 an opaque per-user subject (never an email address or a phone number), with
-`iat` and `exp` set. The browser never holds the signing key. Close codes:
+`iat` and `exp` set. An `iss` claim is ignored, and a token without `bot` is refused. The browser never holds the signing key. Close codes:
 `4001` the hello was not accepted, `1009` a frame or message past its bound,
 `1001` the shard is shutting down.
 
@@ -282,8 +296,9 @@ seconds later. Three things follow, and each is handled at the edge:
 1. **The sender's id is not a credential.** Anyone can write a phone number
    into a JSON body. What is verified is the HMAC-SHA256 over the **raw**
    bytes — before the body is parsed, because a body that has been through a
-   JSON round trip will not hash. The company is then taken from the business
-   account id *inside that verified payload*, never from a header, a query
+   JSON round trip will not hash. It is made with the company's one app
+   secret. The bot is then taken from the business number id *inside that
+   verified payload*, never from a header, a query
    parameter or anything the sender chose.
 2. **A retry must not run the turn twice.** Platforms retry anything they did
    not get a `200` for (Meta, for up to seven days) and may batch several
@@ -333,7 +348,9 @@ list is refused at startup, naming both.
 
 **A phone number never becomes a session id.** The subject is
 `HMAC(the account's salt, customer id)`, so the id the engine sees, stores
-facts under and writes into its log is opaque. The number itself exists only in the
+facts under and writes into its log is opaque. The company has one salt, so a customer
+writing to the sales number and to the returns number is one subject, and the two bots
+share that customer's facts. The number itself exists only in the
 reply path, in memory, while the conversation is live.
 
 **The send window.** Meta allows free-form business messages only inside a

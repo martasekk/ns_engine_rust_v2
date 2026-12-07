@@ -1,10 +1,11 @@
 //! Is this token genuine: HS256 compact-JWS verification and the bounds a
 //! claim must sit inside.
 //!
-//! One key set per tenant, a clock that is injected, and nothing about who
-//! presented the token or over which channel.
+//! One key set for the company, the list of bots a token may name, a clock
+//! that is injected, and nothing about who presented the token or over which
+//! channel.
 
-use std::collections::HashMap;
+use std::collections::BTreeSet;
 
 use serde::Deserialize;
 
@@ -21,19 +22,20 @@ pub const MAX_CLOCK_SKEW_SECS: u64 = 60;
 /// the working day it was minted for is a credential nobody is tracking.
 pub const MAX_LIFETIME_SECS: u64 = 24 * 60 * 60;
 
-/// One tenant's signing material.
-pub struct TenantAuth {
+/// The company's signing material: one set, whichever bot a token names.
+pub struct SigningKeys {
     /// The key tokens are signed with now.
     pub current: Vec<u8>,
     /// The key it replaced, still accepted so that rotating is not an outage.
     /// Dropped once every token minted under it has expired.
     pub previous: Option<Vec<u8>>,
     /// Tokens issued before this instant are refused however well signed: the
-    /// tenant's way of revoking everything minted up to a breach. Unix seconds.
+    /// company's way of revoking everything minted up to a breach. Unix
+    /// seconds.
     pub iat_floor: u64,
 }
 
-impl TenantAuth {
+impl SigningKeys {
     /// Current key first. Both are always tried, so which key signed a token
     /// is not readable from how long the refusal took.
     fn keys(&self) -> impl Iterator<Item = &[u8]> {
@@ -41,9 +43,16 @@ impl TenantAuth {
     }
 }
 
-/// HS256 compact-JWS verification, one key set per tenant.
+/// HS256 compact-JWS verification against one key set, for the bots in
+/// `bots`.
+///
+/// The bot list is not redundant with the keys: a bot with `web = false`
+/// still has a queue (WhatsApp reaches it), and only this list keeps a
+/// well-signed token naming it from reaching that queue.
 pub struct Hs256Verifier {
-    tenants: HashMap<String, TenantAuth>,
+    /// `None` refuses every token: no web bot, so no key was read.
+    keys: Option<SigningKeys>,
+    bots: BTreeSet<String>,
     clock: Box<dyn Fn() -> u64 + Send + Sync>,
 }
 
@@ -53,17 +62,33 @@ struct Header {
 }
 
 impl Hs256Verifier {
-    pub fn new(tenants: HashMap<String, TenantAuth>) -> Self {
-        Self::with_clock(tenants, Box::new(|| nscore::time::now_ms() / 1000))
+    pub fn new(keys: SigningKeys, bots: BTreeSet<String>) -> Self {
+        Self::with_clock(keys, bots, Box::new(|| nscore::time::now_ms() / 1000))
     }
 
     /// The clock is injected the way the engine's is (`Engine::with_clock`), so
     /// that expiry is testable without sleeping. Unix seconds.
     pub fn with_clock(
-        tenants: HashMap<String, TenantAuth>,
+        keys: SigningKeys,
+        bots: BTreeSet<String>,
         clock: Box<dyn Fn() -> u64 + Send + Sync>,
     ) -> Self {
-        Self { tenants, clock }
+        Self {
+            keys: Some(keys),
+            bots,
+            clock,
+        }
+    }
+
+    /// A verifier with no key and no bot, for a process that serves no web
+    /// bot: it reads no key, and refuses every token as naming an unknown bot
+    /// once the payload parses.
+    pub fn refusing_all() -> Self {
+        Self {
+            keys: None,
+            bots: BTreeSet::new(),
+            clock: Box::new(|| nscore::time::now_ms() / 1000),
+        }
     }
 }
 
@@ -95,35 +120,42 @@ impl TokenVerifier for Hs256Verifier {
 
         let claims: Claims =
             serde_json::from_slice(&b64url(p, Segment::Payload)?).map_err(|_| {
-                Denied::Malformed("payload is not a JSON object with iss, sub, iat and exp")
+                Denied::Malformed("payload is not a JSON object with bot, sub, iat and exp")
             })?;
         let signature = b64url(s, Segment::Signature)?;
 
-        let auth = self
-            .tenants
-            .get(&claims.iss)
-            .ok_or_else(|| Denied::UnknownTenant {
-                tenant: claims.iss.clone(),
-            })?;
-        // The signed input is the token's own bytes, not a re-encoding of what
-        // was decoded, so an encoding that differs cannot slip through.
+        let Some(keys) = &self.keys else {
+            return Err(Denied::UnknownBot {
+                bot: claims.bot.clone(),
+            });
+        };
+        // The signature first, over the one key set and before the claimed
+        // bot is looked up, so a forged token learns nothing about which bots
+        // exist. The signed input is the token's own bytes, not a re-encoding
+        // of what was decoded, so an encoding that differs cannot slip through.
         let signed = &token[..h.len() + 1 + p.len()];
         let mut matched = false;
-        for key in auth.keys() {
+        for key in keys.keys() {
             // No early return: every configured key is tried on every token.
             matched |= ct_eq(&hmac_sha256(key, signed.as_bytes()), &signature);
         }
         if !matched {
             return Err(Denied::BadSignature {
-                tenant: claims.iss.clone(),
+                bot: claims.bot.clone(),
             });
         }
 
-        // Only now, with the signature good, are the claims worth reading.
-        if !valid_claim(&claims.iss) || !valid_claim(&claims.sub) {
+        // Only now, with the signature good, are the claims worth reading. A
+        // `/` in either would escape its segment of the session id.
+        if !valid_claim(&claims.bot) || !valid_claim(&claims.sub) {
             return Err(Denied::Malformed(
-                "iss and sub must each match [A-Za-z0-9_.:-]{1,64}",
+                "bot and sub must each match [A-Za-z0-9_.:-]{1,64}",
             ));
+        }
+        if !self.bots.contains(&claims.bot) {
+            return Err(Denied::UnknownBot {
+                bot: claims.bot.clone(),
+            });
         }
         let now = (self.clock)();
         if claims.exp <= now {
@@ -153,10 +185,10 @@ impl TokenVerifier for Hs256Verifier {
                 max: MAX_LIFETIME_SECS,
             });
         }
-        if claims.iat < auth.iat_floor {
+        if claims.iat < keys.iat_floor {
             return Err(Denied::IssuedBeforeFloor {
                 iat: claims.iat,
-                floor: auth.iat_floor,
+                floor: keys.iat_floor,
             });
         }
         Ok(claims)
@@ -378,7 +410,7 @@ mod tests {
     }
 
     #[test]
-    fn a_token_for_an_unknown_tenant_is_refused() {
+    fn a_token_naming_an_unknown_bot_is_refused() {
         let v = verifier(acme(None, 0));
         let token = mint(
             KEY,
@@ -387,8 +419,92 @@ mod tests {
         );
         assert!(matches!(
             v.verify(&token).unwrap_err(),
-            Denied::UnknownTenant { .. }
+            Denied::UnknownBot { .. }
         ));
+    }
+
+    /// A forged token learns nothing about which bots exist: with the wrong
+    /// key, a bot that is not served is refused as a bad signature, exactly
+    /// as a served one is. Were the bot looked up first, this would say
+    /// `UnknownBot`.
+    #[test]
+    fn the_bot_is_looked_up_only_after_the_signature() {
+        let v = verifier(acme(None, 0));
+        let forged = mint(
+            b"not-the-key",
+            r#"{"alg":"HS256","typ":"JWT"}"#,
+            &claims_json("other", "u1", NOW_SECS - 60, NOW_SECS + 600),
+        );
+        let err = v.verify(&forged).unwrap_err();
+        assert!(
+            matches!(err, Denied::BadSignature { ref bot } if bot == "other"),
+            "{err:?}"
+        );
+    }
+
+    /// No web bot, no key: a token signed and dated correctly is still
+    /// refused, as naming a bot this process does not serve.
+    #[test]
+    fn refusing_all_refuses_a_well_signed_token() {
+        let v = Hs256Verifier::refusing_all();
+        let err = v.verify(&good_token(KEY)).unwrap_err();
+        assert!(
+            matches!(err, Denied::UnknownBot { ref bot } if bot == "acme"),
+            "{err:?}"
+        );
+    }
+
+    /// A token minted before S4 names its bot in `iss` and carries no `bot`
+    /// claim. However well signed, it does not parse.
+    #[test]
+    fn a_token_without_a_bot_claim_is_refused() {
+        let v = verifier(acme(None, 0));
+        let token = mint(
+            KEY,
+            r#"{"alg":"HS256","typ":"JWT"}"#,
+            &format!(
+                r#"{{"iss":"acme","sub":"u1","iat":{},"exp":{}}}"#,
+                NOW_SECS - 60,
+                NOW_SECS + 600
+            ),
+        );
+        let err = v.verify(&token).unwrap_err();
+        assert!(matches!(err, Denied::Malformed(_)), "{err:?}");
+    }
+
+    /// The bot claim is the session id's first segment, so a separator in it
+    /// would escape that segment. Refused even with the right key.
+    #[test]
+    fn a_bot_claim_holding_a_separator_is_refused() {
+        let v = verifier(acme(None, 0));
+        for bot in ["acme/web/u2", "acme/", "../acme", "ac me", ""] {
+            let token = mint(
+                KEY,
+                r#"{"alg":"HS256","typ":"JWT"}"#,
+                &claims_json(bot, "u1", NOW_SECS - 60, NOW_SECS + 600),
+            );
+            let err = v.verify(&token).unwrap_err();
+            assert!(matches!(err, Denied::Malformed(_)), "{bot:?}: {err:?}");
+        }
+    }
+
+    /// `iss` is neither read nor required: a token that also carries one,
+    /// naming another bot, reaches the bot its `bot` claim names.
+    #[test]
+    fn an_iss_claim_is_ignored() {
+        let v = verifier(acme(None, 0));
+        let token = mint(
+            KEY,
+            r#"{"alg":"HS256","typ":"JWT"}"#,
+            &format!(
+                r#"{{"iss":"other","bot":"acme","sub":"u1","iat":{},"exp":{}}}"#,
+                NOW_SECS - 60,
+                NOW_SECS + 600
+            ),
+        );
+        let claims = v.verify(&token).unwrap();
+        assert_eq!(claims.bot, "acme");
+        assert_eq!(claims.sub, "u1");
     }
 
     #[test]

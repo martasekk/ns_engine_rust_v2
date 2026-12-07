@@ -195,8 +195,13 @@ async fn serve_answers_a_tcp_client_through_the_dispatcher() {
     let e = Engine::with_clock(
         b.build().unwrap(),
         EngineConfig {
-            // As `serve` configures it: each session its own fact scope.
-            scope_for: Arc::new(|sid| sid.0.clone()),
+            // As `serve` configures it (`factory::fact_scope`): each customer its own fact
+            // scope, the session id without its bot.
+            scope_for: Arc::new(|sid| {
+                sid.0
+                    .split_once('/')
+                    .map_or(sid.0.clone(), |(_bot, rest)| rest.to_string())
+            }),
             max_echo_ratio: 1.1,
             ..EngineConfig::default()
         },
@@ -214,7 +219,7 @@ async fn serve_answers_a_tcp_client_through_the_dispatcher() {
     .expect("a reply in time")
     .unwrap();
     let reply: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
-    assert_eq!(reply["session"], "s1");
+    assert_eq!(reply["session"], "local/shared/s1");
     let text = reply["text"].as_str().unwrap();
     assert!(
         text.starts_with("TRACE:"),
@@ -224,7 +229,10 @@ async fn serve_answers_a_tcp_client_through_the_dispatcher() {
     drop(w);
 
     // The turn is in the store, under the client's session.
-    let events = store.load(&SessionId("s1".into())).await.unwrap();
+    let events = store
+        .load(&SessionId("local/shared/s1".into()))
+        .await
+        .unwrap();
     assert_eq!(events.last().map(|e| e.turn), Some(1));
     assert!(!run.is_finished(), "the server outlives its client");
     run.abort();
@@ -261,14 +269,10 @@ async fn one_process_serves_two_tenants_with_different_personas_over_one_port() 
             let tenant = match hello.token.as_str() {
                 "acme-token" => "acme",
                 "globex-token" => "globex",
-                _ => {
-                    return Err(Denied::UnknownTenant {
-                        tenant: hello.token,
-                    })
-                }
+                _ => return Err(Denied::UnknownBot { bot: hello.token }),
             };
             Ok(Identity {
-                tenant: tenant.to_string(),
+                bot: tenant.to_string(),
                 session: nsidentity::session_id(tenant, "u1"),
                 trust: Trust::Verified,
             })
@@ -333,8 +337,13 @@ async fn one_process_serves_two_tenants_with_different_personas_over_one_port() 
         let engine = Arc::new(Engine::with_clock(
             b.build().unwrap(),
             EngineConfig {
-                // As `serve` configures it: each session its own fact scope.
-                scope_for: Arc::new(|sid| sid.0.clone()),
+                // As `serve` configures it (`factory::fact_scope`): each customer its own fact
+                // scope, the session id without its bot.
+                scope_for: Arc::new(|sid| {
+                    sid.0
+                        .split_once('/')
+                        .map_or(sid.0.clone(), |(_bot, rest)| rest.to_string())
+                }),
                 max_echo_ratio: 1.1,
                 ..EngineConfig::default()
             },

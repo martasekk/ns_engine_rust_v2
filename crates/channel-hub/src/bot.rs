@@ -1,4 +1,4 @@
-//! One company's side of the hub: the channel its engine drains.
+//! One bot's side of the hub: the channel its engine drains.
 
 use std::sync::Arc;
 
@@ -9,19 +9,19 @@ use tokio::sync::{mpsc, Mutex};
 use crate::hub::Hub;
 use crate::outbound::{deliver, Outgoing};
 
-/// The engine's side of one company: its own inbound queue, and the one sink
-/// map every reply goes back through — sessions are unique across companies
-/// by construction (`nsidentity` shapes them `<tenant>/<channel>/<subject>`),
-/// so one map cannot cross a reply from one company into another.
-pub struct TenantChannel {
+/// The engine's side of one bot: its own inbound queue, and the one sink
+/// map every reply goes back through — sessions are unique across bots
+/// by construction (`nsidentity` shapes them `<bot>/<channel>/<subject>`),
+/// so one map cannot cross a reply from one bot into another.
+pub struct BotChannel {
     hub: Arc<Hub>,
     /// One `recv` at a time, as the dispatcher guarantees; the lock is what
     /// lets the trait's `&self` hold.
     inbound: Mutex<mpsc::Receiver<Incoming>>,
 }
 
-impl TenantChannel {
-    /// The only way to one of these, so a company's receiver is reachable
+impl BotChannel {
+    /// The only way to one of these, so a bot's receiver is reachable
     /// from nowhere but here: [`Hub::open`] hands over the receiving end of
     /// the queue it just made and keeps none of it.
     pub(crate) fn new(hub: Arc<Hub>, inbound: mpsc::Receiver<Incoming>) -> Self {
@@ -47,8 +47,8 @@ fn reached(session: &SessionId, windows: usize) -> Result<(), ChannelError> {
 }
 
 #[async_trait]
-impl Channel for TenantChannel {
-    /// This company's messages and no other's, whichever way in they
+impl Channel for BotChannel {
+    /// This bot's messages and no other's, whichever way in they
     /// arrived by. `Closed` once the hub has shut down *and* this queue has
     /// drained: the shutdown clears the queues, which drops the senders,
     /// which is what ends this — so a message already queued is still
@@ -69,7 +69,7 @@ impl Channel for TenantChannel {
         )
     }
 
-    /// The reply whole, with the company's words for drawing it as text: each
+    /// The reply whole, with the bot's words for drawing it as text: each
     /// window's ingress draws the elements it can (chat-elements plan).
     async fn send_reply(
         &self,

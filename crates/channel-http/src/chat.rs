@@ -101,8 +101,8 @@ pub(crate) async fn serve(
     // The session is the resolver's to say, never the client's to claim, and
     // the company is the resolver's too. One flat refusal whatever was
     // wrong: which it was goes in the log and not to the caller.
-    let (tenant, session) = match serve.resolver.resolve(hello).await {
-        Ok(identity) => (identity.tenant, identity.session),
+    let (bot, session) = match serve.resolver.resolve(hello).await {
+        Ok(identity) => (identity.bot, identity.session),
         Err(denied) => {
             eprintln!("http: {peer}: refused ({denied})");
             let _ = ws::write_close(&mut w, close::REFUSED).await;
@@ -185,7 +185,7 @@ pub(crate) async fn serve(
         };
         // Looked up per message, so this waits on the queue that company has
         // at this moment and holds up nobody else's.
-        let Some(tx) = serve.hub.sender_for(&tenant) else {
+        let Some(tx) = serve.hub.sender_for(&bot) else {
             // The hub has gone, or this company has no queue; nothing would
             // read this.
             break;

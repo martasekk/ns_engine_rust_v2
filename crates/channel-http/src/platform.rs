@@ -28,10 +28,10 @@ use nscore::SessionId;
 /// One message a platform delivered, once its signature checked out.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Arrival {
-    /// Which company. From the verified payload, never from a header or a
+    /// Which bot. From the verified payload, never from a header or a
     /// query parameter.
-    pub tenant: String,
-    /// Already shaped `<tenant>/<channel>/<subject>` by the adapter, with
+    pub bot: String,
+    /// Already shaped `<bot>/<channel>/<subject>` by the adapter, with
     /// the subject an opaque per-tenant hash. A phone number must never
     /// become a session id or a fact scope key (plan T6.4).
     pub session: SessionId,
@@ -75,7 +75,7 @@ pub enum Rejected {
     NoSecret,
     #[error("the payload is not this platform's shape: {0}")]
     Malformed(String),
-    #[error("the payload names business account {account:?}, which no tenant claims")]
+    #[error("the payload names business account {account:?}, which no bot claims")]
     UnknownAccount { account: String },
 }
 

@@ -192,7 +192,7 @@ ns-harness — emitter: qwen2.5:3b @ http://localhost:11434
 ```
 
 Then ask something that uses a tool (`what time is it?`) and something that
-doesn't (`hi`). `cargo run -p ns-app -- dump cli` prints the session log as
+doesn't (`hi`). `cargo run -p ns-app -- dump local/cli/cli` prints the session log as
 JSONL — every proposal, rejection and tool result for the turn.
 
 ## 9. Troubleshooting
@@ -209,7 +209,7 @@ JSONL — every proposal, rejection and tool result for the turn.
 | Replies take minutes locally | A thinking model on CPU | Use a non-thinking model (`qwen2.5:3b`, `gemma3`) |
 | Replies echo the harness's internals (`fact user.name = "Peter"`), repeat, or continue the transcript | The model is too small to compose from structured context, and its own output is fed back through the verbatim window | A bigger model for the turn, or put the turn on a cloud provider (§7) |
 | `ran out of steps after 5 actions` | The emitter loops on tool calls instead of answering | Small-model behaviour; raise `[engine] max_iterations`, or use a stronger emitter |
-| Everything answers "Sorry, I couldn't complete that." | Usually the provider, not the engine | `cargo run -p ns-app -- dump cli \| tail` shows the real `Rejected` reason |
+| Everything answers "Sorry, I couldn't complete that." | Usually the provider, not the engine | `cargo run -p ns-app -- dump local/cli/cli \| tail` shows the real `Rejected` reason |
 
 ### Seeing what the model was actually sent
 

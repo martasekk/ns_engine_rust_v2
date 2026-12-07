@@ -19,9 +19,9 @@ use std::sync::Arc;
 /// out of `tenant::load_bots`, which always yields at least the bot `local`,
 /// and is refused rather than indexed into.
 pub(crate) fn pick_bot(
-    set: Vec<tenant::TenantConfig>,
+    set: Vec<tenant::BotConfig>,
     wanted: Option<&str>,
-) -> Result<tenant::TenantConfig, tenant::TenantError> {
+) -> Result<tenant::BotConfig, tenant::TenantError> {
     let ids: Vec<String> = set.iter().map(|t| t.id.clone()).collect();
     // `load_bots` always yields at least the bot `local`, so an empty set
     // only reaches here as "no such bot".
@@ -48,25 +48,24 @@ pub(crate) fn pick_bot(
 /// also owns everything a mistake should be loud about while the port is
 /// still free - the trace directory, the ceiling, the listen address, the key
 /// table - and the socket itself, which is one for the whole process.
-pub(crate) async fn serve_shard(mut set: Vec<tenant::TenantConfig>, max_requests: Option<u32>) {
+pub(crate) async fn serve_shard(mut set: Vec<tenant::BotConfig>, max_requests: Option<u32>) {
     if set.is_empty() {
         // `tenant::load_bots` always yields at least the bot `local`; refused
         // rather than indexed into.
         eprintln!("no bot is configured");
         std::process::exit(1);
     }
-    for tenant in &mut set {
+    for bot in &mut set {
         // Serving is the many-bot shape even at one bot, so the wire
         // trace is per bot (plan H10): NS_TRACE names a directory and
         // each bot writes its own file in it. Refused here, at startup,
         // rather than on the first request.
-        if let Err(e) = check_trace_dir(&tenant.id) {
+        if let Err(e) = check_trace_dir(&bot.id) {
             eprintln!("{e}");
             std::process::exit(1);
         }
         // The same swap the base config gets: NS_PROVIDER=ollama ns-app.
-        tenant
-            .app
+        bot.app
             .llm
             .apply_overrides(env_override("NS_PROVIDER"), env_override("NS_MODEL"));
     }
@@ -92,8 +91,8 @@ pub(crate) async fn serve_shard(mut set: Vec<tenant::TenantConfig>, max_requests
         e.exit()
     }
     // Which resolver the listener decides identity with is the whole of
-    // `[serve] auth`, over every web bot: one key set, and a token's `iss`
-    // names the bot it reaches; a `web = false` bot has no row. A missing
+    // `[serve] auth`, over every web bot: one key set, and a token's `bot`
+    // claim names the bot it reaches; a `web = false` bot is not in the list. A missing
     // token, an unnamed signing key, or one shared token asked to stand for
     // several web bots is refused before the socket.
     let auth = match factory::serve_resolver(&set) {
@@ -139,9 +138,9 @@ pub(crate) async fn serve_shard(mut set: Vec<tenant::TenantConfig>, max_requests
     // a message for a company with no queue, so a queue opened after the
     // bind would turn away whoever spoke first.
     let mut channels = Vec::with_capacity(set.len());
-    for tenant in &set {
-        let Some(channel) = open_channel(&hub, &tenant.id) else {
-            factory::StartupError::Serve(format!("the hub closed before {} could start", tenant.id))
+    for bot in &set {
+        let Some(channel) = open_channel(&hub, &bot.id) else {
+            factory::StartupError::Serve(format!("the hub closed before {} could start", bot.id))
                 .exit()
         };
         channels.push(channel);
@@ -184,9 +183,9 @@ pub(crate) async fn serve_shard(mut set: Vec<tenant::TenantConfig>, max_requests
     // fails here is a config error, refused by name. The listeners are already
     // up, so a message sent meanwhile waits in its company's queue.
     let mut runs = tokio::task::JoinSet::new();
-    for (tenant, channel) in set.iter().zip(channels) {
+    for (bot, channel) in set.iter().zip(channels) {
         let built = match factory::build_engine(
-            tenant,
+            bot,
             factory::Mode::Serve {
                 channel,
                 addr,
@@ -209,7 +208,7 @@ pub(crate) async fn serve_shard(mut set: Vec<tenant::TenantConfig>, max_requests
         )
         .with_shard_slots(shard.clone())
         .run();
-        let id = tenant.id.clone();
+        let id = bot.id.clone();
         runs.spawn(async move { (id, run.await) });
     }
     let outcome = run_all(runs).await;
@@ -226,8 +225,8 @@ pub(crate) async fn serve_shard(mut set: Vec<tenant::TenantConfig>, max_requests
 /// This company's queue in the hub, made at startup, and the channel its
 /// engine drains it through. `None` once the hub is closed or when the
 /// company's queue was already opened.
-fn open_channel(hub: &nschannel_hub::Hub, tenant: &str) -> Option<Arc<dyn nscore::Channel>> {
-    let channel = hub.open(tenant)?;
+fn open_channel(hub: &nschannel_hub::Hub, bot: &str) -> Option<Arc<dyn nscore::Channel>> {
+    let channel = hub.open(bot)?;
     Some(channel as Arc<dyn nscore::Channel>)
 }
 
@@ -242,7 +241,7 @@ enum RunStop {
     /// Any of these ends the process. A capped engine left running would keep
     /// accepting messages it never answers, and its stuck connections would
     /// use up `[serve] max_connections` for every company.
-    Engine { tenant: String, error: EngineError },
+    Engine { bot: String, error: EngineError },
     /// A dispatcher task panicked or was cancelled.
     Task(tokio::task::JoinError),
 }
@@ -264,7 +263,7 @@ impl RunStop {
 impl std::fmt::Display for RunStop {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Engine { tenant, error } => write!(f, "{tenant}: {error}"),
+            Self::Engine { bot, error } => write!(f, "{bot}: {error}"),
             Self::Task(e) => write!(f, "a dispatcher task ended: {e}"),
         }
     }
@@ -279,7 +278,7 @@ async fn run_all(
     while let Some(done) = runs.join_next().await {
         match done {
             Ok((_, Ok(()))) => {}
-            Ok((tenant, Err(error))) => return Err(RunStop::Engine { tenant, error }),
+            Ok((bot, Err(error))) => return Err(RunStop::Engine { bot, error }),
             Err(e) => return Err(RunStop::Task(e)),
         }
     }
@@ -311,7 +310,7 @@ fn http_config(cfg: &crate::config::HttpSection) -> nschannel_http::HttpConfig {
 mod tests {
     use super::*;
     use crate::clients::trace_path;
-    use crate::DEFAULT_TENANT;
+    use crate::DEFAULT_BOT;
 
     /// Chat-elements plan, CE-3, on the serve path: through the channel
     /// `serve` opens for a company, with the real hub behind it, a reply
@@ -449,13 +448,13 @@ mod tests {
         let root = tempfile::tempdir().expect("tempdir");
         let set = tenant::load_bots("[[bots]]\nid = \"acme\"\n", root.path()).expect("one overlay");
         let tenant = pick_bot(set, None).expect("one tenant");
-        assert_ne!(tenant.id, DEFAULT_TENANT, "the overlay names it");
+        assert_ne!(tenant.id, DEFAULT_BOT, "the overlay names it");
 
         let dir = root.path().join("trace");
         let named = trace_path(&dir.to_string_lossy(), Some(&tenant.id)).expect("a trace path");
         assert!(named.ends_with("acme.jsonl"), "{named}");
         let defaulted =
-            trace_path(&dir.to_string_lossy(), Some(DEFAULT_TENANT)).expect("a trace path");
+            trace_path(&dir.to_string_lossy(), Some(DEFAULT_BOT)).expect("a trace path");
         assert_ne!(named, defaulted, "the default id is a different file");
     }
 }
