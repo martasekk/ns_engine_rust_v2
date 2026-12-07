@@ -393,36 +393,20 @@ mod tests {
         assert!(!json.contains("minted-early"), "a value reached the page");
     }
 
-    /// S5g: a key's save replaces `.env` in one rename, as `document::write` replaces config.toml:
-    /// a reader beside many saves always finds the file.
+    /// S5g: a key's save replaces `.env` in one rename, as `document::write` replaces config.toml,
+    /// and never removes it first: one that fails before the rename leaves the old file as it was.
     #[test]
     fn a_key_write_never_leaves_the_env_file_missing() {
         let dir = tempfile::tempdir().expect("tempdir");
         set(dir.path(), "S5G_WRITE_TEST_KEY", "first").expect("the first write");
+        set(dir.path(), "S5G_WRITE_TEST_KEY", "second").expect("a write over an existing file");
         let path = dir.path().join(SECRETS_FILE);
-        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let reader = {
-            let (path, done) = (path.clone(), done.clone());
-            std::thread::spawn(move || {
-                let mut reads = 0;
-                while !done.load(std::sync::atomic::Ordering::SeqCst) || reads == 0 {
-                    match std::fs::read_to_string(&path) {
-                        Ok(text) => assert!(text.contains("S5G_WRITE_TEST_KEY="), "{text}"),
-                        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {}
-                        Err(e) => panic!(".env was missing mid-save: {e}"),
-                    }
-                    reads += 1;
-                }
-            })
-        };
-        for n in 1..=200 {
-            set(dir.path(), "S5G_WRITE_TEST_KEY", &format!("value-{n}")).expect("a write");
-        }
-        done.store(true, std::sync::atomic::Ordering::SeqCst);
-        reader
-            .join()
-            .expect("the reader never found the file missing");
         let last = std::fs::read_to_string(&path).expect("reads");
-        assert!(last.contains("value-200"), "{last}");
+        assert!(last.contains("second"), "{last}");
+        // A save that cannot write its temporary stops before the old file is touched.
+        std::fs::create_dir(path.with_extension("saving")).expect("in the way");
+        assert!(set(dir.path(), "S5G_WRITE_TEST_KEY", "third").is_err());
+        let kept = std::fs::read_to_string(&path).expect("still there");
+        assert!(kept.contains("second"), "{kept}");
     }
 }

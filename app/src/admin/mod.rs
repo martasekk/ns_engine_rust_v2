@@ -326,6 +326,10 @@ struct Survey {
     base: AppConfig,
     process_values: serde_json::Value,
     named: Vec<secrets::Reference>,
+    /// S5n: one row per `[[bots]]` entry, in order.
+    bots: Vec<serde_json::Value>,
+    /// S5n: what `ns-app serve` would refuse about the bots as a set, said before it does.
+    bots_warning: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -362,17 +366,10 @@ impl Admin {
                     crate::config::AuthMode::Shared => "shared",
                     crate::config::AuthMode::Jwt => "jwt",
                 },
-                // S5d: the bots config.toml lists, for the Flows tab's picker.
-                "bots": survey.base.bots.iter()
-                    .map(|b| {
-                        // The display name (S5l), only when the entry has one.
-                        let mut row = serde_json::json!({ "id": b.id });
-                        if let Some(name) = b.name.as_deref().filter(|n| !n.trim().is_empty()) {
-                            row["name"] = serde_json::json!(name);
-                        }
-                        row
-                    })
-                    .collect::<Vec<_>>(),
+                // S5d, S5n: the bots config.toml lists, one row each, for the picker and the
+                // bot list.
+                "bots": survey.bots,
+                "botsWarning": survey.bots_warning,
                 "secrets": secrets::status(&self.root, &survey.named),
                 "secretsFile": secrets::SECRETS_FILE,
             }),
@@ -451,11 +448,104 @@ impl Admin {
         base.datastore = resolved_datastore(&base_text, crate::DEFAULT_BOT);
         let doc = document::read(&self.config_path()).map_err(|e| e.to_string())?;
         let named = schema::variables_named(&base);
+        let (bots, bots_warning) = self.bot_rows(&base_text, &base, &doc);
         Ok(Survey {
             process_values: values_of(&doc),
             base,
             named,
+            bots,
+            bots_warning,
         })
+    }
+
+    /// One row per `[[bots]]` entry (S5n): its id and name, every key as written (null for one
+    /// left out, so posting a row back changes nothing), the model its emitter resolves to, how
+    /// a message reaches it, and what the loader says about it, judged as startup judges the set.
+    fn bot_rows(
+        &self,
+        base_text: &str,
+        base: &AppConfig,
+        doc: &toml_edit::DocumentMut,
+    ) -> (Vec<serde_json::Value>, Option<String>) {
+        let loaded = crate::tenant::load_bots(base_text, &self.root);
+        let rows = base
+            .bots
+            .iter()
+            .map(|entry| {
+                let id = entry.id.as_str();
+                let mut values = serde_json::Map::new();
+                for field in schema::fields().filter(|f| f.owner == schema::Owner::Bot) {
+                    values.insert(
+                        field.path.to_string(),
+                        setting_json(document::bot_get(doc, id, field.path)),
+                    );
+                }
+                let (model, problem) = match &loaded {
+                    Ok(set) => match set.iter().find(|b| b.id == id) {
+                        Some(bot) => match bot
+                            .app
+                            .llm
+                            .role(crate::config::Role::Emitter)
+                            .and_then(|t| bot.app.resolves().map(|()| t))
+                        {
+                            Ok(target) => (Some(target.model), None),
+                            Err(e) => (None, Some(e)),
+                        },
+                        None => (None, None),
+                    },
+                    // The loader stops at the first refusal and names the bot; a refusal that
+                    // names none (config.toml itself) is every row's.
+                    Err(e) => {
+                        let said = e.to_string();
+                        let names_one = base
+                            .bots
+                            .iter()
+                            .any(|b| said.contains(&format!("{:?}", b.id)));
+                        let ours = said.contains(&format!("{id:?}")) || !names_one;
+                        (None, ours.then_some(said))
+                    }
+                };
+                let mut reach = Vec::new();
+                if entry.web {
+                    reach.push("web and socket tokens".to_string());
+                }
+                for number in entry.whatsapp_numbers.iter().map(|n| n.trim()) {
+                    if !number.is_empty() {
+                        reach.push(format!("WhatsApp {number}"));
+                    }
+                }
+                let mut row = serde_json::json!({
+                    "id": id,
+                    "values": values,
+                    "model": model,
+                    "reach": reach,
+                    "problem": problem,
+                });
+                // The display name (S5l), only when the entry has one.
+                if let Some(name) = entry.name.as_deref().filter(|n| !n.trim().is_empty()) {
+                    row["name"] = serde_json::json!(name);
+                }
+                row
+            })
+            .collect();
+        // `ns-app serve` refuses two web bots under `shared` (`factory.rs`): one token for
+        // everyone cannot tell them apart. Said here, not refused, so a switch to jwt can follow.
+        let web: Vec<&str> = base
+            .bots
+            .iter()
+            .filter(|b| b.web)
+            .map(|b| b.id.as_str())
+            .collect();
+        let warning = (base.serve.auth == crate::config::AuthMode::Shared && web.len() > 1).then(|| {
+            format!(
+                "ns-app serve will refuse to start: {} web bots ({}) under serve.auth = \"shared\", \
+                 whose one token cannot tell them apart. Switch serve.auth to \"jwt\", or turn \
+                 web off on all but one bot.",
+                web.len(),
+                web.join(", ")
+            )
+        });
+        (rows, warning)
     }
 
     /// Whether the process would start on `doc` once it is written: it has to parse, and then
@@ -865,17 +955,24 @@ fn resolved_datastore(base_text: &str, id: &str) -> Option<nsdatastore::Datastor
 
 fn values_of(doc: &toml_edit::DocumentMut) -> serde_json::Value {
     let mut values = serde_json::Map::new();
-    for field in schema::fields() {
-        let value = match document::get(doc, field.path) {
-            Some(Setting::Text(s)) => serde_json::Value::String(s),
-            Some(Setting::Number(n)) => serde_json::Value::from(n),
-            Some(Setting::Flag(b)) => serde_json::Value::Bool(b),
-            Some(Setting::List(items)) => serde_json::Value::from(items),
-            Some(Setting::Unset) | None => serde_json::Value::Null,
-        };
-        values.insert(field.path.to_string(), value);
+    for field in schema::fields().filter(|f| f.owner == schema::Owner::Config) {
+        values.insert(
+            field.path.to_string(),
+            setting_json(document::get(doc, field.path)),
+        );
     }
     serde_json::Value::Object(values)
+}
+
+/// A value as the page reads it: null for one that is not written.
+fn setting_json(setting: Option<Setting>) -> serde_json::Value {
+    match setting {
+        Some(Setting::Text(s)) => serde_json::Value::String(s),
+        Some(Setting::Number(n)) => serde_json::Value::from(n),
+        Some(Setting::Flag(b)) => serde_json::Value::Bool(b),
+        Some(Setting::List(items)) => serde_json::Value::from(items),
+        Some(Setting::Unset) | None => serde_json::Value::Null,
+    }
 }
 
 /// What the page sent, as the field says it must be. A number that arrived
@@ -1286,10 +1383,13 @@ mod tests {
         let admin = admin(dir.path());
         let state = route(&admin, &request("GET", "/api/state", Some("the-token"), "")).await;
         let answered: serde_json::Value = serde_json::from_slice(&state.body).expect("json");
-        assert_eq!(
-            answered["bots"],
-            serde_json::json!([{ "id": "acme" }, { "id": "beta" }])
-        );
+        let ids: Vec<&str> = answered["bots"]
+            .as_array()
+            .expect("a list")
+            .iter()
+            .map(|b| b["id"].as_str().expect("an id"))
+            .collect();
+        assert_eq!(ids, ["acme", "beta"]);
     }
 
     /// S5d. "load sample flows" in a bot's editor writes into that bot's folder.
@@ -1678,10 +1778,8 @@ mod tests {
         assert!(dir.path().join("bots").join("sales").join("flows").is_dir());
         let state = route(&admin, &request("GET", "/api/state", Some("the-token"), "")).await;
         let state: serde_json::Value = serde_json::from_slice(&state.body).expect("json");
-        assert_eq!(
-            state["bots"][0],
-            serde_json::json!({ "id": "sales", "name": "Sales desk" })
-        );
+        assert_eq!(state["bots"][0]["id"], "sales");
+        assert_eq!(state["bots"][0]["name"], "Sales desk");
     }
 
     /// S5l: a name is a label of at most 64 characters with no control characters.
@@ -1797,6 +1895,118 @@ mod tests {
             body_text(&refused)
         );
         assert_eq!(config_of(dir.path()), before);
+    }
+
+    /// S5n: the state's bot rows.
+    async fn rows(admin: &Arc<Admin>) -> serde_json::Value {
+        let state = route(admin, &request("GET", "/api/state", Some("the-token"), "")).await;
+        let state: serde_json::Value = serde_json::from_slice(&state.body).expect("json");
+        state
+    }
+
+    /// S5n: a row carries every bot key as written, null for one left out, `[]` as `[]`.
+    #[tokio::test]
+    async fn a_bot_s_row_carries_every_key_as_written() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        bots_config(dir.path());
+        let admin = admin(dir.path());
+        let state = rows(&admin).await;
+        let sales = &state["bots"][0]["values"];
+        assert_eq!(sales["persona_text"], "We sell.");
+        assert_eq!(sales["model"], serde_json::Value::Null);
+        assert_eq!(state["bots"][1]["values"]["modules"], serde_json::json!([]));
+        let keys: Vec<&String> = sales.as_object().expect("an object").keys().collect();
+        assert_eq!(keys.len(), 9, "{keys:?}");
+    }
+
+    /// S5n: posting a row's values back as they came leaves config.toml byte for byte.
+    #[tokio::test]
+    async fn posting_a_row_s_values_back_changes_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        bots_config(dir.path());
+        let admin = admin(dir.path());
+        let before = config_of(dir.path());
+        let state = rows(&admin).await;
+        for row in state["bots"].as_array().expect("rows") {
+            let body = serde_json::json!({ "bot": row["id"], "values": row["values"] }).to_string();
+            let saved = post(&admin, "/api/settings", &body).await;
+            assert_eq!(saved.status, 200, "{}", body_text(&saved));
+        }
+        assert_eq!(config_of(dir.path()), before);
+    }
+
+    /// S5n: saving one section of a bot keeps the bot's other keys.
+    #[tokio::test]
+    async fn saving_one_bot_section_keeps_the_bot_s_other_keys() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        bots_config(dir.path());
+        let admin = admin(dir.path());
+        let saved = post(
+            &admin,
+            "/api/settings",
+            r#"{"bot":"returns","values":{"model":"m2"}}"#,
+        )
+        .await;
+        assert_eq!(saved.status, 200, "{}", body_text(&saved));
+        let state = rows(&admin).await;
+        let returns = &state["bots"][1]["values"];
+        assert_eq!(returns["model"], "m2");
+        assert_eq!(returns["modules"], serde_json::json!([]), "{returns}");
+    }
+
+    /// S5n: a bot the loader refuses says so on its own row; the other row does not.
+    #[tokio::test]
+    async fn a_bot_the_loader_refuses_says_so_on_its_row() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[llm]\nprovider = \"ollama\"\n[[bots]]\nid = \"sales\"\n\
+             [[bots]]\nid = \"returns\"\nflow = \"missing_flow\"\n",
+        )
+        .expect("the config");
+        let admin = admin(dir.path());
+        let state = rows(&admin).await;
+        let problem = state["bots"][1]["problem"].as_str().expect("a problem");
+        assert!(problem.contains("missing_flow"), "{problem}");
+        assert!(state["bots"][0]["problem"].is_null(), "{state}");
+    }
+
+    /// S5n: a row shows the model the bot runs: its own, or config.toml's.
+    #[tokio::test]
+    async fn a_bot_s_row_shows_the_model_it_runs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[llm]\nprovider = \"ollama\"\n[llm.emitter]\nmodel = \"house\"\n\
+             [[bots]]\nid = \"sales\"\nmodel = \"own\"\n[[bots]]\nid = \"returns\"\n",
+        )
+        .expect("the config");
+        let admin = admin(dir.path());
+        let state = rows(&admin).await;
+        assert_eq!(state["bots"][0]["model"], "own");
+        assert_eq!(state["bots"][1]["model"], "house");
+    }
+
+    /// S5n: under `shared`, two web bots are warned about (serve refuses them); one web bot
+    /// beside a WhatsApp-only one is not.
+    #[tokio::test]
+    async fn two_web_bots_under_shared_are_warned_about_and_one_is_not() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        bots_config(dir.path());
+        let admin = admin(dir.path());
+        let state = rows(&admin).await;
+        let said = state["botsWarning"].as_str().expect("a warning");
+        assert!(said.contains("sales") && said.contains("returns"), "{said}");
+        let saved = post(
+            &admin,
+            "/api/settings",
+            r#"{"bot":"returns","values":{"web":false}}"#,
+        )
+        .await;
+        assert_eq!(saved.status, 200, "{}", body_text(&saved));
+        let state = rows(&admin).await;
+        assert!(state["botsWarning"].is_null(), "{state}");
+        assert_eq!(state["bots"][1]["reach"], serde_json::json!([]));
     }
 
     /// S5i. The settings page writes config.toml only: it reads no company from the address or

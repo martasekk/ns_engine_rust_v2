@@ -244,7 +244,21 @@ pub(crate) fn get(doc: &DocumentMut, path: &str) -> Option<Setting> {
     for segment in path.split('.') {
         item = item.as_table_like()?.get(segment)?;
     }
-    let value = item.as_value()?;
+    setting_of(item.as_value()?)
+}
+
+/// One key of one `[[bots]]` entry, as written (S5n); nothing when the bot or the key is not
+/// there.
+pub(crate) fn bot_get(doc: &DocumentMut, id: &str, key: &str) -> Option<Setting> {
+    let entry = doc
+        .get("bots")?
+        .as_array_of_tables()?
+        .iter()
+        .find(|t| t.get("id").and_then(Item::as_str) == Some(id))?;
+    setting_of(entry.get(key)?.as_value()?)
+}
+
+fn setting_of(value: &Value) -> Option<Setting> {
     Some(match value {
         Value::String(s) => Setting::Text(s.value().clone()),
         Value::Integer(n) => Setting::Number(*n.value()),
@@ -529,8 +543,11 @@ url = \"http://127.0.0.1:7700\"   # the index service
         assert_eq!(doc.to_string(), PLACEHOLDER);
     }
 
-    /// S5g: a save replaces config.toml in one rename and never removes it first, so a reader
-    /// running beside many saves always finds the file, whole.
+    /// S5g: a save replaces config.toml in one rename and never removes it first, so no moment
+    /// of the save leaves the file gone for good: one that fails before the rename leaves the old
+    /// file exactly as it was, and one that succeeds replaces it (on Windows too) and leaves no
+    /// temporary behind. (Not claimed: that a reader opening the file during the rename always
+    /// finds it; on Windows a rename that replaces is not atomic for readers.)
     #[test]
     fn a_write_never_leaves_the_file_missing() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -540,36 +557,19 @@ url = \"http://127.0.0.1:7700\"   # the index service
                 .parse()
                 .expect("parses")
         };
-        write(&path, &doc(0)).expect("the first write");
-        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let reader = {
-            let (path, done) = (path.clone(), done.clone());
-            std::thread::spawn(move || {
-                let mut reads = 0;
-                while !done.load(std::sync::atomic::Ordering::SeqCst) || reads == 0 {
-                    match std::fs::read_to_string(&path) {
-                        Ok(text) => assert!(text.contains("provider = \"ollama\""), "{text}"),
-                        // Windows refuses a read while the rename holds the file: busy, not gone.
-                        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {}
-                        Err(e) => panic!("config.toml was missing mid-save: {e}"),
-                    }
-                    reads += 1;
-                }
-            })
-        };
-        for n in 1..=200 {
-            write(&path, &doc(n)).expect("a write");
-        }
-        done.store(true, std::sync::atomic::Ordering::SeqCst);
-        reader
-            .join()
-            .expect("the reader never found the file missing");
+        write(&path, &doc(1)).expect("the first write");
+        write(&path, &doc(2)).expect("a write over an existing file");
         let last = std::fs::read_to_string(&path).expect("reads");
-        assert!(last.contains("# save 200"), "{last}");
+        assert!(last.contains("# save 2"), "{last}");
         assert!(
             !dir.path().join("config.toml.saving").exists(),
             "no temporary left behind"
         );
+        // A save that cannot write its temporary stops before the old file is touched.
+        std::fs::create_dir(dir.path().join("config.toml.saving")).expect("in the way");
+        assert!(write(&path, &doc(3)).is_err());
+        let kept = std::fs::read_to_string(&path).expect("still there");
+        assert!(kept.contains("# save 2"), "{kept}");
     }
 
     /// S5l: two bots, with comments config.toml's author wrote.
