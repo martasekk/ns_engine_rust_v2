@@ -496,9 +496,9 @@ WhatsApp's fallback (`cta_url` per product, or text). Not before DS-8's real-ind
   stays off until they are built and live-checked
 - [ ] CE-5 (WhatsApp). CE-0 not needed (C-D2 (a)); CE-6 later, with its own approval
 
-## CE-4b plan (drafted 7 Dec, waiting for the owner)
+## CE-4b plan (drafted 7 Dec, approved by the owner 7 Dec as recommended)
 
-State: **draft**. Findings 2, 3 and 4 of the 4 Dec live check, approved 7 Dec with the Log's options; C-D12 to C-D16
+State: **approved 7 Dec** (owner: "Approve as recommended": C-D12 to C-D16 as recommended, the six assertion edits of C-D15), building on branch `ce4b`. Findings 2, 3 and 4 of the 4 Dec live check, approved 7 Dec with the Log's options; C-D12 to C-D16
 below are what is still open. Code read on `main` at `83fe5c7` (line numbers are that commit's); nothing built or run.
 
 Scope: engine only, three files: `crates/engine/src/turn/elements.rs`, `crates/engine/src/turn/run.rs`,
