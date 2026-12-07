@@ -478,27 +478,34 @@ pub fn recency_candidates(k: usize) -> usize {
 /// however recently it was used. At `w = 0` every bonus is exactly `0.0`, so
 /// equal-hit facts hold exactly equal float scores and fall through to the
 /// same `last_validated` / key tiebreak they always did.
+///
+/// RQ-6(b): both sides are matched with Czech diacritics folded, so a customer
+/// who types without them ("Plzen") finds the fact stored with them ("Plzeň"),
+/// and the other way round. Only the match is folded; facts come back as stored.
 pub fn lexical_rank(
     facts: &[crate::action::Fact],
     query: &str,
     k: usize,
     activation: Activation,
 ) -> Vec<crate::action::Fact> {
-    let tokens = query_tokens(query);
+    let tokens: Vec<String> = query_tokens(query)
+        .iter()
+        .map(|t| fold_diacritics(t))
+        .collect();
     if tokens.is_empty() || k == 0 {
         return Vec::new();
     }
     let mut scored: Vec<(f32, &crate::action::Fact)> = facts
         .iter()
         .map(|f| {
-            let hay = format!(
+            let hay = fold_diacritics(&format!(
                 "{} {}",
                 f.key.replace(['.', '_', '-'], " ").to_lowercase(),
                 match &f.value {
                     serde_json::Value::String(s) => s.to_lowercase(),
                     other => other.to_string().to_lowercase(),
                 }
-            );
+            ));
             (
                 tokens.iter().filter(|t| hay.contains(t.as_str())).count(),
                 f,
@@ -807,6 +814,59 @@ mod tests {
             "user.city",
             "values match too"
         );
+    }
+
+    /// RQ-6(b): a query typed without diacritics finds the fact stored with them, and the
+    /// other way round; the fact comes back as stored.
+    #[test]
+    fn lexical_rank_matches_across_diacritics() {
+        let fact = |key: &str, value: &str| crate::action::Fact {
+            key: key.into(),
+            value: serde_json::json!(value),
+            ..Default::default()
+        };
+        let off = Activation::off();
+        let facts = vec![
+            fact("user.city", "Plzeň"),
+            fact("order.note", "doručit ráno"),
+        ];
+        let hits = lexical_rank(&facts, "jsem z Plzen", 5, off);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].key, "user.city");
+        assert_eq!(
+            hits[0].value,
+            serde_json::json!("Plzeň"),
+            "returned as stored"
+        );
+
+        let plain = vec![fact("user.city", "Plzen")];
+        assert_eq!(lexical_rank(&plain, "Plzeň", 5, off).len(), 1);
+        assert_eq!(lexical_rank(&facts, "DORUCIT", 5, off)[0].key, "order.note");
+    }
+
+    /// RQ-6(b): folding widens what the query matches, not what the prior admits: a fact
+    /// the folded query still misses is dropped however recently it was used.
+    #[test]
+    fn a_fact_the_folded_query_misses_is_still_not_admitted_by_activation() {
+        let now = crate::event::Timestamp(10 * 86_400_000);
+        let fact = |key: &str, value: &str| crate::action::Fact {
+            key: key.into(),
+            value: serde_json::json!(value),
+            uses: 50,
+            last_used: now,
+            ..Default::default()
+        };
+        let facts = vec![fact("user.city", "Plzeň"), fact("user.pet", "kočka")];
+        let on = Activation {
+            weight: 5.0,
+            now,
+            ..Activation::off()
+        };
+        let keys: Vec<String> = lexical_rank(&facts, "plzen", 5, on)
+            .into_iter()
+            .map(|f| f.key)
+            .collect();
+        assert_eq!(keys, vec!["user.city"]);
     }
 
     /// A dozen facts with mixed hit counts, `uses` and `last_used`, ranked at

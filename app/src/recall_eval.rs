@@ -3313,6 +3313,21 @@ text = "What is my password?"
         !lexical_rank(&facts, text, facts.len(), Activation::off()).is_empty()
     }
 
+    /// The ranking as it matched before RQ-6(b): a lowercase substring match of a question
+    /// token in the key or value, diacritics kept. The kinds are defined against it, so a
+    /// no-diacritics question is still one this match misses, now that the engine folds.
+    fn unfolded_hit(gold: &[(String, String)], text: &str) -> bool {
+        let asked = query_tokens(text);
+        gold.iter().any(|(k, v)| {
+            let hay = format!(
+                "{} {}",
+                k.replace(['.', '_', '-'], " ").to_lowercase(),
+                v.to_lowercase()
+            );
+            asked.iter().any(|t| hay.contains(t.as_str()))
+        })
+    }
+
     /// The same ranking with diacritics folded on both sides.
     fn folded_hit(gold: &[(String, String)], text: &str) -> bool {
         let folded: Vec<(String, String)> = gold
@@ -3352,7 +3367,7 @@ text = "What is my password?"
         for q in &f.questions {
             let gold = gold_facts(&f, q);
             assert_eq!(gold.len(), q.gold.len(), "{}", q.id);
-            let raw = lexical_hit(&gold, &q.text);
+            let raw = unfolded_hit(&gold, &q.text);
             let folded = folded_hit(&gold, &q.text);
             let stem = stem_link(&gold, &q.text);
             let why = format!(

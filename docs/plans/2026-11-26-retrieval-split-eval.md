@@ -20,7 +20,7 @@ reply was right, and what share of the errors lies on the search side and on the
 the rule of section 2 (D6) has been applied to it; and every step below is `done` with its gates green.
 
 Out of scope:
-- Changing search, routing, the prompt or the guards. This plan only measures.
+- Changing search, routing, the prompt or the guards. This plan only measures. Exception, 7 Dec: RQ-6(b), diacritic folding in `lexical_rank`, was built on branch `rq6-folding` after the owner's pick (Log, 2026-12-07).
 - The rule that a Chat-tier turn makes no embedding call (`a_chat_tier_turn_issues_no_embed_call`,
   `crates/engine/tests/turn_loop.rs`). The eval gives numbers for that decision; it does not take it.
 - A model judge. Replies the automatic check cannot decide are read by a person.
@@ -724,3 +724,26 @@ when routing leans, the datastore plan when search leans.
   (b) diacritics and word-form folding in the lexical ranking.
   (c) both.
   RQ-6 is read again after RQ-5.
+- 2026-12-07. **RQ-6(b) built: diacritic folding in the lexical fact ranking.** The owner delegated the RQ-6 pick
+  to a Fable review, which chose (b) alone: it is the only measured defect on the Chat-tier path most turns take,
+  and it costs nothing to check. (a) as written would pay for hybrid on a tier that never runs it (58 of 60
+  questions route to Chat). Branch `rq6-folding`: `nscore::lexical_rank` folds both the question tokens and the
+  fact's key and value with `fold_diacritics` before matching; facts are returned as stored; `query_tokens`
+  (grounding, FTS) is untouched. New tests: `lexical_rank_matches_across_diacritics`,
+  `a_fact_the_folded_query_misses_is_still_not_admitted_by_activation` (ns-core),
+  `search_facts_matches_across_diacritics` (ns-memory-sqlite). With the owner's yes the same day,
+  `each_kind_has_its_lexical_property` computes its `raw` from `unfolded_hit`, the match as it was before
+  (lowercase substring, diacritics kept), so its assertions still say what each kind is; no assertion line changed.
+  `ns-app eval-recall` (free, no network), against the 26 Nov table:
+  ```
+  kind              n    before    after
+  direct           15     15/15    15/15
+  other-wording    12      0/12     0/12
+  word-form        10      0/10     0/10
+  no-diacritics     5       0/5      5/5
+  two-facts        10      7/10     7/10
+  all answerable   52     22/52    27/52
+  ```
+  Routed and task arms are equal (chat 58, deep 1, task 1). Left: word-form misses (10) need `stem_match` in the
+  ranking, a possible second commit kept only if this table shows no regression; other-wording misses (12) need
+  hybrid, whose real question is whether a Chat-tier turn may pay an embed call (owner).
