@@ -1,5 +1,7 @@
 # A flow's offer follows facts written mid-turn (1 Dec 2026)
 
+**Archived 7 Dec:** built and merged into main 2 Dec. The one open item, the live `order_status` check on a model that answers in time, moved to `2026-12-02-flow-switching.md`'s paid live run.
+
 State: **approved 1 Dec 2026 (all five steps); built 1 Dec, merged into main 2 Dec (fast-forward).** Branch `claude/unruffled-goodall-dc8656`, cut from main at `6a0e14a`. Left: try the `order_status` case in the flow editor's test chat; then archive this plan.
 
 ## Why

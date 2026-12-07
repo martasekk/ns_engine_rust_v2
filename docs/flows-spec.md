@@ -22,7 +22,7 @@ one chunk at a time (log: `docs/haiku-trial-log.md`).
   may instead keep its flows in `tenants/<company>/flows/<id>/<version>.json`, edited from the Flows tab of
   its page in the settings. One flow there runs on every turn, like `[library] flow`. Until flow switching
   (FS-5) is built, more than one, or one beside a `[library] flow`, stops startup with the company named. Its settings still save: the settings page does not check a company's own flows.
-  **On hold since S3** (`docs/plans/2026-12-06-single-company-s3.md`): `ns-app serve` and the terminal no longer
+  **On hold since S3** (`docs/plans/archive/2026-12-06-single-company-s3.md`): `ns-app serve` and the terminal no longer
   read `tenants/` and stop when it exists, so these flows run nowhere. A bot names a shared flow with
   `flow = "<id>"` in its `[[bots]]` entry; per-bot flow folders wait for S5.
 - **Description, disabled, and the general bot** (FS-3). A flow may carry `description` (what it handles, in a
