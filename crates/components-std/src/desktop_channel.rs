@@ -85,8 +85,9 @@ impl<C: Channel> WithDesktop<C> {
     ///
     /// The returned channel and the poller share the one connection: the
     /// service is one line in, one line out, so a `say` must not interleave
-    /// with a `take`.
-    pub fn spawn(inner: C, client: Messages) -> WithDesktop<C> {
+    /// with a `take`. `session` is the wrapped channel's own session, where a
+    /// desktop line typed before any line from the other side lands.
+    pub fn spawn(inner: C, client: Messages, session: SessionId) -> WithDesktop<C> {
         let client = Arc::new(Mutex::new(client));
         let (tx, rx) = mpsc::channel(64);
         let polling = client.clone();
@@ -116,12 +117,22 @@ impl<C: Channel> WithDesktop<C> {
                 }
             }
         });
+        WithDesktop::assemble(inner, rx, Box::new(client), session)
+    }
+
+    /// The channel around a running poller's receiver, starting on `session`.
+    fn assemble(
+        inner: C,
+        rx: mpsc::Receiver<Message>,
+        badge: Box<dyn Say>,
+        session: SessionId,
+    ) -> WithDesktop<C> {
         WithDesktop {
             inner,
             rx: Mutex::new(rx),
-            badge: Box::new(client),
+            badge,
             last_from_desktop: AtomicBool::new(false),
-            session: std::sync::Mutex::new(SessionId("cli".into())),
+            session: std::sync::Mutex::new(session),
         }
     }
 }
@@ -348,6 +359,31 @@ mod tests {
         let d = ch.recv().await.unwrap();
         assert!(ch.send(&d.session, "an answer").await.is_ok());
         assert_eq!(*badge.lock().unwrap(), vec!["an answer"]);
+    }
+
+    /// S4c: before the terminal has said anything, a desktop line lands on the
+    /// session the channel was given, not on an assumed "cli" that no bot mines
+    /// and the terminal does not hold.
+    #[tokio::test]
+    async fn a_desktop_line_before_any_terminal_line_lands_on_the_given_session() {
+        let sent = Arc::new(StdMutex::new(Vec::new()));
+        let inner = Scripted {
+            lines: StdMutex::new(Vec::new()),
+            sent,
+        };
+        let (tx, rx) = mpsc::channel(4);
+        let badge = Box::new(Badge {
+            said: Arc::new(StdMutex::new(Vec::new())),
+            refuse: false,
+        });
+        let ch = WithDesktop::assemble(inner, rx, badge, SessionId("local/cli/cli".into()));
+
+        tx.send(typed("before the terminal said anything"))
+            .await
+            .unwrap();
+        let d = ch.recv().await.unwrap();
+        assert_eq!(d.text, "before the terminal said anything");
+        assert_eq!(d.session, SessionId("local/cli/cli".into()));
     }
 
     /// The desktop is an addition to the conversation, never a dependency of

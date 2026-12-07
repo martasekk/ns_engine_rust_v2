@@ -514,7 +514,9 @@ pub(crate) async fn build_engine(
             let cli = nschannel_cli::CliChannel::new_stdio().with_session(cli_session.clone());
             match desktop_messages(cfg).await {
                 Some(client) => Arc::new(nscomponents_std::desktop_channel::WithDesktop::spawn(
-                    cli, client,
+                    cli,
+                    client,
+                    SessionId(cli_session),
                 )),
                 None => Arc::new(cli),
             }

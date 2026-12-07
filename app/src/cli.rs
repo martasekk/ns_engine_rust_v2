@@ -132,6 +132,13 @@ pub(crate) fn parse_repl_args(
     Ok((max_requests, session.unwrap_or_else(|| "cli".into())))
 }
 
+/// The terminal's full session id, `{bot}/cli/{session}`: every session starts
+/// with its bot, so the bot's learning pass mines it (S4). `--session` and
+/// `NS_SESSION` name only the last segment.
+pub(crate) fn terminal_session(bot: &str, session: &str) -> String {
+    format!("{bot}/cli/{session}")
+}
+
 /// The subcommand this process was asked for, if it was asked for one of
 /// these: `true` when it ran and the process is done.
 ///
@@ -715,5 +722,12 @@ mod tests {
             Ok((Some(60), "cli".to_string()))
         );
         assert!(parse_repl_args(&[], Some("lots".into()), None).is_err());
+    }
+
+    /// S4c: the terminal's session starts with its bot, so that bot's pass mines it.
+    #[test]
+    fn terminal_session_starts_with_its_bot() {
+        assert_eq!(terminal_session("local", "cli"), "local/cli/cli");
+        assert_eq!(terminal_session("sales", "m12-live"), "sales/cli/m12-live");
     }
 }

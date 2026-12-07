@@ -29,7 +29,8 @@ impl IdentityResolver<Hello> for Hs256Verifier {
 
 /// One token for everybody, for loopback development and the existing tests.
 /// It proves nothing, so it is the only resolver that lets a client name its
-/// own session.
+/// own session: the client's id becomes the last segment of
+/// `{bot}/shared/{client id}`.
 pub struct SharedTokenResolver {
     token: String,
     bot: String,
@@ -62,9 +63,13 @@ impl IdentityResolver<Hello> for SharedTokenResolver {
             .ok_or(Denied::Malformed(
                 "the shared token needs a session id in the hello",
             ))?;
+        // The server names the bot segment, and the `shared` channel segment
+        // keeps an anonymous client's session (and so its fact scope) apart
+        // from every verified `web/...` and `whatsapp/...` one. No charset
+        // check: the client id is only ever the last segment.
         Ok(Identity {
+            session: SessionId(format!("{}/shared/{session}", self.bot)),
             bot: self.bot.clone(),
-            session: SessionId(session),
             trust: Trust::Anonymous,
         })
     }
@@ -139,7 +144,7 @@ mod tests {
             id,
             Identity {
                 bot: "local".into(),
-                session: SessionId("a".into()),
+                session: SessionId("local/shared/a".into()),
                 trust: Trust::Anonymous,
             }
         );

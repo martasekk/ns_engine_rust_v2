@@ -188,8 +188,9 @@ async fn main() {
         .llm
         .apply_overrides(env_override("NS_PROVIDER"), env_override("NS_MODEL"));
     let bot = bot;
+    // S4: the terminal's session starts with its bot, as every session does.
     let mode = factory::Mode::Cli {
-        session: cli_session,
+        session: cli::terminal_session(&bot.id, &cli_session),
     };
     let built = factory::build_engine(&bot, mode, max_requests)
         .await

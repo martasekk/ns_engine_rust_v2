@@ -214,7 +214,7 @@ async fn serve_answers_a_tcp_client_through_the_dispatcher() {
     .expect("a reply in time")
     .unwrap();
     let reply: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
-    assert_eq!(reply["session"], "s1");
+    assert_eq!(reply["session"], "local/shared/s1");
     let text = reply["text"].as_str().unwrap();
     assert!(
         text.starts_with("TRACE:"),
@@ -224,7 +224,10 @@ async fn serve_answers_a_tcp_client_through_the_dispatcher() {
     drop(w);
 
     // The turn is in the store, under the client's session.
-    let events = store.load(&SessionId("s1".into())).await.unwrap();
+    let events = store
+        .load(&SessionId("local/shared/s1".into()))
+        .await
+        .unwrap();
     assert_eq!(events.last().map(|e| e.turn), Some(1));
     assert!(!run.is_finished(), "the server outlives its client");
     run.abort();

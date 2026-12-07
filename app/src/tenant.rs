@@ -312,6 +312,8 @@ pub(crate) fn load_bots(base_text: &str, root: &Path) -> Result<Vec<BotConfig>, 
         let id = crate::DEFAULT_BOT;
         resolve_library(&mut base, writes_its_own_persona(base_text), root, id)?;
         base.datastore = resolve_datastore(base_text, None, id)?;
+        // The implicit bot too learns only from its own sessions (`local/...`; S4).
+        base.evolution.session_prefix = Some(format!("{id}/"));
         let whatsapp_numbers = own_number(&base);
         if base.whatsapp.is_some() && whatsapp_numbers.is_empty() {
             return Err(unanswered_whatsapp());
@@ -350,12 +352,6 @@ pub(crate) fn load_bots(base_text: &str, root: &Path) -> Result<Vec<BotConfig>, 
     // One read of the shared catalogue: it is the same section for every bot.
     let datastore = resolve_datastore(base_text, None, &bots[0].id)?;
     let base_keeps_its_persona = writes_its_own_persona(base_text);
-    // S3 per-bot learning: with two or more bots each learns from its own sessions, which start
-    // with its id (`sales/web/...`). One bot keeps every session, because terminal sessions
-    // (`cli`) and shared-auth ids carry no bot id.
-    // shortcut: with two or more bots, terminal and shared-auth sessions are mined by no bot;
-    // S4 gives them a bot id.
-    let filter_by_bot = bots.len() > 1;
     let mut set = Vec::with_capacity(bots.len());
     for (i, bot) in bots.into_iter().enumerate() {
         // `AppConfig` is not `Clone`, so each bot parses the file again.
@@ -389,7 +385,9 @@ pub(crate) fn load_bots(base_text: &str, root: &Path) -> Result<Vec<BotConfig>, 
         let (learned, ledger) = bot_paths(&app.evolution, &bot.id);
         app.evolution.learned_path = learned;
         app.evolution.ledger_path = ledger;
-        app.evolution.session_prefix = filter_by_bot.then(|| format!("{}/", bot.id));
+        // Each bot learns from its own sessions only. Every session id starts with its bot
+        // (`sales/web/...`, `local/shared/...`, `local/cli/...`; S4), one bot alone included.
+        app.evolution.session_prefix = Some(format!("{}/", bot.id));
         // The store is shared, so its own upkeep (fact fitness, consolidation, digests, the
         // embeddings backfill) runs in one bot's pass: the first.
         app.evolution.store_wide = i == 0;
@@ -2014,10 +2012,10 @@ mod tests {
         );
     }
 
-    /// S3d: a single bot, listed or the implicit `local`, learns from every session, because
-    /// terminal and shared-auth session ids carry no bot id; with two each keeps to its own.
+    /// S4c: every bot, listed or the implicit `local`, one alone or two, learns only from the
+    /// sessions that start with its id; every session id starts with its bot.
     #[test]
-    fn one_bot_has_no_session_prefix() {
+    fn every_bot_mines_only_its_own_sessions() {
         let dir = tempfile::tempdir().expect("tempdir");
         let prefix = |b: &BotConfig| {
             b.app
@@ -2026,11 +2024,11 @@ mod tests {
                 .session_prefix
         };
         let local = load_bots(BASE, dir.path()).expect("loads");
-        assert_eq!(prefix(&local[0]), None);
+        assert_eq!(prefix(&local[0]), Some("local/".to_string()));
 
         let one = format!("{BASE}[[bots]]\nid = \"sales\"\n");
         let bots = load_bots(&one, dir.path()).expect("loads");
-        assert_eq!(prefix(&bots[0]), None);
+        assert_eq!(prefix(&bots[0]), Some("sales/".to_string()));
 
         let two = format!("{BASE}[[bots]]\nid = \"sales\"\n[[bots]]\nid = \"returns\"\n");
         let bots = load_bots(&two, dir.path()).expect("loads");

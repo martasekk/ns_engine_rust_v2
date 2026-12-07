@@ -74,12 +74,14 @@ signing_key_envs = ["NS_SIGNING_KEY_ACME"]   # named, never held in the file
 
 A field a bot leaves out takes the value `config.toml` has (`[persona] text`, `[library]`). Every
 bot shares the rest of the file: one `[store]`, one `[llm]`, one `[auth]`. Each bot learns into its
-own files, `learned.<id>.toml` and `evolution-ledger.<id>.json` beside the `[evolution]` paths. With
-two or more bots each bot learns only from its own sessions, the ones whose id starts with `<id>/`,
-and the first bot alone runs the upkeep of the shared store (fact fitness counted over every
-session, fact consolidation, session digests, the embeddings backfill). Terminal and shared-auth
-sessions carry no bot id yet, so with two or more bots no bot learns from them; one bot learns from
-every session. `ns-app evolve --bot <id>` runs one bot's pass by hand (default: the first). With
+own files, `learned.<id>.toml` and `evolution-ledger.<id>.json` beside the `[evolution]` paths. Every
+session id starts with its bot (`<id>/web/...`, `<id>/whatsapp/...`, `<id>/shared/...` for a
+shared-auth client, `<id>/cli/...` for the terminal), and each bot, one alone included, learns only
+from its own sessions, the ones whose id starts with `<id>/`. The first bot alone runs the upkeep of
+the shared store (fact fitness counted over every session, fact consolidation, session digests, the
+embeddings backfill). Sessions stored before ids carried a bot (plain `cli`, a shared-auth client's
+raw id) are mined by no bot. The terminal's `--session` (or `NS_SESSION`) names only the last
+segment, so the default terminal session of bot `local` is `local/cli/cli`. `ns-app evolve --bot <id>` runs one bot's pass by hand (default: the first). With
 no `[[bots]]` the process is one bot called `local`, built from `config.toml` alone.
 
 One `[auth]` is one key set: under `auth = "jwt"` every bot is verified against the same keys, and a
@@ -148,7 +150,9 @@ library serves both and changing transport is changing how you connect.
 (`<bot>/<channel>/<subject>`, the bot being the token's `bot` claim) and the `session` field is ignored. A client
 cannot name itself into somebody else's conversation, and a second window
 presenting the same credential *joins* the conversation rather than
-displacing the first.
+displacing the first. Under `auth = "shared"`, which proves nothing, the client's
+`session` field names only the last segment: the server makes it `<bot>/shared/<what it named>`,
+so an anonymous client never lands in a verified `web` or `whatsapp` conversation.
 
 A refused hello is closed with nothing explained — a caller that failed it
 learns only that it failed. The log line says which refusal it was.

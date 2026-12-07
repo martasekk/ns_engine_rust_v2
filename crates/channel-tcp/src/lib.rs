@@ -2,7 +2,7 @@
 //!
 //! The first channel in the tree whose messages were for more than one
 //! session (multi-conversation plan Phase 3; findings §2.4). `CliChannel`
-//! pins `"cli"` and `WithDesktop` joins the compose box to that same session;
+//! pins one session and `WithDesktop` joins the compose box to that same one;
 //! here every connection names its session in its first line, and the
 //! dispatcher (`nsengine::dispatch`) runs those sessions on their own tasks.
 //! What `ns-app serve` listens on, and what a desktop app or a script
@@ -22,7 +22,8 @@
 //!   (`nsidentity::IdentityResolver`): a refusal of any kind closes the
 //!   connection with nothing sent back — a caller that failed the hello
 //!   learns nothing about why, while the log names which refusal it was.
-//!   Under the shared token the client still names its own session, and
+//!   Under the shared token the client still names its own session, which
+//!   becomes `{bot}/shared/{what it named}`, and
 //!   under a verified resolver the session is derived from the credential
 //!   and the field is ignored, so no client can name itself into somebody
 //!   else's conversation. A hello that does not arrive within the deadline,

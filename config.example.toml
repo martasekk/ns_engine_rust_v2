@@ -162,12 +162,13 @@ path = "ns.sqlite"
 # key is refused at startup. `id` is letters, digits, - and _, at most 64,
 # unique ignoring case; each bot learns into learned.<id>.toml and
 # evolution-ledger.<id>.json beside the [evolution] paths (learned.toml
-# becomes learned.sales.toml). With two or more bots each bot learns only
-# from its own sessions (ids starting `<id>/`), and the first bot also runs the
-# store-wide upkeep: fact fitness over every session, fact consolidation,
-# session digests, the embeddings backfill. For now terminal and shared-auth
-# sessions carry no bot id, so with two or more bots no bot learns from them;
-# with one bot it learns from every session. With no [[bots]], the process is
+# becomes learned.sales.toml). Each bot, one alone included, learns only from
+# its own sessions: every session id starts with its bot (`<id>/web/...`,
+# `<id>/whatsapp/...`, `<id>/shared/...`, terminal `<id>/cli/...`). The first
+# bot also runs the store-wide upkeep: fact fitness over every session, fact
+# consolidation, session digests, the embeddings backfill. Sessions stored
+# before ids carried a bot (plain `cli`, a shared-auth client's raw id) are
+# mined by no bot. With no [[bots]], the process is
 # one bot called `local`, built from this file alone, with the [evolution]
 # paths as written.
 #

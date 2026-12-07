@@ -343,20 +343,20 @@ async fn two_sessions_each_receive_only_their_own_replies() {
 
     let mut got = [bot_recv(&local).await, bot_recv(&local).await];
     got.sort_by(|x, y| x.session.0.cmp(&y.session.0));
-    assert_eq!(got[0].session, sid("a"));
+    assert_eq!(got[0].session, sid("local/shared/a"));
     assert_eq!(got[0].text, "from a");
-    assert_eq!(got[1].session, sid("b"));
+    assert_eq!(got[1].session, sid("local/shared/b"));
     assert_eq!(got[1].text, "from b");
 
-    local.send(&sid("b"), "rb").await.unwrap();
-    local.send(&sid("a"), "ra").await.unwrap();
+    local.send(&sid("local/shared/b"), "rb").await.unwrap();
+    local.send(&sid("local/shared/a"), "ra").await.unwrap();
     assert_eq!(
         a.read().await.as_deref(),
-        Some(r#"{"session":"a","text":"ra"}"#)
+        Some(r#"{"session":"local/shared/a","text":"ra"}"#)
     );
     assert_eq!(
         b.read().await.as_deref(),
-        Some(r#"{"session":"b","text":"rb"}"#)
+        Some(r#"{"session":"local/shared/b","text":"rb"}"#)
     );
     assert!(a.quiet().await, "b's reply never reached a");
     assert!(b.quiet().await, "a's reply never reached b");
@@ -412,10 +412,10 @@ async fn the_connection_past_the_cap_is_closed_and_the_others_keep_working() {
 
     one.say("still here").await;
     assert_eq!(bot_recv(&local).await.text, "still here");
-    local.send(&sid("two"), "yes").await.unwrap();
+    local.send(&sid("local/shared/two"), "yes").await.unwrap();
     assert_eq!(
         two.read().await.as_deref(),
-        Some(r#"{"session":"two","text":"yes"}"#)
+        Some(r#"{"session":"local/shared/two","text":"yes"}"#)
     );
 
     // `one` leaves; its slot is released when the server notices, so a
@@ -427,7 +427,7 @@ async fn the_connection_past_the_cap_is_closed_and_the_others_keep_working() {
         four.hello("t0k", "four").await;
         four.say("4").await;
         if let Ok(Ok(incoming)) = timeout(QUIET, local.recv()).await {
-            assert_eq!(incoming.session, sid("four"));
+            assert_eq!(incoming.session, sid("local/shared/four"));
             admitted = true;
             break;
         }
@@ -444,13 +444,19 @@ async fn a_reply_to_a_departed_session_is_dropped_without_panic() {
     let mut c = Client::connect(ch.local_addr()).await;
     c.hello("t0k", "gone").await;
     c.say("hi").await;
-    assert_eq!(bot_recv(&local).await.session, sid("gone"));
+    assert_eq!(bot_recv(&local).await.session, sid("local/shared/gone"));
     drop(c);
     // Let the connection task see the EOF and release the session.
     tokio::time::sleep(Duration::from_millis(100)).await;
     // Reported as reaching nobody rather than passed off as sent.
-    assert!(local.send(&sid("gone"), "too late").await.is_err());
-    assert!(local.send(&sid("never"), "nobody").await.is_err());
+    assert!(local
+        .send(&sid("local/shared/gone"), "too late")
+        .await
+        .is_err());
+    assert!(local
+        .send(&sid("local/shared/never"), "nobody")
+        .await
+        .is_err());
 }
 
 /// (e) `bind` refuses an empty token and a non-loopback address unless
@@ -513,15 +519,15 @@ async fn two_connections_on_one_session_both_receive_the_reply() {
     phone.say("from the phone").await;
     assert_eq!(bot_recv(&local).await.text, "from the phone");
 
-    local.send(&sid("s"), "reply").await.unwrap();
+    local.send(&sid("local/shared/s"), "reply").await.unwrap();
     assert_eq!(
         tab.read().await.as_deref(),
-        Some(r#"{"session":"s","text":"reply"}"#),
+        Some(r#"{"session":"local/shared/s","text":"reply"}"#),
         "the first connection was not displaced"
     );
     assert_eq!(
         phone.read().await.as_deref(),
-        Some(r#"{"session":"s","text":"reply"}"#)
+        Some(r#"{"session":"local/shared/s","text":"reply"}"#)
     );
 }
 
@@ -546,10 +552,10 @@ async fn closing_one_of_two_connections_leaves_the_other_serving() {
 
     staying.say("still here").await;
     assert_eq!(bot_recv(&local).await.text, "still here");
-    local.send(&sid("s"), "reply").await.unwrap();
+    local.send(&sid("local/shared/s"), "reply").await.unwrap();
     assert_eq!(
         staying.read().await.as_deref(),
-        Some(r#"{"session":"s","text":"reply"}"#),
+        Some(r#"{"session":"local/shared/s","text":"reply"}"#),
         "the survivor still holds the session"
     );
 }
@@ -581,7 +587,7 @@ async fn a_stalled_connection_does_not_delay_the_other_holder_of_its_session() {
         for _ in 0..FLOOD {
             // Once both windows are full a send reports that nobody took
             // it; what this test is about is that it returns at once.
-            let _ = local.send(&sid("s"), &bulk).await;
+            let _ = local.send(&sid("local/shared/s"), &bulk).await;
         }
     })
     .await
@@ -593,10 +599,10 @@ async fn a_stalled_connection_does_not_delay_the_other_holder_of_its_session() {
 
     // The wedged peer is still in the map, still full. The other window
     // gets this one anyway, and promptly.
-    local.send(&sid("s"), "after").await.unwrap();
+    local.send(&sid("local/shared/s"), "after").await.unwrap();
     assert_eq!(
         reading.read().await.as_deref(),
-        Some(r#"{"session":"s","text":"after"}"#),
+        Some(r#"{"session":"local/shared/s","text":"after"}"#),
         "the stalled window did not cost the other one its reply"
     );
 }
@@ -619,10 +625,13 @@ async fn a_malformed_line_is_ignored_and_the_connection_stays() {
         "only the well-formed line came through"
     );
 
-    local.send(&sid("m"), "two\nlines").await.unwrap();
+    local
+        .send(&sid("local/shared/m"), "two\nlines")
+        .await
+        .unwrap();
     assert_eq!(
         c.read().await.as_deref(),
-        Some(r#"{"session":"m","text":"two\nlines"}"#)
+        Some(r#"{"session":"local/shared/m","text":"two\nlines"}"#)
     );
 }
 
@@ -768,7 +777,7 @@ async fn a_silent_connection_is_dropped_at_the_hello_deadline() {
         // Nothing reaches the queue until somebody gets in, so a message
         // arriving is what says one did.
         if let Ok(Ok(incoming)) = timeout(QUIET, local.recv()).await {
-            assert_eq!(incoming.session, sid("s"));
+            assert_eq!(incoming.session, sid("local/shared/s"));
             spoke = Some(c);
             break;
         }
@@ -799,7 +808,7 @@ async fn an_oversized_hello_is_refused_without_buffering_it() {
     fits.hello("t0k", &session).await;
     fits.say("arrives").await;
     let incoming = bot_recv(&local).await;
-    assert_eq!(incoming.session, sid(&session));
+    assert_eq!(incoming.session, sid(&format!("local/shared/{session}")));
     assert_eq!(incoming.text, "arrives");
 }
 
@@ -948,20 +957,20 @@ async fn a_reply_with_elements_reaches_two_connections_in_the_shared_shape() {
     bot_recv(&local).await;
 
     for (reply, line) in [
-        (choices_reply(), choices_line("s")),
-        (form_reply(), form_line("s")),
+        (choices_reply(), choices_line("local/shared/s")),
+        (form_reply(), form_line("local/shared/s")),
     ] {
         local
-            .send_reply(&sid("s"), &reply, &Labels::default())
+            .send_reply(&sid("local/shared/s"), &reply, &Labels::default())
             .await
             .unwrap();
         assert_eq!(tab.read().await, Some(line.clone()));
         assert_eq!(phone.read().await, Some(line));
     }
-    local.send(&sid("s"), "plain").await.unwrap();
+    local.send(&sid("local/shared/s"), "plain").await.unwrap();
     assert_eq!(
         tab.read().await.as_deref(),
-        Some(r#"{"session":"s","text":"plain"}"#)
+        Some(r#"{"session":"local/shared/s","text":"plain"}"#)
     );
 }
 
@@ -995,9 +1004,12 @@ async fn a_malformed_answer_line_is_ignored_and_the_connection_stays() {
     let after = bot_recv(&local).await;
     assert_eq!(after.text, "after");
     assert_eq!(after.answer, None);
-    local.send(&sid("s"), "still here").await.unwrap();
+    local
+        .send(&sid("local/shared/s"), "still here")
+        .await
+        .unwrap();
     assert_eq!(
         c.read().await.as_deref(),
-        Some(r#"{"session":"s","text":"still here"}"#)
+        Some(r#"{"session":"local/shared/s","text":"still here"}"#)
     );
 }

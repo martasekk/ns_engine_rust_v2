@@ -1749,8 +1749,8 @@ pub struct EvolutionSection {
     #[serde(default = "default_embed_backfill_batches")]
     pub embed_backfill_batches: usize,
     /// Single-company plan S3: the start of the session ids this bot's pass learns from
-    /// (`"sales/"`). Never read from the file: `tenant::load_bots` sets it when two or more bots
-    /// share the store, and leaves it `None` (every session) for one bot.
+    /// (`"sales/"`). Never read from the file: `tenant::load_bots` sets it for every bot, one
+    /// alone included (S4: every session id starts with its bot). `None` mines every session.
     #[serde(skip)]
     pub session_prefix: Option<String>,
     /// Whether this bot's pass also runs the store-wide steps (fact fitness, consolidation,
