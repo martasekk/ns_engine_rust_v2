@@ -69,7 +69,7 @@ them. `2026-11-26-flow-editor-fixes.md` (the editor and the test chat this build
 | D1 | Where a company's flows live | `tenants/<company>/flows/<flow>/<version>.json`, beside `tenants/<company>.toml`. The shared `flows/` and `[library] flow` keep working for a company that still names one, so nothing running breaks |
 | D2 | Which flows a company runs | Every flow in its folder. No list to keep in step; a flow is switched off by deleting it or by a `disabled` flag (FS-1) |
 | D3 | What Jev sees | The current message and the two turns before it, as in classifier-router section 2, plus the option texts. One call per turn, also when the router's tier question is asked: two questions in the same call. That pulls in an item classifier-router lists under "Not scheduled" ("more questions in the same call"); that plan gets a line saying so when this one is approved |
-| D4 | Hosted Jev for customer messages | Classifier-router Q1, still open. Without a yes, FS-5 onwards stays off in production and runs only in the test chat |
+| D4 | Hosted Jev for customer messages | Classifier-router Q1. **Owner 7 Dec: yes, once Jev's data-retention terms are read and acceptable** (lookup pending). Until then FS-5 onwards stays off in production and runs only in the test chat. The paid live run uses OpenRouter `anthropic/claude-haiku-5.5` (Q3, owner 7 Dec) |
 | D5 | When no classifier is configured | The old rule: a company with exactly one flow keeps it on for every turn (today's behaviour); with several flows and no classifier, startup fails with the company named |
 
 ## New public items (approval needed before code)

@@ -206,9 +206,11 @@ Acceptance: the numbers are in this file, and no `lookup` message was answered w
 ## 7. Open questions
 
 - **Q1.** In production, may customer messages go to hosted Jev, or must the classifier run locally (Laya, Kev)?
-  No retention terms were found for the hosted service.
+  No retention terms were found for the hosted service. **Answered by the owner 7 Dec:** yes, once Jev's data-retention terms are
+  read and found acceptable (the same decision as flow switching's D4); the lookup is pending.
 - **Q2.** Which key for JR-2: TypeSafe directly, or OpenRouter?
-- **Q3.** Which model provider replaces Ollama for JR-8's replies? (the datastore plan asks the same, its Q3)
+- **Q3.** Which model provider replaces Ollama for JR-8's replies? (the datastore plan asks the same, its Q3) **Answered by the owner 7 Dec:**
+  OpenRouter with `anthropic/claude-haiku-5.5`.
 - **Q4.** Should a company be able to turn the classifier off for itself, or is it one setting per process?
 
 ## 8. Risks
