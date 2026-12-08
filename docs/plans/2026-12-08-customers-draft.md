@@ -193,7 +193,7 @@ the scope, and the turn path never reads these tables. A chat with nobody behind
 - **WhatsApp is never anonymous.** Every sender has a BSUID (the WhatsApp plan, section 0 and N14). The first
   message makes a customer with the contact `(whatsapp, <BSUID>)`, plus `(whatsapp_phone, <number>)` when Meta
   sent the number. An imported number then finds that customer. (This replaces section 4's "match an incoming
-  wa_id by plain equality" as the key: the number becomes the second contact, pending N14.)
+  wa_id by plain equality" as the key: the number becomes the second contact; N14 answered yes on 8 Dec.)
 - **Retention.** Anonymous conversations are the first candidates for deletion after a quiet period (Q13).
 
 ### What is deliberately not here
@@ -594,7 +594,7 @@ erase cannot reach); the README index row; `CLAUDE.md`'s crate list gains `custo
 | Q17 | `PRAGMA foreign_keys = ON` for every command that opens the store? | Yes |
 | Q18 | The first build is C1 to C5 (the tables, first contact, the CLI import)? | Yes; then C7 and C8 |
 | Q19 | Anonymous web visitors: the website mints a visitor token (no change here), or serve mints one itself (a new route)? | The website, until a site without a back end needs the chat |
-| Q20 | A WhatsApp customer keyed by the BSUID, the number as a second contact (the WhatsApp plan's N14)? | Yes |
+| Q20 | A WhatsApp customer keyed by the BSUID, the number as a second contact (the WhatsApp plan's N14)? | **Answered 8 Dec: yes** |
 
 ## 15. Risks and cost
 

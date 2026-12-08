@@ -84,6 +84,9 @@ local `ns.sqlite` holds no WhatsApp session and no fact (checked 8 Dec). So:
 - **What it means for "saved by their phone number":** the number is not always there, so it cannot be the key.
   See N14.
 
+**N14, 8 Dec: "Yes, key by the id".** A WhatsApp customer is stored under their BSUID; the number, when Meta
+sends it, is kept beside it. W0c is rewritten for this (section 5).
+
 **Anonymous chats (owner's question, 8 Dec):** a conversation never needs a customer row. See the customers
 draft, section 3, "Chats with no customer yet".
 
@@ -212,7 +215,10 @@ to the second. Making it exact needs the message's id in the logged turn, a chan
 
    All seven, and every new line of this spec, print `SessionId::masked()`: a last segment that is 8 or more
    digits is shown as `…` and its last 4.
-3. **One format, and one bad id does not refuse a batch.** (Rewritten by N14 if taken: the key is the BSUID.) Meta's `wa_id` is stored as sent, after a check that
+3. **The key is the BSUID, and one bad sender does not refuse a batch (N14).** A message's customer is
+   `from_user_id`; `from` (the number) is kept beside it when sent. Both are optional in the parser. A message
+   with no usable id is skipped and logged with its message id; the rest of the delivery is taken. Refusing the
+   whole delivery would make Meta send all of it again. Meta's `wa_id` is stored as sent, after a check that
    it is digits only and at most 20 long. A message that fails the check is skipped and logged with its message
    id. The rest of the delivery is taken. Refusing the whole delivery would make Meta send all of it again.
    Whether Meta now sends ids that are not digits is not verified (N13).
@@ -286,7 +292,7 @@ builder run does one step and stops there. Fast loop per step: `cargo check -p <
 | D7 | app | Serve wired; the restart tests |
 | W0a | core, engine, channel-hub, channel-http | `SessionId::masked()` in every log line |
 | W0b | - | Dropped 8 Dec: no customers to move |
-| W0c | core, memory-sqlite, channel-http, app | The session is the number; the salt and `formerly` gone |
+| W0c | core, memory-sqlite, channel-http, app | The session is the BSUID, the number kept beside it; the salt and `formerly` gone |
 | W0d | - | Dropped 8 Dec: nothing is moved |
 | W1 | channel-http | An endpoint that opens, closes and takes a new adapter |
 | W2 | app | Key values that can be read again |
@@ -477,34 +483,64 @@ Start here: the seven places of hazard 4b.2, and `core/src/event.rs:7`.
 
 There are no customers to move (section 0).
 
-### W0c (`crates/core`, `crates/memory-sqlite`, `crates/channel-http`, `app`): a WhatsApp customer's session is their number
+### W0c (`crates/core`, `crates/memory-sqlite`, `crates/channel-http`, `app`): a WhatsApp customer is their BSUID
 
-**Before building:** the owner's answer to N14. N13 is answered (section 0): if N14 is taken, this step is
-rewritten around the BSUID before it is built.
+Rewritten 8 Dec for N14. Start here: `whatsapp.rs:40-100`, `:104-160` (`accept`), `:180-235` (`reply`,
+`session_for`), its tests at `:290-445`; `platform.rs` (`Arrival`, `ReplyTo`, `Conversation`);
+`core/src/traits.rs:629-643` (`InboxMessage`) and the `Inbox` trait; `inbox.rs` (`CREATE`, `INSERT`, `claim`);
+`pump.rs:160-170`; `factory.rs:346-397`; `app/src/admin/schema.rs:539` and `:1115`; `wire.rs:621-670`.
 
-Start here: `whatsapp.rs:40-100` and `:204-217`, its tests at `:290-445`, `factory.rs:346-397`, `wire.rs:621-670`,
-`app/src/admin/schema.rs:539` and `:1115`.
-- `conversation`: `<bot>/whatsapp/<wa_id>`. No hashing.
-- `accept` skips and logs a message whose sender id fails the check of hazard 4b.3, and takes the rest.
-- **Public changes:** `Account::session_salt` removed; `Conversation::formerly` removed; the `formerly`
-  parameter of `Inbox::claim` removed (`core`), with its `shortcut:` in `inbox.rs` and the pump's argument.
-- `app`: `WhatsAppSection::session_salt_env` removed; `factory.rs` stops reading the salt; the admin schema
-  drops the field and its key note.
-- Docs in code: `platform.rs:34-36`, the module doc of `whatsapp.rs` (`:8-20`), the `config.rs` doc.
+**What Meta sends** (section 0): `messages[].from_user_id` (the BSUID, always, since April 2026) and
+`messages[].from` (the number, missing for a username user the business number has not talked to in 30 days).
+
+- **Parser.** `WaMessage { from: Option<String>, from_user_id: Option<String>, .. }`. The customer is
+  `from_user_id`, checked: two capital letters, a dot, then 1 to 128 of `[A-Za-z0-9.]` (a parent id has a
+  second dot). The number is `from` when it is digits only and at most 20 long, otherwise dropped.
+  - **No BSUID but a number:** the number is the customer, and a log line says so (masked). This keeps WhatsApp
+    working if the webhook's API version does not carry BSUIDs yet; it is the only case that can split one person
+    in two, and the log line shows if it happens.
+  - **Neither:** the message is skipped and logged with its message id. The rest of the delivery is taken.
+- **Session:** `<bot>/whatsapp/<customer>`, e.g. `sales/whatsapp/CZ.13491208655302741918`. Facts under
+  `whatsapp/<customer>` (unchanged rule, S4d). No hashing.
+- **Inbox (core and memory-sqlite).** `InboxMessage` gains `phone: Option<String>` (**new public field**); its
+  `customer` doc becomes "the BSUID, or the number when Meta sent no BSUID". The table gains `phone TEXT`, added
+  with `ALTER TABLE inbox ADD COLUMN phone TEXT` when `PRAGMA table_info` lacks it, as `facts` gains columns
+  (`lib.rs:656`). `receive` stores it; `waiting` reads it back. `Inbox::claim` loses `formerly`
+  (**public change**), with its `shortcut:`.
+- **Replies (channel-http).** `ReplyTo` becomes `{ user, phone, from }` (**public change**): `user` the customer
+  id, `phone` the number if known, `from` the business `phone_number_id`. `WhatsApp::reply` sends `"to": phone`
+  when there is one, else `"recipient": user`. The pump builds it from the row. **Before building, read Meta's
+  send-messages page for the `recipient` field's exact name and the API version it needs**; if it needs a newer
+  version than `DEFAULT_GRAPH_VERSION` (`v21.0`), raising the default is part of this step and is said in the
+  progress row.
+- **`Conversation`** keeps only `session` (**public change**). `Account::session_salt` goes (**public change**).
+- **Masking (core).** `SessionId::masked()` also masks a BSUID: `sales/whatsapp/CZ.…1918` (country, dot, `…`,
+  last 4). A number is masked as before. New test `a_business_scoped_id_is_shown_by_its_country_and_last_four`.
+- **`app`:** `WhatsAppSection::session_salt_env` removed; `factory.rs` stops reading the salt; the admin schema
+  drops the field and its key note. A config that still names the key loads (the section does not refuse unknown
+  keys).
+- **Not in this step:** `user_changed_number` (a new BSUID after a number change). It has no text, so it is
+  skipped like any message without text; the customer's next message starts a new conversation under the new id.
+  Linking the two is the customers plan's (C3).
+- Docs in code: `platform.rs` (`Arrival.session`'s "a phone number must never become a session id",
+  `ReplyTo`), the module doc of `whatsapp.rs` (`:8-20`), the `config.rs` doc.
 - Tests:
-  - **Reversed, owner-approved (7 Dec):** `a_customer_id_never_appears_in_the_session_id` (`whatsapp.rs:394`)
-    becomes `a_customer_s_session_is_their_number`.
-  - **Reversed (N4):** in `a_signed_delivery_runs_a_turn_and_its_reply_goes_back_to_the_platform`
-    (`wire.rs:621`), the assertion at `:641-645` that the session does not contain the number. It becomes: the
-    session is `acme/whatsapp/15551234567`.
+  - **Fixture edits, assertions unchanged:** deliveries built by the test helpers (`whatsapp.rs:319`,
+    `wire.rs`, `restart.rs`) carry `from_user_id` as Meta's do now. Then
+    `a_customer_id_never_appears_in_the_session_id` (`whatsapp.rs:394`) and the `wire.rs:641-645` assertion keep
+    holding as written: the number is not in the session. **The reversals approved on 7 Dec (and N4's second) are
+    no longer needed.** If either fails with the BSUID fixture, the build stops and asks.
   - **Changed with the key, owner-approved (8 Dec, dropping the salt):** in
     `the_process_s_own_whatsapp_keys_are_named` (`schema.rs`), the `("WA_SALT", "whatsapp.session_salt_env")`
     pair goes. Any other assertion that names the salt or compares a hashed id is listed in the progress row
     before it changes; the build stops and asks if one tests more than the salt itself.
-  - Fixtures that only set a salt lose that line (`whatsapp.rs`, `wire.rs`, `restart.rs`, `factory.rs`,
-    `admin/mod.rs`, `bots.rs`). A config text that still has `session_salt_env` is kept in one test, which
-    shows it still loads.
-  - New: `one_bad_sender_id_is_skipped_and_the_rest_is_taken`, `an_old_config_with_a_salt_key_still_loads`.
+  - Fixtures that only set a salt lose that line. A config text that still has `session_salt_env` is kept in one
+    test, which shows it still loads.
+  - New: `a_customer_is_their_business_scoped_id` (the session ends in the BSUID; the number is kept as the
+    reply's `phone`), `a_customer_without_a_number_is_answered_by_their_id` (no `from`: stored, run, and the
+    reply's body has `recipient` and no `to`), `a_message_with_no_sender_id_is_skipped_and_the_rest_is_taken`,
+    `without_a_business_scoped_id_the_number_is_the_customer`, `an_old_config_with_a_salt_key_still_loads`,
+    `an_inbox_from_before_gains_the_phone_column`, and the masking test above.
 
 ### W0d: dropped 8 Dec
 
@@ -605,7 +641,8 @@ Q1-Q6 are answered (section 0). N1-N13 came with the revision; the owner took ev
   shape (queue inside the request, a separate replay at start) needs a reordered start and a claim state.
 - **N3. Public changes in `channel-http`.** `ReplyTo { to, from }`; `Platform::conversation` and `Conversation`;
   `PlatformEndpoint::new` (twice: D5, then W1), `start`, `open_with`, `close`; `Account::session_salt` and
-  `Conversation::formerly` removed (8 Dec), and the `formerly` parameter of `Inbox::claim` in `core`;
+  `Conversation::formerly` removed (8 Dec), and the `formerly` parameter of `Inbox::claim` in `core`; `ReplyTo`
+  becomes `{ user, phone, from }` and `InboxMessage` gains `phone` (N14, W0c);
   `MockReplyTransport::sent_headers`; `SeenIds::ids`; `whatsapp::routes` and `Routes`. `HttpChannel::bind_on`
   does not change. **Recommended: yes.**
 - **N4. Two existing assertions change, beyond the one already approved.**
@@ -654,13 +691,11 @@ Q1-Q6 are answered (section 0). N1-N13 came with the revision; the owner took ev
   history is not moved. The parser reads `from_user_id` and `from` both optional, and only a message with
   neither is skipped and logged, never the whole delivery. The alternative, the number when present and the BSUID
   otherwise, splits one person into two histories whenever the 30 days lapse. This reverses the 7 Dec "saved by
-  their phone number" as the key, not as what is stored.
+  their phone number" as the key, not as what is stored. **Answered 8 Dec: yes.**
 ## 7. Test delta
 
-- **Existing tests whose assertions change (4):**
-  - `a_customer_id_never_appears_in_the_session_id` (`whatsapp.rs:394`): reversed. Owner-approved 7 Dec.
-  - `a_signed_delivery_runs_a_turn_and_its_reply_goes_back_to_the_platform` (`wire.rs:621`): one assertion
-    reversed, for the same reason. N4.
+- **Existing tests whose assertions change (2):** (since N14 the two reversals for "the number in the session"
+  are not needed: with Meta's BSUID in the fixtures the number stays out of the session, W0c.)
   - `a_reply_is_a_graph_call_with_the_companys_own_token` (`whatsapp.rs:511`): one assertion moved from the
     return address to the transport. N4.
   - `the_process_s_own_whatsapp_keys_are_named` (`schema.rs`): the salt pair goes with the key (W0c, 8 Dec).
@@ -668,7 +703,7 @@ Q1-Q6 are answered (section 0). N1-N13 came with the revision; the owner took ev
   `a_graph_error_is_reported_rather_than_swallowed`; the `whatsapp()` helper in `wire.rs:579-594` (D5, W1); the
   salt lines removed from fixtures (W0c).
 - **Untouched:** the four `SeenIds` tests; the fitness tests; `two_bots_numbers_give_one_customer_one_subject`.
-- **Added:** about 54. D1 2, D2 2, D3 2, D4 15, D5 4, D6 4, D7 4, the same-text fix 2, W0a 3, W0c 2, W1 6,
+- **Added:** about 59. D1 2, D2 2, D3 2, D4 15, D5 4, D6 4, D7 4, the same-text fix 2, W0a 3, W0c 7, W1 6,
   W2 3, W3 about 8, W4 4.
 
 ## 8. The review (7 Dec) and what the spec now does
@@ -708,7 +743,7 @@ Verdict: Part A rework; Parts B and C approve with changes. Each finding was che
 
 - **The store has one connection.** A delivery waits behind whatever holds it: or a slow search. A late 200 makes Meta send again, and the unique key absorbs that. If it shows
   up in practice, the inbox gets its own connection.
-- **Build and test time.** About 54 tests. `notify` adds a few crates to the app build.
+- **Build and test time.** About 59 tests. `notify` adds a few crates to the app build.
 - **Maintenance.** One new table and one new port. The seen file and `SeenIds` can go once no deployment has
   the file: a later cleanup, with the owner's yes, because it deletes tests.
 - **Coupling.** S5 must merge first (`bots.rs`, `factory.rs` and `serve.rs` are shared with it). CE-5 (WhatsApp
@@ -716,8 +751,8 @@ Verdict: Part A rework; Parts B and C approve with changes. Each finding was che
 
 ## 10. Not verified
 
-- Meta's side: the format of sender ids (N13), the 24-hour reply window and the 7-day retry window. No web
-  lookup was done.
+- Meta's side, read 8 Dec (section 0): whether usernames are live for Czech users; which webhook API version
+  carries `from_user_id`; the `recipient` field's API version (W0c reads it before building).
 - That bundled SQLite's default `synchronous` is `FULL`. The review checked the build flags. This revision did
   not repeat it.
 - `notify`: its current version, its API, and its behaviour on network and container mounts.
