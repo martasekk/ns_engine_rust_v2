@@ -59,6 +59,34 @@ local `ns.sqlite` holds no WhatsApp session and no fact (checked 8 Dec). So:
 - **A customer table** (who a customer is, adding them from a list) is a plan of its own:
   `docs/plans/2026-12-08-customers-draft.md`. Part B adds no table.
 
+**N13 answered, 8 Dec (Meta's developer docs read that day; the pages show no update date):**
+- **Every sender now has a business-scoped user id (BSUID).** "BSUIDs began appearing in webhooks in early April
+  2026." It is in `contacts[].user_id` and `messages[].from_user_id`, "included whether or not the user has
+  adopted a username". Meta's advice: "Use `user_id` and `from_user_id` to identify the WhatsApp user."
+  (developers.facebook.com/documentation/business-messaging/whatsapp/business-scoped-user-ids, and
+  .../webhooks/reference/messages/text)
+- **The phone number can be missing.** `wa_id` and `from` are "omitted if the user has adopted a username and
+  their phone number is unavailable". It is sent when the user and that business number wrote or called each other
+  in the last 30 days, or the user is in Meta's contact book for the business. Usernames for users roll out
+  "gradually in 2026"; whether they are live in the Czech Republic was not confirmed.
+- **Form:** a country code, a dot and up to 128 letters and digits, e.g. `US.13491208655302741918`. Not digits
+  only. One per business portfolio. It changes when the user changes their phone number (system message
+  `user_changed_number`, with `previous_user_id`); a username change keeps it.
+- **Replies:** since July 2026 a message can be sent to a BSUID with `recipient` instead of `to` (if both are
+  sent, `to` wins). Some authentication templates still need the number.
+- **Retries:** "for up to 7 days", with duplicates possible. **24-hour window:** unchanged. Since 1 Oct 2026 Meta
+  charges per service message, and stops delivering them for an account with no payment method.
+- **What this breaks today:** `WaMessage.from` is a required field (`whatsapp.rs:285`). A delivery that carries a
+  username user with no number fails to parse, and the whole delivery is refused with 403
+  (`hooks.rs:240-249`): that customer's message and every other message in the same delivery. Meta retries for 7
+  days and then drops them. This is a loss of the kind Part A exists to stop, waiting for usernames to reach
+  Czech users.
+- **What it means for "saved by their phone number":** the number is not always there, so it cannot be the key.
+  See N14.
+
+**Anonymous chats (owner's question, 8 Dec):** a conversation never needs a customer row. See the customers
+draft, section 3, "Chats with no customer yet".
+
 **Found after D5, fixed 8 Dec (after the merge of D1-D7):** two messages with the same text and a failed turn
 between could run a turn twice. Row 1 "ok" fails and writes nothing; row 2 "ok" is answered. `replied` for row 2's
 reply walks from row 1, whose search finds row 2's turn, so row 1 is marked done with it. After a restart row 2
@@ -184,7 +212,7 @@ to the second. Making it exact needs the message's id in the logged turn, a chan
 
    All seven, and every new line of this spec, print `SessionId::masked()`: a last segment that is 8 or more
    digits is shown as `…` and its last 4.
-3. **One format, and one bad id does not refuse a batch.** Meta's `wa_id` is stored as sent, after a check that
+3. **One format, and one bad id does not refuse a batch.** (Rewritten by N14 if taken: the key is the BSUID.) Meta's `wa_id` is stored as sent, after a check that
    it is digits only and at most 20 long. A message that fails the check is skipped and logged with its message
    id. The rest of the delivery is taken. Refusing the whole delivery would make Meta send all of it again.
    Whether Meta now sends ids that are not digits is not verified (N13).
@@ -451,7 +479,8 @@ There are no customers to move (section 0).
 
 ### W0c (`crates/core`, `crates/memory-sqlite`, `crates/channel-http`, `app`): a WhatsApp customer's session is their number
 
-**Before building:** the research pass on Meta's sender ids (N13).
+**Before building:** the owner's answer to N14. N13 is answered (section 0): if N14 is taken, this step is
+rewritten around the BSUID before it is built.
 
 Start here: `whatsapp.rs:40-100` and `:204-217`, its tests at `:290-445`, `factory.rs:346-397`, `wire.rs:621-670`,
 `app/src/admin/schema.rs:539` and `:1115`.
@@ -616,6 +645,16 @@ Q1-Q6 are answered (section 0). N1-N13 came with the revision; the owner took ev
   before W0c is built.** Until then such a message is skipped and logged. That is a lost message, so the answer
   matters.
 
+- **N14 (8 Dec, after N13's research). What a WhatsApp customer is stored under.** The phone number can be
+  missing from a delivery, and the BSUID is always there. **Recommended: the BSUID is the key.** The session is
+  `<bot>/whatsapp/<BSUID>` and facts are filed under `whatsapp/<BSUID>`. The number, when Meta sends it, is kept
+  beside it (in the inbox row and, with the customers plan, as a second contact of the same customer), so a
+  customer can still be found and imported by number. A reply goes to the number when the row has one, else to
+  the BSUID (`recipient`). A `user_changed_number` message links the new BSUID to the old one's customer; the
+  history is not moved. The parser reads `from_user_id` and `from` both optional, and only a message with
+  neither is skipped and logged, never the whole delivery. The alternative, the number when present and the BSUID
+  otherwise, splits one person into two histories whenever the 30 days lapse. This reverses the 7 Dec "saved by
+  their phone number" as the key, not as what is stored.
 ## 7. Test delta
 
 - **Existing tests whose assertions change (4):**

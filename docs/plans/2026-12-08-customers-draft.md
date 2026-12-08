@@ -165,6 +165,37 @@ The contact is the key. Nothing existing gains a column.
   alone. So replay, the engine and the pumps are untouched.
 - **Search** in the list: by number is a range read of the primary key. By name is a `LIKE` over `customers`.
 
+### Chats with no customer yet
+
+Added 8 Dec, on the owner's question ("what if someone writes on the web anonymously").
+
+**A conversation never needs a customer.** Sessions, facts, summaries and the inbox are keyed by the session and
+the scope, and the turn path never reads these tables. A chat with nobody behind it works exactly as today.
+
+- **How an anonymous web visitor gets a session today.** In production the web chat takes only a token the
+  company's own website mints (`docs/connecting-clients.md`, "Where the token comes from"). For a visitor who is
+  not logged in, the website mints one with a random visitor id it keeps in a cookie, e.g. `sub = v-7f3a9c...`.
+  The session is `<bot>/web/v-7f3a9c...`. The same browser comes back to the same conversation; a cleared cookie
+  is a new visitor. A website with no back end of its own cannot mint a token, so it cannot host the chat today.
+  Serve minting visitor tokens itself would be a new route and a decision of its own (Q19).
+- **No customer row for an anonymous visitor.** Rows are made only for someone identified: a WhatsApp sender, an
+  imported list, or a person added by hand. Most anonymous visitors write once and never again, and a row each
+  would fill the table with people the company cannot name (GDPR's data minimisation).
+- **Becoming known later.** Two ways, both adding a contact `(web, v-7f3a9c...)` to a customer, never merging
+  histories or facts (Q5):
+  - the visitor logs in on the website, and the website says which visitor id that browser had (a later claim in
+    the token; not built here);
+  - the admin links the conversation to a customer by hand (C7), for example after the visitor typed their name or
+    number into the chat.
+- **Never linked by what was typed.** A number or email typed into the chat proves nothing: anyone can type
+  someone else's number. It stays a fact of the anonymous conversation. The admin page may suggest "this matches
+  customer X", and a person decides.
+- **WhatsApp is never anonymous.** Every sender has a BSUID (the WhatsApp plan, section 0 and N14). The first
+  message makes a customer with the contact `(whatsapp, <BSUID>)`, plus `(whatsapp_phone, <number>)` when Meta
+  sent the number. An imported number then finds that customer. (This replaces section 4's "match an incoming
+  wa_id by plain equality" as the key: the number becomes the second contact, pending N14.)
+- **Retention.** Anonymous conversations are the first candidates for deletion after a quiet period (Q13).
+
 ### What is deliberately not here
 - No free-form extra columns. An import column the table does not know is reported and dropped. Keep only what
   is needed (GDPR's data minimisation; confirm with a lawyer).
@@ -422,9 +453,12 @@ One step is one builder run and one commit with `node scripts/verify.mjs` green.
 | C9 | app | Daily retention | C6a, W4 |
 | C10 | docs, app | `ns-app backup`, the operator notes, the index row | |
 
-### C0: reading, no code
-The questions of section 5 and section 4's wa_id cases, answered from Meta's current pages, written into this
-file. Extends the WhatsApp plan's N13. Stops there.
+### C0: reading, no code (done 8 Dec)
+Answered in the WhatsApp plan, section 0 ("N13 answered"). In short: every sender has a BSUID; the number can
+be missing; opt-in must name the business and is not required to be recorded by Meta (local law may); the
+24-hour window is unchanged; retries last 7 days. Brazil, Mexico and Argentina: only third parties describe a
+wa_id that differs from the dialled number; Meta says only that the two "may not always match". So an import
+matches against both `from` and `wa_id` when they differ.
 
 ### C1 (`crates/core`): the types and the two ports
 Start here:
@@ -559,6 +593,8 @@ erase cannot reach); the README index row; `CLAUDE.md`'s crate list gains `custo
 | Q16 | Should an imported name and language also become facts the bot reads? | Not now. It needs a decision on how much the bot trusts imported data |
 | Q17 | `PRAGMA foreign_keys = ON` for every command that opens the store? | Yes |
 | Q18 | The first build is C1 to C5 (the tables, first contact, the CLI import)? | Yes; then C7 and C8 |
+| Q19 | Anonymous web visitors: the website mints a visitor token (no change here), or serve mints one itself (a new route)? | The website, until a site without a back end needs the chat |
+| Q20 | A WhatsApp customer keyed by the BSUID, the number as a second contact (the WhatsApp plan's N14)? | Yes |
 
 ## 15. Risks and cost
 
@@ -576,8 +612,8 @@ erase cannot reach); the README index row; `CLAUDE.md`'s crate list gains `custo
 ## 16. Not verified
 
 - Nothing was compiled or run. Test names are proposals.
-- Every statement about Meta (wa_id's form, the country exceptions, opt-in, the 24-hour window, templates,
-  usernames) is from memory. C0 checks them.
+- Meta: checked 8 Dec against Meta's pages (C0). Not confirmed: whether usernames are live for Czech users; the
+  country exceptions (third parties only).
 - Every statement about the law is a prompt for a lawyer, not advice.
 - `VACUUM INTO` under WAL, `secure_delete`, and how FTS5 forgets deleted text: to be read in the SQLite docs for
   the bundled 3.54.1.
