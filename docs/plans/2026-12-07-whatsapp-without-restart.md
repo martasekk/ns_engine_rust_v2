@@ -87,6 +87,9 @@ local `ns.sqlite` holds no WhatsApp session and no fact (checked 8 Dec). So:
 **N14, 8 Dec: "Yes, key by the id".** A WhatsApp customer is stored under their BSUID; the number, when Meta
 sends it, is kept beside it. W0c is rewritten for this (section 5).
 
+**W0c, 8 Dec: "Accept both".** The three existing assertions that changed with `ReplyTo`, `Conversation` and the
+inbox's customer (section 7), and `DEFAULT_GRAPH_VERSION` raised to `v27.0`, are approved.
+
 **Anonymous chats (owner's question, 8 Dec):** a conversation never needs a customer row. See the customers
 draft, section 3, "Chats with no customer yet".
 
