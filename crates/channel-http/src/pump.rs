@@ -84,16 +84,6 @@ async fn rest(hub: &Hub, wake: &Notify, until: Option<Duration>) -> bool {
 
 async fn pump(endpoint: Arc<PlatformEndpoint>, hub: Arc<Hub>, bot: String, wake: Arc<Notify>) {
     let platform = endpoint.name().to_string();
-    // Its queue is opened before `start`, and only the shutdown closes it.
-    let Some(tx) = hub.sender_for(&bot) else {
-        if !hub.is_closed() {
-            eprintln!(
-                "http: {platform}: {bot} has no queue, so its messages wait in the inbox until \
-                 serve runs it"
-            );
-        }
-        return;
-    };
     // The last row this pump is done with. Rows are read after it, so a row
     // whose state could not be written is not handed over twice.
     let mut last: Option<InboxRowId> = None;
@@ -115,6 +105,19 @@ async fn pump(endpoint: Arc<PlatformEndpoint>, hub: Arc<Hub>, bot: String, wake:
             continue;
         }
         for row in rows {
+            // Looked up per row and never held while the pump rests: the
+            // shutdown ends a bot's channel by dropping every sender.
+            let Some(tx) = hub.sender_for(&bot) else {
+                // Its queue is opened before `start`, so this is the shutdown,
+                // or a bot serve does not run.
+                if !hub.is_closed() {
+                    eprintln!(
+                        "http: {platform}: {bot} has no queue, so its messages wait in the \
+                         inbox until serve runs it"
+                    );
+                }
+                return;
+            };
             let message = &row.message;
             let conversation = endpoint.platform.conversation(&bot, &message.customer);
             // The way back before the turn can answer, also for a message

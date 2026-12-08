@@ -48,6 +48,12 @@ While building (8 Dec):
 Known limit of D4/D5 as approved: a row whose turn failed stays queued until the next restart. In normal
 running a failed turn is not retried, and each `replied` of that conversation reads from that row on.
 
+**For the owner (found after D5, not fixed):** two messages with the same text and a failed turn between can
+run a turn twice. Row 1 "ok" fails and writes nothing; row 2 "ok" is answered. `replied` for row 2's reply
+walks from row 1, whose search finds row 2's turn, so row 1 is marked done with it. After a restart row 2
+finds no turn before it and is run again, tools included. That breaks hazard 4a.5 ("no turn and no tool runs
+twice"). It needs a failed turn and a repeated text together.
+
 ## 1. Where customer data can be lost today (research, checked against the code 7 Dec)
 
 1. **Stored data survives crashes, but a turn can be saved in half.** `SqliteStore::open`
@@ -436,6 +442,8 @@ Start here: read `app/src/serve.rs:105-227`, `factory.rs:259-334`, and the test 
 Start here: the seven places of hazard 4b.2, and `core/src/event.rs:7`.
 - **New public method** `SessionId::masked(&self) -> String` (N5). Other ids print unchanged.
 - The seven places print it. In `engine` that is two `eprintln!` arguments in `dispatch.rs`. Nothing else.
+- Also the lines added since: the `Resend` and `GaveUp` lines of `crates/channel-http/src/pump.rs` (D5) and
+  whatever D6 adds there.
 - Tests: `a_number_is_shown_by_its_last_four_digits`, `a_web_session_is_shown_whole`,
   `a_short_or_mixed_subject_is_shown_whole`.
 
