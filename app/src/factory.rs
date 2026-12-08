@@ -321,12 +321,14 @@ pub(crate) fn shard_platforms(
         .with_graph_version(graph_version);
     // `[http] seen_path` is not read here: the inbox de-duplicates, and serve seeds it from that
     // file once (`serve::seed_from_seen_file`), so a message the file remembers is not run again.
+    let endpoint = nschannel_http::PlatformEndpoint::new(
+        nschannel_http::whatsapp::CHANNEL,
+        Arc::new(nschannel_http::platform::ReqwestReplyTransport::new()),
+        inbox,
+    );
+    endpoint.open_with(Arc::new(adapter));
     Ok(Platforms {
-        endpoints: vec![nschannel_http::PlatformEndpoint::new(
-            Arc::new(adapter),
-            Arc::new(nschannel_http::platform::ReqwestReplyTransport::new()),
-            inbox,
-        )],
+        endpoints: vec![endpoint],
         whatsapp_closed: None,
     })
 }

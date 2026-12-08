@@ -136,7 +136,9 @@ impl Life {
                     .expect("the inbox is seeded");
             }
             let hub = nschannel_hub::Hub::new();
-            let endpoint = PlatformEndpoint::new(Arc::new(adapter()), transport, store.clone());
+            let endpoint =
+                PlatformEndpoint::new(nschannel_http::whatsapp::CHANNEL, transport, store.clone());
+            endpoint.open_with(Arc::new(adapter()));
             let channel = open_channel(&hub, "acme").expect("an open hub opens acme");
             let http = HttpChannel::bind_on(
                 hub.clone(),
