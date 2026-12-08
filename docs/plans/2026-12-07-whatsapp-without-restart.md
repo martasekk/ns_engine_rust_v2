@@ -575,8 +575,9 @@ Start here: `serve.rs:105-227` as D7 left it, and hazards 4c.4 to 4c.6.
   once". The Keys tab labels the previous salt and warns before it is removed (N12).
 - `connecting-clients.md` (the seen-file lines at `:313`, `:326`, `:402`, the "never becomes a session id"
   rule, the salt paragraph, the closed-webhook paragraph at `:347-353`), `config.example.toml`'s `[whatsapp]`, `channel-http/examples/serve-config.toml:30`,
-  the table in `channel-http/src/lib.rs:13`, the module doc of `hooks.rs` (`:1-22`), `config.rs:195`,
-  `schema.rs:557`.
+  the table in `channel-http/src/lib.rs:13`, `config.rs:195`,
+  `schema.rs:557`. Also the known limit from D6: a reply sent again after a restart is its text; choices it
+  drew as numbered lines are not drawn again. (The `hooks.rs` module doc was rewritten in D5.)
 - Manual check, on a test Meta app:
   - verify the webhook while serve runs;
   - send a message and kill serve before it answers; restart, and the reply comes once;
@@ -653,7 +654,7 @@ Q1-Q6 are answered (section 0). N1-N13 came with the revision; the owner took ev
   `a_graph_error_is_reported_rather_than_swallowed`; the `whatsapp()` helper in `wire.rs:579-594` (D5, W1); the
   salt in `whatsapp.rs:294-299`, `factory.rs:1209` and `:1503`.
 - **Untouched:** the four `SeenIds` tests; the fitness tests; `two_bots_numbers_give_one_customer_one_subject`.
-- **Added:** about 62. D1 2, D2 2, D3 2, D4 15, D5 4, D6 3, D7 3, W0a 3, W0b 8, W0c 2, W0d 2, W1 6, W2 3,
+- **Added:** about 62. D1 2, D2 2, D3 2, D4 15, D5 4, D6 4, D7 3, W0a 3, W0b 8, W0c 2, W0d 2, W1 6, W2 3,
   W3 about 8, W4 4.
 
 ## 8. The review (7 Dec) and what the spec now does
