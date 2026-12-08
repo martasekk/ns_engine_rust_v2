@@ -59,7 +59,8 @@
 //! | [`hooks`]     | a platform's delivery, and the way back to it      |
 //! | [`platform`]  | what a platform adapter is, and the way out        |
 //! | [`whatsapp`]  | one such adapter, and the shape of the next        |
-//! | [`seen`]      | which messages were already answered               |
+//! | [`pump`]      | one task per bot, from the inbox to its queue      |
+//! | [`seen`]      | the file of answered ids the inbox replaced        |
 //! | [`wire`]      | the JSON shapes, shared with the socket            |
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // shortcut: lint debt, removed crate by crate in Phase 1
 
@@ -68,6 +69,7 @@ mod hooks;
 pub mod http;
 mod messages;
 pub mod platform;
+mod pump;
 mod seen;
 mod server;
 pub mod whatsapp;

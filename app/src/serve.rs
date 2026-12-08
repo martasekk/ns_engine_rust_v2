@@ -103,10 +103,19 @@ pub(crate) async fn serve_shard(mut set: Vec<bots::BotConfig>, max_requests: Opt
     // engine drains that one queue rather than one per transport. It is also
     // the shutdown — the last way in closed, not the first.
     let hub = nschannel_hub::Hub::new();
+    // One store for the whole process (S3): `[store]` is shared, so it is
+    // opened once, before the bind, and every engine gets the same handle. The
+    // webhook's inbox is in it too (WhatsApp plan D5), so it opens first.
+    let sqlite = match crate::models::store(&process.app) {
+        Ok(store) => Arc::new(store),
+        Err(e) => e.exit(),
+    };
+    let store: Arc<dyn nscore::MemoryStore> = sqlite.clone();
+    let inbox: Arc<dyn nscore::Inbox> = sqlite;
     // The platforms this shard answers webhooks for, read while the ports are still free. A
     // number claimed twice stops the start; a WhatsApp account not finished yet only keeps its
     // webhook closed, said here, and everything else serves (S5 review).
-    let platforms = match factory::shard_platforms(&set, &process.app.http) {
+    let platforms = match factory::shard_platforms(&set, &process.app.http, inbox) {
         Ok(platforms) => {
             if let Some(why) = &platforms.whatsapp_closed {
                 eprintln!(
@@ -126,12 +135,6 @@ pub(crate) async fn serve_shard(mut set: Vec<bots::BotConfig>, max_requests: Opt
     {
         e.exit()
     }
-    // One store for the whole process (S3): `[store]` is shared, so it is
-    // opened once, before the bind, and every engine gets the same handle.
-    let store: Arc<dyn nscore::MemoryStore> = match crate::models::store(&process.app) {
-        Ok(store) => Arc::new(store),
-        Err(e) => e.exit(),
-    };
     // Every bot's queue before either way in serves: an ingress refuses
     // a message for a bot with no queue, so a queue opened after the
     // bind would turn away whoever spoke first.
@@ -164,7 +167,8 @@ pub(crate) async fn serve_shard(mut set: Vec<bots::BotConfig>, max_requests: Opt
     // before `[http]` existed opens the socket alone, exactly as it did.
     let http = if process.app.http.enabled() {
         let cfg = http_config(&process.app.http);
-        match nschannel_http::HttpChannel::bind_on(hub.clone(), cfg, auth, platforms).await {
+        match nschannel_http::HttpChannel::bind_on(hub.clone(), cfg, auth, platforms.clone()).await
+        {
             Ok(http) => {
                 eprintln!(
                     "http: chat windows, requests and platform webhooks on {}",
@@ -208,6 +212,11 @@ pub(crate) async fn serve_shard(mut set: Vec<bots::BotConfig>, max_requests: Opt
         .run();
         let id = bot.id.clone();
         runs.spawn(async move { (id, run.await) });
+    }
+    // The webhook's pumps, once every engine runs: one per bot, from the inbox to its queue. A
+    // message stored meanwhile waits in the inbox (WhatsApp plan D5).
+    for endpoint in &platforms {
+        endpoint.start(hub.clone(), set.iter().map(|b| b.id.clone()).collect());
     }
     let ids: Vec<&str> = set.iter().map(|b| b.id.as_str()).collect();
     println!(

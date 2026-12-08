@@ -258,8 +258,8 @@ pub(crate) struct Platforms {
 
 /// The platforms this process answers webhooks for.
 ///
-/// The endpoint is the process's - one URL, one verification token, one file
-/// of already-answered message ids - and so is the account: one `[whatsapp]`
+/// The endpoint is the process's - one URL, one verification token, one inbox
+/// its messages wait in (the store's) - and so is the account: one `[whatsapp]`
 /// section holds the secrets every number is answered with. What a bot owns
 /// is its numbers (`whatsapp_numbers`). A delivery is routed by the business
 /// number inside its own signed payload, so each number reaches the one bot
@@ -274,6 +274,7 @@ pub(crate) struct Platforms {
 pub(crate) fn shard_platforms(
     set: &[BotConfig],
     http: &crate::config::HttpSection,
+    inbox: Arc<dyn nscore::Inbox>,
 ) -> Result<Platforms, StartupError> {
     let closed = |why: String| Platforms {
         endpoints: Vec::new(),
@@ -318,17 +319,13 @@ pub(crate) fn shard_platforms(
     };
     let adapter = nschannel_http::whatsapp::WhatsApp::new(account, numbers, verify_token)
         .with_graph_version(graph_version);
-    let seen = match http.seen_path.trim() {
-        // Deliberately in memory: the operator has said they would rather
-        // answer the occasional redelivery twice than keep the file.
-        "" => nschannel_http::SeenIds::in_memory(),
-        path => nschannel_http::SeenIds::open(path),
-    };
+    // shortcut: `[http] seen_path` is no longer read here; the inbox de-duplicates. D7 seeds the
+    // inbox from that file once, so a message it remembers is not run again.
     Ok(Platforms {
         endpoints: vec![nschannel_http::PlatformEndpoint::new(
             Arc::new(adapter),
             Arc::new(nschannel_http::platform::ReqwestReplyTransport::new()),
-            seen,
+            inbox,
         )],
         whatsapp_closed: None,
     })
@@ -1215,6 +1212,11 @@ mod tests {
         set
     }
 
+    /// The store's inbox, as serve hands it to the endpoint.
+    fn inbox(root: &std::path::Path) -> Arc<dyn nscore::Inbox> {
+        Arc::new(nsmemory_sqlite::SqliteStore::open(&root.join("ns.sqlite")).expect("a store"))
+    }
+
     fn http_with_verify(env: &str) -> crate::config::HttpSection {
         std::env::set_var(env, "verify-me");
         crate::config::HttpSection {
@@ -1234,8 +1236,12 @@ mod tests {
         let root = tempfile::tempdir().expect("tempdir");
         let addr: SocketAddr = "127.0.0.1:7399".parse().expect("a literal address");
         let set = serve_fixture(root.path(), addr, &["acme"]);
-        let platforms = shard_platforms(&set, &http_with_verify("NS_TEST_WA_VERIFY_NONE"))
-            .expect("nothing to configure");
+        let platforms = shard_platforms(
+            &set,
+            &http_with_verify("NS_TEST_WA_VERIFY_NONE"),
+            inbox(root.path()),
+        )
+        .expect("nothing to configure");
         assert!(platforms.endpoints.is_empty());
         assert!(platforms.whatsapp_closed.is_none(), "nothing to close");
     }
@@ -1246,7 +1252,11 @@ mod tests {
         // A copy-pasted `[[bots]]` entry, which is the likeliest way one
         // bot's customers ever reach another's engine.
         let set = whatsapp_fixture(root.path(), "dup", &[("acme", "111"), ("globex", "111")]);
-        let err = match shard_platforms(&set, &http_with_verify("NS_TEST_WA_VERIFY_DUP")) {
+        let err = match shard_platforms(
+            &set,
+            &http_with_verify("NS_TEST_WA_VERIFY_DUP"),
+            inbox(root.path()),
+        ) {
             Err(e) => e.to_string(),
             Ok(_) => panic!("two bots on one business number must be refused"),
         };
@@ -1257,10 +1267,14 @@ mod tests {
         // Their own numbers, and the same set is fine.
         let set = whatsapp_fixture(root.path(), "dup", &[("acme", "111"), ("globex", "222")]);
         assert_eq!(
-            shard_platforms(&set, &http_with_verify("NS_TEST_WA_VERIFY_DUP"))
-                .expect("two accounts, one endpoint")
-                .endpoints
-                .len(),
+            shard_platforms(
+                &set,
+                &http_with_verify("NS_TEST_WA_VERIFY_DUP"),
+                inbox(root.path())
+            )
+            .expect("two accounts, one endpoint")
+            .endpoints
+            .len(),
             1,
             "one endpoint serves every bot on the platform"
         );
@@ -1273,8 +1287,12 @@ mod tests {
         let root = tempfile::tempdir().expect("tempdir");
         let set = whatsapp_fixture(root.path(), "secret", &[("acme", "111")]);
         std::env::remove_var("NS_TEST_WA_SECRET_SECRET_ACME");
-        let platforms = shard_platforms(&set, &http_with_verify("NS_TEST_WA_VERIFY_SECRET"))
-            .expect("an unfinished account does not stop serve");
+        let platforms = shard_platforms(
+            &set,
+            &http_with_verify("NS_TEST_WA_VERIFY_SECRET"),
+            inbox(root.path()),
+        )
+        .expect("an unfinished account does not stop serve");
         assert!(platforms.endpoints.is_empty(), "no endpoint opens");
         let why = platforms
             .whatsapp_closed
@@ -1293,7 +1311,7 @@ mod tests {
         let mut http = http_with_verify("NS_TEST_WA_VERIFY_MISSING");
         http.whatsapp_verify_token_env = String::new();
         let closed = |http: &crate::config::HttpSection| {
-            let platforms = shard_platforms(&set, http).expect("serve starts");
+            let platforms = shard_platforms(&set, http, inbox(root.path())).expect("serve starts");
             assert!(platforms.endpoints.is_empty(), "no endpoint opens");
             platforms.whatsapp_closed.expect("the reason is given")
         };
@@ -1525,10 +1543,14 @@ mod tests {
             ]
         );
         assert_eq!(
-            shard_platforms(&set, &http_with_verify("NS_TEST_S3C_WA_VERIFY"))
-                .expect("one endpoint")
-                .endpoints
-                .len(),
+            shard_platforms(
+                &set,
+                &http_with_verify("NS_TEST_S3C_WA_VERIFY"),
+                inbox(root.path())
+            )
+            .expect("one endpoint")
+            .endpoints
+            .len(),
             1
         );
     }

@@ -1,7 +1,7 @@
 //! `/hooks/<platform>`: a platform delivering what its users said, and the
 //! way a reply gets back to them.
 //!
-//! Five things happen here, in this order, and the order is the design:
+//! A delivery is four things, in this order, and the order is the design:
 //!
 //! 1. **Verify, over the raw bytes.** Before anything is parsed, because a
 //!    body that has been through a JSON round trip will not hash and because
@@ -10,16 +10,20 @@
 //! 2. **Sort.** A delivery may carry a batch, and a batch may be out of
 //!    order. Per-session ordering downstream is the mailbox's, but it can
 //!    only preserve the order it is given (plan T6.3).
-//! 3. **De-duplicate.** A retry carries the same message id, and the turn —
-//!    not just the log — must run once (plan H4, [`crate::seen`]).
-//! 4. **Attach the way back.** A platform session has no connection holding
-//!    it, so the sink is a task that calls the platform's API. This is the
-//!    one real difference from a chat window, and it is why the hub deals in
-//!    sinks rather than in connections (plan T6.5).
-//! 5. **Enqueue, and answer.** The platform gets its `200` in milliseconds
-//!    while the turn takes seconds. A queue that is full is a `503`, which
-//!    the platform will retry — and the retry will be de-duplicated if the
-//!    message did land after all.
+//! 3. **Store, and de-duplicate in the same act.** The messages go into the
+//!    inbox in one transaction, keyed by the platform's message id, so a
+//!    retry is stored once and its turn runs once (plan H4). A store that
+//!    fails is a `503`, and the platform's retry is taken.
+//! 4. **Answer.** `200` once the messages are stored, in milliseconds, while
+//!    the turn takes seconds. A full queue no longer matters here: the
+//!    message is safe, and the platform has nothing to retry.
+//!
+//! The way on is [`crate::pump`]'s: one task per bot hands the stored
+//! messages to the bot's queue, and attaches the way back first. A platform
+//! session has no connection holding it, so the sink is a task that calls
+//! the platform's API. This is the one real difference from a chat window,
+//! and it is why the hub deals in sinks rather than in connections (plan
+//! T6.5).
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -27,18 +31,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use nschannel_hub::{Hub, SinkHandle};
-use nscore::{Incoming, SessionId};
+use nscore::{Inbox, InboxMessage, SessionId, Timestamp};
+use tokio::sync::Notify;
 
 use crate::http::{Request, Response};
-use crate::platform::{Arrival, Platform, ReplyTo, ReplyTransport};
-use crate::seen::SeenIds;
+use crate::platform::{Platform, ReplyTo, ReplyTransport};
 use crate::server::Serve;
 
-/// How long a delivery may wait for a full company queue before the platform
-/// is told to retry. Short: a webhook handler that blocks is a webhook that
-/// gets retried anyway, and a platform that gets its retries in is better
-/// than one that times out.
-const ENQUEUE_DEADLINE: Duration = Duration::from_secs(2);
 /// How long a platform session's way back is kept after its last message. A
 /// reply is normally seconds behind; this is the bound on remembering a
 /// conversation nobody has continued.
@@ -46,14 +45,16 @@ const REPLY_PATH_IDLE: Duration = Duration::from_secs(60 * 60);
 /// How many times a reply is retried before it is logged and given up on.
 const SEND_ATTEMPTS: usize = 3;
 
-/// One platform, as a shard serves it: the adapter, the way out, and what it
-/// has already answered.
+/// One platform, as a shard serves it: the adapter, the way out, and the
+/// inbox its messages wait in.
 pub struct PlatformEndpoint {
-    platform: Arc<dyn Platform>,
+    pub(crate) platform: Arc<dyn Platform>,
     transport: Arc<dyn ReplyTransport>,
-    seen: SeenIds,
+    pub(crate) inbox: Arc<dyn Inbox>,
     /// One entry per conversation with a reply path open.
     open: Mutex<HashMap<SessionId, ReplyPath>>,
+    /// The wakeup of each bot's pump, made by `start`.
+    pub(crate) pumps: Mutex<HashMap<String, Arc<Notify>>>,
 }
 
 /// A session's way back to a platform: the sink the hub delivers into, and
@@ -68,13 +69,14 @@ impl PlatformEndpoint {
     pub fn new(
         platform: Arc<dyn Platform>,
         transport: Arc<dyn ReplyTransport>,
-        seen: SeenIds,
+        inbox: Arc<dyn Inbox>,
     ) -> Arc<PlatformEndpoint> {
         Arc::new(PlatformEndpoint {
             platform,
             transport,
-            seen,
+            inbox,
             open: Mutex::new(HashMap::new()),
+            pumps: Mutex::new(HashMap::new()),
         })
     }
 
@@ -90,19 +92,24 @@ impl PlatformEndpoint {
     /// live. Idempotent: a second message on the same conversation refreshes
     /// the path rather than opening a second one, which would send every
     /// reply twice.
-    fn ensure_reply_path(self: &Arc<Self>, hub: &Arc<Hub>, arrival: &Arrival) {
+    pub(crate) fn ensure_reply_path(
+        self: &Arc<Self>,
+        hub: &Arc<Hub>,
+        session: &SessionId,
+        reply_to: &ReplyTo,
+    ) {
         let mut open = self.locked();
         // Conversations nobody has spoken on for an hour: their sinks go, so
         // a shard that has served a million customers holds paths for the
         // ones talking now.
         open.retain(|_, path| path.last.elapsed() < REPLY_PATH_IDLE);
-        if let Some(path) = open.get_mut(&arrival.session) {
+        if let Some(path) = open.get_mut(session) {
             path.last = Instant::now();
             return;
         }
-        let (sink, replies) = hub.attach(&arrival.session);
+        let (sink, replies) = hub.attach(session);
         open.insert(
-            arrival.session.clone(),
+            session.clone(),
             ReplyPath {
                 _sink: sink,
                 last: Instant::now(),
@@ -110,8 +117,8 @@ impl PlatformEndpoint {
         );
         tokio::spawn(send_replies(
             self.clone(),
-            arrival.session.clone(),
-            arrival.reply_to.clone(),
+            session.clone(),
+            reply_to.clone(),
             replies,
         ));
     }
@@ -209,38 +216,40 @@ pub(crate) async fn delivery(serve: &Arc<Serve>, request: &Request, peer: Socket
     // preserve the order it is handed.
     arrivals.sort_by_key(|a| a.at);
 
-    let mut ran = 0usize;
-    for arrival in arrivals {
-        if !endpoint.seen.first_time(&arrival.bot, &arrival.message_id) {
-            // A retry, or a message repeated inside one batch. Silently
-            // right: the platform wants a 200 and nothing else.
-            continue;
-        }
-        endpoint.ensure_reply_path(&serve.hub, &arrival);
-        let Some(tx) = serve.hub.sender_for(&arrival.bot) else {
-            // Shutting down, or this company has no queue (the resolver only
-            // yields companies opened at startup). The platform retries.
-            return Response::refused(503);
-        };
-        let incoming = Incoming::text(arrival.session.clone(), arrival.text.clone());
-        let handed =
-            tokio::time::timeout(ENQUEUE_DEADLINE, serve.hub.hand_over(&tx, incoming)).await;
-        if !matches!(handed, Ok(true)) {
+    // What is kept is the customer's and the business's ids, never the
+    // session (worked out when the row is taken) or a token.
+    let batch: Vec<InboxMessage> = arrivals
+        .iter()
+        .map(|a| InboxMessage {
+            platform: endpoint.name().to_string(),
+            bot: a.bot.clone(),
+            message_id: a.message_id.clone(),
+            customer: a.reply_to.to.clone(),
+            business: a.reply_to.from.clone(),
+            text: a.text.clone(),
+            at: a.at,
+        })
+        .collect();
+    // A retry, or a message repeated inside one batch, is stored once: the
+    // platform wants a 200 for it and nothing else.
+    let stored = match endpoint
+        .inbox
+        .receive(&batch, Timestamp(nscore::now_ms()))
+        .await
+    {
+        Ok(stored) => stored,
+        Err(e) => {
             eprintln!(
-                "http: {peer}: {}'s queue for {} did not take a message within {ENQUEUE_DEADLINE:?}; \
-                 asking the platform to retry",
-                endpoint.name(),
-                arrival.bot,
+                "http: {peer}: could not store a {} delivery ({e}); asking the platform to retry",
+                endpoint.name()
             );
-            // The platform retries, and the retry is de-duplicated if this
-            // one did land after all. Better than dropping it: a customer
-            // whose message vanished has no way to know.
+            // Nothing was stored, so the retry is the only copy: take it.
             return Response::refused(503);
         }
-        ran += 1;
-    }
+    };
+    endpoint.wake(arrivals.iter().map(|a| a.bot.as_str()));
     // 200 now; the turn answers over the platform's API in its own time.
-    Response::json(200, &serde_json::json!({ "accepted": ran }))
+    Response::json(200, &serde_json::json!({ "accepted": stored }))
 }
 
 fn endpoint_for(serve: &Arc<Serve>, request: &Request) -> Option<Arc<PlatformEndpoint>> {
