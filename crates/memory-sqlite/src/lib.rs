@@ -7,6 +7,8 @@ use rusqlite::{Connection, OptionalExtension};
 use std::path::Path;
 use tokio::sync::Mutex;
 
+mod inbox;
+
 pub struct SqliteStore {
     conn: Mutex<Connection>,
     /// M9 T3.1/T3.2: the activation prior's knobs, off by default.
@@ -399,6 +401,7 @@ impl SqliteStore {
         Self::ensure_events_fts(&conn)?;
         Self::ensure_session_digests(&conn)?;
         Self::ensure_embeddings(&conn)?;
+        Self::ensure_inbox(&conn)?;
         Ok(Self {
             activation: nscore::Activation::default(),
             encoder: None,

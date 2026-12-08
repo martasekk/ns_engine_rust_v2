@@ -3,7 +3,7 @@
 State: **Drafted 7 Dec. Revised the same day to an independent review (section 8) and to the owner's answers to
 Q1-Q6 (section 0). The owner took every recommended answer to N1-N13 the same day (sections 0 and 6). Approved.
 Building on branch `whatsapp-without-restart` (from main at `9762c18`, after S5 merged), 7 Dec: D1 done; see the
-progress table in section 5. D2 and D3 done 8 Dec.** Base: branch `s5-owner-answers` at `31dba09`. Line numbers are on that HEAD. Build after
+progress table in section 5. D2, D3 and D4 done 8 Dec.** Base: branch `s5-owner-answers` at `31dba09`. Line numbers are on that HEAD. Build after
 S5 is merged. Read-only research: nothing was compiled or run for this spec.
 
 Packages: `ns-app`, `crates/core`, `crates/memory-sqlite`, `crates/channel-http`, `crates/channel-hub`,
@@ -263,6 +263,7 @@ builder run does one step and stops there. Fast loop per step: `cargo check -p <
 | D1 | done 7 Dec | see `git log` | `open` pins `synchronous = FULL` beside WAL; `append` writes a turn's events in one transaction (`tx.commit`, rolled back when dropped). New tests `a_store_opens_with_full_synchronous_writes` (a guard: it passes without the change, the pragma was already `FULL`) and `a_turn_s_events_are_saved_together_or_not_at_all` (by reading: before D1 the first two events of the batch stayed; not run against the old code). No existing test changed |
 | D2 | done 8 Dec | see `git log` | `ReplyTo` is `{ to, from }` (customer number, `phone_number_id`); `WhatsApp::reply` builds the URL and the `authorization` header from its own account at each send. New `Platform::conversation` (required) and `Conversation { session, formerly }`; `accept` takes `Arrival.session` from it; `formerly` is `None` until W0c. `MockReplyTransport::sent_headers()` (headers in a private field; `sent` and `sent()` unchanged). New tests `a_return_address_carries_no_secret` (run against the old code first: it failed with the token in the address) and `a_conversation_is_the_session_accept_gives`. Changed assertion (N4): `a_reply_is_a_graph_call_with_the_companys_own_token` now checks the token on what the transport received. Fixture edit: the `ReplyTo` in `a_graph_error_is_reported_rather_than_swallowed`, its assertion unchanged. `Platform` has one implementor (`WhatsApp`); nothing outside `channel-http` changed |
 | D3 | done 8 Dec | see `git log` | In `core/src/traits.rs`, as the spec's sketch: `InboxRowId`, `InboxMessage`, `InboxRow`, `Claim`, `GaveUp`, `Sent` and the `Inbox` trait (errors `StoreError`, times passed in). Beyond the sketch: `GaveUp::ALL`, `as_str` and `parse`, so D4 stores the reason as a fixed word ("the types round-trip their states"). These three were not in the sketch; the owner kept them in `core` on 8 Dec (the alternative was private code in D4). The words are a stored format: never renamed. New tests `a_reason_given_up_reads_back_from_its_stored_word` (with a match that stops a new reason compiling until it is in `ALL`) and `the_inbox_is_object_safe`. No implementor yet (D4); no other crate changed |
+| D4 | done 8 Dec | see `git log` | New `crates/memory-sqlite/src/inbox.rs`; `lib.rs` gains the `mod` line and one call in `open` (`ensure_inbox`). Table as specified, `UNIQUE (platform, message_id)`, index `inbox_waiting (platform, bot, state, id)`, plus a second index `inbox_conversation (platform, bot, customer, id)`: the earlier-row, later-row and oldest-running lookups are per message too. **Changed from the spec, owner's answer 8 Dec:** queued rows go back to waiting through new public `SqliteStore::requeue_inbox()`, which only serve calls (D7), not on `open`, because `dump`, `echo`, `budget` and `evolve` open the live file. New public `seed_inbox` as specified. **Readings of the spec, recorded:** (1) a row's turn is found after `log_mark` and after the turns of the conversation's earlier rows, taken in order, not only after the previous row's `turn_event`: that is empty until the row is done, so a second "ok" stored before the first one's turn was written and claimed after it would take the first one's turn (seen: with the literal floor `two_messages_with_the_same_text_take_two_turns` failed with `Resend { text: "one" }` where `Run` was expected); (2) the message of a turn is `Answered.typed` when present, else `UserSaid` (elements on, a typed option number); (3) `Overtaken` is read from the log: a turn with a reply after the row's floor, so it holds after a crash between Graph's answer and the mark; (4) the 24 hours count from `received`, not the platform's `at`, which is 0 when Meta's timestamp does not parse; (5) the limits apply only to a row with no turn; a `Resend` or `AlreadyActed` is decided first; (6) `claim` of a row that is not waiting, and `settle` of a row with no saved reply being sent, are errors; (7) `replied` marks only rows that ran (`Claim::Run`, no `turn_event` yet), matching the turn's `Replied` text; rows being resent are `settle`'s. **For D6:** `send_replies` must pass the reply's own text (`Replied`), not `fallback_text(labels)`, or no row is marked when elements are on. `formerly` is ignored with a `shortcut:` naming W0b. `receive` uses `ON CONFLICT (platform, message_id) DO NOTHING`, so any other failure fails the whole delivery. Tests: the 11 specified, plus `opening_the_store_again_leaves_handed_over_rows_alone`, `the_inbox_is_seeded_only_while_empty`, `a_message_typed_as_an_options_number_finds_its_turn` and `a_reply_abandoned_gives_its_message_up`. Query plans (from the test): every per-message statement is a `SEARCH`; the log mark is `SEARCH events` (MAX of rowid). No existing test changed |
 
 ### D1 (`crates/memory-sqlite`): crash safety pinned, a turn saved whole
 
@@ -337,8 +338,10 @@ file `src/inbox.rs`. `lib.rs` gains only the table and the `mod` line.
   `(platform, bot, state, id)`. `state` is a Rust enum: waiting, queued, done, gave up.
 - `impl nscore::Inbox for SqliteStore`:
   - `receive` inserts or ignores, and stores `log_mark = MAX(rowid)` of `events`.
-  - `waiting` returns a bot's waiting rows in `id` order. When the store opens, queued rows go back to waiting:
-    the process that queued them is gone.
+  - `waiting` returns a bot's waiting rows in `id` order. Queued rows go back to waiting when serve starts
+    (the process that queued them is gone), through **new public** `SqliteStore::requeue_inbox()`, which only
+    serve calls (D7). Not on `open`: `ns-app dump`, `echo`, `budget` and `evolve` open the same file while serve
+    runs (owner, 8 Dec).
   - `claim` follows hazard 4a.3. It checks the limits (3 tries, 24 hours), finds the row's turn after
     `max(log_mark, the turn_event of the row before it in this conversation)`, and records it in `turn_event`.
     `Overtaken` is a row with no turn while a later row of its conversation is answered. `formerly` is accepted
@@ -404,8 +407,8 @@ Start here: read `app/src/serve.rs:105-227`, `factory.rs:259-334`, and the test 
 - Serve keeps an `Arc<SqliteStore>` (`serve.rs:131`) and makes two handles from it: `Arc<dyn MemoryStore>` and
   `Arc<dyn Inbox>`.
 - `shard_platforms` takes the inbox in place of the seen file (`factory.rs:320-331`).
-- After the dispatchers are spawned (`serve.rs:211`), serve calls `endpoint.start(hub, running bots)`. The order
-  of the binds does not change.
+- After the dispatchers are spawned (`serve.rs:211`), serve calls `store.requeue_inbox()` (D4), then
+  `endpoint.start(hub, running bots)`. The order of the binds does not change.
 - Once, if `[http] seen_path` names a file that exists and the inbox is empty: its ids are seeded as done rows.
   `SeenIds` gains a **new public** reader, `ids()`.
 - With WhatsApp closed at start there is no endpoint until W1. Serve logs how many messages wait.
