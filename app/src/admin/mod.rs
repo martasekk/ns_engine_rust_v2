@@ -1672,7 +1672,7 @@ mod tests {
             dir.path().join("config.toml"),
             "[llm]\nprovider = \"ollama\"\n[whatsapp]\nphone_number_id = \"1111\"\n\
              access_token_env = \"WA_TOKEN\"\napp_secret_env = \"WA_SECRET\"\n\
-             session_salt_env = \"WA_SALT\"\n",
+             ",
         )
         .expect("the config");
         let admin = admin(dir.path());
@@ -1971,7 +1971,7 @@ mod tests {
         std::fs::write(
             dir.path().join("config.toml"),
             "[llm]\nprovider = \"ollama\"\n[whatsapp]\naccess_token_env = \"WA_TOKEN\"\n\
-             app_secret_env = \"WA_SECRET\"\nsession_salt_env = \"WA_SALT\"\n\n\
+             app_secret_env = \"WA_SECRET\"\n\n\
              [[bots]]\nid = \"sales\"\nwhatsapp_numbers = [\"1111\"]\n",
         )
         .expect("the config");
@@ -1998,7 +1998,7 @@ mod tests {
         std::fs::write(
             dir.path().join("config.toml"),
             "[llm]\nprovider = \"ollama\"\n[whatsapp]\naccess_token_env = \"WA_TOKEN\"\n\
-             app_secret_env = \"WA_SECRET\"\nsession_salt_env = \"WA_SALT\"\n\n\
+             app_secret_env = \"WA_SECRET\"\n\n\
              [[bots]]\nid = \"sales\"\nwhatsapp_numbers = [\"1111\"]\n\n\
              [[bots]]\nid = \"web_only\"\n",
         )
@@ -2023,7 +2023,7 @@ mod tests {
         std::fs::write(
             dir.path().join("config.toml"),
             "[llm]\nprovider = \"ollama\"\n[whatsapp]\naccess_token_env = \"WA_TOKEN\"\n\
-             app_secret_env = \"WA_SECRET\"\nsession_salt_env = \"WA_SALT\"\n\n\
+             app_secret_env = \"WA_SECRET\"\n\n\
              [[bots]]\nid = \"sales\"\nwhatsapp_numbers = [\"1111\", \"2222\"]\n",
         )
         .expect("the config");

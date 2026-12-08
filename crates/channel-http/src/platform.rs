@@ -31,9 +31,9 @@ pub struct Arrival {
     /// Which bot. From the verified payload, never from a header or a
     /// query parameter.
     pub bot: String,
-    /// Already shaped `<bot>/<channel>/<subject>` by the adapter, with
-    /// the subject an opaque per-bot hash. A phone number must never
-    /// become a session id or a fact scope key (plan T6.4).
+    /// Already shaped `<bot>/<channel>/<subject>` by the adapter, the
+    /// subject being the platform's id for the customer: on WhatsApp their
+    /// business-scoped user id (WhatsApp plan, N14).
     pub session: SessionId,
     pub text: String,
     /// The platform's own id for this message. The dedupe key: a retry
@@ -56,9 +56,12 @@ pub struct Arrival {
 /// token sends with the new one on every conversation already open.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReplyTo {
-    /// The conversation, in whatever the platform calls it: a phone number,
-    /// a channel id, a chat id.
-    pub to: String,
+    /// The customer, as the platform names them: WhatsApp's business-scoped
+    /// user id, or their number when Meta sent no such id.
+    pub user: String,
+    /// Their phone number, when the platform sent it. A reply goes to it
+    /// when there is one, and to `user` otherwise.
+    pub phone: Option<String>,
     /// The business side the message was addressed to, and so the one the
     /// reply goes out from: WhatsApp's `phone_number_id`.
     pub from: String,
@@ -69,9 +72,6 @@ pub struct ReplyTo {
 pub struct Conversation {
     /// The session the customer's messages run under on that bot.
     pub session: SessionId,
-    /// The session the same customer had before an id scheme changed, so a
-    /// store can move them over. `None` while nothing has changed.
-    pub formerly: Option<SessionId>,
 }
 
 /// Why a delivery was not accepted. Like `nsidentity::Denied`, these say

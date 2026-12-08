@@ -163,18 +163,14 @@ async fn pump(endpoint: Arc<PlatformEndpoint>, hub: Arc<Hub>, bot: String, wake:
             // The way back before the turn can answer, also for a message
             // stored before a restart.
             let reply_to = ReplyTo {
-                to: message.customer.clone(),
+                user: message.customer.clone(),
+                phone: message.phone.clone(),
                 from: message.business.clone(),
             };
             endpoint.ensure_reply_path(&hub, &bot, &conversation.session, &reply_to);
             let claim = endpoint
                 .inbox
-                .claim(
-                    row.id,
-                    &conversation.session,
-                    conversation.formerly.as_ref(),
-                    Timestamp(nscore::now_ms()),
-                )
+                .claim(row.id, &conversation.session, Timestamp(nscore::now_ms()))
                 .await;
             match claim {
                 Ok(Claim::Run) => {

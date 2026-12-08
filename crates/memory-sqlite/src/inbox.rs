@@ -76,10 +76,15 @@ const CREATE: &str = "CREATE TABLE IF NOT EXISTS inbox (
          why        TEXT,
          tries      INTEGER NOT NULL DEFAULT 0,
          turn_event INTEGER,
+         phone      TEXT,
          UNIQUE (platform, message_id)
      );
      CREATE INDEX IF NOT EXISTS inbox_waiting ON inbox (platform, bot, state, id);
      CREATE INDEX IF NOT EXISTS inbox_conversation ON inbox (platform, bot, customer, id);";
+
+/// An inbox from before WhatsApp plan W0c has no `phone` column.
+const HAS_PHONE: &str = "SELECT COUNT(*) FROM pragma_table_info('inbox') WHERE name = 'phone'";
+const ADD_PHONE: &str = "ALTER TABLE inbox ADD COLUMN phone TEXT";
 
 /// How far the event table had got. `MAX(rowid)` reads the end of the table.
 const LOG_MARK: &str = "SELECT COALESCE(MAX(rowid), 0) FROM events";
@@ -87,31 +92,33 @@ const LOG_MARK: &str = "SELECT COALESCE(MAX(rowid), 0) FROM events";
 /// Only the unique key is a conflict to skip: anything else (a NOT NULL, a
 /// trigger) fails the statement and with it the delivery's transaction.
 const INSERT: &str = "INSERT INTO inbox
-         (platform, bot, message_id, customer, business, text, at, received, log_mark, state)
-     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+         (platform, bot, message_id, customer, business, text, at, received, log_mark, state, phone)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
      ON CONFLICT (platform, message_id) DO NOTHING";
 
-const WAITING: &str = "SELECT id, platform, bot, message_id, customer, business, text, at, received
+const WAITING: &str =
+    "SELECT id, platform, bot, message_id, customer, business, text, at, received,
+            phone
      FROM inbox
      WHERE platform = ?1 AND bot = ?2 AND state = ?3 AND id > ?4
      ORDER BY id LIMIT ?5";
 
 const ROW: &str = "SELECT id, platform, bot, message_id, customer, business, text, at, received,
-            log_mark, state, why, tries, turn_event
+            log_mark, state, why, tries, turn_event, phone
      FROM inbox WHERE id = ?1";
 
 /// The conversation's rows before one, newest first. Read until a row whose
 /// turn is known.
 const EARLIER: &str =
     "SELECT id, platform, bot, message_id, customer, business, text, at, received,
-            log_mark, state, why, tries, turn_event
+            log_mark, state, why, tries, turn_event, phone
      FROM inbox
      WHERE platform = ?1 AND bot = ?2 AND customer = ?3 AND id < ?4
      ORDER BY id DESC";
 
 /// The conversation's rows from one on, oldest first.
 const FROM: &str = "SELECT id, platform, bot, message_id, customer, business, text, at, received,
-            log_mark, state, why, tries, turn_event
+            log_mark, state, why, tries, turn_event, phone
      FROM inbox
      WHERE platform = ?1 AND bot = ?2 AND customer = ?3 AND id >= ?4
      ORDER BY id";
@@ -167,6 +174,7 @@ impl Stored {
                     message_id: r.get(3)?,
                     customer: r.get(4)?,
                     business: r.get(5)?,
+                    phone: r.get(14)?,
                     text: r.get(6)?,
                     at: r.get(7)?,
                 },
@@ -434,7 +442,14 @@ impl Walk {
 impl SqliteStore {
     /// Creates the inbox table and its indexes. Called from `open`.
     pub(crate) fn ensure_inbox(conn: &Connection) -> Result<(), StoreError> {
-        conn.execute_batch(CREATE).map_err(io_err)
+        conn.execute_batch(CREATE).map_err(io_err)?;
+        let has_phone: i64 = conn
+            .query_row(HAS_PHONE, [], |r| r.get(0))
+            .map_err(io_err)?;
+        if has_phone == 0 {
+            conn.execute(ADD_PHONE, []).map_err(io_err)?;
+        }
+        Ok(())
     }
 
     /// Puts every row that was handed to a bot back to waiting: the process
@@ -479,7 +494,8 @@ impl SqliteStore {
                         0u64,
                         now.0,
                         0i64,
-                        State::Done.as_str()
+                        State::Done.as_str(),
+                        None::<String>
                     ],
                 )
                 .map_err(io_err)?;
@@ -510,7 +526,8 @@ impl Inbox for SqliteStore {
                         m.at,
                         now.0,
                         mark,
-                        State::Waiting.as_str()
+                        State::Waiting.as_str(),
+                        m.phone
                     ],
                 )
                 .map_err(io_err)?;
@@ -546,6 +563,7 @@ impl Inbox for SqliteStore {
                             message_id: r.get(3)?,
                             customer: r.get(4)?,
                             business: r.get(5)?,
+                            phone: r.get(9)?,
                             text: r.get(6)?,
                             at: r.get(7)?,
                         },
@@ -561,9 +579,6 @@ impl Inbox for SqliteStore {
         &self,
         row_id: InboxRowId,
         session: &SessionId,
-        // shortcut: the customer is never moved from an old id yet; W0b moves them here, inside
-        // this transaction, before the log is read.
-        _formerly: Option<&SessionId>,
         now: Timestamp,
     ) -> Result<Claim, StoreError> {
         let mut conn = self.conn.lock().await;
@@ -721,6 +736,7 @@ mod tests {
             bot: "sales".into(),
             message_id: id.into(),
             customer: "420777123456".into(),
+            phone: Some("420777123456".into()),
             business: "111".into(),
             text: text.into(),
             at: 1_700_000_000,
@@ -849,10 +865,7 @@ mod tests {
         let log = Log::new();
         store.receive(&[msg("m1", "hi")], NOW).await.unwrap();
         let id = ids(&store).await[0];
-        assert_eq!(
-            store.claim(id, &log.sid, None, NOW).await.unwrap(),
-            Claim::Run
-        );
+        assert_eq!(store.claim(id, &log.sid, NOW).await.unwrap(), Claim::Run);
         assert_eq!(state(&store, id).await, (State::Queued, None));
         assert!(ids(&store).await.is_empty(), "handed over, so not waiting");
     }
@@ -866,10 +879,7 @@ mod tests {
             let store = open(&path);
             store.receive(&[msg("m1", "hi")], NOW).await.unwrap();
             let id = ids(&store).await[0];
-            assert_eq!(
-                store.claim(id, &log.sid, None, NOW).await.unwrap(),
-                Claim::Run
-            );
+            assert_eq!(store.claim(id, &log.sid, NOW).await.unwrap(), Claim::Run);
             // The turn ran and replied; serve stopped before Graph's answer was recorded.
             log.answered(&store, "hi", "hello").await;
             id
@@ -877,14 +887,14 @@ mod tests {
         let store = open(&path);
         assert_eq!(store.requeue_inbox().await.unwrap(), 1);
         assert_eq!(
-            store.claim(id, &log.sid, None, NOW).await.unwrap(),
+            store.claim(id, &log.sid, NOW).await.unwrap(),
             Claim::Resend {
                 text: "hello".into()
             }
         );
         store.settle(id, Sent::Delivered).await.unwrap();
         assert_eq!(state(&store, id).await, (State::Done, None));
-        assert!(store.claim(id, &log.sid, None, NOW).await.is_err(), "done");
+        assert!(store.claim(id, &log.sid, NOW).await.is_err(), "done");
     }
 
     #[tokio::test]
@@ -897,10 +907,7 @@ mod tests {
             .await
             .unwrap();
         let id = ids(&store).await[0];
-        assert_eq!(
-            store.claim(id, &log.sid, None, NOW).await.unwrap(),
-            Claim::Run
-        );
+        assert_eq!(store.claim(id, &log.sid, NOW).await.unwrap(), Claim::Run);
         log.turn(
             &store,
             vec![
@@ -926,7 +933,7 @@ mod tests {
         .await;
         store.requeue_inbox().await.unwrap();
         assert_eq!(
-            store.claim(id, &log.sid, None, NOW).await.unwrap(),
+            store.claim(id, &log.sid, NOW).await.unwrap(),
             Claim::GaveUp(GaveUp::AlreadyActed)
         );
         assert_eq!(
@@ -950,10 +957,7 @@ mod tests {
             .unwrap();
         let rows = ids(&store).await;
         for id in &rows {
-            assert_eq!(
-                store.claim(*id, &log.sid, None, NOW).await.unwrap(),
-                Claim::Run
-            );
+            assert_eq!(store.claim(*id, &log.sid, NOW).await.unwrap(), Claim::Run);
         }
         log.answered(&store, "second", "to the second").await;
         replied(&store, &log, "to the second", Sent::Delivered).await;
@@ -962,7 +966,7 @@ mod tests {
 
         store.requeue_inbox().await.unwrap();
         assert_eq!(
-            store.claim(rows[0], &log.sid, None, NOW).await.unwrap(),
+            store.claim(rows[0], &log.sid, NOW).await.unwrap(),
             Claim::GaveUp(GaveUp::Overtaken)
         );
     }
@@ -976,15 +980,12 @@ mod tests {
         let mut log = Log::new();
         store.receive(&[msg("m1", "ok")], NOW).await.unwrap();
         let first = ids(&store).await[0];
-        assert_eq!(
-            store.claim(first, &log.sid, None, NOW).await.unwrap(),
-            Claim::Run
-        );
+        assert_eq!(store.claim(first, &log.sid, NOW).await.unwrap(), Claim::Run);
         store.receive(&[msg("m2", "ok")], NOW).await.unwrap();
         let second = ids(&store).await[0];
         log.answered(&store, "ok", "one").await;
         assert_eq!(
-            store.claim(second, &log.sid, None, NOW).await.unwrap(),
+            store.claim(second, &log.sid, NOW).await.unwrap(),
             Claim::Run
         );
         log.answered(&store, "ok", "two").await;
@@ -1010,14 +1011,11 @@ mod tests {
         let mut log = Log::new();
         store.receive(&[msg("m1", "ok")], NOW).await.unwrap();
         let first = ids(&store).await[0];
-        assert_eq!(
-            store.claim(first, &log.sid, None, NOW).await.unwrap(),
-            Claim::Run
-        );
+        assert_eq!(store.claim(first, &log.sid, NOW).await.unwrap(), Claim::Run);
         store.receive(&[msg("m2", "ok")], NOW).await.unwrap();
         let second = ids(&store).await[0];
         assert_eq!(
-            store.claim(second, &log.sid, None, NOW).await.unwrap(),
+            store.claim(second, &log.sid, NOW).await.unwrap(),
             Claim::Run
         );
         log.answered(&store, "ok", "one").await;
@@ -1026,7 +1024,7 @@ mod tests {
 
         store.requeue_inbox().await.unwrap();
         assert_eq!(
-            store.claim(second, &log.sid, None, NOW).await.unwrap(),
+            store.claim(second, &log.sid, NOW).await.unwrap(),
             Claim::GaveUp(GaveUp::AlreadyActed)
         );
         assert_eq!(
@@ -1045,22 +1043,19 @@ mod tests {
         let mut log = Log::new();
         store.receive(&[msg("m1", "ok")], NOW).await.unwrap();
         let first = ids(&store).await[0];
-        assert_eq!(
-            store.claim(first, &log.sid, None, NOW).await.unwrap(),
-            Claim::Run
-        );
+        assert_eq!(store.claim(first, &log.sid, NOW).await.unwrap(), Claim::Run);
         log.answered(&store, "ok", "one").await;
         replied(&store, &log, "one", Sent::Delivered).await;
         store.receive(&[msg("m2", "ok")], NOW).await.unwrap();
         let second = ids(&store).await[0];
         assert_eq!(
-            store.claim(second, &log.sid, None, NOW).await.unwrap(),
+            store.claim(second, &log.sid, NOW).await.unwrap(),
             Claim::Run
         );
 
         store.requeue_inbox().await.unwrap();
         assert_eq!(
-            store.claim(second, &log.sid, None, NOW).await.unwrap(),
+            store.claim(second, &log.sid, NOW).await.unwrap(),
             Claim::Run
         );
     }
@@ -1074,14 +1069,11 @@ mod tests {
         store.receive(&[msg("m1", "hi")], NOW).await.unwrap();
         let id = ids(&store).await[0];
         for _ in 0..3 {
-            assert_eq!(
-                store.claim(id, &log.sid, None, NOW).await.unwrap(),
-                Claim::Run
-            );
+            assert_eq!(store.claim(id, &log.sid, NOW).await.unwrap(), Claim::Run);
             store.requeue_inbox().await.unwrap();
         }
         assert_eq!(
-            store.claim(id, &log.sid, None, NOW).await.unwrap(),
+            store.claim(id, &log.sid, NOW).await.unwrap(),
             Claim::GaveUp(GaveUp::TooManyTries)
         );
         assert_eq!(
@@ -1102,12 +1094,12 @@ mod tests {
         let almost = Timestamp(NOW.0 + DAY_MS - 1);
         let other = SessionId("sales/whatsapp/420777000001".into());
         assert_eq!(
-            store.claim(rows[0], &other, None, almost).await.unwrap(),
+            store.claim(rows[0], &other, almost).await.unwrap(),
             Claim::Run
         );
         assert_eq!(
             store
-                .claim(rows[1], &log.sid, None, Timestamp(NOW.0 + DAY_MS))
+                .claim(rows[1], &log.sid, Timestamp(NOW.0 + DAY_MS))
                 .await
                 .unwrap(),
             Claim::GaveUp(GaveUp::TooOld)
@@ -1125,14 +1117,14 @@ mod tests {
             .unwrap();
         let rows = ids(&store).await;
         assert_eq!(
-            store.claim(rows[0], &log.sid, None, NOW).await.unwrap(),
+            store.claim(rows[0], &log.sid, NOW).await.unwrap(),
             Claim::Run
         );
         log.answered(&store, "hi", "hello").await;
         replied(&store, &log, "hello", Sent::Delivered).await;
         let later = Timestamp(NOW.0 + DAY_MS);
         assert_eq!(
-            store.claim(rows[1], &log.sid, None, later).await.unwrap(),
+            store.claim(rows[1], &log.sid, later).await.unwrap(),
             Claim::GaveUp(GaveUp::TooOld)
         );
 
@@ -1159,12 +1151,50 @@ mod tests {
         let log = Log::new();
         store.receive(&[msg("m1", "hi")], NOW).await.unwrap();
         let id = ids(&store).await[0];
-        store.claim(id, &log.sid, None, NOW).await.unwrap();
+        store.claim(id, &log.sid, NOW).await.unwrap();
         let dump = open(&path);
         assert!(ids(&dump).await.is_empty());
         assert_eq!(state(&store, id).await, (State::Queued, None));
         assert_eq!(dump.requeue_inbox().await.unwrap(), 1);
         assert_eq!(ids(&store).await, [id]);
+    }
+
+    /// A store file from before W0c has an inbox with no `phone` column.
+    /// Opening it adds the column, and a row stored then reads back with no
+    /// number.
+    #[tokio::test]
+    async fn an_inbox_from_before_gains_the_phone_column() {
+        let dir = tempfile::tempdir().expect("a dir");
+        let path = dir.path().join("t.sqlite");
+        {
+            let conn = rusqlite::Connection::open(&path).expect("a file");
+            conn.execute_batch(
+                "CREATE TABLE inbox (
+                     id INTEGER PRIMARY KEY, platform TEXT NOT NULL, bot TEXT NOT NULL,
+                     message_id TEXT NOT NULL, customer TEXT NOT NULL, business TEXT NOT NULL,
+                     text TEXT NOT NULL, at INTEGER NOT NULL, received INTEGER NOT NULL,
+                     log_mark INTEGER NOT NULL, state TEXT NOT NULL, why TEXT,
+                     tries INTEGER NOT NULL DEFAULT 0, turn_event INTEGER,
+                     UNIQUE (platform, message_id)
+                 );
+                 INSERT INTO inbox (platform, bot, message_id, customer, business, text, at,
+                                    received, log_mark, state)
+                 VALUES ('whatsapp', 'sales', 'm0', '420777123456', '111', 'old', 1, 1, 0,
+                         'waiting');",
+            )
+            .expect("the old inbox");
+        }
+        let store = open(&path);
+        let rows = store.waiting("whatsapp", "sales", None, 10).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].message.phone, None);
+        store.receive(&[msg("m1", "new")], NOW).await.unwrap();
+        let rows = store.waiting("whatsapp", "sales", None, 10).await.unwrap();
+        assert_eq!(rows[1].message, msg("m1", "new"));
+        drop(store);
+        // Opening it again finds the column and adds nothing.
+        let store = open(&path);
+        assert_eq!(ids(&store).await.len(), 2);
     }
 
     #[tokio::test]
@@ -1191,7 +1221,7 @@ mod tests {
         let mut log = Log::new();
         store.receive(&[msg("m1", "1")], NOW).await.unwrap();
         let id = ids(&store).await[0];
-        store.claim(id, &log.sid, None, NOW).await.unwrap();
+        store.claim(id, &log.sid, NOW).await.unwrap();
         log.turn(
             &store,
             vec![
@@ -1213,7 +1243,7 @@ mod tests {
         .await;
         store.requeue_inbox().await.unwrap();
         assert_eq!(
-            store.claim(id, &log.sid, None, NOW).await.unwrap(),
+            store.claim(id, &log.sid, NOW).await.unwrap(),
             Claim::Resend {
                 text: "On we go".into()
             }
@@ -1230,7 +1260,7 @@ mod tests {
             .await
             .unwrap();
         let rows = ids(&store).await;
-        store.claim(rows[0], &log.sid, None, NOW).await.unwrap();
+        store.claim(rows[0], &log.sid, NOW).await.unwrap();
         log.answered(&store, "a", "to a").await;
         replied(&store, &log, "to a", Sent::Abandoned).await;
         assert_eq!(
@@ -1238,11 +1268,11 @@ mod tests {
             (State::GaveUp, Some(GaveUp::ReplyNotDelivered))
         );
 
-        store.claim(rows[1], &log.sid, None, NOW).await.unwrap();
+        store.claim(rows[1], &log.sid, NOW).await.unwrap();
         log.answered(&store, "b", "to b").await;
         store.requeue_inbox().await.unwrap();
         assert!(matches!(
-            store.claim(rows[1], &log.sid, None, NOW).await.unwrap(),
+            store.claim(rows[1], &log.sid, NOW).await.unwrap(),
             Claim::Resend { .. }
         ));
         store.settle(rows[1], Sent::Abandoned).await.unwrap();

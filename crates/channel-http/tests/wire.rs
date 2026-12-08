@@ -672,7 +672,6 @@ impl Inbox for MemoryInbox {
         &self,
         row: InboxRowId,
         _session: &SessionId,
-        _formerly: Option<&SessionId>,
         _now: Timestamp,
     ) -> Result<Claim, StoreError> {
         let mut rows = self.rows.lock().unwrap();
@@ -735,7 +734,6 @@ fn whatsapp_answering(
         Account {
             access_token: "acme-graph-token".into(),
             app_secret: WA_SECRET.into(),
-            session_salt: "acme-salt".into(),
         },
         vec![
             Number {
@@ -755,6 +753,10 @@ fn whatsapp_answering(
     )
 }
 
+/// The test customer's business-scoped id, as Meta sends it beside their
+/// number (WhatsApp plan, N14).
+const CUSTOMER_ID: &str = "US.13491208655302741918";
+
 fn delivery(id: &str, at: &str, text: &str) -> String {
     delivery_to("111", id, at, text)
 }
@@ -764,7 +766,7 @@ fn delivery_to(number: &str, id: &str, at: &str, text: &str) -> String {
         "entry": [{ "changes": [{ "value": {
             "metadata": { "phone_number_id": number },
             "messages": [{
-                "from": "15551234567", "id": id, "timestamp": at,
+                "from": "15551234567", "from_user_id": CUSTOMER_ID, "id": id, "timestamp": at,
                 "type": "text", "text": { "body": text },
             }],
         }}]}],
@@ -861,9 +863,9 @@ async fn a_batch_is_enqueued_in_timestamp_order() {
         "entry": [{ "changes": [{ "value": {
             "metadata": { "phone_number_id": "111" },
             "messages": [
-                { "from": "15551234567", "id": "b", "timestamp": "1700000002",
+                { "from": "15551234567", "from_user_id": CUSTOMER_ID, "id": "b", "timestamp": "1700000002",
                   "type": "text", "text": { "body": "second" } },
-                { "from": "15551234567", "id": "a", "timestamp": "1700000001",
+                { "from": "15551234567", "from_user_id": CUSTOMER_ID, "id": "a", "timestamp": "1700000001",
                   "type": "text", "text": { "body": "first" } },
             ],
         }}]}],
@@ -942,7 +944,8 @@ async fn messages_stored_before_start_are_handed_over_with_a_reply_route() {
         platform: "whatsapp".into(),
         bot: "acme".into(),
         message_id: id.into(),
-        customer: "15551234567".into(),
+        customer: CUSTOMER_ID.into(),
+        phone: Some("15551234567".into()),
         business: "111".into(),
         text: text.into(),
         at: 1_700_000_000,
@@ -1382,7 +1385,7 @@ async fn a_delivered_reply_marks_its_message_done() {
         inbox.replied(),
         [(
             "acme".to_string(),
-            "15551234567".to_string(),
+            CUSTOMER_ID.to_string(),
             "What is it about?".to_string(),
             Sent::Delivered
         )]

@@ -195,7 +195,7 @@ async fn send_replies(
             .replied(
                 endpoint.name(),
                 &bot,
-                &reply_to.to,
+                &reply_to.user,
                 &session,
                 &out.reply.text,
                 sent,
@@ -261,7 +261,8 @@ pub(crate) async fn delivery(serve: &Arc<Serve>, request: &Request, peer: Socket
             platform: endpoint.name().to_string(),
             bot: a.bot.clone(),
             message_id: a.message_id.clone(),
-            customer: a.reply_to.to.clone(),
+            customer: a.reply_to.user.clone(),
+            phone: a.reply_to.phone.clone(),
             business: a.reply_to.from.clone(),
             text: a.text.clone(),
             at: a.at,

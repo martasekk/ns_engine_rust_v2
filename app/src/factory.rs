@@ -388,7 +388,6 @@ fn whatsapp_account(set: &[BotConfig]) -> Result<Option<WhatsAppSetup>, StartupE
         Ok(nschannel_http::whatsapp::Account {
             access_token: secret(&cfg.access_token_env)?,
             app_secret: secret(&cfg.app_secret_env)?,
-            session_salt: secret(&cfg.session_salt_env)?,
         })
     })();
     Ok(Some((account, numbers)))
@@ -1197,14 +1196,12 @@ mod tests {
         let up = format!("{}_{}", scope, ids.join("_")).to_uppercase();
         std::env::set_var(format!("NS_TEST_WA_TOKEN_{up}"), "a-graph-token");
         std::env::set_var(format!("NS_TEST_WA_SECRET_{up}"), "an-app-secret");
-        std::env::set_var(format!("NS_TEST_WA_SALT_{up}"), "a-salt");
         for (bot, (id, number)) in set.iter_mut().zip(accounts) {
             assert_eq!(&bot.id, id, "the fixture keeps the order it was given");
             bot.app.whatsapp = Some(crate::config::WhatsAppSection {
                 phone_number_id: String::new(),
                 access_token_env: format!("NS_TEST_WA_TOKEN_{up}"),
                 app_secret_env: format!("NS_TEST_WA_SECRET_{up}"),
-                session_salt_env: format!("NS_TEST_WA_SALT_{up}"),
                 graph_version: "v21.0".into(),
             });
             bot.whatsapp_numbers = vec![(*number).to_string()];
@@ -1510,16 +1507,12 @@ mod tests {
     fn each_whatsapp_number_reaches_its_bot() {
         let root = tempfile::tempdir().expect("tempdir");
         // Variables no other test touches, so this cannot race one.
-        for env in [
-            "NS_TEST_S3C_WA_TOKEN",
-            "NS_TEST_S3C_WA_SECRET",
-            "NS_TEST_S3C_WA_SALT",
-        ] {
+        for env in ["NS_TEST_S3C_WA_TOKEN", "NS_TEST_S3C_WA_SECRET"] {
             std::env::set_var(env, "a-secret");
         }
         let config = "[whatsapp]\naccess_token_env = \"NS_TEST_S3C_WA_TOKEN\"\n\
              app_secret_env = \"NS_TEST_S3C_WA_SECRET\"\n\
-             session_salt_env = \"NS_TEST_S3C_WA_SALT\"\n\
+             \
              [[bots]]\nid = \"sales\"\nwhatsapp_numbers = [\"1111\", \"3333\"]\n\
              [[bots]]\nid = \"returns\"\nweb = false\nwhatsapp_numbers = [\"2222\"]\n\
              [[bots]]\nid = \"site\"\n";
