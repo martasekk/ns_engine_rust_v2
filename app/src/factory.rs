@@ -319,8 +319,8 @@ pub(crate) fn shard_platforms(
     };
     let adapter = nschannel_http::whatsapp::WhatsApp::new(account, numbers, verify_token)
         .with_graph_version(graph_version);
-    // shortcut: `[http] seen_path` is no longer read here; the inbox de-duplicates. D7 seeds the
-    // inbox from that file once, so a message it remembers is not run again.
+    // `[http] seen_path` is not read here: the inbox de-duplicates, and serve seeds it from that
+    // file once (`serve::seed_from_seen_file`), so a message the file remembers is not run again.
     Ok(Platforms {
         endpoints: vec![nschannel_http::PlatformEndpoint::new(
             Arc::new(adapter),

@@ -110,23 +110,40 @@ pub(crate) async fn serve_shard(mut set: Vec<bots::BotConfig>, max_requests: Opt
         Ok(store) => Arc::new(store),
         Err(e) => e.exit(),
     };
+    // The answered ids the old seen file remembers, once, before the webhook can take a message
+    // (WhatsApp plan D7): a redelivery of one of them is then a retry and not a new message.
+    match seed_from_seen_file(&sqlite, &process.app.http.seen_path).await {
+        Ok(0) => {}
+        Ok(seeded) => eprintln!(
+            "ns-app serve: {seeded} answered message ids from {} are now in the store's inbox; \
+             the file is no longer read and can be deleted",
+            process.app.http.seen_path.trim()
+        ),
+        Err(e) => factory::StartupError::Serve(format!(
+            "cannot seed the inbox from {}: {e}",
+            process.app.http.seen_path.trim()
+        ))
+        .exit(),
+    }
     let store: Arc<dyn nscore::MemoryStore> = sqlite.clone();
-    let inbox: Arc<dyn nscore::Inbox> = sqlite;
+    let inbox: Arc<dyn nscore::Inbox> = sqlite.clone();
     // The platforms this shard answers webhooks for, read while the ports are still free. A
     // number claimed twice stops the start; a WhatsApp account not finished yet only keeps its
     // webhook closed, said here, and everything else serves (S5 review).
-    let platforms = match factory::shard_platforms(&set, &process.app.http, inbox) {
-        Ok(platforms) => {
-            if let Some(why) = &platforms.whatsapp_closed {
-                eprintln!(
-                    "ns-app serve: WhatsApp is not answered yet: {why}. Every other way in \
-                     serves; finish the setup and restart to open the webhook."
-                );
+    let (platforms, whatsapp_closed) =
+        match factory::shard_platforms(&set, &process.app.http, inbox) {
+            Ok(platforms) => {
+                if let Some(why) = &platforms.whatsapp_closed {
+                    eprintln!(
+                        "ns-app serve: WhatsApp is not answered yet: {why}. Every other way in \
+                         serves; finish the setup and restart to open the webhook."
+                    );
+                }
+                let closed = platforms.whatsapp_closed.is_some();
+                (platforms.endpoints, closed)
             }
-            platforms.endpoints
-        }
-        Err(e) => e.exit(),
-    };
+            Err(e) => e.exit(),
+        };
     // The catalogue's keys, also while the ports are free, so a missing key
     // is refused by name instead of failing a build below. One `[datastore]`
     // serves every bot.
@@ -215,8 +232,17 @@ pub(crate) async fn serve_shard(mut set: Vec<bots::BotConfig>, max_requests: Opt
     }
     // The webhook's pumps, once every engine runs: one per bot, from the inbox to its queue. A
     // message stored meanwhile waits in the inbox (WhatsApp plan D5).
-    for endpoint in &platforms {
-        endpoint.start(hub.clone(), set.iter().map(|b| b.id.clone()).collect());
+    let bots: Vec<String> = set.iter().map(|b| b.id.clone()).collect();
+    match start_pumps(&sqlite, &platforms, &hub, &bots).await {
+        Ok(0) => {}
+        Ok(taken) => eprintln!(
+            "whatsapp: {taken} messages were taken but not finished before the last stop; they \
+             wait again"
+        ),
+        Err(e) => factory::StartupError::Serve(format!("cannot requeue the inbox: {e}")).exit(),
+    }
+    if whatsapp_closed {
+        log_waiting(sqlite.as_ref(), &set).await;
     }
     let ids: Vec<&str> = set.iter().map(|b| b.id.as_str()).collect();
     println!(
@@ -241,6 +267,70 @@ pub(crate) async fn serve_shard(mut set: Vec<bots::BotConfig>, max_requests: Opt
 fn open_channel(hub: &nschannel_hub::Hub, bot: &str) -> Option<Arc<dyn nscore::Channel>> {
     let channel = hub.open(bot)?;
     Some(channel as Arc<dyn nscore::Channel>)
+}
+
+/// The platform whose messages the old seen file and the waiting count are about: the only one.
+const WHATSAPP: &str = "whatsapp";
+
+/// Seeds the inbox from `[http] seen_path`, the file of answered message ids the inbox replaced:
+/// its ids become done rows, so a redelivery of one is not run again. Only when the file exists
+/// and the inbox is empty (the store checks); after that the inbox knows more than the file.
+/// How many ids were stored.
+async fn seed_from_seen_file(
+    sqlite: &nsmemory_sqlite::SqliteStore,
+    seen_path: &str,
+) -> Result<usize, nscore::StoreError> {
+    let path = seen_path.trim();
+    if path.is_empty() || !std::path::Path::new(path).is_file() {
+        return Ok(0);
+    }
+    let ids = nschannel_http::SeenIds::open(path).ids();
+    sqlite
+        .seed_inbox(WHATSAPP, &ids, nscore::Timestamp(nscore::now_ms()))
+        .await
+}
+
+/// Starts the webhook's pumps, once every engine runs. First the messages the last run took but
+/// did not finish wait again (the inbox's `queued` rows: their pump stopped with the process),
+/// so the pumps pick them up; then one pump per bot per platform. How many waited again.
+async fn start_pumps(
+    sqlite: &nsmemory_sqlite::SqliteStore,
+    platforms: &[Arc<nschannel_http::PlatformEndpoint>],
+    hub: &Arc<nschannel_hub::Hub>,
+    bots: &[String],
+) -> Result<usize, nscore::StoreError> {
+    let taken = sqlite.requeue_inbox().await?;
+    for endpoint in platforms {
+        endpoint.start(hub.clone(), bots.to_vec());
+    }
+    Ok(taken)
+}
+
+/// With the WhatsApp webhook closed nothing answers what its inbox holds, so serve says how much
+/// waits there. Counted up to [`COUNTED`] per bot: past that the number is a backlog either way.
+async fn log_waiting(inbox: &dyn nscore::Inbox, set: &[bots::BotConfig]) {
+    const COUNTED: usize = 10_000;
+    let mut waiting = 0;
+    let mut at_least = false;
+    for bot in set.iter().filter(|b| !b.whatsapp_numbers.is_empty()) {
+        match inbox.waiting(WHATSAPP, &bot.id, None, COUNTED).await {
+            Ok(rows) => {
+                at_least |= rows.len() >= COUNTED;
+                waiting += rows.len();
+            }
+            Err(e) => {
+                eprintln!("whatsapp: cannot count the messages waiting in the inbox: {e}");
+                return;
+            }
+        }
+    }
+    if waiting > 0 {
+        let more = if at_least { "at least " } else { "" };
+        eprintln!(
+            "whatsapp: {more}{waiting} messages wait in the inbox; they are answered once the \
+             webhook opens"
+        );
+    }
 }
 
 /// Why `serve` stopped.
@@ -318,6 +408,9 @@ fn http_config(cfg: &crate::config::HttpSection) -> nschannel_http::HttpConfig {
         },
     }
 }
+
+#[cfg(test)]
+mod restart;
 
 #[cfg(test)]
 mod tests {
