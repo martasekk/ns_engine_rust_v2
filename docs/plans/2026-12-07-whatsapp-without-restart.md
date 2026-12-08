@@ -39,6 +39,15 @@ To N1-N13 (7 Dec, after the revision): **"Yes, all of them".** Every recommended
 including the two further changed assertions of N4, the `deny.toml` as its own small task (N11) and the research
 pass on Meta's sender ids before W0c is built (N13).
 
+While building (8 Dec):
+- **D3:** `GaveUp::ALL`, `as_str` and `parse` stay in `core` (not private code in D4). Their words are stored and
+  never renamed.
+- **D4:** queued rows go back to waiting only when serve asks (`SqliteStore::requeue_inbox`, called by serve at
+  start, D7), not when the store opens, because other commands open the live file.
+
+Known limit of D4/D5 as approved: a row whose turn failed stays queued until the next restart. In normal
+running a failed turn is not retried, and each `replied` of that conversation reads from that row on.
+
 ## 1. Where customer data can be lost today (research, checked against the code 7 Dec)
 
 1. **Stored data survives crashes, but a turn can be saved in half.** `SqliteStore::open`
@@ -634,7 +643,7 @@ Q1-Q6 are answered (section 0). N1-N13 came with the revision; the owner took ev
   `a_graph_error_is_reported_rather_than_swallowed`; the `whatsapp()` helper in `wire.rs:579-594` (D5, W1); the
   salt in `whatsapp.rs:294-299`, `factory.rs:1209` and `:1503`.
 - **Untouched:** the four `SeenIds` tests; the fitness tests; `two_bots_numbers_give_one_customer_one_subject`.
-- **Added:** about 62. D1 2, D2 2, D3 1, D4 11, D5 4, D6 3, D7 3, W0a 3, W0b 8, W0c 2, W0d 2, W1 6, W2 3,
+- **Added:** about 62. D1 2, D2 2, D3 2, D4 15, D5 4, D6 3, D7 3, W0a 3, W0b 8, W0c 2, W0d 2, W1 6, W2 3,
   W3 about 8, W4 4.
 
 ## 8. The review (7 Dec) and what the spec now does
