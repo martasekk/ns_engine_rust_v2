@@ -145,7 +145,7 @@ impl PlatformEndpoint {
                     eprintln!(
                         "http: {}: reply to session {} failed ({e}); attempt {} of {SEND_ATTEMPTS}",
                         self.name(),
-                        session.0,
+                        session.masked(),
                         attempt,
                     );
                     // Linear and short. The platform's own rate limit is the
@@ -159,7 +159,7 @@ impl PlatformEndpoint {
                         "http: {}: giving up on a reply to session {} after {SEND_ATTEMPTS} \
                          attempts ({e}); it is in the log only",
                         self.name(),
-                        session.0,
+                        session.masked(),
                     );
                     return Sent::Abandoned;
                 }
@@ -206,7 +206,7 @@ async fn send_replies(
                 "http: {}: could not record a reply on session {} ({e}); its message is sent \
                  again after a restart",
                 endpoint.name(),
-                session.0,
+                session.masked(),
             );
         }
     }

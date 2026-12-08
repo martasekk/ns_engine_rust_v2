@@ -6,6 +6,27 @@ pub struct EventId(pub u64);
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SessionId(pub String);
 
+impl SessionId {
+    /// The id as a log line prints it (WhatsApp plan, Q2): a last segment of
+    /// 8 or more digits, a customer's phone number, shows as `…` and its
+    /// last 4 digits. Any other id prints whole. The full id stays in the
+    /// store.
+    pub fn masked(&self) -> String {
+        let (head, last) = match self.0.rsplit_once('/') {
+            Some((head, last)) => (Some(head), last),
+            None => (None, self.0.as_str()),
+        };
+        if last.len() < 8 || !last.bytes().all(|b| b.is_ascii_digit()) {
+            return self.0.clone();
+        }
+        let tail = &last[last.len() - 4..];
+        match head {
+            Some(head) => format!("{head}/…{tail}"),
+            None => format!("…{tail}"),
+        }
+    }
+}
+
 /// Unix milliseconds.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Timestamp(pub u64);
@@ -558,5 +579,30 @@ mod tests {
     fn a_grade_without_issues_defaults_to_empty() {
         let g: Grade = serde_json::from_str(r#"{"ok":true}"#).unwrap();
         assert!(g.ok && g.issues.is_empty());
+    }
+
+    #[test]
+    fn a_number_is_shown_by_its_last_four_digits() {
+        let sid = SessionId("sales/whatsapp/420777123456".into());
+        assert_eq!(sid.masked(), "sales/whatsapp/…3456");
+        assert_eq!(SessionId("12345678".into()).masked(), "…5678");
+    }
+
+    #[test]
+    fn a_web_session_is_shown_whole() {
+        let sid = SessionId("sales/web/9f2c4a1e".into());
+        assert_eq!(sid.masked(), "sales/web/9f2c4a1e");
+    }
+
+    #[test]
+    fn a_short_or_mixed_subject_is_shown_whole() {
+        for id in [
+            "sales/whatsapp/1234567",
+            "sales/whatsapp/42077712345a",
+            "sales/whatsapp/",
+            "sales/whatsapp/+420777123456",
+        ] {
+            assert_eq!(SessionId(id.into()).masked(), id);
+        }
     }
 }

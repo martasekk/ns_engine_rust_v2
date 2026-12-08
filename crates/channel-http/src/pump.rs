@@ -211,7 +211,7 @@ async fn pump(endpoint: Arc<PlatformEndpoint>, hub: Arc<Hub>, bot: String, wake:
                 Ok(Claim::GaveUp(why)) => eprintln!(
                     "http: {platform}: gave up message {} on session {} ({})",
                     message.message_id,
-                    conversation.session.0,
+                    conversation.session.masked(),
                     why.as_str()
                 ),
                 Err(e) => {
