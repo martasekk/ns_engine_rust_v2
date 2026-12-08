@@ -1392,6 +1392,54 @@ async fn a_delivered_reply_marks_its_message_done() {
     );
 }
 
+/// WhatsApp plan N14 (W0c). A customer Meta sends no number for, only their
+/// business-scoped id: the webhook stores the message, the pump hands it to
+/// the bot under the id, the reply goes to the id (`recipient`, no `to`), and
+/// the inbox is told the id.
+#[tokio::test]
+async fn a_customer_without_a_number_is_stored_run_and_answered_by_their_id() {
+    let inbox = Arc::new(MemoryInbox::default());
+    let (endpoint, transport) = whatsapp_with(inbox.clone());
+    let (http, _hub, opened) = bound(vec![endpoint]).await;
+    let body = serde_json::json!({
+        "entry": [{ "changes": [{ "value": {
+            "metadata": { "phone_number_id": "111" },
+            "messages": [{
+                "from_user_id": CUSTOMER_ID, "id": "wamid.nonumber",
+                "timestamp": "1700000000", "type": "text", "text": { "body": "hello" },
+            }],
+        }}]}],
+    })
+    .to_string();
+    let (status, _) = request(
+        http.local_addr(),
+        &post("/hooks/whatsapp", &signature(WA_SECRET, &body), &body),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let incoming = bot_recv(&opened.acme).await;
+    assert_eq!(incoming.session.0, format!("acme/whatsapp/{CUSTOMER_ID}"));
+    opened
+        .acme
+        .send(&incoming.session, "hi")
+        .await
+        .expect("send");
+    until("the reply recorded", || !inbox.replied().is_empty()).await;
+    let sent = transport.sent();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].1["recipient"], CUSTOMER_ID);
+    assert!(sent[0].1.get("to").is_none(), "{}", sent[0].1);
+    assert_eq!(
+        inbox.replied(),
+        [(
+            "acme".to_string(),
+            CUSTOMER_ID.to_string(),
+            "hi".to_string(),
+            Sent::Delivered
+        )]
+    );
+}
+
 /// WhatsApp plan D6. A message whose turn already replied before a restart
 /// is not run again: its saved reply goes to the customer, and the inbox is
 /// told it went.
