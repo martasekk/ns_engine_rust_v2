@@ -25,13 +25,25 @@ use crate::platform::ReplyTo;
 const BATCH: usize = 32;
 /// How long a pump waits before it reads again after the inbox failed it.
 const AFTER_A_FAILURE: Duration = Duration::from_secs(1);
+/// How long an answered message is kept after it arrived: Meta retries a
+/// delivery for up to seven days, and a retry must still find its row.
+const KEEP_DONE_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+/// How often answered messages past that are deleted.
+const TRIM_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 
 impl PlatformEndpoint {
     /// Starts one pump per bot, each handing that bot's waiting rows to its
     /// queue in `hub`. Call it once the bots' queues are open and their
     /// engines run: a pump started earlier would fill a queue nobody drains.
-    /// A bot that already has a pump is skipped.
+    /// A bot that already has a pump is skipped. The first call also starts
+    /// the daily trim of answered messages.
     pub fn start(self: &Arc<Self>, hub: Arc<Hub>, bots: Vec<String>) {
+        if !self
+            .trimming
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            tokio::spawn(trim(self.clone(), hub.clone()));
+        }
         let mut pumps = self.pumps();
         for bot in bots {
             if pumps.contains_key(&bot) {
@@ -82,6 +94,34 @@ async fn rest(hub: &Hub, wake: &Notify, until: Option<Duration>) -> bool {
     }
 }
 
+/// Deletes answered messages older than [`KEEP_DONE_MS`], now and once a
+/// day, until the shutdown. Messages given up are kept by the inbox.
+async fn trim(endpoint: Arc<PlatformEndpoint>, hub: Arc<Hub>) {
+    loop {
+        let cut = Timestamp(nscore::now_ms().saturating_sub(KEEP_DONE_MS));
+        match endpoint.inbox.trim(cut).await {
+            Ok(0) => {}
+            Ok(n) => eprintln!(
+                "http: {}: deleted {n} answered messages older than 7 days",
+                endpoint.name()
+            ),
+            Err(e) => eprintln!(
+                "http: {}: could not delete old answered messages ({e}); trying again tomorrow",
+                endpoint.name()
+            ),
+        }
+        let mut shutdown = Box::pin(hub.notified());
+        shutdown.as_mut().enable();
+        if hub.is_closed() {
+            return;
+        }
+        tokio::select! {
+            _ = &mut shutdown => return,
+            _ = tokio::time::sleep(TRIM_EVERY) => {}
+        }
+    }
+}
+
 async fn pump(endpoint: Arc<PlatformEndpoint>, hub: Arc<Hub>, bot: String, wake: Arc<Notify>) {
     let platform = endpoint.name().to_string();
     // The last row this pump is done with. Rows are read after it, so a row
@@ -126,7 +166,7 @@ async fn pump(endpoint: Arc<PlatformEndpoint>, hub: Arc<Hub>, bot: String, wake:
                 to: message.customer.clone(),
                 from: message.business.clone(),
             };
-            endpoint.ensure_reply_path(&hub, &conversation.session, &reply_to);
+            endpoint.ensure_reply_path(&hub, &bot, &conversation.session, &reply_to);
             let claim = endpoint
                 .inbox
                 .claim(
@@ -149,12 +189,25 @@ async fn pump(endpoint: Arc<PlatformEndpoint>, hub: Arc<Hub>, bot: String, wake:
                         return;
                     }
                 }
-                // shortcut: a saved reply is only logged; D6 sends it again.
-                Ok(Claim::Resend { .. }) => eprintln!(
-                    "http: {platform}: message {} on session {} was answered before; its reply \
-                     is not sent again yet",
-                    message.message_id, conversation.session.0
-                ),
+                Ok(Claim::Resend { text }) => {
+                    // Its turn ran and replied before serve stopped, and the
+                    // reply was never confirmed sent: the reply goes again,
+                    // the turn does not. Awaited, so it goes out before a
+                    // later message of the conversation is handed over.
+                    //
+                    // shortcut: the saved reply is its text; choices it drew
+                    // as numbered lines are not drawn again (elements are off
+                    // by default). Upgrade with a reply outbox that keeps the
+                    // reply whole.
+                    let sent = endpoint.send(&conversation.session, &reply_to, &text).await;
+                    if let Err(e) = endpoint.inbox.settle(row.id, sent).await {
+                        eprintln!(
+                            "http: {platform}: could not record the saved reply of message {} \
+                             ({e}); it is sent again after a restart",
+                            message.message_id
+                        );
+                    }
+                }
                 Ok(Claim::GaveUp(why)) => eprintln!(
                     "http: {platform}: gave up message {} on session {} ({})",
                     message.message_id,

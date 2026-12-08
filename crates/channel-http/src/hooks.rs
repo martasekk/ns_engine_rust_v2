@@ -27,11 +27,12 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use nschannel_hub::{Hub, SinkHandle};
-use nscore::{Inbox, InboxMessage, SessionId, Timestamp};
+use nscore::{Inbox, InboxMessage, Sent, SessionId, Timestamp};
 use tokio::sync::Notify;
 
 use crate::http::{Request, Response};
@@ -55,6 +56,8 @@ pub struct PlatformEndpoint {
     open: Mutex<HashMap<SessionId, ReplyPath>>,
     /// The wakeup of each bot's pump, made by `start`.
     pub(crate) pumps: Mutex<HashMap<String, Arc<Notify>>>,
+    /// Set once `start` has started the daily trim, so it runs once.
+    pub(crate) trimming: AtomicBool,
 }
 
 /// A session's way back to a platform: the sink the hub delivers into, and
@@ -77,6 +80,7 @@ impl PlatformEndpoint {
             inbox,
             open: Mutex::new(HashMap::new()),
             pumps: Mutex::new(HashMap::new()),
+            trimming: AtomicBool::new(false),
         })
     }
 
@@ -95,6 +99,7 @@ impl PlatformEndpoint {
     pub(crate) fn ensure_reply_path(
         self: &Arc<Self>,
         hub: &Arc<Hub>,
+        bot: &str,
         session: &SessionId,
         reply_to: &ReplyTo,
     ) {
@@ -117,39 +122,29 @@ impl PlatformEndpoint {
         );
         tokio::spawn(send_replies(
             self.clone(),
+            bot.to_string(),
             session.clone(),
             reply_to.clone(),
             replies,
         ));
     }
-}
 
-/// Everything a company's engine says on this conversation, sent back to the
-/// platform. The task ends when the sink is released, which is the idle
-/// sweep or the shard shutting down.
-async fn send_replies(
-    endpoint: Arc<PlatformEndpoint>,
-    session: SessionId,
-    reply_to: ReplyTo,
-    mut replies: tokio::sync::mpsc::Receiver<Arc<nschannel_hub::Outgoing>>,
-) {
-    while let Some(out) = replies.recv().await {
-        // Text only until the platform draws elements (chat-elements plan,
-        // CE-5): the reply with its choices as numbered lines and a form as
-        // the company's own "please send" line.
-        let text = out.reply.fallback_text(&out.labels);
+    /// One reply out over the platform's API, tried [`SEND_ATTEMPTS`] times.
+    /// `Abandoned` once the last attempt failed, logged; the engine's log
+    /// still has the reply.
+    pub(crate) async fn send(&self, session: &SessionId, reply_to: &ReplyTo, text: &str) -> Sent {
         let mut attempt = 1;
         loop {
-            match endpoint
+            match self
                 .platform
-                .reply(endpoint.transport.as_ref(), &reply_to, &text)
+                .reply(self.transport.as_ref(), reply_to, text)
                 .await
             {
-                Ok(()) => break,
+                Ok(()) => return Sent::Delivered,
                 Err(e) if attempt < SEND_ATTEMPTS => {
                     eprintln!(
                         "http: {}: reply to session {} failed ({e}); attempt {} of {SEND_ATTEMPTS}",
-                        endpoint.name(),
+                        self.name(),
                         session.0,
                         attempt,
                     );
@@ -160,17 +155,59 @@ async fn send_replies(
                     attempt += 1;
                 }
                 Err(e) => {
-                    // Logged and dropped, the way the hub drops a reply for
-                    // a window that has gone: the engine's log has it.
                     eprintln!(
                         "http: {}: giving up on a reply to session {} after {SEND_ATTEMPTS} \
                          attempts ({e}); it is in the log only",
-                        endpoint.name(),
+                        self.name(),
                         session.0,
                     );
-                    break;
+                    return Sent::Abandoned;
                 }
             }
+        }
+    }
+}
+
+/// Everything a company's engine says on this conversation, sent back to the
+/// platform, and each reply's end recorded in the inbox: the message it
+/// answers is done once the platform has it, or given up with it. The task
+/// ends when the sink is released, which is the idle sweep or the shard
+/// shutting down.
+async fn send_replies(
+    endpoint: Arc<PlatformEndpoint>,
+    bot: String,
+    session: SessionId,
+    reply_to: ReplyTo,
+    mut replies: tokio::sync::mpsc::Receiver<Arc<nschannel_hub::Outgoing>>,
+) {
+    while let Some(out) = replies.recv().await {
+        // Text only until the platform draws elements (chat-elements plan,
+        // CE-5): the reply with its choices as numbered lines and a form as
+        // the company's own "please send" line.
+        let text = out.reply.fallback_text(&out.labels);
+        let sent = endpoint.send(&session, &reply_to, &text).await;
+        // The inbox finds the message by the reply's own text, as its turn
+        // logged it (`Replied`), not by the lines drawn for the platform. A
+        // line the turn said along the way (`Said`) answers no message and
+        // marks nothing.
+        if let Err(e) = endpoint
+            .inbox
+            .replied(
+                endpoint.name(),
+                &bot,
+                &reply_to.to,
+                &session,
+                &out.reply.text,
+                sent,
+            )
+            .await
+        {
+            eprintln!(
+                "http: {}: could not record a reply on session {} ({e}); its message is sent \
+                 again after a restart",
+                endpoint.name(),
+                session.0,
+            );
         }
     }
 }
