@@ -35,7 +35,7 @@ use async_trait::async_trait;
 use nscore::SessionId;
 use nsidentity::hmac_sha256;
 
-use crate::platform::{Arrival, Platform, Rejected, ReplyTo, ReplyTransport};
+use crate::platform::{Arrival, Conversation, Platform, Rejected, ReplyTo, ReplyTransport};
 
 /// The Graph API version replies are sent to. Named so that moving to the
 /// next one is a config change and not a code change.
@@ -146,26 +146,26 @@ impl Platform for WhatsApp {
                     let at = message.timestamp.parse::<u64>().unwrap_or(0);
                     arrivals.push(Arrival {
                         bot: number.bot.clone(),
-                        session: session_for(&self.account, &number.bot, &message.from),
+                        session: self.conversation(&number.bot, &message.from).session,
                         text,
                         message_id: message.id,
                         at,
                         reply_to: ReplyTo {
-                            url: format!(
-                                "https://graph.facebook.com/{}/{}/messages",
-                                self.graph_version, number.phone_number_id
-                            ),
-                            headers: vec![(
-                                "authorization".into(),
-                                format!("Bearer {}", self.account.access_token),
-                            )],
                             to: message.from,
+                            from: number.phone_number_id.clone(),
                         },
                     });
                 }
             }
         }
         Ok(arrivals)
+    }
+
+    fn conversation(&self, bot: &str, customer: &str) -> Conversation {
+        Conversation {
+            session: session_for(&self.account, bot, customer),
+            formerly: None,
+        }
     }
 
     fn verification(&self, query: &dyn Fn(&str) -> Option<String>) -> Option<String> {
@@ -191,7 +191,17 @@ impl Platform for WhatsApp {
             "type": "text",
             "text": { "preview_url": false, "body": text },
         });
-        let (status, answered) = transport.post_json(&to.url, &to.headers, &body).await?;
+        // The URL and the token are this adapter's own, read now: the
+        // address carries neither (`ReplyTo`).
+        let url = format!(
+            "https://graph.facebook.com/{}/{}/messages",
+            self.graph_version, to.from
+        );
+        let headers = [(
+            "authorization".to_string(),
+            format!("Bearer {}", self.account.access_token),
+        )];
+        let (status, answered) = transport.post_json(&url, &headers, &body).await?;
         if (200..300).contains(&status) {
             return Ok(());
         }
@@ -526,8 +536,53 @@ mod tests {
         assert_eq!(sent_body["text"]["body"], "hi there");
         assert_eq!(sent_body["messaging_product"], "whatsapp");
         assert_eq!(
-            arrivals[0].reply_to.headers,
-            vec![("authorization".to_string(), "Bearer acme-token".to_string())],
+            transport.sent_headers(),
+            vec![vec![(
+                "authorization".to_string(),
+                "Bearer acme-token".to_string()
+            )]],
+        );
+    }
+
+    /// The return address is what will sit in the inbox table (D5) and in a
+    /// reply task for an hour, so it holds no secret: the token is read from
+    /// the adapter at each send, so a new adapter with a rotated token (W1)
+    /// reaches the conversations already open.
+    #[test]
+    fn a_return_address_carries_no_secret() {
+        let wa = shard();
+        let body = delivery("111", "15551234", "wamid.1", "1700000000", "hello");
+        let arrivals = wa
+            .accept(&signed("acme-secret", &body), body.as_bytes())
+            .expect("accepted");
+        let address = format!("{:?}", arrivals[0].reply_to);
+        for secret in ["acme-token", "acme-secret", "acme-salt", "verify-me"] {
+            assert!(!address.contains(secret), "{secret} in {address}");
+        }
+    }
+
+    /// Whoever holds only a stored message (its bot and the customer's id)
+    /// reaches the session `accept` gave it.
+    #[test]
+    fn a_conversation_is_the_session_accept_gives() {
+        let wa = shard();
+        let body = delivery("222", "15551234", "wamid.1", "1700000000", "hello");
+        let arrivals = wa
+            .accept(&signed("acme-secret", &body), body.as_bytes())
+            .expect("accepted");
+        assert_eq!(
+            wa.conversation("globex", "15551234"),
+            Conversation {
+                session: arrivals[0].session.clone(),
+                formerly: None,
+            }
+        );
+        assert_eq!(
+            arrivals[0].reply_to,
+            ReplyTo {
+                to: "15551234".into(),
+                from: "222".into(),
+            }
         );
     }
 
@@ -537,9 +592,8 @@ mod tests {
     async fn a_graph_error_is_reported_rather_than_swallowed() {
         let wa = shard();
         let to = ReplyTo {
-            url: "https://graph.facebook.com/v21.0/111/messages".into(),
-            headers: Vec::new(),
             to: "15551234".into(),
+            from: "111".into(),
         };
         let transport = MockReplyTransport::new(vec![Ok((
             401,

@@ -3,7 +3,7 @@
 State: **Drafted 7 Dec. Revised the same day to an independent review (section 8) and to the owner's answers to
 Q1-Q6 (section 0). The owner took every recommended answer to N1-N13 the same day (sections 0 and 6). Approved.
 Building on branch `whatsapp-without-restart` (from main at `9762c18`, after S5 merged), 7 Dec: D1 done; see the
-progress table in section 5.** Base: branch `s5-owner-answers` at `31dba09`. Line numbers are on that HEAD. Build after
+progress table in section 5. D2 done 8 Dec.** Base: branch `s5-owner-answers` at `31dba09`. Line numbers are on that HEAD. Build after
 S5 is merged. Read-only research: nothing was compiled or run for this spec.
 
 Packages: `ns-app`, `crates/core`, `crates/memory-sqlite`, `crates/channel-http`, `crates/channel-hub`,
@@ -261,6 +261,7 @@ builder run does one step and stops there. Fast loop per step: `cargo check -p <
 | Step | State | Commit | Notes |
 |---|---|---|---|
 | D1 | done 7 Dec | see `git log` | `open` pins `synchronous = FULL` beside WAL; `append` writes a turn's events in one transaction (`tx.commit`, rolled back when dropped). New tests `a_store_opens_with_full_synchronous_writes` (a guard: it passes without the change, the pragma was already `FULL`) and `a_turn_s_events_are_saved_together_or_not_at_all` (by reading: before D1 the first two events of the batch stayed; not run against the old code). No existing test changed |
+| D2 | done 8 Dec | see `git log` | `ReplyTo` is `{ to, from }` (customer number, `phone_number_id`); `WhatsApp::reply` builds the URL and the `authorization` header from its own account at each send. New `Platform::conversation` (required) and `Conversation { session, formerly }`; `accept` takes `Arrival.session` from it; `formerly` is `None` until W0c. `MockReplyTransport::sent_headers()` (headers in a private field; `sent` and `sent()` unchanged). New tests `a_return_address_carries_no_secret` (run against the old code first: it failed with the token in the address) and `a_conversation_is_the_session_accept_gives`. Changed assertion (N4): `a_reply_is_a_graph_call_with_the_companys_own_token` now checks the token on what the transport received. Fixture edit: the `ReplyTo` in `a_graph_error_is_reported_rather_than_swallowed`, its assertion unchanged. `Platform` has one implementor (`WhatsApp`); nothing outside `channel-http` changed |
 
 ### D1 (`crates/memory-sqlite`): crash safety pinned, a turn saved whole
 

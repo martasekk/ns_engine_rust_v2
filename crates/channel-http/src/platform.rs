@@ -49,16 +49,29 @@ pub struct Arrival {
     pub reply_to: ReplyTo,
 }
 
-/// The address a reply is sent to, in the platform's own terms.
+/// The address a reply is sent to, in the platform's own terms: who, and
+/// from which of the account's own addresses. **No secret**: the adapter
+/// adds its URL and its token at each send, so an address can be stored
+/// with the message it answers, and an adapter replaced with a rotated
+/// token sends with the new one on every conversation already open.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReplyTo {
-    /// The full URL to post to.
-    pub url: String,
-    /// Headers, the platform's access token among them. Never logged.
-    pub headers: Vec<(String, String)>,
     /// The conversation, in whatever the platform calls it: a phone number,
     /// a channel id, a chat id.
     pub to: String,
+    /// The business side the message was addressed to, and so the one the
+    /// reply goes out from: WhatsApp's `phone_number_id`.
+    pub from: String,
+}
+
+/// Who a platform's customer is to the engine, on one bot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Conversation {
+    /// The session the customer's messages run under on that bot.
+    pub session: SessionId,
+    /// The session the same customer had before an id scheme changed, so a
+    /// store can move them over. `None` while nothing has changed.
+    pub formerly: Option<SessionId>,
 }
 
 /// Why a delivery was not accepted. Like `nsidentity::Denied`, these say
@@ -93,6 +106,12 @@ pub trait Platform: Send + Sync {
     /// Returns every message the delivery carried, in whatever order it
     /// arrived; the caller sorts and de-duplicates.
     fn accept(&self, headers: &[(String, String)], raw: &[u8]) -> Result<Vec<Arrival>, Rejected>;
+
+    /// The session a customer's messages run under on `bot`, given the
+    /// platform's own id for the customer. `accept` takes every
+    /// `Arrival.session` from here, so whoever holds only a stored message
+    /// (a bot and a customer id) arrives at the same session.
+    fn conversation(&self, bot: &str, customer: &str) -> Conversation;
 
     /// The one-off handshake some platforms do before they will deliver
     /// anything: a `GET` carrying a challenge to echo. `None` means this
@@ -176,6 +195,9 @@ pub struct MockReplyTransport {
     pub responses:
         std::sync::Mutex<std::collections::VecDeque<Result<(u16, serde_json::Value), String>>>,
     pub sent: std::sync::Mutex<Vec<(String, serde_json::Value)>>,
+    /// The headers of each call, in the order of `sent`. Kept apart so that
+    /// `sent` stays the `(url, body)` pair its readers take apart.
+    headers: std::sync::Mutex<Vec<Vec<(String, String)>>>,
 }
 
 impl MockReplyTransport {
@@ -183,11 +205,20 @@ impl MockReplyTransport {
         Arc::new(Self {
             responses: std::sync::Mutex::new(responses.into()),
             sent: std::sync::Mutex::new(Vec::new()),
+            headers: std::sync::Mutex::new(Vec::new()),
         })
     }
 
     pub fn sent(&self) -> Vec<(String, serde_json::Value)> {
         self.sent.lock().expect("a test's own lock").clone()
+    }
+
+    /// The headers each call was given: one list per call, in order.
+    pub fn sent_headers(&self) -> Vec<Vec<(String, String)>> {
+        self.headers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 }
 
@@ -196,9 +227,13 @@ impl ReplyTransport for MockReplyTransport {
     async fn post_json(
         &self,
         url: &str,
-        _headers: &[(String, String)],
+        headers: &[(String, String)],
         body: &serde_json::Value,
     ) -> Result<(u16, serde_json::Value), String> {
+        self.headers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(headers.to_vec());
         self.sent
             .lock()
             .expect("a test's own lock")
