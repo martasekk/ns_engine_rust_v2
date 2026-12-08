@@ -6,6 +6,43 @@ pub struct EventId(pub u64);
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SessionId(pub String);
 
+impl SessionId {
+    /// The id as a log line prints it (WhatsApp plan, Q2 and N14): a last
+    /// segment of 8 or more digits, a customer's phone number, shows as `…`
+    /// and its last 4 digits; a WhatsApp business-scoped id (`CZ.1349…`)
+    /// shows its country, `.…` and its last 4. Any other id prints whole.
+    /// The full id stays in the store.
+    pub fn masked(&self) -> String {
+        let (head, last) = match self.0.rsplit_once('/') {
+            Some((head, last)) => (Some(head), last),
+            None => (None, self.0.as_str()),
+        };
+        let shown = if last.len() >= 8 && last.bytes().all(|b| b.is_ascii_digit()) {
+            format!("…{}", &last[last.len() - 4..])
+        } else if let Some(country) = business_scoped_country(last) {
+            format!("{country}.…{}", &last[last.len() - 4..])
+        } else {
+            return self.0.clone();
+        };
+        match head {
+            Some(head) => format!("{head}/{shown}"),
+            None => shown,
+        }
+    }
+}
+
+/// The country of a WhatsApp business-scoped user id: two capital letters,
+/// a dot, then at least 8 letters, digits or dots (`US.ENT.…` for a parent
+/// id). `None` for anything else.
+fn business_scoped_country(segment: &str) -> Option<&str> {
+    let (country, rest) = segment.split_once('.')?;
+    let shaped = country.len() == 2
+        && country.bytes().all(|b| b.is_ascii_uppercase())
+        && rest.len() >= 8
+        && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.');
+    shaped.then_some(country)
+}
+
 /// Unix milliseconds.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Timestamp(pub u64);
@@ -558,5 +595,41 @@ mod tests {
     fn a_grade_without_issues_defaults_to_empty() {
         let g: Grade = serde_json::from_str(r#"{"ok":true}"#).unwrap();
         assert!(g.ok && g.issues.is_empty());
+    }
+
+    #[test]
+    fn a_number_is_shown_by_its_last_four_digits() {
+        let sid = SessionId("sales/whatsapp/420777123456".into());
+        assert_eq!(sid.masked(), "sales/whatsapp/…3456");
+        assert_eq!(SessionId("12345678".into()).masked(), "…5678");
+    }
+
+    #[test]
+    fn a_web_session_is_shown_whole() {
+        let sid = SessionId("sales/web/9f2c4a1e".into());
+        assert_eq!(sid.masked(), "sales/web/9f2c4a1e");
+    }
+
+    #[test]
+    fn a_short_or_mixed_subject_is_shown_whole() {
+        for id in [
+            "sales/whatsapp/1234567",
+            "sales/whatsapp/42077712345a",
+            "sales/whatsapp/",
+            "sales/whatsapp/+420777123456",
+            "sales/whatsapp/CZ.1234567",
+            "sales/whatsapp/cz.13491208655302741918",
+            "sales/web/v-7f3a9c.0123456789",
+        ] {
+            assert_eq!(SessionId(id.into()).masked(), id);
+        }
+    }
+
+    #[test]
+    fn a_business_scoped_id_is_shown_by_its_country_and_last_four() {
+        let sid = SessionId("sales/whatsapp/CZ.13491208655302741918".into());
+        assert_eq!(sid.masked(), "sales/whatsapp/CZ.…1918");
+        let parent = SessionId("sales/whatsapp/US.ENT.11815799212886844830".into());
+        assert_eq!(parent.masked(), "sales/whatsapp/US.…4830");
     }
 }

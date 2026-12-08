@@ -633,8 +633,12 @@ pub struct InboxMessage {
     /// The platform's own id for the message. Unique per platform: a retry
     /// carries the same one and is stored once.
     pub message_id: String,
-    /// The customer, in the platform's terms: a phone number.
+    /// The customer, in the platform's terms. WhatsApp: their business-scoped
+    /// user id, or their number when Meta sent no such id.
     pub customer: String,
+    /// The customer's phone number, when the platform sent it. WhatsApp
+    /// leaves it out for a user with a username it may not share.
+    pub phone: Option<String>,
     /// The business side it was addressed to: WhatsApp's `phone_number_id`.
     pub business: String,
     pub text: String,
@@ -735,13 +739,11 @@ pub trait Inbox: Send + Sync {
         after: Option<InboxRowId>,
         limit: usize,
     ) -> Result<Vec<InboxRow>, StoreError>;
-    /// Decides what to do with a waiting row from the log of `session`,
-    /// first moving the customer from `formerly` if they had an older id.
+    /// Decides what to do with a waiting row from the log of `session`.
     async fn claim(
         &self,
         row: InboxRowId,
         session: &SessionId,
-        formerly: Option<&SessionId>,
         now: Timestamp,
     ) -> Result<Claim, StoreError>;
     /// A reply on this conversation was sent or abandoned. The row it

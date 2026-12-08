@@ -22,7 +22,7 @@
 //! they meant, and a file quietly overriding that would make the two
 //! disagree with no way to see which was in force.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 /// The file, beside `config.toml`. Named like the convention it is, so that
@@ -109,12 +109,38 @@ fn read(path: &Path) -> BTreeMap<String, String> {
 ///
 /// Silent when the file is not there, which is the normal case for a
 /// deployment that exports its own variables.
-pub(crate) fn load_into_environment(dir: &Path) {
+///
+/// Returns the names it set: the ones [`current`] reads from the file again.
+pub(crate) fn load_into_environment(dir: &Path) -> BTreeSet<String> {
+    let mut set = BTreeSet::new();
     for (name, value) in read(&dir.join(SECRETS_FILE)) {
         if std::env::var_os(&name).is_none() {
-            std::env::set_var(name, value);
+            std::env::set_var(&name, value);
+            set.insert(name);
         }
     }
+    set
+}
+
+/// The value of `name` now, for a value read again while the process runs
+/// (WhatsApp plan W2). `from_file` is what [`load_into_environment`]
+/// returned.
+///
+/// A name the file gave the process, or one set nowhere, is read from the
+/// file as it is now: a changed value is the new one, a removed one is
+/// unset. A name exported before the process started keeps its exported
+/// value, as at start. Nothing is written into the environment.
+pub(crate) fn current(dir: &Path, from_file: &BTreeSet<String>, name: &str) -> Option<String> {
+    if is_fixed(from_file, name) {
+        return std::env::var(name).ok();
+    }
+    read(&dir.join(SECRETS_FILE)).remove(name)
+}
+
+/// True when `name` was exported before the process started, so a change
+/// to it in the file is never read by this process.
+pub(crate) fn is_fixed(from_file: &BTreeSet<String>, name: &str) -> bool {
+    !from_file.contains(name) && std::env::var_os(name).is_some()
 }
 
 /// Sets one variable in the file, and in this process, so a page that just
@@ -391,6 +417,88 @@ mod tests {
 
         let json = serde_json::to_string(&entries).expect("serializes");
         assert!(!json.contains("minted-early"), "a value reached the page");
+    }
+
+    /// WhatsApp plan W2. A name `.env` gave the process is read from the file again, so a
+    /// changed value takes effect without a restart; so is a name set nowhere at start.
+    #[test]
+    fn a_value_from_the_env_file_is_read_again_after_it_changes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (name, later) = ("NS_TEST_W2_RELOADED", "NS_TEST_W2_ADDED_LATER");
+        std::env::remove_var(name);
+        std::env::remove_var(later);
+        std::fs::write(dir.path().join(SECRETS_FILE), format!("{name}=\"one\"\n")).expect("file");
+        let from_file = load_into_environment(dir.path());
+        assert!(from_file.contains(name), "{from_file:?}");
+        assert_eq!(
+            current(dir.path(), &from_file, name).as_deref(),
+            Some("one")
+        );
+        assert_eq!(current(dir.path(), &from_file, later), None);
+
+        // Written by hand, not with `set`, which would also put the value in this process.
+        std::fs::write(
+            dir.path().join(SECRETS_FILE),
+            format!("{name}=\"two\"\n{later}=\"new\"\n"),
+        )
+        .expect("file");
+        assert_eq!(
+            current(dir.path(), &from_file, name).as_deref(),
+            Some("two")
+        );
+        assert_eq!(
+            current(dir.path(), &from_file, later).as_deref(),
+            Some("new"),
+            "a name set nowhere at start is read from the file too"
+        );
+        assert!(!is_fixed(&from_file, name));
+        std::env::remove_var(name);
+    }
+
+    /// WhatsApp plan W2. An exported value is fixed for the life of the process: the file
+    /// does not override it at start, nor later.
+    #[test]
+    fn an_exported_value_beats_the_env_file_on_a_reload_too() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let name = "NS_TEST_W2_EXPORTED";
+        std::env::set_var(name, "exported");
+        std::fs::write(dir.path().join(SECRETS_FILE), format!("{name}=\"file\"\n")).expect("file");
+        let from_file = load_into_environment(dir.path());
+        assert!(!from_file.contains(name), "{from_file:?}");
+        assert!(is_fixed(&from_file, name));
+        std::fs::write(
+            dir.path().join(SECRETS_FILE),
+            format!("{name}=\"changed\"\n"),
+        )
+        .expect("file");
+        assert_eq!(
+            current(dir.path(), &from_file, name).as_deref(),
+            Some("exported")
+        );
+        std::env::remove_var(name);
+    }
+
+    /// WhatsApp plan W2. A name taken out of `.env` reads as unset, although the process
+    /// still holds the value it was given at start.
+    #[test]
+    fn a_removed_value_reads_as_unset() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let name = "NS_TEST_W2_REMOVED";
+        std::env::remove_var(name);
+        std::fs::write(dir.path().join(SECRETS_FILE), format!("{name}=\"here\"\n")).expect("file");
+        let from_file = load_into_environment(dir.path());
+        assert_eq!(
+            current(dir.path(), &from_file, name).as_deref(),
+            Some("here")
+        );
+        remove(dir.path(), name).expect("removes");
+        assert_eq!(
+            std::env::var(name).as_deref(),
+            Ok("here"),
+            "the process keeps it"
+        );
+        assert_eq!(current(dir.path(), &from_file, name), None);
+        std::env::remove_var(name);
     }
 
     /// S5g: a key's save replaces `.env` by a rename over the old file, as `document::write`

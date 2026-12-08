@@ -9,6 +9,10 @@
 //!
 //! A full queue holds up that bot's pump and nothing else: every bot has its
 //! own, and a delivery never waits on one.
+//!
+//! A pump waits while its endpoint has no adapter, and `open_with` wakes it
+//! (WhatsApp plan W1). A closed endpoint that has one keeps pumping: the
+//! messages it took before it closed are still answered.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -128,6 +132,13 @@ async fn pump(endpoint: Arc<PlatformEndpoint>, hub: Arc<Hub>, bot: String, wake:
     // whose state could not be written is not handed over twice.
     let mut last: Option<InboxRowId> = None;
     loop {
+        // Read once per batch: a replacement takes over from the next batch.
+        let Some(adapter) = endpoint.adapter() else {
+            if !rest(&hub, &wake, None).await {
+                return;
+            }
+            continue;
+        };
         let rows = match endpoint.inbox.waiting(&platform, &bot, last, BATCH).await {
             Ok(rows) => rows,
             Err(e) => {
@@ -159,22 +170,18 @@ async fn pump(endpoint: Arc<PlatformEndpoint>, hub: Arc<Hub>, bot: String, wake:
                 return;
             };
             let message = &row.message;
-            let conversation = endpoint.platform.conversation(&bot, &message.customer);
+            let conversation = adapter.conversation(&bot, &message.customer);
             // The way back before the turn can answer, also for a message
             // stored before a restart.
             let reply_to = ReplyTo {
-                to: message.customer.clone(),
+                user: message.customer.clone(),
+                phone: message.phone.clone(),
                 from: message.business.clone(),
             };
             endpoint.ensure_reply_path(&hub, &bot, &conversation.session, &reply_to);
             let claim = endpoint
                 .inbox
-                .claim(
-                    row.id,
-                    &conversation.session,
-                    conversation.formerly.as_ref(),
-                    Timestamp(nscore::now_ms()),
-                )
+                .claim(row.id, &conversation.session, Timestamp(nscore::now_ms()))
                 .await;
             match claim {
                 Ok(Claim::Run) => {
@@ -211,7 +218,7 @@ async fn pump(endpoint: Arc<PlatformEndpoint>, hub: Arc<Hub>, bot: String, wake:
                 Ok(Claim::GaveUp(why)) => eprintln!(
                     "http: {platform}: gave up message {} on session {} ({})",
                     message.message_id,
-                    conversation.session.0,
+                    conversation.session.masked(),
                     why.as_str()
                 ),
                 Err(e) => {

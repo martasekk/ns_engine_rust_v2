@@ -130,7 +130,7 @@ pub(crate) fn deliver(hub: &Hub, session: &SessionId, out: Arc<Outgoing>) -> usi
     if holders.is_empty() {
         eprintln!(
             "hub: no window holds session {}; the reply is in the log only",
-            session.0
+            session.masked()
         );
         return 0;
     }
@@ -149,7 +149,7 @@ pub(crate) fn deliver(hub: &Hub, session: &SessionId, out: Arc<Outgoing>) -> usi
                 eprintln!(
                     "hub: a window holding session {} {why}; the reply is in the log only \
                  for that window",
-                    session.0
+                    session.masked()
                 );
             }
         }

@@ -38,12 +38,10 @@ iat_floor = 0
 
 # The company's WhatsApp business account. The endpoint above is the
 # process's; the account is the company's. A delivery is routed to a bot by
-# the business number inside its own signed payload,
-# and a customer's phone number never becomes a session id: the subject is
-# HMAC(this company's salt, customer id).
+# the business number inside its own signed payload, and a customer is
+# their WhatsApp business-scoped user id (`<bot>/whatsapp/CZ.1349...`).
 [whatsapp]
 phone_number_id = "123456789012345"
 access_token_env = "NS_WA_TOKEN_ACME"
 app_secret_env = "NS_WA_SECRET_ACME"
-session_salt_env = "NS_WA_SALT_ACME"
-graph_version = "v21.0"
+graph_version = "v27.0"

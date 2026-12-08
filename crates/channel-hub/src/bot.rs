@@ -40,7 +40,7 @@ fn reached(session: &SessionId, windows: usize) -> Result<(), ChannelError> {
     if windows == 0 {
         return Err(ChannelError::Io(format!(
             "no window took the reply for session {}",
-            session.0
+            session.masked()
         )));
     }
     Ok(())

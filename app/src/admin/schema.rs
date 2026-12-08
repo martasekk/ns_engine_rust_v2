@@ -535,15 +535,6 @@ pub(crate) const SECTIONS: &[Section] = &[
                 "The variable holding the secret Meta signs deliveries with.",
                 "unset",
             ),
-            field(
-                "whatsapp.session_salt_env",
-                "Session salt variable",
-                Kind::EnvName,
-                "The variable holding the salt customer ids are hashed under, so a phone \
-                 number never becomes a session id. One for the account, so one customer \
-                 is one subject on every bot's number.",
-                "unset",
-            ),
         ],
     },
     Section {
@@ -1111,11 +1102,6 @@ pub(crate) fn variables_named(base: &AppConfig) -> Vec<Reference> {
                 "the WhatsApp app secret",
                 "whatsapp.app_secret_env",
             ),
-            (
-                &whatsapp.session_salt_env,
-                "the WhatsApp session salt",
-                "whatsapp.session_salt_env",
-            ),
         ] {
             note(Some(name), what, path);
         }
@@ -1299,14 +1285,13 @@ mod tests {
         let base = AppConfig::parse(
             "[llm]\nprovider = \"ollama\"\n\
              [whatsapp]\nphone_number_id = \"1\"\naccess_token_env = \"WA_TOKEN\"\n\
-             app_secret_env = \"WA_SECRET\"\nsession_salt_env = \"WA_SALT\"\n",
+             app_secret_env = \"WA_SECRET\"\n",
         )
         .expect("parses");
         let named = variables_named(&base);
         for (name, path) in [
             ("WA_TOKEN", "whatsapp.access_token_env"),
             ("WA_SECRET", "whatsapp.app_secret_env"),
-            ("WA_SALT", "whatsapp.session_salt_env"),
         ] {
             let found = named
                 .iter()

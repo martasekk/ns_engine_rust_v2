@@ -271,16 +271,20 @@ pub(crate) struct Platforms {
 /// [`Platforms::whatsapp_closed`], and every other way in serves. Before Meta has verified the
 /// webhook it delivers nothing, so nothing is lost meanwhile; an account Meta already delivers
 /// to gets 404s, not logged, until it is finished and serve restarted (WhatsApp plan W1 logs them).
+///
+/// `lookup` gives a variable's value, or `None` when it is unset: serve reads the three
+/// WhatsApp keys through `secrets::current` (WhatsApp plan W2).
 pub(crate) fn shard_platforms(
     set: &[BotConfig],
     http: &crate::config::HttpSection,
     inbox: Arc<dyn nscore::Inbox>,
+    lookup: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Platforms, StartupError> {
     let closed = |why: String| Platforms {
         endpoints: Vec::new(),
         whatsapp_closed: Some(why),
     };
-    let Some((account, numbers)) = whatsapp_account(set)? else {
+    let Some((account, numbers)) = whatsapp_account(set, lookup)? else {
         return Ok(Platforms {
             endpoints: Vec::new(),
             whatsapp_closed: None,
@@ -308,8 +312,7 @@ pub(crate) fn shard_platforms(
                 .to_string(),
         ));
     }
-    let Some(verify_token) = std::env::var(verify_env)
-        .ok()
+    let Some(verify_token) = lookup(verify_env)
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
     else {
@@ -321,12 +324,14 @@ pub(crate) fn shard_platforms(
         .with_graph_version(graph_version);
     // `[http] seen_path` is not read here: the inbox de-duplicates, and serve seeds it from that
     // file once (`serve::seed_from_seen_file`), so a message the file remembers is not run again.
+    let endpoint = nschannel_http::PlatformEndpoint::new(
+        nschannel_http::whatsapp::CHANNEL,
+        Arc::new(nschannel_http::platform::ReqwestReplyTransport::new()),
+        inbox,
+    );
+    endpoint.open_with(Arc::new(adapter));
     Ok(Platforms {
-        endpoints: vec![nschannel_http::PlatformEndpoint::new(
-            Arc::new(adapter),
-            Arc::new(nschannel_http::platform::ReqwestReplyTransport::new()),
-            inbox,
-        )],
+        endpoints: vec![endpoint],
         whatsapp_closed: None,
     })
 }
@@ -341,7 +346,10 @@ type WhatsAppSetup = (
 /// (`set[0]`'s copy: every bot parses the same config.toml), and each number a
 /// bot lists, routed to that bot. `None` when no bot lists a number. The account is `Err` with
 /// the reason when a secret it needs is unset; the numbers are checked either way.
-fn whatsapp_account(set: &[BotConfig]) -> Result<Option<WhatsAppSetup>, StartupError> {
+fn whatsapp_account(
+    set: &[BotConfig],
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<Option<WhatsAppSetup>, StartupError> {
     let Some(first) = set.iter().find(|t| !t.whatsapp_numbers.is_empty()) else {
         return Ok(None);
     };
@@ -372,8 +380,7 @@ fn whatsapp_account(set: &[BotConfig]) -> Result<Option<WhatsAppSetup>, StartupE
         }
     }
     let secret = |env: &str| -> Result<String, String> {
-        std::env::var(env)
-            .ok()
+        lookup(env)
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty())
             .ok_or_else(|| {
@@ -388,10 +395,32 @@ fn whatsapp_account(set: &[BotConfig]) -> Result<Option<WhatsAppSetup>, StartupE
         Ok(nschannel_http::whatsapp::Account {
             access_token: secret(&cfg.access_token_env)?,
             app_secret: secret(&cfg.app_secret_env)?,
-            session_salt: secret(&cfg.session_salt_env)?,
         })
     })();
     Ok(Some((account, numbers)))
+}
+
+/// The variables WhatsApp's keys are read from: `[whatsapp]`'s access token and app secret, and
+/// `[http]`'s verification token. Empty when no bot lists a number.
+pub(crate) fn whatsapp_key_names(
+    set: &[BotConfig],
+    http: &crate::config::HttpSection,
+) -> Vec<String> {
+    if set.iter().all(|t| t.whatsapp_numbers.is_empty()) {
+        return Vec::new();
+    }
+    let account = set.first().and_then(|t| t.app.whatsapp.as_ref());
+    [
+        account.map(|w| w.access_token_env.as_str()),
+        account.map(|w| w.app_secret_env.as_str()),
+        Some(http.whatsapp_verify_token_env.as_str()),
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::trim)
+    .filter(|name| !name.is_empty())
+    .map(str::to_string)
+    .collect()
 }
 
 /// Plan A6: shared auth on an address other machines can reach, refused
@@ -1197,19 +1226,22 @@ mod tests {
         let up = format!("{}_{}", scope, ids.join("_")).to_uppercase();
         std::env::set_var(format!("NS_TEST_WA_TOKEN_{up}"), "a-graph-token");
         std::env::set_var(format!("NS_TEST_WA_SECRET_{up}"), "an-app-secret");
-        std::env::set_var(format!("NS_TEST_WA_SALT_{up}"), "a-salt");
         for (bot, (id, number)) in set.iter_mut().zip(accounts) {
             assert_eq!(&bot.id, id, "the fixture keeps the order it was given");
             bot.app.whatsapp = Some(crate::config::WhatsAppSection {
                 phone_number_id: String::new(),
                 access_token_env: format!("NS_TEST_WA_TOKEN_{up}"),
                 app_secret_env: format!("NS_TEST_WA_SECRET_{up}"),
-                session_salt_env: format!("NS_TEST_WA_SALT_{up}"),
                 graph_version: "v21.0".into(),
             });
             bot.whatsapp_numbers = vec![(*number).to_string()];
         }
         set
+    }
+
+    /// The process environment, as the lookup these tests read keys through.
+    fn env(name: &str) -> Option<String> {
+        std::env::var(name).ok()
     }
 
     /// The store's inbox, as serve hands it to the endpoint.
@@ -1240,6 +1272,7 @@ mod tests {
             &set,
             &http_with_verify("NS_TEST_WA_VERIFY_NONE"),
             inbox(root.path()),
+            &env,
         )
         .expect("nothing to configure");
         assert!(platforms.endpoints.is_empty());
@@ -1256,6 +1289,7 @@ mod tests {
             &set,
             &http_with_verify("NS_TEST_WA_VERIFY_DUP"),
             inbox(root.path()),
+            &env,
         ) {
             Err(e) => e.to_string(),
             Ok(_) => panic!("two bots on one business number must be refused"),
@@ -1270,13 +1304,35 @@ mod tests {
             shard_platforms(
                 &set,
                 &http_with_verify("NS_TEST_WA_VERIFY_DUP"),
-                inbox(root.path())
+                inbox(root.path()),
+                &env
             )
             .expect("two accounts, one endpoint")
             .endpoints
             .len(),
             1,
             "one endpoint serves every bot on the platform"
+        );
+    }
+
+    /// WhatsApp plan W2: the names serve's start line checks for an exported value.
+    #[test]
+    fn the_three_whatsapp_key_names_are_the_ones_the_config_gives() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let set = whatsapp_fixture(root.path(), "names", &[("acme", "111")]);
+        assert_eq!(
+            whatsapp_key_names(&set, &http_with_verify("NS_TEST_WA_VERIFY_NAMES")),
+            [
+                "NS_TEST_WA_TOKEN_NAMES_ACME",
+                "NS_TEST_WA_SECRET_NAMES_ACME",
+                "NS_TEST_WA_VERIFY_NAMES"
+            ]
+        );
+        let addr: SocketAddr = "127.0.0.1:7399".parse().expect("a literal address");
+        let none = serve_fixture(root.path(), addr, &["acme"]);
+        assert!(
+            whatsapp_key_names(&none, &http_with_verify("NS_TEST_WA_VERIFY_NAMES")).is_empty(),
+            "no number, no WhatsApp keys"
         );
     }
 
@@ -1291,6 +1347,7 @@ mod tests {
             &set,
             &http_with_verify("NS_TEST_WA_VERIFY_SECRET"),
             inbox(root.path()),
+            &env,
         )
         .expect("an unfinished account does not stop serve");
         assert!(platforms.endpoints.is_empty(), "no endpoint opens");
@@ -1311,7 +1368,8 @@ mod tests {
         let mut http = http_with_verify("NS_TEST_WA_VERIFY_MISSING");
         http.whatsapp_verify_token_env = String::new();
         let closed = |http: &crate::config::HttpSection| {
-            let platforms = shard_platforms(&set, http, inbox(root.path())).expect("serve starts");
+            let platforms =
+                shard_platforms(&set, http, inbox(root.path()), &env).expect("serve starts");
             assert!(platforms.endpoints.is_empty(), "no endpoint opens");
             platforms.whatsapp_closed.expect("the reason is given")
         };
@@ -1510,23 +1568,19 @@ mod tests {
     fn each_whatsapp_number_reaches_its_bot() {
         let root = tempfile::tempdir().expect("tempdir");
         // Variables no other test touches, so this cannot race one.
-        for env in [
-            "NS_TEST_S3C_WA_TOKEN",
-            "NS_TEST_S3C_WA_SECRET",
-            "NS_TEST_S3C_WA_SALT",
-        ] {
+        for env in ["NS_TEST_S3C_WA_TOKEN", "NS_TEST_S3C_WA_SECRET"] {
             std::env::set_var(env, "a-secret");
         }
         let config = "[whatsapp]\naccess_token_env = \"NS_TEST_S3C_WA_TOKEN\"\n\
              app_secret_env = \"NS_TEST_S3C_WA_SECRET\"\n\
-             session_salt_env = \"NS_TEST_S3C_WA_SALT\"\n\
+             \
              [[bots]]\nid = \"sales\"\nwhatsapp_numbers = [\"1111\", \"3333\"]\n\
              [[bots]]\nid = \"returns\"\nweb = false\nwhatsapp_numbers = [\"2222\"]\n\
              [[bots]]\nid = \"site\"\n";
         let set = crate::bots::load_bots(config, root.path()).expect("loads");
         assert_eq!(set[0].whatsapp_numbers, ["1111", "3333"]);
         assert!(set[0].web && !set[1].web && set[2].web);
-        let (_account, numbers) = whatsapp_account(&set)
+        let (_account, numbers) = whatsapp_account(&set, &env)
             .expect("the account")
             .expect("numbers are listed");
         let routes: Vec<(String, String)> = numbers
@@ -1546,7 +1600,8 @@ mod tests {
             shard_platforms(
                 &set,
                 &http_with_verify("NS_TEST_S3C_WA_VERIFY"),
-                inbox(root.path())
+                inbox(root.path()),
+                &env
             )
             .expect("one endpoint")
             .endpoints

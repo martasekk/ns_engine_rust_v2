@@ -30,7 +30,9 @@ async fn main() {
     // The values for the variables the config names, if `ns-app admin` has
     // been used to write any. Before anything reads a key, and never over an
     // exported one: an operator who ran `export` has said what they meant.
-    admin::secrets::load_into_environment(std::path::Path::new("."));
+    // The names it set are the ones serve may read from the file again
+    // (WhatsApp plan W2).
+    let from_env_file = admin::secrets::load_into_environment(std::path::Path::new("."));
     let cfg_text = std::fs::read_to_string("config.toml").unwrap_or_default();
     let mut cfg = match AppConfig::parse(&cfg_text) {
         Ok(c) => c,
@@ -167,7 +169,7 @@ async fn main() {
     // at startup (S1). The terminal below runs one bot, one
     // dispatcher: the one `--bot` names, or the first (S3).
     if serve {
-        serve::serve_shard(set, max_requests).await;
+        serve::serve_shard(set, max_requests, from_env_file).await;
         return;
     }
     let mut bot = serve::pick_bot(set, bot.as_deref()).unwrap_or_else(|e| {

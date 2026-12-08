@@ -22,6 +22,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const APP_SECRET: &str = "acme-app-secret";
 const CUSTOMER: &str = "15551234567";
+/// The customer's business-scoped id, which Meta sends beside the number and
+/// the session is named by (WhatsApp plan, N14).
+const CUSTOMER_ID: &str = "US.13491208655302741918";
 /// How long a test waits for something that should happen.
 const T: Duration = Duration::from_secs(10);
 /// How long a test waits for something that must not happen.
@@ -82,7 +85,6 @@ fn adapter() -> WhatsApp {
         Account {
             access_token: "acme-graph-token".into(),
             app_secret: APP_SECRET.into(),
-            session_salt: "acme-salt".into(),
         },
         vec![Number {
             phone_number_id: "111".into(),
@@ -94,7 +96,7 @@ fn adapter() -> WhatsApp {
 
 /// The session the customer's messages run under on acme.
 fn session() -> SessionId {
-    adapter().conversation("acme", CUSTOMER).session
+    adapter().conversation("acme", CUSTOMER_ID).session
 }
 
 /// What a life is built with.
@@ -134,7 +136,9 @@ impl Life {
                     .expect("the inbox is seeded");
             }
             let hub = nschannel_hub::Hub::new();
-            let endpoint = PlatformEndpoint::new(Arc::new(adapter()), transport, store.clone());
+            let endpoint =
+                PlatformEndpoint::new(nschannel_http::whatsapp::CHANNEL, transport, store.clone());
+            endpoint.open_with(Arc::new(adapter()));
             let channel = open_channel(&hub, "acme").expect("an open hub opens acme");
             let http = HttpChannel::bind_on(
                 hub.clone(),
@@ -172,7 +176,7 @@ impl Life {
             "entry": [{ "changes": [{ "value": {
                 "metadata": { "phone_number_id": "111" },
                 "messages": [{
-                    "from": CUSTOMER, "id": id, "timestamp": "1700000000",
+                    "from": CUSTOMER, "from_user_id": CUSTOMER_ID, "id": id, "timestamp": "1700000000",
                     "type": "text", "text": { "body": text },
                 }],
             }}]}],

@@ -672,7 +672,6 @@ impl Inbox for MemoryInbox {
         &self,
         row: InboxRowId,
         _session: &SessionId,
-        _formerly: Option<&SessionId>,
         _now: Timestamp,
     ) -> Result<Claim, StoreError> {
         let mut rows = self.rows.lock().unwrap();
@@ -730,12 +729,35 @@ fn whatsapp_answering(
     inbox: Arc<MemoryInbox>,
     graph: Vec<Result<(u16, serde_json::Value), String>>,
 ) -> (Arc<PlatformEndpoint>, Arc<MockReplyTransport>) {
+    let (endpoint, transport) = whatsapp_closed_answering(inbox, graph);
+    endpoint.open_with(adapter("acme-graph-token"));
+    (endpoint, transport)
+}
+
+/// The endpoint as serve makes it before WhatsApp is ready: closed, with no
+/// adapter (WhatsApp plan W1).
+fn whatsapp_closed(inbox: Arc<MemoryInbox>) -> (Arc<PlatformEndpoint>, Arc<MockReplyTransport>) {
+    whatsapp_closed_answering(inbox, vec![])
+}
+
+fn whatsapp_closed_answering(
+    inbox: Arc<MemoryInbox>,
+    graph: Vec<Result<(u16, serde_json::Value), String>>,
+) -> (Arc<PlatformEndpoint>, Arc<MockReplyTransport>) {
     let transport = MockReplyTransport::new(graph);
-    let adapter = WhatsApp::new(
+    (
+        PlatformEndpoint::new("whatsapp", transport.clone(), inbox),
+        transport,
+    )
+}
+
+/// The company's account with this access token, and a number for each bot:
+/// 111 reaches acme, 222 reaches beta.
+fn adapter(token: &str) -> Arc<WhatsApp> {
+    Arc::new(WhatsApp::new(
         Account {
-            access_token: "acme-graph-token".into(),
+            access_token: token.into(),
             app_secret: WA_SECRET.into(),
-            session_salt: "acme-salt".into(),
         },
         vec![
             Number {
@@ -748,12 +770,12 @@ fn whatsapp_answering(
             },
         ],
         "verify-me".into(),
-    );
-    (
-        PlatformEndpoint::new(Arc::new(adapter), transport.clone(), inbox),
-        transport,
-    )
+    ))
 }
+
+/// The test customer's business-scoped id, as Meta sends it beside their
+/// number (WhatsApp plan, N14).
+const CUSTOMER_ID: &str = "US.13491208655302741918";
 
 fn delivery(id: &str, at: &str, text: &str) -> String {
     delivery_to("111", id, at, text)
@@ -764,7 +786,7 @@ fn delivery_to(number: &str, id: &str, at: &str, text: &str) -> String {
         "entry": [{ "changes": [{ "value": {
             "metadata": { "phone_number_id": number },
             "messages": [{
-                "from": "15551234567", "id": id, "timestamp": at,
+                "from": "15551234567", "from_user_id": CUSTOMER_ID, "id": id, "timestamp": at,
                 "type": "text", "text": { "body": text },
             }],
         }}]}],
@@ -861,9 +883,9 @@ async fn a_batch_is_enqueued_in_timestamp_order() {
         "entry": [{ "changes": [{ "value": {
             "metadata": { "phone_number_id": "111" },
             "messages": [
-                { "from": "15551234567", "id": "b", "timestamp": "1700000002",
+                { "from": "15551234567", "from_user_id": CUSTOMER_ID, "id": "b", "timestamp": "1700000002",
                   "type": "text", "text": { "body": "second" } },
-                { "from": "15551234567", "id": "a", "timestamp": "1700000001",
+                { "from": "15551234567", "from_user_id": CUSTOMER_ID, "id": "a", "timestamp": "1700000001",
                   "type": "text", "text": { "body": "first" } },
             ],
         }}]}],
@@ -942,7 +964,8 @@ async fn messages_stored_before_start_are_handed_over_with_a_reply_route() {
         platform: "whatsapp".into(),
         bot: "acme".into(),
         message_id: id.into(),
-        customer: "15551234567".into(),
+        customer: CUSTOMER_ID.into(),
+        phone: Some("15551234567".into()),
         business: "111".into(),
         text: text.into(),
         at: 1_700_000_000,
@@ -1382,8 +1405,56 @@ async fn a_delivered_reply_marks_its_message_done() {
         inbox.replied(),
         [(
             "acme".to_string(),
-            "15551234567".to_string(),
+            CUSTOMER_ID.to_string(),
             "What is it about?".to_string(),
+            Sent::Delivered
+        )]
+    );
+}
+
+/// WhatsApp plan N14 (W0c). A customer Meta sends no number for, only their
+/// business-scoped id: the webhook stores the message, the pump hands it to
+/// the bot under the id, the reply goes to the id (`recipient`, no `to`), and
+/// the inbox is told the id.
+#[tokio::test]
+async fn a_customer_without_a_number_is_stored_run_and_answered_by_their_id() {
+    let inbox = Arc::new(MemoryInbox::default());
+    let (endpoint, transport) = whatsapp_with(inbox.clone());
+    let (http, _hub, opened) = bound(vec![endpoint]).await;
+    let body = serde_json::json!({
+        "entry": [{ "changes": [{ "value": {
+            "metadata": { "phone_number_id": "111" },
+            "messages": [{
+                "from_user_id": CUSTOMER_ID, "id": "wamid.nonumber",
+                "timestamp": "1700000000", "type": "text", "text": { "body": "hello" },
+            }],
+        }}]}],
+    })
+    .to_string();
+    let (status, _) = request(
+        http.local_addr(),
+        &post("/hooks/whatsapp", &signature(WA_SECRET, &body), &body),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let incoming = bot_recv(&opened.acme).await;
+    assert_eq!(incoming.session.0, format!("acme/whatsapp/{CUSTOMER_ID}"));
+    opened
+        .acme
+        .send(&incoming.session, "hi")
+        .await
+        .expect("send");
+    until("the reply recorded", || !inbox.replied().is_empty()).await;
+    let sent = transport.sent();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].1["recipient"], CUSTOMER_ID);
+    assert!(sent[0].1.get("to").is_none(), "{}", sent[0].1);
+    assert_eq!(
+        inbox.replied(),
+        [(
+            "acme".to_string(),
+            CUSTOMER_ID.to_string(),
+            "hi".to_string(),
             Sent::Delivered
         )]
     );
@@ -1478,4 +1549,161 @@ async fn the_inbox_is_trimmed_when_the_pumps_start() {
     endpoint.start(hub, vec!["acme".into()]);
     tokio::time::sleep(QUIET).await;
     assert_eq!(inbox.trims.load(Ordering::SeqCst), 1);
+}
+
+// ------------------------------------------- WhatsApp plan W1: open, close, replace
+
+/// A signed delivery of one message to number 111, and the webhook's answer.
+async fn deliver(http: &HttpChannel, id: &str, text: &str) -> (u16, String) {
+    let body = delivery(id, "1700000000", text);
+    request(
+        http.local_addr(),
+        &post("/hooks/whatsapp", &signature(WA_SECRET, &body), &body),
+    )
+    .await
+}
+
+/// The reply sent so far, waited for until there are `n`.
+async fn sent_n(transport: &MockReplyTransport, n: usize) -> Vec<(String, serde_json::Value)> {
+    until("the replies out", || transport.sent().len() >= n).await;
+    transport.sent()
+}
+
+#[tokio::test]
+async fn a_webhook_opened_after_the_bind_takes_deliveries() {
+    let (endpoint, _transport) = whatsapp_closed(Arc::new(MemoryInbox::default()));
+    let (http, _hub, opened) = bound(vec![endpoint.clone()]).await;
+    assert_eq!(deliver(&http, "wamid.early", "too early").await.0, 404);
+    endpoint.open_with(adapter("acme-graph-token"));
+    assert_eq!(deliver(&http, "wamid.on", "now open").await.0, 200);
+    assert_eq!(bot_recv(&opened.acme).await.text, "now open");
+}
+
+#[tokio::test]
+async fn a_closed_webhook_answers_404_and_still_sends_the_replies_it_owes() {
+    let (endpoint, transport) = whatsapp();
+    let (http, _hub, opened) = bound(vec![endpoint.clone()]).await;
+    assert_eq!(deliver(&http, "wamid.1", "hello").await.0, 200);
+    let incoming = bot_recv(&opened.acme).await;
+    endpoint.close();
+    assert_eq!(deliver(&http, "wamid.2", "while closed").await.0, 404);
+    let (status, _) = request(
+        http.local_addr(),
+        "GET /hooks/whatsapp?hub.mode=subscribe&hub.verify_token=verify-me&hub.challenge=1158 \
+         HTTP/1.1\r\nHost: localhost\r\nconnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(status, 404, "the verification is closed too");
+    opened
+        .acme
+        .send(&incoming.session, "owed")
+        .await
+        .expect("send");
+    let sent = sent_n(&transport, 1).await;
+    assert_eq!(sent[0].1["text"]["body"], "owed");
+    assert!(
+        nothing_reached(&opened).await,
+        "the closed delivery ran nothing"
+    );
+}
+
+#[tokio::test]
+async fn a_replaced_adapter_sends_the_next_reply_of_an_open_conversation_with_its_token() {
+    let (endpoint, transport) = whatsapp();
+    let (http, _hub, opened) = bound(vec![endpoint.clone()]).await;
+    assert_eq!(deliver(&http, "wamid.1", "hello").await.0, 200);
+    let incoming = bot_recv(&opened.acme).await;
+    opened
+        .acme
+        .send(&incoming.session, "one")
+        .await
+        .expect("send");
+    sent_n(&transport, 1).await;
+    endpoint.open_with(adapter("a-rotated-token"));
+    opened
+        .acme
+        .send(&incoming.session, "two")
+        .await
+        .expect("send");
+    sent_n(&transport, 2).await;
+    let tokens: Vec<String> = transport
+        .sent_headers()
+        .iter()
+        .map(|h| h[0].1.clone())
+        .collect();
+    assert_eq!(
+        tokens,
+        ["Bearer acme-graph-token", "Bearer a-rotated-token"]
+    );
+}
+
+#[tokio::test]
+async fn a_redelivery_after_a_replacement_is_still_a_redelivery() {
+    let (endpoint, _transport) = whatsapp();
+    let (http, _hub, opened) = bound(vec![endpoint.clone()]).await;
+    assert_eq!(deliver(&http, "wamid.1", "hello").await.0, 200);
+    assert_eq!(bot_recv(&opened.acme).await.text, "hello");
+    endpoint.open_with(adapter("a-rotated-token"));
+    let (status, body) = deliver(&http, "wamid.1", "hello").await;
+    assert_eq!(status, 200);
+    assert!(body.contains("\"accepted\":0"), "{body}");
+    assert!(
+        nothing_reached(&opened).await,
+        "the retry ran no second turn"
+    );
+}
+
+#[tokio::test]
+async fn reopening_does_not_send_a_reply_twice() {
+    let (endpoint, transport) = whatsapp();
+    let (http, _hub, opened) = bound(vec![endpoint.clone()]).await;
+    assert_eq!(deliver(&http, "wamid.1", "hello").await.0, 200);
+    let incoming = bot_recv(&opened.acme).await;
+    endpoint.close();
+    endpoint.open_with(adapter("acme-graph-token"));
+    opened
+        .acme
+        .send(&incoming.session, "once")
+        .await
+        .expect("send");
+    sent_n(&transport, 1).await;
+    tokio::time::sleep(QUIET).await;
+    assert_eq!(transport.sent().len(), 1);
+}
+
+#[tokio::test]
+async fn messages_waiting_while_closed_are_answered_when_it_opens() {
+    let inbox = Arc::new(MemoryInbox::default());
+    inbox
+        .receive(
+            &[InboxMessage {
+                platform: "whatsapp".into(),
+                bot: "acme".into(),
+                message_id: "wamid.waiting".into(),
+                customer: CUSTOMER_ID.into(),
+                phone: Some("15551234567".into()),
+                business: "111".into(),
+                text: "while you were closed".into(),
+                at: 1_700_000_000,
+            }],
+            Timestamp(1),
+        )
+        .await
+        .unwrap();
+    let (endpoint, transport) = whatsapp_closed(inbox);
+    let (_http, _hub, opened) = bound(vec![endpoint.clone()]).await;
+    assert!(
+        nothing_reached(&opened).await,
+        "no adapter, so the row waits"
+    );
+    endpoint.open_with(adapter("acme-graph-token"));
+    let incoming = bot_recv(&opened.acme).await;
+    assert_eq!(incoming.text, "while you were closed");
+    opened
+        .acme
+        .send(&incoming.session, "here now")
+        .await
+        .expect("send");
+    let sent = sent_n(&transport, 1).await;
+    assert_eq!(sent[0].1["to"], "15551234567");
 }

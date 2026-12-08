@@ -5,20 +5,22 @@
 //! the assumptions a socket bakes in, and breaking them here is what keeps
 //! the seams honest:
 //!
-//! - **The sender's id is not a credential.** `from` is a phone number in a
-//!   JSON body; anyone can type one. What is verified is the HMAC-SHA256
+//! - **The sender's id is not a credential.** `from_user_id` and `from` are
+//!   strings in a JSON body; anyone can type one. What is verified is the HMAC-SHA256
 //!   over the raw body in `X-Hub-Signature-256`, made with the company's one
 //!   app secret, and the bot is taken from the *business* phone number id
 //!   inside that verified payload.
 //! - **One account, several numbers.** The company has one Meta app: one
-//!   secret, one access token, one salt. Each business number it lists is
-//!   routed to one bot (sales, returns), and a number nobody lists is refused.
-//! - **A phone number must not become a session id.** The subject is
-//!   `HMAC(company salt, wa_id)`, so the id the engine sees, stores facts
-//!   under and writes into its log is opaque. The salt is the company's one,
-//!   so one customer is one subject on every bot's number, and the bots share
-//!   what they learn about them. The number itself lives only in the reply
-//!   path, in memory, for as long as the conversation is live (plan T6.4).
+//!   secret, one access token. Each business number it lists is routed to one
+//!   bot (sales, returns), and a number nobody lists is refused.
+//! - **A customer is their business-scoped user id** (WhatsApp plan, N14).
+//!   Meta sends it with every message (`from_user_id`, `CZ.1349…`), and it
+//!   is the same on every number of the company's account, so one customer is
+//!   one subject on every bot and the bots share what they learn about them.
+//!   Their phone number (`from`) is missing for a user with a username who
+//!   has not talked to the business in 30 days, so it cannot be the key. It is
+//!   kept beside the id when sent, and a reply goes to it when known. A
+//!   delivery from before Meta sent the id falls back to the number.
 //! - **There is no connection to reply on.** A reply is a `POST` to
 //!   Graph with the company's own access token.
 //!
@@ -39,7 +41,7 @@ use crate::platform::{Arrival, Conversation, Platform, Rejected, ReplyTo, ReplyT
 
 /// The Graph API version replies are sent to. Named so that moving to the
 /// next one is a config change and not a code change.
-pub const DEFAULT_GRAPH_VERSION: &str = "v21.0";
+pub const DEFAULT_GRAPH_VERSION: &str = "v27.0";
 /// The channel segment in a session id: `<bot>/whatsapp/<subject>`.
 pub const CHANNEL: &str = "whatsapp";
 
@@ -50,9 +52,6 @@ pub struct Account {
     pub access_token: String,
     /// The app secret Meta signs every delivery with.
     pub app_secret: String,
-    /// The company's one salt, so a customer is one subject on every bot's
-    /// number. Never logged, never derived from a bot id.
-    pub session_salt: String,
 }
 
 /// One business number of the account, and the bot it reaches.
@@ -143,15 +142,42 @@ impl Platform for WhatsApp {
                     let Some(text) = message.text.map(|t| t.body) else {
                         continue;
                     };
+                    let phone = message.from.filter(|n| is_number(n));
+                    let id = message.from_user_id.filter(|id| is_business_scoped(id));
+                    let user = match (id, &phone) {
+                        (Some(user), _) => user,
+                        // A delivery from before Meta sent the id: the number
+                        // is the customer. Logged, because the same person
+                        // under their id later is a second conversation.
+                        (None, Some(phone)) => {
+                            eprintln!(
+                                "http: whatsapp: message {} has no business-scoped id; its number is the customer ({})",
+                                message.id,
+                                self.conversation(&number.bot, phone).session.masked()
+                            );
+                            phone.clone()
+                        }
+                        // One message nobody can be named for is skipped, and
+                        // the rest of the delivery taken: refusing it all
+                        // would make Meta send it all again.
+                        (None, None) => {
+                            eprintln!(
+                                "http: whatsapp: skipped message {}: no business-scoped id and no number",
+                                message.id
+                            );
+                            continue;
+                        }
+                    };
                     let at = message.timestamp.parse::<u64>().unwrap_or(0);
                     arrivals.push(Arrival {
                         bot: number.bot.clone(),
-                        session: self.conversation(&number.bot, &message.from).session,
+                        session: self.conversation(&number.bot, &user).session,
                         text,
                         message_id: message.id,
                         at,
                         reply_to: ReplyTo {
-                            to: message.from,
+                            user,
+                            phone,
                             from: number.phone_number_id.clone(),
                         },
                     });
@@ -163,8 +189,7 @@ impl Platform for WhatsApp {
 
     fn conversation(&self, bot: &str, customer: &str) -> Conversation {
         Conversation {
-            session: session_for(&self.account, bot, customer),
-            formerly: None,
+            session: SessionId(format!("{bot}/{CHANNEL}/{customer}")),
         }
     }
 
@@ -184,13 +209,20 @@ impl Platform for WhatsApp {
         to: &ReplyTo,
         text: &str,
     ) -> Result<(), String> {
-        let body = serde_json::json!({
+        // To the number when it is known, else to the business-scoped id
+        // (`recipient`, which Meta takes since July 2026). Never both: Meta
+        // reads `to` and ignores `recipient` when both are set.
+        let (field, address) = match &to.phone {
+            Some(phone) => ("to", phone.as_str()),
+            None => ("recipient", to.user.as_str()),
+        };
+        let mut body = serde_json::json!({
             "messaging_product": "whatsapp",
             "recipient_type": "individual",
-            "to": to.to,
             "type": "text",
             "text": { "preview_url": false, "body": text },
         });
+        body[field] = serde_json::Value::from(address);
         // The URL and the token are this adapter's own, read now: the
         // address carries neither (`ReplyTo`).
         let url = format!(
@@ -211,19 +243,25 @@ impl Platform for WhatsApp {
     }
 }
 
-/// `<bot>/whatsapp/<opaque>`, where the opaque part is the customer id under
-/// the company's one salt: the same subject on every bot's number, and no bot
-/// sees the number.
-fn session_for(account: &Account, bot: &str, customer_id: &str) -> SessionId {
-    let digest = hex(&hmac_sha256(
-        account.session_salt.as_bytes(),
-        customer_id.as_bytes(),
-    ));
-    // 128 bits of it. Long enough that two customers of one company will not
-    // collide, short enough to read in a log line, and `[0-9a-f]` is inside
-    // the charset a session segment may use (`nsidentity::valid_claim`).
-    let subject: String = digest.chars().take(32).collect();
-    SessionId(format!("{bot}/{CHANNEL}/{subject}"))
+/// A business-scoped user id as Meta documents it: a two-letter country
+/// code, a dot, then up to 128 letters and digits (`US.13491208655302741918`);
+/// a parent id has `ENT.` after the country (`US.ENT.1181…`). Anything else
+/// is not used as a session segment.
+fn is_business_scoped(id: &str) -> bool {
+    let Some((country, rest)) = id.split_once('.') else {
+        return false;
+    };
+    let rest = rest.strip_prefix("ENT.").unwrap_or(rest);
+    country.len() == 2
+        && country.bytes().all(|b| b.is_ascii_uppercase())
+        && (1..=128).contains(&rest.len())
+        && rest.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+/// A phone number as Meta sends it: digits with the country code, no plus,
+/// at most 20.
+fn is_number(n: &str) -> bool {
+    (1..=20).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit())
 }
 
 fn hex(bytes: &[u8; 32]) -> String {
@@ -282,7 +320,14 @@ struct Metadata {
 
 #[derive(serde::Deserialize)]
 struct WaMessage {
-    from: String,
+    /// The customer's number. Missing for a user with a username the
+    /// business may not see.
+    #[serde(default)]
+    from: Option<String>,
+    /// The customer's business-scoped user id, in every message since April
+    /// 2026.
+    #[serde(default)]
+    from_user_id: Option<String>,
     id: String,
     /// Unix seconds, as a string. Meta sends it quoted.
     #[serde(default)]
@@ -305,8 +350,17 @@ mod tests {
         Account {
             access_token: "acme-token".into(),
             app_secret: "acme-secret".into(),
-            session_salt: "acme-salt".into(),
         }
+    }
+
+    /// The business-scoped id Meta would send for a test number: letters
+    /// for its digits, so the number never shows inside it.
+    fn bsuid(number: &str) -> String {
+        let letters: String = number
+            .bytes()
+            .map(|b| char::from(b'A' + (b - b'0') % 10))
+            .collect();
+        format!("US.{letters}")
     }
 
     fn number(bot: &str, number: &str) -> Number {
@@ -328,6 +382,7 @@ mod tests {
                         "metadata": { "display_phone_number": "1555", "phone_number_id": number },
                         "messages": [{
                             "from": from,
+                            "from_user_id": bsuid(from),
                             "id": id,
                             "timestamp": at,
                             "type": "text",
@@ -411,8 +466,9 @@ mod tests {
         let session = &arrivals[0].session.0;
         assert!(!session.contains(number), "{session}");
         assert!(!session.contains("5551"), "{session}");
-        // The reply path is the one place it exists, and it is in memory.
-        assert_eq!(arrivals[0].reply_to.to, number);
+        // The reply path is the one place it exists (and the inbox row the
+        // reply path is built from).
+        assert_eq!(arrivals[0].reply_to.phone.as_deref(), Some(number));
 
         // The same person on another bot's number is the same subject.
         let other = delivery("222", number, "wamid.2", "1700000000", "hello");
@@ -424,7 +480,7 @@ mod tests {
         assert_eq!(a, b, "one customer is one subject on every bot's number");
     }
 
-    /// S4e: one salt for the company, so a customer writing to the sales number and to the
+    /// S4e: one account for the company, so a customer writing to the sales number and to the
     /// returns number is one subject under two bots (and so one fact scope,
     /// `whatsapp/<subject>`); another customer is another subject.
     #[test]
@@ -571,16 +627,16 @@ mod tests {
             .accept(&signed("acme-secret", &body), body.as_bytes())
             .expect("accepted");
         assert_eq!(
-            wa.conversation("globex", "15551234"),
+            wa.conversation("globex", &bsuid("15551234")),
             Conversation {
                 session: arrivals[0].session.clone(),
-                formerly: None,
             }
         );
         assert_eq!(
             arrivals[0].reply_to,
             ReplyTo {
-                to: "15551234".into(),
+                user: bsuid("15551234"),
+                phone: Some("15551234".into()),
                 from: "222".into(),
             }
         );
@@ -592,7 +648,8 @@ mod tests {
     async fn a_graph_error_is_reported_rather_than_swallowed() {
         let wa = shard();
         let to = ReplyTo {
-            to: "15551234".into(),
+            user: bsuid("15551234"),
+            phone: Some("15551234".into()),
             from: "111".into(),
         };
         let transport = MockReplyTransport::new(vec![Ok((
@@ -604,5 +661,122 @@ mod tests {
             .await
             .expect_err("an error");
         assert!(err.contains("401"), "{err}");
+    }
+
+    /// One message, as Meta sends it from the given sender fields.
+    fn message_from(sender: serde_json::Value, id: &str) -> serde_json::Value {
+        let mut m = serde_json::json!({
+            "id": id, "timestamp": "1700000000", "type": "text", "text": { "body": "hello" },
+        });
+        for (k, v) in sender.as_object().expect("an object") {
+            m[k] = v.clone();
+        }
+        m
+    }
+
+    fn delivery_of(messages: Vec<serde_json::Value>) -> String {
+        serde_json::json!({
+            "entry": [{ "changes": [{ "value": {
+                "metadata": { "phone_number_id": "111" },
+                "messages": messages,
+            }}]}],
+        })
+        .to_string()
+    }
+
+    fn accepted(body: &str) -> Vec<Arrival> {
+        shard()
+            .accept(&signed("acme-secret", body), body.as_bytes())
+            .expect("accepted")
+    }
+
+    /// WhatsApp plan N14: the session is the business-scoped id, and the
+    /// number is kept for the reply.
+    #[test]
+    fn a_customer_is_their_business_scoped_id() {
+        let body = delivery_of(vec![message_from(
+            serde_json::json!({ "from": "420777123456", "from_user_id": "CZ.13491208655302741918" }),
+            "wamid.1",
+        )]);
+        let arrivals = accepted(&body);
+        assert_eq!(
+            arrivals[0].session.0,
+            "acme/whatsapp/CZ.13491208655302741918"
+        );
+        assert_eq!(arrivals[0].reply_to.user, "CZ.13491208655302741918");
+        assert_eq!(arrivals[0].reply_to.phone.as_deref(), Some("420777123456"));
+    }
+
+    /// A user with a username Meta does not share the number of: stored under
+    /// the id, and answered at the id (`recipient`, never `to`).
+    #[tokio::test]
+    async fn a_customer_without_a_number_is_answered_by_their_id() {
+        let body = delivery_of(vec![message_from(
+            serde_json::json!({ "from_user_id": "CZ.13491208655302741918" }),
+            "wamid.1",
+        )]);
+        let arrivals = accepted(&body);
+        assert_eq!(arrivals.len(), 1);
+        assert_eq!(
+            arrivals[0].session.0,
+            "acme/whatsapp/CZ.13491208655302741918"
+        );
+        assert_eq!(arrivals[0].reply_to.phone, None);
+        let transport = MockReplyTransport::new(vec![Ok((200, serde_json::json!({})))]);
+        shard()
+            .reply(transport.as_ref(), &arrivals[0].reply_to, "hi")
+            .await
+            .expect("sent");
+        let (_, sent) = &transport.sent()[0];
+        assert_eq!(sent["recipient"], "CZ.13491208655302741918");
+        assert!(sent.get("to").is_none(), "{sent}");
+    }
+
+    /// One message with no usable sender is skipped; the others in the same
+    /// delivery are taken, so Meta has nothing to send again.
+    #[test]
+    fn a_message_with_no_sender_id_is_skipped_and_the_rest_is_taken() {
+        let body = delivery_of(vec![
+            message_from(serde_json::json!({}), "wamid.none"),
+            message_from(
+                serde_json::json!({ "from": "+420 777", "from_user_id": "not an id" }),
+                "wamid.bad",
+            ),
+            message_from(
+                serde_json::json!({ "from_user_id": "CZ.13491208655302741918" }),
+                "wamid.good",
+            ),
+        ]);
+        let arrivals = accepted(&body);
+        let ids: Vec<_> = arrivals.iter().map(|a| a.message_id.as_str()).collect();
+        assert_eq!(ids, ["wamid.good"]);
+    }
+
+    /// A delivery from before Meta sent the id: the number is the customer.
+    #[test]
+    fn without_a_business_scoped_id_the_number_is_the_customer() {
+        let body = delivery_of(vec![message_from(
+            serde_json::json!({ "from": "420777123456" }),
+            "wamid.1",
+        )]);
+        let arrivals = accepted(&body);
+        assert_eq!(arrivals[0].session.0, "acme/whatsapp/420777123456");
+        assert_eq!(arrivals[0].reply_to.user, "420777123456");
+        assert_eq!(arrivals[0].reply_to.phone.as_deref(), Some("420777123456"));
+    }
+
+    #[test]
+    fn a_parent_business_scoped_id_is_a_customer_too() {
+        assert!(is_business_scoped("US.ENT.11815799212886844830"));
+        assert!(is_business_scoped("CZ.13491208655302741918"));
+        for bad in [
+            "cz.1349",
+            "CZE.1349",
+            "CZ.",
+            "CZ.13/49",
+            "13491208655302741918",
+        ] {
+            assert!(!is_business_scoped(bad), "{bad}");
+        }
     }
 }

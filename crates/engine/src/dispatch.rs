@@ -413,13 +413,15 @@ impl Dispatcher {
             None => {}
             Some(Failure::Turn(e)) => match self.shared.policy.verdict(&e) {
                 Verdict::EndTheRun => return Err(e),
-                Verdict::EndTheSession => eprintln!("session {}: {e}", stopped.session.0),
+                Verdict::EndTheSession => {
+                    eprintln!("session {}: {e}", stopped.session.masked())
+                }
             },
             // Contained, so it can only ever have cost one session (T2.2).
             Some(Failure::Panic(message)) => {
                 eprintln!(
                     "session {}: the turn panicked: {message}",
-                    stopped.session.0
+                    stopped.session.masked()
                 )
             }
         }

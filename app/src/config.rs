@@ -238,10 +238,9 @@ pub struct WhatsAppSection {
     pub access_token_env: String,
     /// The env var holding the app secret deliveries are signed with.
     pub app_secret_env: String,
-    /// The env var holding the salt customer ids are hashed under, so a
-    /// phone number never becomes a session id. One for the account, so one
-    /// customer is one subject on every bot's number (S4e).
-    pub session_salt_env: String,
+    // No `session_salt_env` since WhatsApp plan N14: a customer is their
+    // business-scoped id. A file that still names it loads, and the key is
+    // ignored, as this section ignores every key it does not know.
     /// The Graph API version replies go to.
     #[serde(default = "default_graph_version")]
     pub graph_version: String,
@@ -2002,6 +2001,25 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// WhatsApp plan W0c: the salt is gone, and a file written before still
+    /// loads with its `session_salt_env` ignored.
+    #[test]
+    fn an_old_config_with_a_salt_key_still_loads() {
+        let cfg = AppConfig::parse(
+            "[llm]\nprovider = \"ollama\"\n[whatsapp]\nphone_number_id = \"1\"\n\
+             access_token_env = \"T\"\napp_secret_env = \"S\"\nsession_salt_env = \"L\"\n",
+        )
+        .expect("a file from before loads");
+        let whatsapp = cfg.whatsapp.expect("the section");
+        assert_eq!(
+            (
+                whatsapp.access_token_env.as_str(),
+                whatsapp.app_secret_env.as_str()
+            ),
+            ("T", "S")
+        );
+    }
 
     #[test]
     fn full_config_parses() {

@@ -48,7 +48,13 @@ pub(crate) fn pick_bot(
 /// also owns everything a mistake should be loud about while the port is
 /// still free - the trace directory, the ceiling, the listen address, the key
 /// table - and the socket itself, which is one for the whole process.
-pub(crate) async fn serve_shard(mut set: Vec<bots::BotConfig>, max_requests: Option<u32>) {
+/// `from_env_file` names the variables `.env` gave the process at start
+/// (`secrets::load_into_environment`).
+pub(crate) async fn serve_shard(
+    mut set: Vec<bots::BotConfig>,
+    max_requests: Option<u32>,
+    from_env_file: std::collections::BTreeSet<String>,
+) {
     if set.is_empty() {
         // `bots::load_bots` always yields at least the bot `local`; refused
         // rather than indexed into.
@@ -130,8 +136,29 @@ pub(crate) async fn serve_shard(mut set: Vec<bots::BotConfig>, max_requests: Opt
     // The platforms this shard answers webhooks for, read while the ports are still free. A
     // number claimed twice stops the start; a WhatsApp account not finished yet only keeps its
     // webhook closed, said here, and everything else serves (S5 review).
+    //
+    // Its three keys are read through `secrets::current`, the way a reload reads them (WhatsApp
+    // plan W2). `.env` is in the working directory, where `main` loaded it from.
+    let lookup = |name: &str| {
+        crate::admin::secrets::current(std::path::Path::new("."), &from_env_file, name)
+    };
+    let fixed: Vec<String> = factory::whatsapp_key_names(&set, &process.app.http)
+        .into_iter()
+        .filter(|name| crate::admin::secrets::is_fixed(&from_env_file, name))
+        .collect();
+    if !fixed.is_empty() {
+        let (verb, them) = match fixed.len() {
+            1 => ("was", "it"),
+            _ => ("were", "them"),
+        };
+        eprintln!(
+            "ns-app serve: WhatsApp key {} {verb} exported before serve started and wins over \
+             .env: a change to {them} in .env is not read by this process",
+            fixed.join(", "),
+        );
+    }
     let (platforms, whatsapp_closed) =
-        match factory::shard_platforms(&set, &process.app.http, inbox) {
+        match factory::shard_platforms(&set, &process.app.http, inbox, &lookup) {
             Ok(platforms) => {
                 if let Some(why) = &platforms.whatsapp_closed {
                     eprintln!(

@@ -1395,7 +1395,7 @@ mod tests {
         let wa = |number: &str| {
             format!(
                 "[whatsapp]\n{number}access_token_env = \"T\"\napp_secret_env = \"S\"\n\
-                 session_salt_env = \"L\"\n"
+                 "
             )
         };
         let refused = |text: &str| {
@@ -1447,7 +1447,7 @@ mod tests {
     fn a_whatsapp_section_with_no_number_is_refused() {
         let dir = tempfile::tempdir().expect("tempdir");
         let wa = "[whatsapp]\naccess_token_env = \"T\"\napp_secret_env = \"S\"\n\
-                  session_salt_env = \"L\"\n";
+                  ";
         for text in [
             format!("{BASE}{wa}"),
             format!("{BASE}{wa}[[bots]]\nid = \"sales\"\n"),
