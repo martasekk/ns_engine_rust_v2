@@ -48,11 +48,19 @@ While building (8 Dec):
 Known limit of D4/D5 as approved: a row whose turn failed stays queued until the next restart. In normal
 running a failed turn is not retried, and each `replied` of that conversation reads from that row on.
 
-**For the owner (found after D5, not fixed):** two messages with the same text and a failed turn between can
-run a turn twice. Row 1 "ok" fails and writes nothing; row 2 "ok" is answered. `replied` for row 2's reply
-walks from row 1, whose search finds row 2's turn, so row 1 is marked done with it. After a restart row 2
-finds no turn before it and is run again, tools included. That breaks hazard 4a.5 ("no turn and no tool runs
-twice"). It needs a failed turn and a repeated text together.
+**Found after D5, fixed 8 Dec (after the merge of D1-D7):** two messages with the same text and a failed turn
+between could run a turn twice. Row 1 "ok" fails and writes nothing; row 2 "ok" is answered. `replied` for row 2's
+reply walks from row 1, whose search finds row 2's turn, so row 1 is marked done with it. After a restart row 2
+found no turn and was run again, tools included, breaking hazard 4a.5. The log cannot tell this from row 1 answered
+and serve stopped before row 2 ran: it does not record which message a turn was for. The fix takes the side 4a.3
+and N7 take, giving up rather than running twice. At `claim`, a row with no turn that was handed over in an
+earlier life (`tries` of 1 or more) is given up (`already_acted`, kept in the inbox) when the row before it has
+the same text and holds a turn written after this row was stored. **The cost:** a customer who sends the same text
+twice, the second while the first is still being answered, and serve stops before the second's turn, gets no answer
+to the second. Making it exact needs the message's id in the logged turn, a change to the stored events (4e) across
+`core`, `engine`, `channel-hub` and `channel-http`. Tests:
+`a_message_whose_turn_may_be_on_an_earlier_row_with_its_text_is_not_run_again` (failed before the fix with
+`Run`) and `the_same_text_sent_after_the_earlier_turn_is_run_after_a_restart`.
 
 ## 1. Where customer data can be lost today (research, checked against the code 7 Dec)
 

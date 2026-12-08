@@ -129,6 +129,10 @@ const TURNS: &str = "SELECT rowid, id, turn, kind_json FROM events
        AND json_extract(kind_json, '$.type') IN ('UserSaid', 'Answered', 'Replied')
      ORDER BY id";
 
+/// Where one event sits in the whole table: its rowid, comparable with a
+/// row's `log_mark`.
+const EVENT_ROWID: &str = "SELECT rowid FROM events WHERE session_id = ?1 AND id = ?2";
+
 const MARK: &str =
     "UPDATE inbox SET state = ?2, why = ?3, tries = ?4, turn_event = ?5 WHERE id = ?1";
 
@@ -284,6 +288,8 @@ fn known(events: &[Seen], user_said: i64) -> Turn {
 /// A conversation's rows, each with its turn, from the last row before
 /// `first` whose turn is on record.
 struct Walk {
+    /// The last row before `first` whose turn is on record, if any.
+    base: Option<Stored>,
     /// The events after that row's turn.
     events: Vec<Seen>,
     /// Each row from there on, with its turn and the floor its search
@@ -302,6 +308,7 @@ impl Walk {
     ) -> Result<Walk, StoreError> {
         let m = &first.message;
         let mut base = 0i64;
+        let mut base_row = None;
         let mut chain = Vec::new();
         {
             let mut stmt = conn.prepare_cached(EARLIER).map_err(io_err)?;
@@ -312,6 +319,7 @@ impl Walk {
                 let earlier = Stored::from_parts(Stored::read(r).map_err(io_err)?)?;
                 if let Some(t) = earlier.turn_event {
                     base = t;
+                    base_row = Some(earlier);
                     break;
                 }
                 // Given up with no turn: nothing of it is in the log.
@@ -376,9 +384,41 @@ impl Walk {
             walked.push((r, turn, at));
         }
         Ok(Walk {
+            base: base_row,
             events,
             rows: walked,
         })
+    }
+
+    /// Whether the turn on record for the row before `this` may be
+    /// `this`'s own: `this` was handed over before (in a life that has
+    /// ended), it has the same text, and that turn was written after `this`
+    /// was stored. The log cannot tell the two apart. Either the row before
+    /// failed and `this` was answered, the reply marking the row before;
+    /// or the row before was answered and serve stopped before `this` ran.
+    /// Running `this` is safe only in the second case, so it is not run.
+    fn may_hold_turn_of(
+        &self,
+        conn: &Connection,
+        session: &SessionId,
+        this: &Stored,
+    ) -> Result<bool, StoreError> {
+        let Some(base) = &self.base else {
+            return Ok(false);
+        };
+        let Some(user_said) = base.turn_event else {
+            return Ok(false);
+        };
+        if this.tries == 0 || base.message.text != this.message.text {
+            return Ok(false);
+        }
+        let rowid: Option<i64> = conn
+            .query_row(EVENT_ROWID, rusqlite::params![session.0, user_said], |r| {
+                r.get(0)
+            })
+            .optional()
+            .map_err(io_err)?;
+        Ok(rowid.is_some_and(|r| r > this.log_mark))
     }
 
     /// Whether a turn with a reply follows `floor` and `mark`: a later
@@ -559,6 +599,10 @@ impl Inbox for SqliteStore {
             None => {
                 let why = if walk.answered_after(*floor, this.log_mark) {
                     Some(GaveUp::Overtaken)
+                } else if walk.may_hold_turn_of(&tx, session, &this)? {
+                    // Its turn may have run, tools included: the same
+                    // reason as a turn on record with no reply.
+                    Some(GaveUp::AlreadyActed)
                 } else if now.0.saturating_sub(this.received) >= MAX_AGE_MS {
                     Some(GaveUp::TooOld)
                 } else if this.tries >= TRIES {
@@ -950,6 +994,75 @@ mod tests {
         assert_eq!(state(&store, second).await, (State::Queued, None));
         replied(&store, &log, "two", Sent::Delivered).await;
         assert_eq!(state(&store, second).await, (State::Done, None));
+    }
+
+    /// Row 1 "ok" and row 2 "ok" are both handed over, and one "ok" turn is
+    /// written. The log cannot say whose it is: row 1 may have failed and
+    /// row 2 been answered, or row 1 been answered and serve stopped before
+    /// row 2 ran. The reply marks row 1. After a restart row 2 is not run,
+    /// because in the first case that runs its turn, tools included, twice.
+    /// The cost, chosen: in the second case row 2 is given up unanswered.
+    /// It stays in the inbox.
+    #[tokio::test]
+    async fn a_message_whose_turn_may_be_on_an_earlier_row_with_its_text_is_not_run_again() {
+        let dir = tempfile::tempdir().expect("a dir");
+        let store = open(&dir.path().join("t.sqlite"));
+        let mut log = Log::new();
+        store.receive(&[msg("m1", "ok")], NOW).await.unwrap();
+        let first = ids(&store).await[0];
+        assert_eq!(
+            store.claim(first, &log.sid, None, NOW).await.unwrap(),
+            Claim::Run
+        );
+        store.receive(&[msg("m2", "ok")], NOW).await.unwrap();
+        let second = ids(&store).await[0];
+        assert_eq!(
+            store.claim(second, &log.sid, None, NOW).await.unwrap(),
+            Claim::Run
+        );
+        log.answered(&store, "ok", "one").await;
+        replied(&store, &log, "one", Sent::Delivered).await;
+        assert_eq!(state(&store, first).await, (State::Done, None));
+
+        store.requeue_inbox().await.unwrap();
+        assert_eq!(
+            store.claim(second, &log.sid, None, NOW).await.unwrap(),
+            Claim::GaveUp(GaveUp::AlreadyActed)
+        );
+        assert_eq!(
+            state(&store, second).await,
+            (State::GaveUp, Some(GaveUp::AlreadyActed))
+        );
+    }
+
+    /// The rule above is narrow: a message with the same text stored after
+    /// the earlier turn was written cannot be that turn's, and is run after
+    /// a restart.
+    #[tokio::test]
+    async fn the_same_text_sent_after_the_earlier_turn_is_run_after_a_restart() {
+        let dir = tempfile::tempdir().expect("a dir");
+        let store = open(&dir.path().join("t.sqlite"));
+        let mut log = Log::new();
+        store.receive(&[msg("m1", "ok")], NOW).await.unwrap();
+        let first = ids(&store).await[0];
+        assert_eq!(
+            store.claim(first, &log.sid, None, NOW).await.unwrap(),
+            Claim::Run
+        );
+        log.answered(&store, "ok", "one").await;
+        replied(&store, &log, "one", Sent::Delivered).await;
+        store.receive(&[msg("m2", "ok")], NOW).await.unwrap();
+        let second = ids(&store).await[0];
+        assert_eq!(
+            store.claim(second, &log.sid, None, NOW).await.unwrap(),
+            Claim::Run
+        );
+
+        store.requeue_inbox().await.unwrap();
+        assert_eq!(
+            store.claim(second, &log.sid, None, NOW).await.unwrap(),
+            Claim::Run
+        );
     }
 
     /// Three runs, and the fourth claim gives the message up.
