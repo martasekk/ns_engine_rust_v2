@@ -3,16 +3,17 @@
 State: **Drafted 7 Dec. Revised the same day to an independent review (section 8) and to the owner's answers to
 Q1-Q6 (section 0). The owner took every recommended answer to N1-N13 the same day (sections 0 and 6). Approved.
 Building on branch `whatsapp-without-restart` (from main at `9762c18`, after S5 merged), 7 Dec: D1 done; see the
-progress table in section 5. D2 to D6 done 8 Dec.** Base: branch `s5-owner-answers` at `31dba09`. Line numbers are on that HEAD. Build after
+progress table in section 5. D2 to D7 and W0a done 8 Dec. **Part B rewritten 8 Dec:** there are no customers yet, so
+nothing is moved and the salt goes (section 0).** Base: branch `s5-owner-answers` at `31dba09`. Line numbers are on that HEAD. Build after
 S5 is merged. Read-only research: nothing was compiled or run for this spec.
 
 Packages: `ns-app`, `crates/core`, `crates/memory-sqlite`, `crates/channel-http`, `crates/channel-hub`,
-`crates/engine` (two log lines only), `crates/evolution` (one optional setting). **Several steps add or change
+`crates/engine` (two log lines only). **Several steps add or change
 public items of library crates.** Every one is listed in section 6.
 
 Three parts, built in this order:
 - **Part A (D1-D7): nothing a customer sends is lost.** This fixes a loss that exists today.
-- **Part B (W0a-W0d): customers by their phone number, old customers kept.**
+- **Part B (W0a, W0c): customers by their phone number.** W0b and W0d were dropped on 8 Dec (section 0).
 - **Part C (W1-W5): WhatsApp changes without a restart.**
 
 ## 0. The owner's answers (7 Dec)
@@ -47,6 +48,16 @@ While building (8 Dec):
 
 Known limit of D4/D5 as approved: a row whose turn failed stays queued until the next restart. In normal
 running a failed turn is not retried, and each `replied` of that conversation reads from that row on.
+
+**Part B, 8 Dec: "there are no customers currently, so what are we moving", then "yes, rewrite part b".** The
+local `ns.sqlite` holds no WhatsApp session and no fact (checked 8 Dec). So:
+- **W0b (old customers and the move) and W0d (facts' counts follow a moved customer) are dropped.** N6 and N12
+  fall with them.
+- **The salt goes.** A customer's session is `<bot>/whatsapp/<number>` with no hashed id anywhere. Gone:
+  `Account::session_salt`, `[whatsapp] session_salt_env`, its field and key note on the admin page, and
+  `Conversation::formerly` with the `formerly` parameter of `Inbox::claim` (W0c).
+- **A customer table** (who a customer is, adding them from a list) is a plan of its own:
+  `docs/plans/2026-12-08-customers-draft.md`. Part B adds no table.
 
 **Found after D5, fixed 8 Dec (after the merge of D1-D7):** two messages with the same text and a failed turn
 between could run a turn twice. Row 1 "ok" fails and writes nothing; row 2 "ok" is answered. `replied` for row 2's
@@ -83,8 +94,8 @@ to the second. Making it exact needs the message's id in the logged turn, a chan
    - **A bot with no queue** (`hooks.rs:220-224`): the same 503 after the same mark.
 4. **A reply can be lost after it is written.** The reply is saved, then sent from memory (`send_replies`,
    `hooks.rs:123`). A crash in between leaves it saved but never sent. D6 sends it after the restart.
-5. **Old customers would be orphaned by W0c.** Every WhatsApp customer so far is stored under
-   `HMAC(salt, number)` (`whatsapp.rs:207-217`). W0b and W0c move them.
+5. **Customers stored under the hashed id would be orphaned by W0c.** Today a WhatsApp customer is stored under
+   `HMAC(salt, number)` (`whatsapp.rs:207-217`). There are none yet (section 0), so nothing is moved.
 6. **The web and the socket** hold a live connection. A client that loses it sees that and resends. Out of scope.
 
 ## 2. What changes for the admin
@@ -96,9 +107,7 @@ to the second. Making it exact needs the message's id in the logged turn, a chan
     and logged.
   - A message that was tried 3 times without a reply is kept and logged, not tried again.
 - **Customers by number:** `ns-app dump sales/whatsapp/420777123456` shows that customer's conversation with
-  sales. Their facts are under `whatsapp/420777123456`, shared by every bot as since S4d. A customer from before
-  the change is moved to their number the first time they write again: conversations, facts, summaries and flow
-  state.
+  sales. Their facts are under `whatsapp/420777123456`, shared by every bot as since S4d.
 - **Log lines** show `sales/whatsapp/…3456`, never the whole number.
 - **Live WhatsApp changes:** serve is told by the OS when `config.toml` or `.env` changes, and applies the
   WhatsApp part without a restart:
@@ -117,8 +126,9 @@ to the second. Making it exact needs the message's id in the logged turn, a chan
   says that Meta's deliveries to it are refused until a restart.
 - **No `[http]` listener live.** With `[http] listen` empty at start there is nothing to put a webhook on.
 - **No other key is refreshed live.** Only the three WhatsApp variables (W2).
-- **Old customers who never write again are not moved.** The hash cannot be reversed. Their data stays readable
-  with `ns-app dump` under the old id.
+- **No move of customers stored under the hashed id.** There are none (section 0). An install that had some
+  would keep their old conversations under the old id, readable with `ns-app dump`, and start new ones under
+  the number.
 - **No reply outbox.** A reply Meta refused 3 times is logged and given up, as today. Follow-up plan (Q6).
 - **A failed turn is not retried while serve keeps running.** Its message stays in the inbox and is tried again
   at the next start, within the limits of section 2.
@@ -178,32 +188,12 @@ to the second. Making it exact needs the message's id in the logged turn, a chan
    it is digits only and at most 20 long. A message that fails the check is skipped and logged with its message
    id. The rest of the delivery is taken. Refusing the whole delivery would make Meta send all of it again.
    Whether Meta now sends ids that are not digits is not verified (N13).
-4. **Moving an old customer keeps their history whole.** An event's hash covers the event, not its session id
-   (`crates/core/src/event.rs:189-197`, `:354-360`), so changing the id keeps every hash chain valid. The move is
-   one transaction over `events.session_id`, `session_digests.session_id` and `.scope`, `facts.scope`, and
-   `embeddings.owner`. `artifacts` has no session column (`lib.rs:388-391`). The inbox holds numbers, never
-   hashes.
-5. **The old id stays inside the moved events.** Each `ModelCall` event records its fact scope
-   (`crates/engine/src/trace.rs:541`), and events cannot be rewritten without breaking their hashes. So a moved
-   log still says `whatsapp/<hash>` inside. Two effects:
-   - The count of how often a fact was used is rebuilt from those records on every pass
-     (`crates/evolution/src/fitness.rs:160`). Without a fix a moved customer's facts drop to zero. W0d fixes it.
-   - Facts' provenance and the ledger's evidence may still name old ids. They are left as they are.
-6. **Finding an old customer is one keyed lookup.** Matching `*/whatsapp/<hash>` in `events` is a scan of the
-   whole table, because its key starts with the bot. So a small table, `old_customers`, lists every old id once
-   and says whether it has been moved (W0b).
-7. **Nothing is written under a moved id again.** A background summary or learning pass can read an old session
-   just before the move and write just after. Every store write that names a session or a scope first looks its
-   subject up in `old_customers` and uses the new id if it was moved. The lookup is skipped while the table is
-   empty.
-8. **A waiting message meets the move too.** The inbox keeps the bot and the number, not a session id. The
-   session is worked out when the row is taken, and taking a row moves the customer first, in the same
-   transaction. So no turn runs under an old id.
-9. **Never two histories.** A customer is moved only while nothing is stored under their number. If both exist,
-   nothing is merged and the log says so once. This happens to every returning old customer if serve runs for a
-   while with the previous salt unset and it is set later. It is not a rare case, so the Keys tab says it.
-10. **The old salt becomes "the salt of customers from before".** It is read only to find old ids, and it is
-    optional. Removing it is warned about, not refused (N12).
+4. **No salt.** `Account::session_salt` and `[whatsapp] session_salt_env` go. A config file that still names the
+   key loads and the key is ignored: `WhatsAppSection` does not refuse unknown keys (`app/src/config.rs:229`).
+   The admin page no longer shows the field or names its variable.
+5. **Nothing points at an old id.** `Conversation` keeps only `session`, and `Inbox::claim` loses its
+   `formerly` parameter, which D4 accepted and ignored.
+6. **Who a customer is** (name, numbers, consent, adding them from a list) is not in this plan. See section 0.
 
 ### 4c. Live reload (Part C)
 
@@ -242,16 +232,13 @@ in 7 days, and normally fewer than 100 rows waiting.
 | "Have we stored this message?" | Deduplication by key | Unique index on `(platform, message_id)` | One index lookup per message | The seen file: not in the same transaction as the message |
 | A bot's waiting rows | Queue read in order | Index on `(platform, bot, state, id)` | One range read per wake | A scan of the inbox: grows with 7 days of traffic |
 | A row's turn in the log | Search after a known point | Read one session's events after the stored point, through the primary key | Tens of events, at worst one session's log | Compare clock times: breaks when the clock steps |
-| An old customer's sessions | Match on the end of a key that is indexed from its start | A side table keyed by the old id, built once | One primary-key lookup per message; one pass over `events` when it is built | `LIKE '%/whatsapp/<hash>'` per message: a full scan each time. An expression index on `events`: one more index entry for every event, for ever |
 
-Acceptance for these: query-plan tests (no scan of `events` or `inbox` on a per-message path) and one scaling
-test (W0b). No research findings were given for Meta's id formats, so N13 asks for a research pass.
+Acceptance for these: query-plan tests (no scan of `events` or `inbox` on a per-message path). No research findings were given for Meta's id formats, so N13 asks for a research pass.
 
 ### 4e. Choices that are hard to undo
 
 - **The number in session ids and fact scopes.** Persisted. Going back would need a second move.
-- **The `inbox` and `old_customers` tables.** Persisted. Both are created with `IF NOT EXISTS` and can gain
-  columns later.
+- **The `inbox` table.** Persisted. Created with `IF NOT EXISTS`; it can gain columns later.
 - **The `Inbox` port in `core`** and the shape of `ReplyTo`. Public. The port has one implementor and one user.
 
 ## 5. Steps
@@ -270,9 +257,9 @@ builder run does one step and stops there. Fast loop per step: `cargo check -p <
 | D6 | channel-http | Done on send; the saved reply sent again |
 | D7 | app | Serve wired; the restart tests |
 | W0a | core, engine, channel-hub, channel-http | `SessionId::masked()` in every log line |
-| W0b | memory-sqlite | `old_customers`, the move inside `claim`, redirected writes |
-| W0c | channel-http, app | The session is the number; `conversation` gives the old id |
-| W0d | evolution, app | Facts' usage counts follow the customer |
+| W0b | - | Dropped 8 Dec: no customers to move |
+| W0c | core, memory-sqlite, channel-http, app | The session is the number; the salt and `formerly` gone |
+| W0d | - | Dropped 8 Dec: nothing is moved |
 | W1 | channel-http | An endpoint that opens, closes and takes a new adapter |
 | W2 | app | Key values that can be read again |
 | W3 | app, channel-http | What the files want, as plain data |
@@ -372,7 +359,7 @@ file `src/inbox.rs`. `lib.rs` gains only the table and the `mod` line.
   - `claim` follows hazard 4a.3. It checks the limits (3 tries, 24 hours), finds the row's turn after
     `max(log_mark, the turn_event of the row before it in this conversation)`, and records it in `turn_event`.
     `Overtaken` is a row with no turn while a later row of its conversation is answered. `formerly` is accepted
-    and ignored until W0b, with a `shortcut:` comment that names W0b.
+    and ignored until W0b, with a `shortcut:` comment that names W0b. (Since 8 Dec W0c removes the parameter.)
   - `replied` and `settle` follow hazard 4a.4. `trim` deletes done rows by `received`.
 - **New public** `SqliteStore::seed_inbox(platform, ids, now)`: stores `(bot, message_id)` pairs as done rows,
   only while the inbox is empty. For the seen file (D7).
@@ -458,62 +445,41 @@ Start here: the seven places of hazard 4b.2, and `core/src/event.rs:7`.
 - Tests: `a_number_is_shown_by_its_last_four_digits`, `a_web_session_is_shown_whole`,
   `a_short_or_mixed_subject_is_shown_whole`.
 
-### W0b (`crates/memory-sqlite`): old customers, and the move
+### W0b: dropped 8 Dec
 
-Start here: the schema at `lib.rs:378-391`, `:438-448`, `:527-540`, `:603-620`, the digest upsert at `:1569`,
-D4's `claim`, and hazards 4b.4 to 4b.9. New file `src/moved.rs`.
-- Table `old_customers (old_subject PRIMARY KEY, state, new_subject, at)`. State is an enum: waiting, moved,
-  both.
-- **New public** `SqliteStore::index_old_customers(channel)`: one pass that lists every `<bot>/<channel>/<32
-  hex>` session and `<channel>/<32 hex>` scope. It runs once, guarded by a marker row. It is not on the port.
-- `claim` with `formerly`: one lookup by primary key. Unknown or moved: nothing to do. Waiting: move the rows of
-  hazard 4b.4 in the same transaction, or record `both` when the number already holds something.
-- **New public** `SqliteStore::adopt(formerly, subject) -> Adopted::{Moved(n), Nothing, Both}` for tests and
-  tools. `claim` calls the same code.
-- Redirected writes (hazard 4b.7): `append`, `put_session_digest`, and the fact writes.
-- Tests:
-  - `an_old_customer_is_moved_to_their_number`: conversations on two bots, facts, a summary and embeddings; the
-    hash chain verifies after.
-  - `a_move_that_fails_leaves_the_old_ids_and_is_tried_again`.
-  - `a_customer_with_both_histories_is_not_merged`, logged once.
-  - `every_column_keyed_by_session_or_scope_is_moved`: checked against the schema, so a table added later
-    cannot be forgotten.
-  - `nothing_is_written_under_a_moved_id`: each write method of the port, with an old id, after the move.
-  - `a_waiting_message_of_an_old_customer_runs_under_their_number`.
-  - `finding_an_old_customer_does_not_scan`: the query plan uses the primary key. And a scaling test: `claim`
-    with 1,000 and with 100,000 indexed old customers takes about the same time (within 3 times).
+There are no customers to move (section 0).
 
-### W0c (`crates/channel-http`, `app`): a WhatsApp customer's session is their number
+### W0c (`crates/core`, `crates/memory-sqlite`, `crates/channel-http`, `app`): a WhatsApp customer's session is their number
 
-Start here: `whatsapp.rs:40-100` and `:204-217`, its tests at `:290-445`, `factory.rs:346-397`, `wire.rs:621-670`.
-The switch and the move go live in this one commit, so no customer writes under a number before their history
-can follow.
-- `conversation`: `<bot>/whatsapp/<wa_id>`, and `formerly` = the old hashed id when a previous salt is set.
-- `accept` skips and logs a message whose sender id fails the check of hazard 4b.3.
-- **Public change:** `Account::session_salt` becomes `Account::previous_salt: Option<String>`.
-- `app`: `[whatsapp] session_salt_env` keeps its name. It means "the salt customers from before are stored
-  under", and it is optional. Serve calls `index_old_customers("whatsapp")` at start when it is set, and logs
-  how many old customers still wait. With old customers waiting and no salt, it says they cannot be matched.
-- Docs in code: `platform.rs:34-36`, the module doc of `whatsapp.rs` (`:8-20`), the schema label.
+**Before building:** the research pass on Meta's sender ids (N13).
+
+Start here: `whatsapp.rs:40-100` and `:204-217`, its tests at `:290-445`, `factory.rs:346-397`, `wire.rs:621-670`,
+`app/src/admin/schema.rs:539` and `:1115`.
+- `conversation`: `<bot>/whatsapp/<wa_id>`. No hashing.
+- `accept` skips and logs a message whose sender id fails the check of hazard 4b.3, and takes the rest.
+- **Public changes:** `Account::session_salt` removed; `Conversation::formerly` removed; the `formerly`
+  parameter of `Inbox::claim` removed (`core`), with its `shortcut:` in `inbox.rs` and the pump's argument.
+- `app`: `WhatsAppSection::session_salt_env` removed; `factory.rs` stops reading the salt; the admin schema
+  drops the field and its key note.
+- Docs in code: `platform.rs:34-36`, the module doc of `whatsapp.rs` (`:8-20`), the `config.rs` doc.
 - Tests:
   - **Reversed, owner-approved (7 Dec):** `a_customer_id_never_appears_in_the_session_id` (`whatsapp.rs:394`)
     becomes `a_customer_s_session_is_their_number`.
   - **Reversed (N4):** in `a_signed_delivery_runs_a_turn_and_its_reply_goes_back_to_the_platform`
     (`wire.rs:621`), the assertion at `:641-645` that the session does not contain the number. It becomes: the
     session is `acme/whatsapp/15551234567`.
-  - New: `one_bad_sender_id_is_skipped_and_the_rest_is_taken`, `a_previous_salt_gives_the_old_id`.
-  - Fixtures that set a salt keep it as the previous salt (`whatsapp.rs:294-299`, `factory.rs:1209`, `:1503`).
-    Any other assertion that compares a hashed id is listed in the progress row before it changes.
+  - **Changed with the key, owner-approved (8 Dec, dropping the salt):** in
+    `the_process_s_own_whatsapp_keys_are_named` (`schema.rs`), the `("WA_SALT", "whatsapp.session_salt_env")`
+    pair goes. Any other assertion that names the salt or compares a hashed id is listed in the progress row
+    before it changes; the build stops and asks if one tests more than the salt itself.
+  - Fixtures that only set a salt lose that line (`whatsapp.rs`, `wire.rs`, `restart.rs`, `factory.rs`,
+    `admin/mod.rs`, `bots.rs`). A config text that still has `session_salt_env` is kept in one test, which
+    shows it still loads.
+  - New: `one_bad_sender_id_is_skipped_and_the_rest_is_taken`, `an_old_config_with_a_salt_key_still_loads`.
 
-### W0d (`crates/evolution`, `app`): facts' usage counts follow the customer
+### W0d: dropped 8 Dec
 
-Start here: `fitness.rs:100-200`, `pass.rs:22-135` and `:905-940`, `factory.rs:1137-1153`.
-- **New public field** `PassConfig::scope_for: Option<Arc<dyn Fn(&SessionId) -> String + Send + Sync>>`,
-  default `None` (N6). When set, a model call that names a scope is counted under `scope_for(its session)`, not
-  under the scope written in the event. With `None` nothing changes, so no existing test is touched.
-- `fitness::derive` keeps its signature and calls a new `derive_with(.., scope_for)`.
-- `app` passes the same `fact_scope` mapping it gives the engine (`factory.rs:1137`).
-- Tests: `a_moved_customer_s_facts_keep_their_counts`, `without_a_mapping_the_recorded_scope_counts`.
+Nothing is moved, so facts' counts have nothing to follow (section 0).
 
 ### W1 (`crates/channel-http`): one endpoint that opens, closes and takes a new adapter
 
@@ -582,7 +548,7 @@ Start here: `serve.rs:105-227` as D7 left it, and hazards 4c.4 to 4c.6.
 ### W5 (the admin page and docs)
 
 - Saves of WhatsApp fields and of the three WhatsApp variables say "a running ns-app serve picks this up at
-  once". The Keys tab labels the previous salt and warns before it is removed (N12).
+  once".
 - `connecting-clients.md` (the seen-file lines at `:313`, `:326`, `:402`, the "never becomes a session id"
   rule, the salt paragraph, the closed-webhook paragraph at `:347-353`), `config.example.toml`'s `[whatsapp]`, `channel-http/examples/serve-config.toml:30`,
   the table in `channel-http/src/lib.rs:13`, `config.rs:195`,
@@ -591,7 +557,7 @@ Start here: `serve.rs:105-227` as D7 left it, and hazards 4c.4 to 4c.6.
 - Manual check, on a test Meta app:
   - verify the webhook while serve runs;
   - send a message and kill serve before it answers; restart, and the reply comes once;
-  - a customer from before the change writes, and their history is moved;
+  - `ns-app dump <bot>/whatsapp/<number>` shows the conversation;
   - move the number to the other bot and write again;
   - rotate the access token and write again in the same conversation.
 
@@ -609,7 +575,8 @@ Q1-Q6 are answered (section 0). N1-N13 came with the revision; the owner took ev
   race between two deliveries of one message, and a restart runs the same code as normal running. The review's
   shape (queue inside the request, a separate replay at start) needs a reordered start and a claim state.
 - **N3. Public changes in `channel-http`.** `ReplyTo { to, from }`; `Platform::conversation` and `Conversation`;
-  `PlatformEndpoint::new` (twice: D5, then W1), `start`, `open_with`, `close`; `Account::previous_salt`;
+  `PlatformEndpoint::new` (twice: D5, then W1), `start`, `open_with`, `close`; `Account::session_salt` and
+  `Conversation::formerly` removed (8 Dec), and the `formerly` parameter of `Inbox::claim` in `core`;
   `MockReplyTransport::sent_headers`; `SeenIds::ids`; `whatsapp::routes` and `Routes`. `HttpChannel::bind_on`
   does not change. **Recommended: yes.**
 - **N4. Two existing assertions change, beyond the one already approved.**
@@ -622,8 +589,7 @@ Q1-Q6 are answered (section 0). N1-N13 came with the revision; the owner took ev
 - **N5. Masking reaches three more crates.** `SessionId::masked()` in `core`, two log lines in `engine`, three
   places in `channel-hub` (W0a). The rule: a last segment of 8 or more digits shows `…` and its last 4.
   **Recommended: yes.** There is no way to mask the dispatcher's lines from outside the engine.
-- **N6. `crates/evolution` gets one optional setting**, `PassConfig::scope_for` (W0d). **Recommended: yes.** The
-  alternative is to accept that a moved customer's facts restart their counts at zero.
+- **N6. Dropped 8 Dec** with W0d: nothing is moved.
 - **N7. A turn that had already acted when serve stopped** (a tool ran, no reply was saved). It is not run
   again. **Recommended: say nothing to the customer and log one line.** It needs a crash in the seconds between
   a tool acting and the reply being saved. A fixed notice ("we got your message, please write again") needs a
@@ -644,9 +610,7 @@ Q1-Q6 are answered (section 0). N1-N13 came with the revision; the owner took ev
   (`scripts/verify.mjs:117`), so the new crate and what it pulls in get the advisory and source checks, and no
   licence check. **Recommended: yes, and a `deny.toml` as its own small task.** The version is chosen and its
   docs read at build time.
-- **N12. Removing the previous salt.** The first draft refused it while old customers remain. That needs the
-  admin process to open the store, and editing `.env` by hand gets around it. **Recommended: warn on the Keys
-  tab, do not refuse.** Serve says at start when old customers wait and the salt is unset.
+- **N12. Dropped 8 Dec:** there is no salt any more.
 - **N13. Sender ids that are not digits.** The review says Meta may now send business-scoped ids or usernames
   for some users. This was not checked. **Recommended: a short research pass on Meta's current webhook docs
   before W0c is built.** Until then such a message is skipped and logged. That is a lost message, so the answer
@@ -654,18 +618,19 @@ Q1-Q6 are answered (section 0). N1-N13 came with the revision; the owner took ev
 
 ## 7. Test delta
 
-- **Existing tests whose assertions change (3):**
+- **Existing tests whose assertions change (4):**
   - `a_customer_id_never_appears_in_the_session_id` (`whatsapp.rs:394`): reversed. Owner-approved 7 Dec.
   - `a_signed_delivery_runs_a_turn_and_its_reply_goes_back_to_the_platform` (`wire.rs:621`): one assertion
     reversed, for the same reason. N4.
   - `a_reply_is_a_graph_call_with_the_companys_own_token` (`whatsapp.rs:511`): one assertion moved from the
     return address to the transport. N4.
+  - `the_process_s_own_whatsapp_keys_are_named` (`schema.rs`): the salt pair goes with the key (W0c, 8 Dec).
 - **Fixture edits, assertions unchanged:** the `ReplyTo` built by hand in
   `a_graph_error_is_reported_rather_than_swallowed`; the `whatsapp()` helper in `wire.rs:579-594` (D5, W1); the
-  salt in `whatsapp.rs:294-299`, `factory.rs:1209` and `:1503`.
+  salt lines removed from fixtures (W0c).
 - **Untouched:** the four `SeenIds` tests; the fitness tests; `two_bots_numbers_give_one_customer_one_subject`.
-- **Added:** about 62. D1 2, D2 2, D3 2, D4 15, D5 4, D6 4, D7 4, W0a 3, W0b 8, W0c 2, W0d 2, W1 6, W2 3,
-  W3 about 8, W4 4.
+- **Added:** about 54. D1 2, D2 2, D3 2, D4 15, D5 4, D6 4, D7 4, the same-text fix 2, W0a 3, W0c 2, W1 6,
+  W2 3, W3 about 8, W4 4.
 
 ## 8. The review (7 Dec) and what the spec now does
 
@@ -678,9 +643,9 @@ Verdict: Part A rework; Parts B and C approve with changes. Each finding was che
 | M2. Replay at start deadlocks, and its replies go nowhere | Yes (`queues.rs:21`; `serve.rs:183-211` builds engines after the binds; `ensure_reply_path` is private, `hooks.rs:93`) | Pumps in `channel-http`, started after the engines, attach the route and wait while WhatsApp is closed (D5, W1). The restart test asserts the replies (D7). The binds are not reordered. |
 | M3. The inbox would store the token; a rotated token misses open conversations | Yes (`whatsapp.rs:158-161`, `hooks.rs:111-116`) | `ReplyTo { to, from }`; the token is read at each send (D2, W1). |
 | M4. A retried message runs its actions again | Yes | A turn with a reply is not run again and its reply is sent again; a turn that acted without a reply is not run again; 3 tries (4a.3, N7). |
-| M5. A full scan on every message | Yes (the key is `(session_id, id)`, `lib.rs:378-387`) | The `old_customers` table, one keyed lookup (W0b). |
-| S1. Moved facts lose their counts; the old id stays in events | Yes (`trace.rs:541`, `fitness.rs:160`) | W0d; hazard 4b.5 says what stays. |
-| S2. Moves race with running work; "both" is not rare | Yes | The inbox holds the number; `claim` moves first; writes are redirected (4b.7, 4b.8). 4b.9 reworded. The redirect was chosen over a conditional digest write, which could change existing digest tests. |
+| M5. A full scan on every message | Yes (the key is `(session_id, id)`, `lib.rs:378-387`) | Moot since 8 Dec: no old customers, no lookup (section 0). |
+| S1. Moved facts lose their counts; the old id stays in events | Yes (`trace.rs:541`, `fitness.rs:160`) | Moot since 8 Dec: nothing is moved. |
+| S2. Moves race with running work; "both" is not rare | Yes | Moot since 8 Dec: nothing is moved. The inbox holds the number. |
 | S3. One bad sender id refuses the batch | Yes (`accept` returns one `Err`) | Skipped and logged (4b.3, W0c). Meta's id formats: N13. |
 | S4. The last number cannot be taken away | Yes (`bots.rs:222-224`, `:383-385`) | N9. |
 | S5. Two deliveries of one message both queued; the seen file | The first cannot happen with one pump per bot | The seen file is seeded once (D7). |
@@ -688,26 +653,24 @@ Verdict: Part A rework; Parts B and C approve with changes. Each finding was che
 | S7. Trimming cannot run in `evolution` | Yes (`evolution` does not depend on `memory-sqlite`) | The endpoint trims at start and daily (D6). |
 | S8. `String` errors; logic in `app`; the trait outside `core` | Yes | `StoreError` and `StartupError`; the endpoint's logic is in `channel-http` (N10); the port is in `core` (N1). `replace_platform` is gone: `open_with` cannot fail. |
 | S9. Pass the inbox to `PlatformEndpoint::new` | Taken | D5. `SeenIds` does not implement the port: the port now does more than remember ids. |
-| S10. List every public item; keep an `Arc<SqliteStore>` | Taken | N3, D3, D4, W0b; D7 (`serve.rs:131`, not `:124`). |
+| S10. List every public item; keep an `Arc<SqliteStore>` | Taken | N3, D3, D4; D7 (`serve.rs:131`, not `:124`). |
 | S11. `restart_for` must know the live keys | Dropped | There is no diff any more (N10). |
 | S12. Watcher details | Taken | Hazards 4c.5 and 4c.6. |
 | Order by row, trim by `received` | Taken | D4. |
 | Replies older than 24 hours | Taken | Not run, kept, logged (section 2, N8). |
 | Docs to update | Taken | W0c and W5. |
 | A lock, not `arc-swap` | Taken (Q5) | W1. |
-| Privacy points | Taken | 4b.1 (tools, ledger), 4c.3 (systemd), N12 (the salt). |
+| Privacy points | Taken | 4b.1 (tools, ledger), 4c.3 (systemd). The salt is gone (8 Dec). |
 | D1's pragma test passes today | Yes | Said in D1; the transaction test fails today. |
 | There is no `deny.toml` | Yes | N11. |
 | The number is in more than one log line | Yes: seven places | 4b.2, W0a. |
 
 ## 9. Risks and cost
 
-- **The store has one connection.** A delivery waits behind whatever holds it: a slow search, or the one-time
-  pass of `index_old_customers`. A late 200 makes Meta send again, and the unique key absorbs that. If it shows
+- **The store has one connection.** A delivery waits behind whatever holds it: or a slow search. A late 200 makes Meta send again, and the unique key absorbs that. If it shows
   up in practice, the inbox gets its own connection.
-- **Build and test time.** About 62 tests. The scaling test in W0b builds 100,000 rows. `notify` adds a few
-  crates to the app build.
-- **Maintenance.** Two new tables and one new port. The seen file and `SeenIds` can go once no deployment has
+- **Build and test time.** About 54 tests. `notify` adds a few crates to the app build.
+- **Maintenance.** One new table and one new port. The seen file and `SeenIds` can go once no deployment has
   the file: a later cleanup, with the owner's yes, because it deletes tests.
 - **Coupling.** S5 must merge first (`bots.rs`, `factory.rs` and `serve.rs` are shared with it). CE-5 (WhatsApp
   buttons) will touch `send_replies` and the resend of D6.
@@ -721,7 +684,6 @@ Verdict: Part A rework; Parts B and C approve with changes. Each finding was che
 - `notify`: its current version, its API, and its behaviour on network and container mounts.
 - What the engine does when a turn is run again after a tool acted. This is why such a turn is not run again.
 - Whether other error texts, beyond the seven places, carry a session id into a log line.
-- The full list of store write methods that take a session or a scope (W0b's redirect). The builder lists them.
 - Whether `app` tests near `factory.rs:1200` and `:1503` assert on a hashed session id.
-- That the update triggers of `session_digests_fts` (`lib.rs:547-560`) cope with a changed `session_id`, and
-  what `embeddings.row_id` points at.
+- That no deployment other than this PC already holds WhatsApp customers under the hashed id. Only the local
+  `ns.sqlite` was checked (8 Dec).
