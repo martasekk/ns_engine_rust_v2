@@ -1,8 +1,9 @@
 # WhatsApp customers kept by their number, nothing they send lost, and WhatsApp changes without a restart
 
 State: **Drafted 7 Dec. Revised the same day to an independent review (section 8) and to the owner's answers to
-Q1-Q6 (section 0). The owner took every recommended answer to N1-N13 the same day (sections 0 and 6). Approved;
-not built.** Base: branch `s5-owner-answers` at `31dba09`. Line numbers are on that HEAD. Build after
+Q1-Q6 (section 0). The owner took every recommended answer to N1-N13 the same day (sections 0 and 6). Approved.
+Building on branch `whatsapp-without-restart` (from main at `9762c18`, after S5 merged), 7 Dec: D1 done; see the
+progress table in section 5. D2 to D6 done 8 Dec.** Base: branch `s5-owner-answers` at `31dba09`. Line numbers are on that HEAD. Build after
 S5 is merged. Read-only research: nothing was compiled or run for this spec.
 
 Packages: `ns-app`, `crates/core`, `crates/memory-sqlite`, `crates/channel-http`, `crates/channel-hub`,
@@ -37,6 +38,21 @@ To Q1-Q6 (final):
 To N1-N13 (7 Dec, after the revision): **"Yes, all of them".** Every recommended answer in section 6 stands,
 including the two further changed assertions of N4, the `deny.toml` as its own small task (N11) and the research
 pass on Meta's sender ids before W0c is built (N13).
+
+While building (8 Dec):
+- **D3:** `GaveUp::ALL`, `as_str` and `parse` stay in `core` (not private code in D4). Their words are stored and
+  never renamed.
+- **D4:** queued rows go back to waiting only when serve asks (`SqliteStore::requeue_inbox`, called by serve at
+  start, D7), not when the store opens, because other commands open the live file.
+
+Known limit of D4/D5 as approved: a row whose turn failed stays queued until the next restart. In normal
+running a failed turn is not retried, and each `replied` of that conversation reads from that row on.
+
+**For the owner (found after D5, not fixed):** two messages with the same text and a failed turn between can
+run a turn twice. Row 1 "ok" fails and writes nothing; row 2 "ok" is answered. `replied` for row 2's reply
+walks from row 1, whose search finds row 2's turn, so row 1 is marked done with it. After a restart row 2
+finds no turn before it and is run again, tools included. That breaks hazard 4a.5 ("no turn and no tool runs
+twice"). It needs a failed turn and a repeated text together.
 
 ## 1. Where customer data can be lost today (research, checked against the code 7 Dec)
 
@@ -255,6 +271,18 @@ builder run does one step and stops there. Fast loop per step: `cargo check -p <
 | W4 | app | The watcher |
 | W5 | app, docs | The page's wording, the docs, the manual check |
 
+**Progress**
+
+| Step | State | Commit | Notes |
+|---|---|---|---|
+| D1 | done 7 Dec | see `git log` | `open` pins `synchronous = FULL` beside WAL; `append` writes a turn's events in one transaction (`tx.commit`, rolled back when dropped). New tests `a_store_opens_with_full_synchronous_writes` (a guard: it passes without the change, the pragma was already `FULL`) and `a_turn_s_events_are_saved_together_or_not_at_all` (by reading: before D1 the first two events of the batch stayed; not run against the old code). No existing test changed |
+| D2 | done 8 Dec | see `git log` | `ReplyTo` is `{ to, from }` (customer number, `phone_number_id`); `WhatsApp::reply` builds the URL and the `authorization` header from its own account at each send. New `Platform::conversation` (required) and `Conversation { session, formerly }`; `accept` takes `Arrival.session` from it; `formerly` is `None` until W0c. `MockReplyTransport::sent_headers()` (headers in a private field; `sent` and `sent()` unchanged). New tests `a_return_address_carries_no_secret` (run against the old code first: it failed with the token in the address) and `a_conversation_is_the_session_accept_gives`. Changed assertion (N4): `a_reply_is_a_graph_call_with_the_companys_own_token` now checks the token on what the transport received. Fixture edit: the `ReplyTo` in `a_graph_error_is_reported_rather_than_swallowed`, its assertion unchanged. `Platform` has one implementor (`WhatsApp`); nothing outside `channel-http` changed |
+| D3 | done 8 Dec | see `git log` | In `core/src/traits.rs`, as the spec's sketch: `InboxRowId`, `InboxMessage`, `InboxRow`, `Claim`, `GaveUp`, `Sent` and the `Inbox` trait (errors `StoreError`, times passed in). Beyond the sketch: `GaveUp::ALL`, `as_str` and `parse`, so D4 stores the reason as a fixed word ("the types round-trip their states"). These three were not in the sketch; the owner kept them in `core` on 8 Dec (the alternative was private code in D4). The words are a stored format: never renamed. New tests `a_reason_given_up_reads_back_from_its_stored_word` (with a match that stops a new reason compiling until it is in `ALL`) and `the_inbox_is_object_safe`. No implementor yet (D4); no other crate changed |
+| D4 | done 8 Dec | see `git log` | New `crates/memory-sqlite/src/inbox.rs`; `lib.rs` gains the `mod` line and one call in `open` (`ensure_inbox`). Table as specified, `UNIQUE (platform, message_id)`, index `inbox_waiting (platform, bot, state, id)`, plus a second index `inbox_conversation (platform, bot, customer, id)`: the earlier-row, later-row and oldest-running lookups are per message too. **Changed from the spec, owner's answer 8 Dec:** queued rows go back to waiting through new public `SqliteStore::requeue_inbox()`, which only serve calls (D7), not on `open`, because `dump`, `echo`, `budget` and `evolve` open the live file. New public `seed_inbox` as specified. **Readings of the spec, recorded:** (1) a row's turn is found after `log_mark` and after the turns of the conversation's earlier rows, taken in order, not only after the previous row's `turn_event`: that is empty until the row is done, so a second "ok" stored before the first one's turn was written and claimed after it would take the first one's turn (seen: with the literal floor `two_messages_with_the_same_text_take_two_turns` failed with `Resend { text: "one" }` where `Run` was expected); (2) the message of a turn is `Answered.typed` when present, else `UserSaid` (elements on, a typed option number); (3) `Overtaken` is read from the log: a turn with a reply after the row's floor, so it holds after a crash between Graph's answer and the mark; (4) the 24 hours count from `received`, not the platform's `at`, which is 0 when Meta's timestamp does not parse; (5) the limits apply only to a row with no turn; a `Resend` or `AlreadyActed` is decided first; (6) `claim` of a row that is not waiting, and `settle` of a row with no saved reply being sent, are errors; (7) `replied` marks only rows that ran (`Claim::Run`, no `turn_event` yet), matching the turn's `Replied` text; rows being resent are `settle`'s. **For D6:** `send_replies` must pass the reply's own text (`Replied`), not `fallback_text(labels)`, or no row is marked when elements are on. `formerly` is ignored with a `shortcut:` naming W0b. `receive` uses `ON CONFLICT (platform, message_id) DO NOTHING`, so any other failure fails the whole delivery. Tests: the 11 specified, plus `opening_the_store_again_leaves_handed_over_rows_alone`, `the_inbox_is_seeded_only_while_empty`, `a_message_typed_as_an_options_number_finds_its_turn` and `a_reply_abandoned_gives_its_message_up`. Query plans (from the test): every per-message statement is a `SEARCH`; the log mark is `SEARCH events` (MAX of rowid). No existing test changed |
+| D5 | done 8 Dec | see `git log` | `PlatformEndpoint::new(platform, transport, inbox)`; `delivery` verifies, sorts, `inbox.receive`s the batch (customer and business ids, no session, no token), wakes the bots' pumps and answers `200 {"accepted": <new>}`; a failed store is a 503; the 2-second wait and its 503s are gone. New `src/pump.rs`: public `PlatformEndpoint::start(hub, bots)`, one task per bot; it reads `waiting` after the last row it is done with (batches of 32), asks the adapter for the conversation, attaches the reply route `ReplyTo { to: customer, from: business }`, then `claim`s: `Run` is `hub.hand_over` with no deadline; `Resend` and `GaveUp` are logged (D6). A per-bot `Notify` (`notify_one`, so a wake while the pump is busy is kept). A failed `waiting` or `claim` is logged and retried after 1 s; a bot with no queue is logged once and its pump ends, its rows wait. **Pulled forward from D7, owner's answer 8 Dec:** serve opens the store before the platforms, hands it to `shard_platforms` as the inbox, and calls `endpoint.start` for every bot once the dispatchers are spawned, so every commit answers WhatsApp. `[http] seen_path` is no longer read (a `shortcut:` in `factory.rs` names D7's seeding). `hooks.rs` module doc rewritten (so W5 need not). Tests: the four specified, in `tests/wire.rs`, with an in-memory `Inbox` whose `claim` is always `Run`; the fixture now also routes number 222 to beta and starts the pumps in `bound_with`; `factory.rs` tests pass a store as the inbox (6 call sites). No existing assertion changed; all 24 earlier wire tests pass, `a_repeated_message_id_runs_one_turn` and `a_batch_is_enqueued_in_timestamp_order` among them |
+| D6 | done 8 Dec | see `git log` | `send_replies` sends through the new `PlatformEndpoint::send` (the same 3 attempts, now returning `Sent`) and then calls `inbox.replied(platform, bot, customer, session, reply.text, sent)`: the reply's own text, as its turn logged it in `Replied`, not the drawn `fallback_text` (seen: with the drawn text `a_delivered_reply_marks_its_message_done` failed, the inbox getting "What is it about?\nPlease send: ..."). A line said mid-turn (`Said`) marks nothing. `ensure_reply_path` takes the bot. Pump: `Resend { text }` sends the saved text with the same attempts, awaited, then `settle`s; `GaveUp` is one log line (message id, session, reason; masked in W0a). `start` also starts one trim task per endpoint (an `AtomicBool`): `inbox.trim(now - 7 days)` at once and then every 24 hours until the shutdown. The resent reply is its text only (a `shortcut:` in `pump.rs`; the docs line is W5's). Tests: the three specified, plus `the_inbox_is_trimmed_when_the_pumps_start`; the in-memory inbox records `replied`, `settle` and `trim`, and can answer `Resend`; a fixture `whatsapp_answering` queues Graph's answers. No existing assertion changed |
+| D7 | done 8 Dec | see `git log` | `serve.rs`: the store opens as an `Arc<SqliteStore>` and gives the engines a `MemoryStore` handle and `shard_platforms` an `Inbox` handle. `seed_from_seen_file` runs right after the store opens, before any bind: when `[http] seen_path` names an existing file, its ids (new public `SeenIds::ids()`, `(bot, message id)` oldest first, a line with no tab skipped) become done rows through `seed_inbox`, which stores nothing once the inbox holds anything; the count is logged, and a store error stops the start. `start_pumps` runs after the dispatchers are spawned: `requeue_inbox()`, then `endpoint.start` per platform; the requeued count is logged, a store error stops the start. With WhatsApp closed, `log_waiting` counts each WhatsApp bot's rows with `waiting` (at most 10,000 per bot, then "at least"): no count method was added. The `shortcut:` in `factory.rs` became a plain note pointing at the seeding. **How the tests inject the transport:** they build the `PlatformEndpoint` themselves (the WhatsApp adapter, `MockReplyTransport`, the store), so `shard_platforms` is unchanged; its own tests cover the account checks. Tests: the three specified, in new `app/src/serve/restart.rs`, plus `ids_reads_back_the_file_as_bot_and_message_pairs` in `seen.rs`. Each life runs on its own tokio runtime, and a crash is that runtime shut down, so every task (webhook, pumps, engine, a reply on its way out) stops where it is and the next life opens the store file afresh. The engine is real (`Engine`, serve's `Dispatcher` with `TurnFailure::Isolate`) with an emitter that answers `re: <text>`; the crash test holds the first reply with a Graph that never answers. **Evidence:** with the requeue removed, `a_message_answered_before_the_crash_is_not_run_again` failed ("timed out waiting for the saved reply") and the other two passed. No existing test changed |
+
 ### D1 (`crates/memory-sqlite`): crash safety pinned, a turn saved whole
 
 Start here: read `lib.rs:372-400` (open) and `:1163-1190` (append), and the two append tests at `:1863-1900`.
@@ -328,8 +356,10 @@ file `src/inbox.rs`. `lib.rs` gains only the table and the `mod` line.
   `(platform, bot, state, id)`. `state` is a Rust enum: waiting, queued, done, gave up.
 - `impl nscore::Inbox for SqliteStore`:
   - `receive` inserts or ignores, and stores `log_mark = MAX(rowid)` of `events`.
-  - `waiting` returns a bot's waiting rows in `id` order. When the store opens, queued rows go back to waiting:
-    the process that queued them is gone.
+  - `waiting` returns a bot's waiting rows in `id` order. Queued rows go back to waiting when serve starts
+    (the process that queued them is gone), through **new public** `SqliteStore::requeue_inbox()`, which only
+    serve calls (D7). Not on `open`: `ns-app dump`, `echo`, `budget` and `evolve` open the same file while serve
+    runs (owner, 8 Dec).
   - `claim` follows hazard 4a.3. It checks the limits (3 tries, 24 hours), finds the row's turn after
     `max(log_mark, the turn_event of the row before it in this conversation)`, and records it in `turn_event`.
     `Overtaken` is a row with no turn while a later row of its conversation is answered. `formerly` is accepted
@@ -395,8 +425,8 @@ Start here: read `app/src/serve.rs:105-227`, `factory.rs:259-334`, and the test 
 - Serve keeps an `Arc<SqliteStore>` (`serve.rs:131`) and makes two handles from it: `Arc<dyn MemoryStore>` and
   `Arc<dyn Inbox>`.
 - `shard_platforms` takes the inbox in place of the seen file (`factory.rs:320-331`).
-- After the dispatchers are spawned (`serve.rs:211`), serve calls `endpoint.start(hub, running bots)`. The order
-  of the binds does not change.
+- After the dispatchers are spawned (`serve.rs:211`), serve calls `store.requeue_inbox()` (D4), then
+  `endpoint.start(hub, running bots)` (the `start` call landed with D5, owner 8 Dec; D7 adds the requeue before it). The order of the binds does not change.
 - Once, if `[http] seen_path` names a file that exists and the inbox is empty: its ids are seeded as done rows.
   `SeenIds` gains a **new public** reader, `ids()`.
 - With WhatsApp closed at start there is no endpoint until W1. Serve logs how many messages wait.
@@ -414,6 +444,8 @@ Start here: read `app/src/serve.rs:105-227`, `factory.rs:259-334`, and the test 
 Start here: the seven places of hazard 4b.2, and `core/src/event.rs:7`.
 - **New public method** `SessionId::masked(&self) -> String` (N5). Other ids print unchanged.
 - The seven places print it. In `engine` that is two `eprintln!` arguments in `dispatch.rs`. Nothing else.
+- Also the lines added since: the `Resend` and `GaveUp` lines of `crates/channel-http/src/pump.rs` (D5) and
+  whatever D6 adds there.
 - Tests: `a_number_is_shown_by_its_last_four_digits`, `a_web_session_is_shown_whole`,
   `a_short_or_mixed_subject_is_shown_whole`.
 
@@ -544,8 +576,9 @@ Start here: `serve.rs:105-227` as D7 left it, and hazards 4c.4 to 4c.6.
   once". The Keys tab labels the previous salt and warns before it is removed (N12).
 - `connecting-clients.md` (the seen-file lines at `:313`, `:326`, `:402`, the "never becomes a session id"
   rule, the salt paragraph, the closed-webhook paragraph at `:347-353`), `config.example.toml`'s `[whatsapp]`, `channel-http/examples/serve-config.toml:30`,
-  the table in `channel-http/src/lib.rs:13`, the module doc of `hooks.rs` (`:1-22`), `config.rs:195`,
-  `schema.rs:557`.
+  the table in `channel-http/src/lib.rs:13`, `config.rs:195`,
+  `schema.rs:557`. Also the known limit from D6: a reply sent again after a restart is its text; choices it
+  drew as numbered lines are not drawn again. (The `hooks.rs` module doc was rewritten in D5.)
 - Manual check, on a test Meta app:
   - verify the webhook while serve runs;
   - send a message and kill serve before it answers; restart, and the reply comes once;
@@ -622,7 +655,7 @@ Q1-Q6 are answered (section 0). N1-N13 came with the revision; the owner took ev
   `a_graph_error_is_reported_rather_than_swallowed`; the `whatsapp()` helper in `wire.rs:579-594` (D5, W1); the
   salt in `whatsapp.rs:294-299`, `factory.rs:1209` and `:1503`.
 - **Untouched:** the four `SeenIds` tests; the fitness tests; `two_bots_numbers_give_one_customer_one_subject`.
-- **Added:** about 62. D1 2, D2 2, D3 1, D4 11, D5 4, D6 3, D7 3, W0a 3, W0b 8, W0c 2, W0d 2, W1 6, W2 3,
+- **Added:** about 62. D1 2, D2 2, D3 2, D4 15, D5 4, D6 4, D7 4, W0a 3, W0b 8, W0c 2, W0d 2, W1 6, W2 3,
   W3 about 8, W4 4.
 
 ## 8. The review (7 Dec) and what the spec now does

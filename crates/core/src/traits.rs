@@ -2,7 +2,7 @@ use crate::action::{
     ActionSpec, ClassifiedProposal, Fact, Incoming, LegalActionSet, Proposal, StagedEffect,
     ToolOutput, Verdict,
 };
-use crate::event::{Event, SessionId};
+use crate::event::{Event, SessionId, Timestamp};
 use crate::value::ArtifactId;
 use async_trait::async_trait;
 
@@ -616,11 +616,197 @@ pub trait Consolidator: Send + Sync {
     async fn run(&self, store: &dyn MemoryStore) -> Result<(), StoreError>;
 }
 
+/// A row of the inbox: the store's own number for one platform message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct InboxRowId(pub i64);
+
+/// One message a platform delivered, as the inbox keeps it until it is
+/// handled. It holds the customer's and the business's ids, never a session
+/// id (worked out when the row is taken, so a customer moved meanwhile runs
+/// under their new id) and never a secret (the adapter adds its token at each
+/// send).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InboxMessage {
+    /// The platform's name, as in its route: `whatsapp`.
+    pub platform: String,
+    pub bot: String,
+    /// The platform's own id for the message. Unique per platform: a retry
+    /// carries the same one and is stored once.
+    pub message_id: String,
+    /// The customer, in the platform's terms: a phone number.
+    pub customer: String,
+    /// The business side it was addressed to: WhatsApp's `phone_number_id`.
+    pub business: String,
+    pub text: String,
+    /// The platform's timestamp, unix seconds.
+    pub at: u64,
+}
+
+/// A waiting message and when the inbox took it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InboxRow {
+    pub id: InboxRowId,
+    pub message: InboxMessage,
+    pub received: Timestamp,
+}
+
+/// What to do with a waiting row, read from the conversation log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Claim {
+    /// No turn holds the message yet: run it. The try is counted.
+    Run,
+    /// Its turn replied, and the reply was never confirmed sent: send this
+    /// saved text again, and run nothing.
+    Resend { text: String },
+    /// Not run, and not run again. The row is kept.
+    GaveUp(GaveUp),
+}
+
+/// Why a message was given up. Stored with the row, so it reads back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GaveUp {
+    /// Run as often as the inbox allows, and no turn came of it.
+    TooManyTries,
+    /// Older than the inbox runs a message: the customer has moved on.
+    TooOld,
+    /// Its turn has no reply: a tool had already acted when serve stopped,
+    /// and running it again would act twice.
+    AlreadyActed,
+    /// It has no turn while a later message of the same conversation was
+    /// answered: running it now would answer out of order.
+    Overtaken,
+    /// Its reply was abandoned after the send attempts.
+    ReplyNotDelivered,
+}
+
+impl GaveUp {
+    pub const ALL: [GaveUp; 5] = [
+        GaveUp::TooManyTries,
+        GaveUp::TooOld,
+        GaveUp::AlreadyActed,
+        GaveUp::Overtaken,
+        GaveUp::ReplyNotDelivered,
+    ];
+
+    /// The stored word. Never renamed: rows given up are kept for ever.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            GaveUp::TooManyTries => "too_many_tries",
+            GaveUp::TooOld => "too_old",
+            GaveUp::AlreadyActed => "already_acted",
+            GaveUp::Overtaken => "overtaken",
+            GaveUp::ReplyNotDelivered => "reply_not_delivered",
+        }
+    }
+
+    /// The reason a stored word names; `None` for a word no version wrote.
+    pub fn parse(word: &str) -> Option<GaveUp> {
+        GaveUp::ALL.into_iter().find(|why| why.as_str() == word)
+    }
+}
+
+/// How a reply ended at the platform.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Sent {
+    /// The platform accepted it.
+    Delivered,
+    /// Given up after the send attempts.
+    Abandoned,
+}
+
+/// Where a platform's messages wait from the moment they arrive until their
+/// reply is sent, so a crash or a restart loses none of them. The webhook
+/// stores, one pump per bot takes rows to the bot's queue, and whether a
+/// message was handled is read from the conversation log, never marked by
+/// the engine.
+///
+/// Times are passed in: the store reads no clock.
+#[async_trait]
+pub trait Inbox: Send + Sync {
+    /// Stores a delivery's messages in one transaction, skipping the ones
+    /// already stored. Returns how many were new.
+    async fn receive(&self, batch: &[InboxMessage], now: Timestamp) -> Result<usize, StoreError>;
+    /// A bot's waiting rows in the order they were stored, after `after`,
+    /// at most `limit`.
+    async fn waiting(
+        &self,
+        platform: &str,
+        bot: &str,
+        after: Option<InboxRowId>,
+        limit: usize,
+    ) -> Result<Vec<InboxRow>, StoreError>;
+    /// Decides what to do with a waiting row from the log of `session`,
+    /// first moving the customer from `formerly` if they had an older id.
+    async fn claim(
+        &self,
+        row: InboxRowId,
+        session: &SessionId,
+        formerly: Option<&SessionId>,
+        now: Timestamp,
+    ) -> Result<Claim, StoreError>;
+    /// A reply on this conversation was sent or abandoned. The row it
+    /// answers is the oldest queued one whose turn holds `text`.
+    async fn replied(
+        &self,
+        platform: &str,
+        bot: &str,
+        customer: &str,
+        session: &SessionId,
+        text: &str,
+        sent: Sent,
+    ) -> Result<(), StoreError>;
+    /// The saved reply of a `Claim::Resend` row was sent or abandoned.
+    async fn settle(&self, row: InboxRowId, sent: Sent) -> Result<(), StoreError>;
+    /// Deletes done rows received before `done_before`. Rows given up are
+    /// kept: they can be the only copy of what the customer wrote. Returns
+    /// how many went.
+    async fn trim(&self, done_before: Timestamp) -> Result<usize, StoreError>;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::action::{SideEffect, ToolOutput};
     use crate::value::Trust;
+
+    /// Every reason a row was given up reads back from the word stored for
+    /// it, no two share a word, and a word nothing wrote is no reason.
+    #[test]
+    fn a_reason_given_up_reads_back_from_its_stored_word() {
+        let words: std::collections::HashSet<_> =
+            GaveUp::ALL.iter().map(|why| why.as_str()).collect();
+        assert_eq!(words.len(), GaveUp::ALL.len());
+        // A new reason fails to compile here until it has a place in `ALL`,
+        // which is what `parse` reads.
+        let place = |why: GaveUp| match why {
+            GaveUp::TooManyTries => 0,
+            GaveUp::TooOld => 1,
+            GaveUp::AlreadyActed => 2,
+            GaveUp::Overtaken => 3,
+            GaveUp::ReplyNotDelivered => 4,
+        };
+        for (i, why) in GaveUp::ALL.into_iter().enumerate() {
+            assert_eq!(place(why), i, "{why:?}");
+        }
+        for why in GaveUp::ALL {
+            assert_eq!(GaveUp::parse(why.as_str()), Some(why));
+        }
+        assert_eq!(GaveUp::parse("TooOld"), None);
+        assert_eq!(GaveUp::parse(""), None);
+    }
+
+    /// The port is used as `Arc<dyn Inbox>` across crates.
+    #[test]
+    fn the_inbox_is_object_safe() {
+        fn takes(_: Option<std::sync::Arc<dyn Inbox>>) {}
+        takes(None);
+        let claim = Claim::GaveUp(GaveUp::Overtaken);
+        assert_ne!(claim, Claim::Run);
+        assert_ne!(
+            Claim::Resend { text: "a".into() },
+            Claim::Resend { text: "b".into() }
+        );
+    }
 
     struct Dummy(ActionSpec);
 

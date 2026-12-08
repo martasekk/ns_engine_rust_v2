@@ -113,6 +113,19 @@ impl SeenIds {
         true
     }
 
+    /// Every remembered message as `(bot, message id)`, oldest first. Serve reads the file once
+    /// through this to seed the inbox that replaced it (WhatsApp plan D7). A line without a tab
+    /// names no bot and is skipped.
+    pub fn ids(&self) -> Vec<(String, String)> {
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state
+            .order
+            .iter()
+            .filter_map(|key| key.split_once('\t'))
+            .map(|(bot, id)| (bot.to_string(), id.to_string()))
+            .collect()
+    }
+
     #[cfg(test)]
     fn len(&self) -> usize {
         self.state.lock().expect("a test's own lock").ids.len()
@@ -185,6 +198,22 @@ mod tests {
             "a redelivery after a restart is not a new message"
         );
         assert!(reopened.first_time("acme", "wamid.2"));
+    }
+
+    /// What the inbox is seeded with (D7): the file's pairs, oldest first, and a line that names
+    /// no bot is left out rather than guessed at.
+    #[test]
+    fn ids_reads_back_the_file_as_bot_and_message_pairs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("seen.tsv");
+        std::fs::write(&path, "acme\twamid.1\nno-tab-here\nglobex\twamid.2\n").expect("write");
+        assert_eq!(
+            SeenIds::open(&path).ids(),
+            vec![
+                ("acme".to_string(), "wamid.1".to_string()),
+                ("globex".to_string(), "wamid.2".to_string()),
+            ]
+        );
     }
 
     /// A file that is not there is an empty set, not a refusal to start.

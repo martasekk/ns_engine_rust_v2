@@ -16,9 +16,15 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
 use nschannel_http::platform::MockReplyTransport;
 use nschannel_http::whatsapp::{Account, Number, WhatsApp};
-use nschannel_http::{HttpChannel, HttpConfig, Origins, PlatformEndpoint, SeenIds};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use async_trait::async_trait;
+use nschannel_http::{HttpChannel, HttpConfig, Origins, PlatformEndpoint};
 use nschannel_hub::{BotChannel, Hub};
-use nscore::{Channel, Incoming};
+use nscore::{
+    Channel, Claim, Inbox, InboxMessage, InboxRow, InboxRowId, Incoming, Sent, SessionId,
+    StoreError, Timestamp,
+};
 use nsidentity::{hmac_sha256, Hello, Hs256Verifier, IdentityResolver, SigningKeys};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
@@ -97,6 +103,10 @@ async fn bound_with(
         acme: open(&hub, "acme"),
         beta: open(&hub, "beta"),
     };
+    // As serve does once the engines run: one pump per bot, per platform.
+    for platform in &platforms {
+        platform.start(hub.clone(), vec!["acme".into(), "beta".into()]);
+    }
     let http = HttpChannel::bind_on(
         hub.clone(),
         cfg,
@@ -576,30 +586,183 @@ async fn an_unknown_route_is_a_404() {
 
 const WA_SECRET: &str = "acme-app-secret";
 
+/// The inbox the endpoint stores into, in memory: unique by message id, and
+/// every claim is a run unless a saved reply is set. What the store decides
+/// is `ns-memory-sqlite`'s to test; here it is the place a delivery waits,
+/// and a record of what the endpoint told it.
+#[derive(Default)]
+struct MemoryInbox {
+    /// Each row, and whether it was taken.
+    rows: std::sync::Mutex<Vec<(InboxRow, bool)>>,
+    /// When set, a delivery cannot be stored.
+    broken: AtomicBool,
+    /// When set, every claim is `Resend` with this text: the turn ran
+    /// before a restart and its reply was never confirmed sent.
+    saved_reply: std::sync::Mutex<Option<String>>,
+    /// Each `replied`: (bot, customer, text, how it ended).
+    replied: std::sync::Mutex<Vec<(String, String, String, Sent)>>,
+    /// Each `settle`.
+    settled: std::sync::Mutex<Vec<(InboxRowId, Sent)>>,
+    /// How many times `trim` was asked.
+    trims: std::sync::atomic::AtomicUsize,
+}
+
+impl MemoryInbox {
+    fn replied(&self) -> Vec<(String, String, String, Sent)> {
+        self.replied.lock().unwrap().clone()
+    }
+
+    fn settled(&self) -> Vec<(InboxRowId, Sent)> {
+        self.settled.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl Inbox for MemoryInbox {
+    async fn receive(&self, batch: &[InboxMessage], now: Timestamp) -> Result<usize, StoreError> {
+        if self.broken.load(Ordering::SeqCst) {
+            return Err(StoreError::Io("the disk is full".into()));
+        }
+        let mut rows = self.rows.lock().unwrap();
+        let mut stored = 0;
+        for message in batch {
+            let known = rows.iter().any(|(r, _)| {
+                r.message.platform == message.platform && r.message.message_id == message.message_id
+            });
+            if !known {
+                let id = InboxRowId(rows.len() as i64 + 1);
+                rows.push((
+                    InboxRow {
+                        id,
+                        message: message.clone(),
+                        received: now,
+                    },
+                    false,
+                ));
+                stored += 1;
+            }
+        }
+        Ok(stored)
+    }
+
+    async fn waiting(
+        &self,
+        platform: &str,
+        bot: &str,
+        after: Option<InboxRowId>,
+        limit: usize,
+    ) -> Result<Vec<InboxRow>, StoreError> {
+        Ok(self
+            .rows
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(r, taken)| {
+                !taken
+                    && r.message.platform == platform
+                    && r.message.bot == bot
+                    && after.is_none_or(|a| r.id > a)
+            })
+            .take(limit)
+            .map(|(r, _)| r.clone())
+            .collect())
+    }
+
+    async fn claim(
+        &self,
+        row: InboxRowId,
+        _session: &SessionId,
+        _formerly: Option<&SessionId>,
+        _now: Timestamp,
+    ) -> Result<Claim, StoreError> {
+        let mut rows = self.rows.lock().unwrap();
+        let (_, taken) = rows
+            .iter_mut()
+            .find(|(r, _)| r.id == row)
+            .ok_or(StoreError::NotFound)?;
+        *taken = true;
+        Ok(match self.saved_reply.lock().unwrap().clone() {
+            Some(text) => Claim::Resend { text },
+            None => Claim::Run,
+        })
+    }
+
+    async fn replied(
+        &self,
+        platform: &str,
+        bot: &str,
+        customer: &str,
+        _session: &SessionId,
+        text: &str,
+        sent: Sent,
+    ) -> Result<(), StoreError> {
+        assert_eq!(platform, "whatsapp");
+        self.replied
+            .lock()
+            .unwrap()
+            .push((bot.into(), customer.into(), text.into(), sent));
+        Ok(())
+    }
+
+    async fn settle(&self, row: InboxRowId, sent: Sent) -> Result<(), StoreError> {
+        self.settled.lock().unwrap().push((row, sent));
+        Ok(())
+    }
+
+    async fn trim(&self, _done_before: Timestamp) -> Result<usize, StoreError> {
+        self.trims.fetch_add(1, Ordering::SeqCst);
+        Ok(0)
+    }
+}
+
 fn whatsapp() -> (Arc<PlatformEndpoint>, Arc<MockReplyTransport>) {
-    let transport = MockReplyTransport::new(vec![]);
+    whatsapp_with(Arc::new(MemoryInbox::default()))
+}
+
+/// The company's account, with a number for each bot: 111 reaches acme,
+/// 222 reaches beta.
+fn whatsapp_with(inbox: Arc<MemoryInbox>) -> (Arc<PlatformEndpoint>, Arc<MockReplyTransport>) {
+    whatsapp_answering(inbox, vec![])
+}
+
+/// The same, with Graph's answers queued: an empty list answers 200.
+fn whatsapp_answering(
+    inbox: Arc<MemoryInbox>,
+    graph: Vec<Result<(u16, serde_json::Value), String>>,
+) -> (Arc<PlatformEndpoint>, Arc<MockReplyTransport>) {
+    let transport = MockReplyTransport::new(graph);
     let adapter = WhatsApp::new(
         Account {
             access_token: "acme-graph-token".into(),
             app_secret: WA_SECRET.into(),
             session_salt: "acme-salt".into(),
         },
-        vec![Number {
-            phone_number_id: "111".into(),
-            bot: "acme".into(),
-        }],
+        vec![
+            Number {
+                phone_number_id: "111".into(),
+                bot: "acme".into(),
+            },
+            Number {
+                phone_number_id: "222".into(),
+                bot: "beta".into(),
+            },
+        ],
         "verify-me".into(),
     );
     (
-        PlatformEndpoint::new(Arc::new(adapter), transport.clone(), SeenIds::in_memory()),
+        PlatformEndpoint::new(Arc::new(adapter), transport.clone(), inbox),
         transport,
     )
 }
 
 fn delivery(id: &str, at: &str, text: &str) -> String {
+    delivery_to("111", id, at, text)
+}
+
+fn delivery_to(number: &str, id: &str, at: &str, text: &str) -> String {
     serde_json::json!({
         "entry": [{ "changes": [{ "value": {
-            "metadata": { "phone_number_id": "111" },
+            "metadata": { "phone_number_id": number },
             "messages": [{
                 "from": "15551234567", "id": id, "timestamp": at,
                 "type": "text", "text": { "body": text },
@@ -716,6 +879,136 @@ async fn a_batch_is_enqueued_in_timestamp_order() {
     let acme = opened.acme;
     assert_eq!(bot_recv(&acme).await.text, "first");
     assert_eq!(bot_recv(&acme).await.text, "second");
+}
+
+/// WhatsApp plan D5. A delivery that could not be stored is a 503 with
+/// nothing queued, so the platform's retry is the only copy, and it is taken.
+#[tokio::test]
+async fn a_message_is_stored_before_the_platform_hears_200() {
+    let inbox = Arc::new(MemoryInbox::default());
+    let (endpoint, _transport) = whatsapp_with(inbox.clone());
+    let (http, _hub, opened) = bound(vec![endpoint]).await;
+    let body = delivery("wamid.store", "1700000000", "hello");
+    let raw = post("/hooks/whatsapp", &signature(WA_SECRET, &body), &body);
+
+    inbox.broken.store(true, Ordering::SeqCst);
+    let (status, _) = request(http.local_addr(), &raw).await;
+    assert_eq!(status, 503);
+    assert!(nothing_reached(&opened).await, "nothing was stored to run");
+
+    inbox.broken.store(false, Ordering::SeqCst);
+    let (status, answered) = request(http.local_addr(), &raw).await;
+    assert_eq!(status, 200, "{answered}");
+    assert!(answered.contains(r#""accepted":1"#), "{answered}");
+    assert_eq!(bot_recv(&opened.acme).await.text, "hello");
+}
+
+/// WhatsApp plan D5, loss 1.3. More messages than a queue holds (64), and
+/// nobody draining: every delivery is still a 200 at once, and once the bot
+/// drains, every message arrives, in order.
+#[tokio::test]
+async fn a_full_queue_delays_a_message_and_loses_none() {
+    let (endpoint, _transport) = whatsapp();
+    let (http, _hub, opened) = bound(vec![endpoint]).await;
+    for n in 0..70u64 {
+        let body = delivery(
+            &format!("wamid.{n}"),
+            &(1_700_000_000 + n).to_string(),
+            &format!("message {n}"),
+        );
+        let (status, answered) = request(
+            http.local_addr(),
+            &post("/hooks/whatsapp", &signature(WA_SECRET, &body), &body),
+        )
+        .await;
+        assert_eq!(status, 200, "delivery {n}: {answered}");
+    }
+    for n in 0..70 {
+        assert_eq!(bot_recv(&opened.acme).await.text, format!("message {n}"));
+    }
+    assert!(
+        timeout(QUIET, opened.acme.recv()).await.is_err(),
+        "70, no more"
+    );
+}
+
+/// WhatsApp plan D5. Messages already in the inbox when the pumps start (as
+/// after a restart) are handed over, with a way back: the reply goes to the
+/// customer's number from the business number it was sent to.
+#[tokio::test]
+async fn messages_stored_before_start_are_handed_over_with_a_reply_route() {
+    let inbox = Arc::new(MemoryInbox::default());
+    let stored = |id: &str, text: &str| InboxMessage {
+        platform: "whatsapp".into(),
+        bot: "acme".into(),
+        message_id: id.into(),
+        customer: "15551234567".into(),
+        business: "111".into(),
+        text: text.into(),
+        at: 1_700_000_000,
+    };
+    inbox
+        .receive(
+            &[
+                stored("wamid.a", "before"),
+                stored("wamid.b", "the restart"),
+            ],
+            Timestamp(1),
+        )
+        .await
+        .unwrap();
+    let (endpoint, transport) = whatsapp_with(inbox);
+    let (_http, _hub, opened) = bound(vec![endpoint]).await;
+
+    let first = bot_recv(&opened.acme).await;
+    assert_eq!(first.text, "before");
+    assert_eq!(bot_recv(&opened.acme).await.text, "the restart");
+    opened
+        .acme
+        .send(&first.session, "answered after all")
+        .await
+        .expect("send");
+    let sent = timeout(T, async {
+        loop {
+            let sent = transport.sent();
+            if !sent.is_empty() {
+                return sent;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("a reply out in time");
+    assert!(sent[0].0.contains("/111/messages"), "{}", sent[0].0);
+    assert_eq!(sent[0].1["to"], "15551234567");
+    assert_eq!(sent[0].1["text"]["body"], "answered after all");
+}
+
+/// WhatsApp plan D5. Each bot has its own pump: acme's queue full and
+/// nobody draining it does not keep beta's message from beta.
+#[tokio::test]
+async fn one_bot_s_full_queue_does_not_hold_up_another_bot() {
+    let (endpoint, _transport) = whatsapp();
+    let (http, _hub, opened) = bound(vec![endpoint]).await;
+    let post_to = |number: &str, id: String, text: String| {
+        let body = delivery_to(number, &id, "1700000000", &text);
+        post("/hooks/whatsapp", &signature(WA_SECRET, &body), &body)
+    };
+    for n in 0..70 {
+        let (status, _) = request(
+            http.local_addr(),
+            &post_to("111", format!("wamid.acme.{n}"), format!("acme {n}")),
+        )
+        .await;
+        assert_eq!(status, 200);
+    }
+    let (status, _) = request(
+        http.local_addr(),
+        &post_to("222", "wamid.beta".into(), "for beta".into()),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(bot_recv(&opened.beta).await.text, "for beta");
 }
 
 #[tokio::test]
@@ -1048,4 +1341,141 @@ async fn a_platform_reply_is_the_text_fallback_in_the_companys_words() {
         sent[0].1["text"]["body"],
         "What is it about?\nPošlete prosím: Order number, Reason"
     );
+}
+
+/// Polls until `done` holds, or fails the test after `T`.
+async fn until<F: Fn() -> bool>(what: &str, done: F) {
+    timeout(T, async {
+        while !done() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{what} in time"));
+}
+
+/// WhatsApp plan D6. Once Graph has a reply, the inbox is told, by the
+/// reply's own text as its turn logged it: the platform gets the choices
+/// drawn as lines, the inbox the words the message's turn ended with.
+#[tokio::test]
+async fn a_delivered_reply_marks_its_message_done() {
+    let inbox = Arc::new(MemoryInbox::default());
+    let (endpoint, transport) = whatsapp_with(inbox.clone());
+    let (http, _hub, opened) = bound(vec![endpoint]).await;
+    let body = delivery("wamid.done", "1700000000", "I want to send it back");
+    let (status, _) = request(
+        http.local_addr(),
+        &post("/hooks/whatsapp", &signature(WA_SECRET, &body), &body),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let incoming = bot_recv(&opened.acme).await;
+    opened
+        .acme
+        .send_reply(&incoming.session, &form_reply(), &Labels::default())
+        .await
+        .unwrap();
+    until("the reply recorded", || !inbox.replied().is_empty()).await;
+    assert_eq!(transport.sent().len(), 1);
+    assert_ne!(transport.sent()[0].1["text"]["body"], "What is it about?");
+    assert_eq!(
+        inbox.replied(),
+        [(
+            "acme".to_string(),
+            "15551234567".to_string(),
+            "What is it about?".to_string(),
+            Sent::Delivered
+        )]
+    );
+}
+
+/// WhatsApp plan D6. A message whose turn already replied before a restart
+/// is not run again: its saved reply goes to the customer, and the inbox is
+/// told it went.
+#[tokio::test]
+async fn a_saved_reply_is_sent_again_and_its_turn_is_not_run() {
+    let inbox = Arc::new(MemoryInbox::default());
+    *inbox.saved_reply.lock().unwrap() = Some("yes, it ships today".into());
+    let (endpoint, transport) = whatsapp_with(inbox.clone());
+    let (http, _hub, opened) = bound(vec![endpoint]).await;
+    let body = delivery("wamid.saved", "1700000000", "is my order ready");
+    let (status, _) = request(
+        http.local_addr(),
+        &post("/hooks/whatsapp", &signature(WA_SECRET, &body), &body),
+    )
+    .await;
+    assert_eq!(status, 200);
+    until("the saved reply settled", || !inbox.settled().is_empty()).await;
+    assert_eq!(inbox.settled(), [(InboxRowId(1), Sent::Delivered)]);
+    let sent = transport.sent();
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].0.contains("/111/messages"), "{}", sent[0].0);
+    assert_eq!(sent[0].1["to"], "15551234567");
+    assert_eq!(sent[0].1["text"]["body"], "yes, it ships today");
+    assert!(
+        timeout(QUIET, opened.acme.recv()).await.is_err(),
+        "the turn is not run again"
+    );
+    assert!(
+        inbox.replied().is_empty(),
+        "a resend is settled, not replied"
+    );
+}
+
+/// WhatsApp plan D6. A reply Graph refuses three times is given up, and the
+/// inbox records it so: the message is not left waiting for a reply that
+/// will not come. The same holds for a saved reply sent again.
+#[tokio::test]
+async fn a_reply_given_up_is_recorded_as_given_up() {
+    let refused = || Ok((500, serde_json::json!({ "error": { "message": "down" } })));
+    let inbox = Arc::new(MemoryInbox::default());
+    let (endpoint, transport) = whatsapp_answering(
+        inbox.clone(),
+        vec![
+            refused(),
+            refused(),
+            refused(),
+            refused(),
+            refused(),
+            refused(),
+        ],
+    );
+    let (http, _hub, opened) = bound(vec![endpoint]).await;
+    let body = delivery("wamid.lost", "1700000000", "hello");
+    let (status, _) = request(
+        http.local_addr(),
+        &post("/hooks/whatsapp", &signature(WA_SECRET, &body), &body),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let incoming = bot_recv(&opened.acme).await;
+    opened.acme.send(&incoming.session, "hi").await.unwrap();
+    until("the reply recorded", || !inbox.replied().is_empty()).await;
+    assert_eq!(inbox.replied()[0].3, Sent::Abandoned);
+    assert_eq!(transport.sent().len(), 3, "three attempts");
+
+    *inbox.saved_reply.lock().unwrap() = Some("hi".into());
+    let body = delivery("wamid.lost.2", "1700000001", "hello?");
+    let (status, _) = request(
+        http.local_addr(),
+        &post("/hooks/whatsapp", &signature(WA_SECRET, &body), &body),
+    )
+    .await;
+    assert_eq!(status, 200);
+    until("the saved reply settled", || !inbox.settled().is_empty()).await;
+    assert_eq!(inbox.settled(), [(InboxRowId(2), Sent::Abandoned)]);
+}
+
+/// WhatsApp plan D6. Answered messages past Meta's retry window are deleted
+/// when the pumps start, and then once a day.
+#[tokio::test]
+async fn the_inbox_is_trimmed_when_the_pumps_start() {
+    let inbox = Arc::new(MemoryInbox::default());
+    let (endpoint, _transport) = whatsapp_with(inbox.clone());
+    let (_http, hub, _opened) = bound(vec![endpoint.clone()]).await;
+    until("a trim", || inbox.trims.load(Ordering::SeqCst) > 0).await;
+    // A second start adds no second trimmer.
+    endpoint.start(hub, vec!["acme".into()]);
+    tokio::time::sleep(QUIET).await;
+    assert_eq!(inbox.trims.load(Ordering::SeqCst), 1);
 }
