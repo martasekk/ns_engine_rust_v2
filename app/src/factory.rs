@@ -271,16 +271,20 @@ pub(crate) struct Platforms {
 /// [`Platforms::whatsapp_closed`], and every other way in serves. Before Meta has verified the
 /// webhook it delivers nothing, so nothing is lost meanwhile; an account Meta already delivers
 /// to gets 404s, not logged, until it is finished and serve restarted (WhatsApp plan W1 logs them).
+///
+/// `lookup` gives a variable's value, or `None` when it is unset: serve reads the three
+/// WhatsApp keys through `secrets::current` (WhatsApp plan W2).
 pub(crate) fn shard_platforms(
     set: &[BotConfig],
     http: &crate::config::HttpSection,
     inbox: Arc<dyn nscore::Inbox>,
+    lookup: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Platforms, StartupError> {
     let closed = |why: String| Platforms {
         endpoints: Vec::new(),
         whatsapp_closed: Some(why),
     };
-    let Some((account, numbers)) = whatsapp_account(set)? else {
+    let Some((account, numbers)) = whatsapp_account(set, lookup)? else {
         return Ok(Platforms {
             endpoints: Vec::new(),
             whatsapp_closed: None,
@@ -308,8 +312,7 @@ pub(crate) fn shard_platforms(
                 .to_string(),
         ));
     }
-    let Some(verify_token) = std::env::var(verify_env)
-        .ok()
+    let Some(verify_token) = lookup(verify_env)
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
     else {
@@ -343,7 +346,10 @@ type WhatsAppSetup = (
 /// (`set[0]`'s copy: every bot parses the same config.toml), and each number a
 /// bot lists, routed to that bot. `None` when no bot lists a number. The account is `Err` with
 /// the reason when a secret it needs is unset; the numbers are checked either way.
-fn whatsapp_account(set: &[BotConfig]) -> Result<Option<WhatsAppSetup>, StartupError> {
+fn whatsapp_account(
+    set: &[BotConfig],
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<Option<WhatsAppSetup>, StartupError> {
     let Some(first) = set.iter().find(|t| !t.whatsapp_numbers.is_empty()) else {
         return Ok(None);
     };
@@ -374,8 +380,7 @@ fn whatsapp_account(set: &[BotConfig]) -> Result<Option<WhatsAppSetup>, StartupE
         }
     }
     let secret = |env: &str| -> Result<String, String> {
-        std::env::var(env)
-            .ok()
+        lookup(env)
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty())
             .ok_or_else(|| {
@@ -393,6 +398,29 @@ fn whatsapp_account(set: &[BotConfig]) -> Result<Option<WhatsAppSetup>, StartupE
         })
     })();
     Ok(Some((account, numbers)))
+}
+
+/// The variables WhatsApp's keys are read from: `[whatsapp]`'s access token and app secret, and
+/// `[http]`'s verification token. Empty when no bot lists a number.
+pub(crate) fn whatsapp_key_names(
+    set: &[BotConfig],
+    http: &crate::config::HttpSection,
+) -> Vec<String> {
+    if set.iter().all(|t| t.whatsapp_numbers.is_empty()) {
+        return Vec::new();
+    }
+    let account = set.first().and_then(|t| t.app.whatsapp.as_ref());
+    [
+        account.map(|w| w.access_token_env.as_str()),
+        account.map(|w| w.app_secret_env.as_str()),
+        Some(http.whatsapp_verify_token_env.as_str()),
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::trim)
+    .filter(|name| !name.is_empty())
+    .map(str::to_string)
+    .collect()
 }
 
 /// Plan A6: shared auth on an address other machines can reach, refused
@@ -1211,6 +1239,11 @@ mod tests {
         set
     }
 
+    /// The process environment, as the lookup these tests read keys through.
+    fn env(name: &str) -> Option<String> {
+        std::env::var(name).ok()
+    }
+
     /// The store's inbox, as serve hands it to the endpoint.
     fn inbox(root: &std::path::Path) -> Arc<dyn nscore::Inbox> {
         Arc::new(nsmemory_sqlite::SqliteStore::open(&root.join("ns.sqlite")).expect("a store"))
@@ -1239,6 +1272,7 @@ mod tests {
             &set,
             &http_with_verify("NS_TEST_WA_VERIFY_NONE"),
             inbox(root.path()),
+            &env,
         )
         .expect("nothing to configure");
         assert!(platforms.endpoints.is_empty());
@@ -1255,6 +1289,7 @@ mod tests {
             &set,
             &http_with_verify("NS_TEST_WA_VERIFY_DUP"),
             inbox(root.path()),
+            &env,
         ) {
             Err(e) => e.to_string(),
             Ok(_) => panic!("two bots on one business number must be refused"),
@@ -1269,13 +1304,35 @@ mod tests {
             shard_platforms(
                 &set,
                 &http_with_verify("NS_TEST_WA_VERIFY_DUP"),
-                inbox(root.path())
+                inbox(root.path()),
+                &env
             )
             .expect("two accounts, one endpoint")
             .endpoints
             .len(),
             1,
             "one endpoint serves every bot on the platform"
+        );
+    }
+
+    /// WhatsApp plan W2: the names serve's start line checks for an exported value.
+    #[test]
+    fn the_three_whatsapp_key_names_are_the_ones_the_config_gives() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let set = whatsapp_fixture(root.path(), "names", &[("acme", "111")]);
+        assert_eq!(
+            whatsapp_key_names(&set, &http_with_verify("NS_TEST_WA_VERIFY_NAMES")),
+            [
+                "NS_TEST_WA_TOKEN_NAMES_ACME",
+                "NS_TEST_WA_SECRET_NAMES_ACME",
+                "NS_TEST_WA_VERIFY_NAMES"
+            ]
+        );
+        let addr: SocketAddr = "127.0.0.1:7399".parse().expect("a literal address");
+        let none = serve_fixture(root.path(), addr, &["acme"]);
+        assert!(
+            whatsapp_key_names(&none, &http_with_verify("NS_TEST_WA_VERIFY_NAMES")).is_empty(),
+            "no number, no WhatsApp keys"
         );
     }
 
@@ -1290,6 +1347,7 @@ mod tests {
             &set,
             &http_with_verify("NS_TEST_WA_VERIFY_SECRET"),
             inbox(root.path()),
+            &env,
         )
         .expect("an unfinished account does not stop serve");
         assert!(platforms.endpoints.is_empty(), "no endpoint opens");
@@ -1310,7 +1368,8 @@ mod tests {
         let mut http = http_with_verify("NS_TEST_WA_VERIFY_MISSING");
         http.whatsapp_verify_token_env = String::new();
         let closed = |http: &crate::config::HttpSection| {
-            let platforms = shard_platforms(&set, http, inbox(root.path())).expect("serve starts");
+            let platforms =
+                shard_platforms(&set, http, inbox(root.path()), &env).expect("serve starts");
             assert!(platforms.endpoints.is_empty(), "no endpoint opens");
             platforms.whatsapp_closed.expect("the reason is given")
         };
@@ -1521,7 +1580,7 @@ mod tests {
         let set = crate::bots::load_bots(config, root.path()).expect("loads");
         assert_eq!(set[0].whatsapp_numbers, ["1111", "3333"]);
         assert!(set[0].web && !set[1].web && set[2].web);
-        let (_account, numbers) = whatsapp_account(&set)
+        let (_account, numbers) = whatsapp_account(&set, &env)
             .expect("the account")
             .expect("numbers are listed");
         let routes: Vec<(String, String)> = numbers
@@ -1541,7 +1600,8 @@ mod tests {
             shard_platforms(
                 &set,
                 &http_with_verify("NS_TEST_S3C_WA_VERIFY"),
-                inbox(root.path())
+                inbox(root.path()),
+                &env
             )
             .expect("one endpoint")
             .endpoints
