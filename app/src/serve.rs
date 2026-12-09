@@ -61,7 +61,7 @@ pub(crate) async fn serve_shard(
         eprintln!("no bot is configured");
         std::process::exit(1);
     }
-    for bot in &mut set {
+    for bot in &set {
         // Serving is the many-bot shape even at one bot, so the wire
         // trace is per bot (plan H10): NS_TRACE names a directory and
         // each bot writes its own file in it. Refused here, at startup,
@@ -70,10 +70,14 @@ pub(crate) async fn serve_shard(
             eprintln!("{e}");
             std::process::exit(1);
         }
-        // The same swap the base config gets: NS_PROVIDER=ollama ns-app.
-        bot.app
-            .apply_llm_overrides(env_override("NS_PROVIDER"), env_override("NS_MODEL"));
     }
+    // The same swap the base config gets: NS_PROVIDER=ollama ns-app (one-process plan A4: one
+    // function, so a reload can normalise the wanted set the same way).
+    nssettings::diff::normalise(
+        &mut set,
+        env_override("NS_PROVIDER"),
+        env_override("NS_MODEL"),
+    );
     // `[serve]` and the shard ceiling are read from the one `config.toml`
     // every bot parses, and a `[[bots]]` entry cannot set them, so any
     // member's copy is the process's.
@@ -194,7 +198,7 @@ pub(crate) async fn serve_shard(
         // `shard_platforms` made, over the same files.
         let at_start = match factory::whatsapp_wanted(&set, &process.app.http, &bots, &lookup) {
             Ok(wanted) => watch::State::of(&wanted),
-            Err(e) => e.exit(),
+            Err(e) => factory::StartupError::from(e).exit(),
         };
         Some((endpoint, at_start))
     } else {
@@ -206,7 +210,7 @@ pub(crate) async fn serve_shard(
     let telegram = if process.app.http.enabled() {
         let wanted = match factory::telegram_wanted(&set, &process.app.http, &bots, &lookup) {
             Ok(wanted) => wanted,
-            Err(e) => e.exit(),
+            Err(e) => factory::StartupError::from(e).exit(),
         };
         let endpoint = factory::telegram_endpoint(inbox);
         if let factory::TelegramWanted::Open(open) = &wanted {

@@ -1,4 +1,4 @@
-#[derive(Debug, serde::Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, serde::Deserialize, Default)]
 pub struct AppConfig {
     #[serde(default)]
     pub llm: LlmConfig,
@@ -109,7 +109,7 @@ pub struct AppConfig {
 ///
 /// `deny_unknown_fields`, so a bot cannot carry a shared section (`[store]`, `[llm]`, `[auth]`, …)
 /// that would then be silently ignored.
-#[derive(Debug, Default, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BotSection {
     /// `[A-Za-z0-9_-]{1,64}`, unique ignoring ASCII case: it names the bot's learned and ledger
@@ -876,7 +876,7 @@ impl ServeSection {
 }
 
 /// [memory] — working memory sizes (M6 spec §4, §10).
-#[derive(Debug, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
 pub struct MemorySection {
     /// Completed turns rendered verbatim into both model contexts.
     #[serde(default = "default_window_turns")]
@@ -1588,7 +1588,7 @@ impl LlmConfig {
     }
 }
 
-#[derive(Debug, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
 pub struct EngineSection {
     pub max_iterations: u32,
     pub max_emit_retries: u32,
@@ -1696,7 +1696,7 @@ impl EngineSection {
     }
 }
 
-#[derive(Debug, serde::Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, serde::Deserialize, Default)]
 pub struct PersonaSection {
     #[serde(default)]
     pub text: String,
@@ -1713,7 +1713,7 @@ pub struct PersonaSection {
 /// The names are spelled here rather than at the top level because
 /// `[persona]` is already a table: `persona = "support-brief"` beside
 /// `[persona] text = "…"` is a config that cannot be parsed at all.
-#[derive(Debug, Default, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, serde::Deserialize)]
 pub struct LibrarySection {
     /// `personas/<name>.md`. Ignored, and reported as overridden, when this
     /// bot writes its own `[persona] text`.
@@ -1736,7 +1736,7 @@ pub struct LibrarySection {
     pub rest_flow: Option<String>,
 }
 
-#[derive(Debug, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
 pub struct StoreSection {
     pub path: String,
 }
@@ -1750,7 +1750,7 @@ impl Default for StoreSection {
 }
 
 /// [evolution] — the self-improvement pass (spec 2026-09-02).
-#[derive(Debug, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
 pub struct EvolutionSection {
     #[serde(default = "default_true")]
     pub enabled: bool,

@@ -61,6 +61,7 @@ pub fn valid_library_name(name: &str) -> bool {
 
 /// One bot, resolved: the id it is addressed by and the config a factory
 /// builds its engine from.
+#[derive(Clone, PartialEq)]
 pub struct BotConfig {
     pub id: String,
     pub app: AppConfig,
