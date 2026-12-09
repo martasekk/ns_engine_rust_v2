@@ -76,3 +76,7 @@ An independent review of F1-F11 (full text kept out of git, summarized here) fou
 | Later | 6, 7, 9 | | F11's extra try after a failed page save; a hand edit during the start missed by both watches; one bad `bots` cell fails the Customers list |
 
 `verify` on `one-process` after G1 and G2: all steps passed, 2228 Rust tests and 45 `node --test` cases, 0 failed.
+
+A second look at G1 (read only) found one case left, for the owner: a hand-edited `[[bots]]` entry that names its own `llm.api_key_env` and sets `llm.summarizer.base_url` to the same host Shared's summarizer uses with a key of its own sends the bot's key there and loads. The page cannot write a role `base_url`, and the bot named both the host and the key. Closing it (refuse unless the entry names `llm.summarizer.api_key_env`) is about 8 lines and a test.
+
+The key picker seen rendered (headless Chrome, a scratch copy of the config with three bots): a bot on `mistral` with no key shows "its provider's: MISTRAL_API_KEY", one on `ollama` "no key needed: its provider is local", one with its own key "this bot's: …"; Shared's picker does not offer `NS_ADMIN_TOKEN`.
