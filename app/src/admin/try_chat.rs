@@ -2,6 +2,7 @@
 //! in `ns-admin` asks for them through [`TryChatEngines`], and the parts that need the binary's
 //! client plumbing and the process environment are here. Moved from `app/src/admin/try_chat.rs`.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use nsadmin::{Model, TryChat, TryChatEngines, TryEngine, TryError};
@@ -12,8 +13,46 @@ use crate::config::{AppConfig, Role};
 // The variable the test chat's classifier key is read from moved with the schema (one-process plan, A3).
 use nssettings::schema::JEV_KEY_ENV;
 
-/// The test chat's model and classifier, from `config.toml` and the process environment.
-pub(crate) struct AppEngines;
+/// The test chat's model and classifier, from `config.toml` and the process environment; a
+/// bot's own key variables from `.env` as it is now, as a serve build reads them (page plan 3d).
+pub(crate) struct AppEngines {
+    /// The folder whose `.env` a bot's own keys are read from.
+    root: PathBuf,
+    /// Whether a variable counts as exported, as the page asks it: an exported one keeps its
+    /// value in the environment.
+    is_set: super::IsSet,
+}
+
+impl AppEngines {
+    /// The test chat's engines over the files under `root`, with the page's presence check.
+    pub(crate) fn new(root: PathBuf, is_set: super::IsSet) -> Self {
+        Self { root, is_set }
+    }
+
+    /// Where the test chat reads `cfg`'s model keys (page plan 3d, the lookup serve's builds
+    /// use): the bot's own key variables from `.env` as it is now, unless exported; every other
+    /// name from the environment, as at start.
+    fn keys(&self, cfg: &AppConfig) -> crate::env::Keys {
+        let bot = crate::bots::BotConfig {
+            id: String::new(),
+            app: cfg.clone(),
+            whatsapp_numbers: Vec::new(),
+            telegram_token_env: None,
+            web: false,
+            own_keys: nssettings::diff::KeyStamp::default(),
+        };
+        let (root, is_set) = (self.root.clone(), self.is_set.clone());
+        let own: crate::env::Keys = Arc::new(move |name: &str| {
+            if is_set(name) {
+                crate::env_value(name)
+            } else {
+                crate::admin::secrets::read(&root.join(crate::admin::secrets::SECRETS_FILE))
+                    .remove(name)
+            }
+        });
+        crate::env::own_keys(&bot, own, Arc::new(crate::env_value))
+    }
+}
 
 #[async_trait::async_trait]
 impl TryChatEngines for AppEngines {
@@ -22,7 +61,7 @@ impl TryChatEngines for AppEngines {
     }
 
     async fn build(&self, chat: TryChat<'_>) -> Result<TryEngine, TryError> {
-        let model = configured_model(chat.config().clone())?;
+        let model = configured_model(chat.config().clone(), self)?;
         chat.engine(model).await
     }
 }
@@ -35,14 +74,14 @@ fn jev() -> Option<Arc<dyn TurnClassifier>> {
     Some(Arc::new(nsllm::decide::JevClient::new(transport, key)))
 }
 
-/// The emitter `cfg` names, with the same overrides `main` applies.
-fn configured_model(mut cfg: AppConfig) -> Result<Model, TryError> {
+/// The emitter `cfg` names, with the same overrides `main` applies, on the key `engines` reads.
+fn configured_model(mut cfg: AppConfig, engines: &AppEngines) -> Result<Model, TryError> {
     cfg.apply_llm_overrides(
         crate::env_override("NS_PROVIDER"),
         crate::env_override("NS_MODEL"),
     );
     let target = cfg.llm.role(Role::Emitter).map_err(TryError::Model)?;
-    let key = target.key(&crate::env_value).ok_or_else(|| {
+    let key = target.key(&*engines.keys(&cfg)).ok_or_else(|| {
         TryError::Model(format!(
             "{} is not set, so the emitter's provider cannot be called. Set it in Settings, or pick a \
              local provider there.",

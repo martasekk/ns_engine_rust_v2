@@ -108,8 +108,8 @@ impl Files {
         factory::platforms_on_reload(text, &self.dir, running, &lookup)
     }
 
-    /// The bots the files want now, normalised as serve's start set is. Blocking: it reads the
-    /// bots' files.
+    /// The bots the files want now, normalised and stamped with their own keys' values in `.env`
+    /// as serve's start set is (page plan 3d). Blocking: it reads the bots' files and `.env`.
     fn bots(
         &self,
         text: &Reload<String>,
@@ -123,6 +123,8 @@ impl Files {
         match crate::bots::load_bots(text, &self.dir) {
             Ok(mut set) => {
                 normalise(&mut set, provider, model);
+                let lookup = |name: &str| secrets::current(&self.dir, &self.from_env_file, name);
+                crate::env::stamp_own_keys(&mut set, &lookup);
                 Reload::Apply(set)
             }
             Err(e) => Reload::Keep { why: e.to_string() },

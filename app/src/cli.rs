@@ -335,7 +335,16 @@ pub(crate) async fn evolve(
     let emitter = factory::role(cfg, Role::Emitter).unwrap_or_else(|e| e.exit());
     // `ns-app evolve` is the idle pass run by hand, in the terminal: one
     // bot on one box, so NS_TRACE is the file it names (plan B7).
-    let pass = factory::build_pass(cfg, rules, &tools, &emitter, dry_run, spend, None);
+    let pass = factory::build_pass(
+        cfg,
+        rules,
+        &tools,
+        &emitter,
+        dry_run,
+        spend,
+        None,
+        &crate::env_value,
+    );
     // M8 T3.1: `evolve` is the idle pass run by hand, and the embeddings
     // backfill is one of its steps — so this store needs the encoder the
     // running harness's does, or `ns-app evolve` would be the one place

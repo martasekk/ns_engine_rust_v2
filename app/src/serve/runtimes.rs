@@ -134,7 +134,7 @@ impl AddError {
 }
 
 /// Where a variable's value is read: the process environment under serve, a table in tests.
-pub(super) type Keys = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+pub(super) type Keys = crate::env::Keys;
 
 /// What [`Build`] returns: a bot's engine on its channel, or why it did not build.
 pub(super) type Building =
@@ -157,8 +157,11 @@ pub(super) struct Shared {
     pub(super) platforms: Vec<Arc<PlatformEndpoint>>,
     /// The resolver both listeners hold.
     pub(super) auth: Arc<ServeAuth>,
-    /// Where the resolver reads its keys.
+    /// Where the resolver reads its keys, and a build every key that is not a bot's own.
     pub(super) keys: Keys,
+    /// Where a build reads a bot's own key variables (page plan 3d): `.env` as it is now
+    /// (`secrets::current`) under serve.
+    pub(super) own_keys: Keys,
     /// `--max-requests`, for every engine.
     pub(super) max_requests: Option<u32>,
 }
@@ -627,19 +630,23 @@ impl Inner {
     }
 }
 
-/// Serve's builder: [`factory::build_engine`] on the bot's channel and the one store.
+/// Serve's builder: [`factory::build_engine`] on the bot's channel and the one store, reading
+/// the bot's own keys through `own_keys` and every other through `keys` (page plan 3d).
 fn factory_build(shared: &Shared) -> Build {
     let addr = shared.addr;
     let store: Arc<dyn nscore::MemoryStore> = shared.sqlite.clone();
     let max_requests = shared.max_requests;
+    let (own_keys, keys) = (shared.own_keys.clone(), shared.keys.clone());
     Arc::new(
         move |bot: BotConfig, channel: Arc<dyn Channel>| -> Building {
             let store = store.clone();
+            let keys = crate::env::own_keys(&bot, own_keys.clone(), keys.clone());
             Box::pin(async move {
                 let mode = factory::Mode::Serve {
                     channel,
                     addr,
                     store,
+                    keys,
                 };
                 factory::build_engine(&bot, mode, max_requests).await
             })

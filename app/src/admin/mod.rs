@@ -52,7 +52,12 @@ pub(crate) async fn serve(
     hooks: Arc<dyn nsadmin::ControlHooks>,
 ) -> Result<(), std::io::Error> {
     bound
-        .serve(root, Arc::new(try_chat::AppEngines), is_set, hooks)
+        .serve(
+            root.clone(),
+            Arc::new(try_chat::AppEngines::new(root, is_set.clone())),
+            is_set,
+            hooks,
+        )
         .await
 }
 

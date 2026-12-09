@@ -97,6 +97,7 @@ fn runtimes(
         platforms: vec![whatsapp.clone()],
         auth: auth.clone(),
         keys: Arc::new(keys),
+        own_keys: Arc::new(keys),
         max_requests: None,
     });
     let parts = Parts {

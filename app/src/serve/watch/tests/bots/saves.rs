@@ -74,6 +74,7 @@ impl Served {
             platforms: Vec::new(),
             auth: Arc::new(ServeAuth::new(&set, &keys).expect("the resolver")),
             keys: Arc::new(keys),
+            own_keys: Arc::new(keys),
             max_requests: None,
         };
         let mut runtimes = Runtimes::with_build(shared, refusing(sqlite, built.clone()));

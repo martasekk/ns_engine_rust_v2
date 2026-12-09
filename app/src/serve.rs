@@ -173,8 +173,18 @@ async fn serve_shard(
     // Read once: the watch normalises every set it loads with the same values (B5).
     let (provider, model) = (env_override("NS_PROVIDER"), env_override("NS_MODEL"));
     nssettings::diff::normalise(&mut set, provider.clone(), model.clone());
+    // Each bot's own key variables are read from `.env` as it is now, where the watch reads them
+    // (`.env` is in the working directory, where `main` loaded it from): stamped here as the
+    // watch stamps every set it loads, so a value changed later rebuilds that bot (page plan 3d).
+    let own_keys: crate::env::Keys = {
+        let from_env_file = from_env_file.clone();
+        Arc::new(move |name: &str| {
+            crate::admin::secrets::current(std::path::Path::new("."), &from_env_file, name)
+        })
+    };
+    crate::env::stamp_own_keys(&mut set, &*own_keys);
     // The shared keys keep these values until a restart; one `.env` later gives differently is
-    // said as needing one (3d, C2b).
+    // said as needing one (3d, C2b). A bot's own key is not among them.
     let shared_keys = Arc::new(crate::env::SharedKeys::at_start(&set));
     // `[serve]` and the shard ceiling are read from the one `config.toml`
     // every bot parses, and a `[[bots]]` entry cannot set them, so any
@@ -403,6 +413,7 @@ async fn serve_shard(
         platforms: platforms.clone(),
         auth,
         keys: Arc::new(crate::env_value),
+        own_keys,
         max_requests,
     });
     let reconciler = runtimes.reconciler();

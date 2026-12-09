@@ -280,6 +280,7 @@ impl Fixture {
             addr: "127.0.0.1:9".parse().expect("a literal address"),
             platforms: vec![self.whatsapp.clone()],
             auth,
+            own_keys: keys.clone(),
             keys,
             max_requests: None,
         };

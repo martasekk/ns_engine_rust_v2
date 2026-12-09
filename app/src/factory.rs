@@ -47,7 +47,22 @@ pub(crate) enum Mode {
         channel: Arc<dyn Channel>,
         addr: SocketAddr,
         store: Arc<dyn nscore::MemoryStore>,
+        /// Where this bot's model keys are read (page plan 3d): its own key variables through
+        /// `.env` as it is now, the shared ones from the environment as at start
+        /// ([`crate::env::own_keys`]). The terminal reads the environment.
+        keys: crate::env::Keys,
     },
+}
+
+impl Mode {
+    /// Where a build in this mode reads its model keys: the terminal's is the process
+    /// environment, as it always was; serve's is the lookup it carries.
+    pub(crate) fn keys(&self) -> crate::env::Keys {
+        match self {
+            Mode::Cli { .. } => Arc::new(env_value),
+            Mode::Serve { keys, .. } => keys.clone(),
+        }
+    }
 }
 
 /// A startup the bot refused, with the text `main` used to print before
@@ -477,12 +492,14 @@ pub(crate) async fn build_engine(
     // the factory a function of the bot's config alone.
     let schema_profile = cfg.llm.schema_profile().map_err(StartupError::Llm)?;
 
+    let keys = mode.keys();
     let (tcp, cli_session, shared_store) = match mode {
         Mode::Cli { session } => (None, session, None),
         Mode::Serve {
             channel,
             addr,
             store,
+            keys: _,
         } => (Some((channel, addr)), String::new(), Some(store)),
     };
     let serve = tcp.is_some();
@@ -495,7 +512,7 @@ pub(crate) async fn build_engine(
     // target to resolve. The summarizer still resolves on its own, and can
     // still sit on a different model from the turn loop.
     let emitter_target = role(cfg, Role::Emitter)?;
-    let emitter_key = key(&emitter_target)?;
+    let emitter_key = key(&emitter_target, &*keys)?;
 
     // Settled before anything is built or dialled. `build_tools` opens the
     // pointer socket and arms an agent; failing after that on a typo in
@@ -581,7 +598,7 @@ pub(crate) async fn build_engine(
     // key), so it can be swapped without touching the emitter or replier.
     if cfg.memory.summary_every_turns > 0 {
         let target = role(cfg, Role::Summarizer)?;
-        match target.key(&env_value) {
+        match target.key(&*keys) {
             Some(role_key) => {
                 let c = crate::client_for(&target, transport.clone(), &role_key, trace_bot)
                     .with_usage_sink(usage.clone(), "summarizer");
@@ -616,6 +633,7 @@ pub(crate) async fn build_engine(
             false,
             true,
             trace_bot,
+            &*keys,
         )));
     } else {
         if let (Some(cap), true) = (max_requests, cfg.evolution.enabled) {
@@ -952,8 +970,8 @@ fn shape(
     }
 }
 
-fn key(target: &RoleTarget) -> Result<String, StartupError> {
-    match target.key(&env_value) {
+fn key(target: &RoleTarget, keys: &dyn Fn(&str) -> Option<String>) -> Result<String, StartupError> {
+    match target.key(keys) {
         Some(k) => Ok(k),
         None => Err(StartupError::MissingApiKey {
             env: target.api_key_env.clone(),
@@ -985,6 +1003,9 @@ fn idle_pass_allowed(max_requests: Option<u32>, enabled: bool) -> bool {
     enabled && max_requests.is_none()
 }
 
+// shortcut: eight arguments, the key lookup beside the run's flags; fold `dry_run`, `spend` and
+// `trace_bot` into one struct when a ninth is wanted.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_pass(
     cfg: &AppConfig,
     rules: RulesHandle,
@@ -995,6 +1016,8 @@ pub(crate) fn build_pass(
     // Plan B7: the bot whose trace file the pass's own paid lanes append
     // to. `None` is the terminal and `ns-app evolve`, which are one bot.
     trace_bot: Option<&str>,
+    // Page plan 3d: where the notes lane reads the emitter's key, as the bot's build does.
+    keys: &dyn Fn(&str) -> Option<String>,
 ) -> nsevolution::pass::EvolutionPass {
     let specs: Vec<nscore::ActionSpec> = tools.iter().map(|t| t.spec().clone()).collect();
     let mut pass_cfg = cfg.evolution.pass_config(dry_run, &cfg.memory, &cfg.models);
@@ -1042,7 +1065,7 @@ pub(crate) fn build_pass(
             ),
         ));
     }
-    match emitter.key(&env_value) {
+    match emitter.key(keys) {
         None => {
             eprintln!(
                 "{} is not set — notes lane skipped (symbolic lane needs no key).",
@@ -1630,6 +1653,7 @@ mod tests {
                         channel,
                         addr,
                         store: opened.clone(),
+                        keys: Arc::new(env_value),
                     },
                     None,
                 )
@@ -1709,6 +1733,7 @@ mod tests {
                 channel: channel.clone(),
                 addr,
                 store: shared_store(&set),
+                keys: Arc::new(env_value),
             },
             None,
         )
@@ -1762,6 +1787,7 @@ mod tests {
                 channel: channel.clone(),
                 addr,
                 store: shared_store(&set),
+                keys: Arc::new(env_value),
             },
             None,
         )
@@ -1809,12 +1835,28 @@ mod tests {
                     channel: channel.clone(),
                     addr,
                     store: shared_store(&set),
+                    keys: Arc::new(env_value),
                 },
                 None,
             )
             .await
             .unwrap_or_else(|e| panic!("{} could not be built: {e}", bot.id));
         }
+    }
+
+    /// Page plan O4: the terminal still reads every model key from the process environment,
+    /// a bot's own key too; only serve carries a lookup that reads `.env` again.
+    #[test]
+    fn the_cli_reads_its_keys_from_the_environment_as_before() {
+        let name = "NS_TEST_O4_CLI_KEY";
+        std::env::set_var(name, "from the environment");
+        let keys = Mode::Cli {
+            session: "s".into(),
+        }
+        .keys();
+        assert_eq!(keys(name).as_deref(), Some("from the environment"));
+        std::env::remove_var(name);
+        assert_eq!(keys(name), None);
     }
 
     /// A cap the idle pass never sees is not a cap. Driver B runs between

@@ -96,13 +96,30 @@ impl Watched {
     /// The folder holds `config_text` and `files` (`(path, text)`, relative); serve starts every
     /// bot in it and the watch's first pass has ended.
     async fn start(config_text: &str, files: &[(&str, &str)]) -> Watched {
+        Self::start_with_env(config_text, files, None).await
+    }
+
+    /// As [`start`](Self::start), with `.env` holding `env_text` when given: the bots are stamped
+    /// with their own keys' values and the shared keys read from it, as serve's start does
+    /// (page plan 3d).
+    async fn start_with_env(
+        config_text: &str,
+        files: &[(&str, &str)],
+        env_text: Option<&str>,
+    ) -> Watched {
         let root = tempfile::tempdir().expect("tempdir");
         for (path, text) in files {
             write(root.path(), path, text);
         }
         std::fs::write(root.path().join(CONFIG_FILE), config_text).expect("config.toml");
+        if let Some(env_text) = env_text {
+            std::fs::write(root.path().join(SECRETS_FILE), env_text).expect(".env");
+        }
         let mut set = crate::bots::load_bots(config_text, root.path()).expect("the bots load");
         normalise(&mut set, None, None);
+        let lookup = |name: &str| secrets::current(root.path(), &BTreeSet::new(), name);
+        crate::env::stamp_own_keys(&mut set, &lookup);
+        let shared_keys = Arc::new(SharedKeys::at_start_with(&set, &lookup));
 
         let sqlite = Arc::new(SqliteStore::open(&root.path().join("ns.sqlite")).expect("store"));
         let hub = Hub::new();
@@ -124,6 +141,7 @@ impl Watched {
             platforms: Vec::new(),
             auth: Arc::new(ServeAuth::new(&set, &keys).expect("the resolver")),
             keys: Arc::new(keys),
+            own_keys: Arc::new(keys),
             max_requests: None,
         };
         let mut runtimes = Runtimes::with_build(shared, recording(sqlite, built.clone()));
@@ -147,7 +165,7 @@ impl Watched {
             model: None,
             refused_at_start: Vec::new(),
             passes: passes.clone(),
-            shared_keys: Arc::default(),
+            shared_keys,
         };
         watch(
             Files {
@@ -403,5 +421,7 @@ async fn a_changed_serve_listen_needs_a_restart_and_rebuilds_no_bot() {
     assert_eq!(w.builds("globex").len(), 1, "globex is not rebuilt");
 }
 
+/// Page plan O4: a bot's own key changed in `.env` rebuilds that bot; a shared one needs a restart.
+mod keys;
 /// One-process plan C2b: saves through the settings page, applied by this same watch.
 mod saves;
