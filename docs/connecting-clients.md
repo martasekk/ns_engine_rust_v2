@@ -366,8 +366,9 @@ opens, closes or updates the webhook to match:
 
 A conversation that is already open sends its next reply with the new access token. Each change
 is logged, without any key's value, followed by "anything else changed in config.toml waits for
-a restart": only the WhatsApp parts are applied. A file that does not load (half saved, or a
-number claimed twice) is not applied; serve keeps what it has and logs the reason once. Two
+a restart": only the WhatsApp parts, and Telegram's (below), are applied. A file that does not
+load (half saved, or a number claimed twice) is not applied; serve keeps what it has and logs the
+reason once. Two
 limits:
 
 - A variable exported before serve started wins over `.env` and is never read again; serve
@@ -415,6 +416,65 @@ a message that just arrived, so it is inside the window by construction.
 Anything proactive — a follow-up, a nudge, a scheduled message — is not, and
 needs the template API before it is built.
 
+### Telegram, end to end
+
+Each bot is its own Telegram bot: make one with BotFather and keep its token. Serve tells
+Telegram where to deliver, so there is nothing to set in Telegram by hand.
+
+```toml
+# config.toml
+[http]
+listen = "127.0.0.1:8787"
+public_url = "https://bot.example.com"   # where Telegram reaches this process, behind the TLS proxy
+
+[[bots]]
+id = "sales"
+telegram_token_env = "NS_TG_SALES"       # one Telegram bot per bot
+
+[[bots]]
+id = "returns"
+telegram_token_env = "NS_TG_RETURNS"
+
+# [telegram]
+# api_base = "https://api.telegram.org"  # only for a local Bot API server
+# token_env = "NS_TG"                    # with no [[bots]]: the bot local's token
+```
+
+```
+# .env (or the Keys tab)
+NS_TG_SALES="123456:AA..."
+NS_TG_RETURNS="654321:BB..."
+```
+
+- **Where it delivers.** Serve calls `setWebhook` for every bot with
+  `<public_url>/hooks/telegram`, at start and whenever a token or the address changes.
+  Telegram delivers only over HTTPS and to port 443, 80, 88 or 8443. Without `public_url`, or
+  with another port, Telegram stays closed and serve says why. A failed call is tried again
+  after 5, 15 and 40 seconds; after that, saving `config.toml` or `.env` tries again.
+- **Which bot a delivery is for.** Telegram puts no bot in its payload. Each bot's webhook is
+  set with its own secret, derived from its token, and Telegram sends it back in
+  `X-Telegram-Bot-Api-Secret-Token`. That header picks the bot, compared against every bot in
+  constant time. A delivery without it, or with a secret no bot has, gets `403` and is not
+  read.
+- **What is a message.** A text message in a private chat. Groups, channels, edits, photos and
+  stickers are skipped with a log line and answered `200`, so Telegram does not send them
+  again. The customer is the chat id, the session `<bot>/telegram/<chat id>`, and a message is
+  recognised again by `<bot>:<chat id>:<message_id>`. Telegram's `update_id` is not used,
+  because it can restart.
+- **Replies.** `sendMessage` with the token as it is at that moment. A reply longer than 4096
+  characters goes out as several messages, split at a line break or a space. A `429` waits the
+  `retry_after` Telegram asks for, at most 30 seconds. Buttons and lists go out as their text.
+- **Changes without a restart.** A token written, rotated or removed in `.env`, a bot's
+  `telegram_token_env`, `public_url` and `api_base` are all applied by a running serve:
+  - **A rotated token:** the next reply uses it. Serve calls `deleteWebhook` with the old
+    token, then `setWebhook` with the new one.
+  - **A removed token:** that bot's deliveries get `404`, and Telegram is told to stop.
+
+  Two bots naming one variable, or two variables holding one token, are refused: one Telegram
+  bot would answer as both.
+- **Nothing is lost** in the same way as WhatsApp: the message is in the inbox before
+  Telegram gets its `200`.
+
 ### Another platform
 
 One `impl Platform` is the whole of it: `accept` (verify over raw bytes, then
@@ -442,6 +502,10 @@ reply_timeout_ms = 120000
 max_body_bytes = 262144
 origins = ["https://shop.example"]   # or ["*"]
 whatsapp_verify_token_env = "NS_WA_VERIFY_TOKEN"
+public_url = "https://bot.example.com"   # Telegram is told to deliver here; empty = Telegram closed
+
+[telegram]                    # optional: the Bot API's address, and local's token with no [[bots]]
+api_base = "https://api.telegram.org"
 
 [auth]                        # shared by every [[bots]] entry
 signing_key_envs = ["NS_SIGNING_KEY_ACME"]
