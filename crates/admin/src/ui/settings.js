@@ -514,11 +514,13 @@ function fillOverview(cell) {
   }
   const minutes = overview.active_minutes || 30;
   const list = { place: "bot", bot: id, part: "conversations", query: { active: String(minutes) } };
-  cell.replaceChildren(
-    el("a", { href: hrefOf(list), onclick: (e) => e.stopPropagation(),
-      title: "conversations with a message in the last " + minutes + " min" }, row.active + " active"),
-    row.waiting ? el("div", { class: "msg warn", title: "messages in the inbox not yet answered" },
-      row.waiting + " waiting") : null);
+  const parts = [el("a", { href: hrefOf(list), onclick: (e) => e.stopPropagation(),
+    title: "conversations with a message in the last " + minutes + " min" }, row.active + " active")];
+  if (row.waiting) {
+    parts.push(el("div", { class: "msg warn", title: "messages in the inbox not yet answered" },
+      row.waiting + " waiting"));
+  }
+  cell.replaceChildren(...parts);
 }
 function overviewCells() {
   for (const cell of main.querySelectorAll("[data-overview]")) fillOverview(cell);

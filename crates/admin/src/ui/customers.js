@@ -6,7 +6,7 @@
 // as conversations.js: it imports the pure helpers from view.mjs and adds no name to the page.
 import {
   routeHash, ago, activeLabel, ACTIVE_CHOICES, CUSTOMER_CHANNELS, customerFilters, customersUrl,
-  customerUrl, customerPlace, factText, conversationsUrl, conversationName, rowBadges,
+  customerUrl, customerPlace, factText, conversationsUrl, rowBadges,
 } from "/ui/view.mjs";
 
 // The token came in the link's fragment; the shell has moved it into sessionStorage.
@@ -211,7 +211,7 @@ function drawCustomer(route) {
     conversations: node("div"),
     status: node("p", "dim", "Reading…"),
   };
-  parts.head.append(node("h2", "mono", key));
+  parts.head.append(node("h2", null, key));
   main.replaceChildren(anchor("‹ back to the list", backTo, "conv-back"),
     parts.head, parts.status, parts.facts, parts.conversations);
   return { route, key, parts };
@@ -227,7 +227,7 @@ function paintHead(state, answer) {
   } else {
     meta.textContent = "The store holds facts about " + state.key + " but no conversation.";
   }
-  state.parts.head.replaceChildren(node("h2", "mono", state.key), meta);
+  state.parts.head.replaceChildren(node("h2", null, state.key), meta);
 }
 
 function paintFacts(state, facts) {
@@ -270,7 +270,8 @@ function paintConversations(state, page) {
   for (const row of rows) {
     const item = node("li", "conv-row");
     const top = node("div", "conv-top");
-    top.append(anchor(conversationName(row), routeHash({ place: "conversation", session: row.session }),
+    // Every row is this customer's: its title, else its session id, which names the bot.
+    top.append(anchor(row.title || row.session, routeHash({ place: "conversation", session: row.session }),
       "conv-name"));
     for (const badge of rowBadges(row)) top.append(node("span", "badge " + badge.tone, badge.text));
     const meta = node("div", "dim conv-meta");
