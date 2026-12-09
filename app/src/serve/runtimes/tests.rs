@@ -54,6 +54,7 @@ fn jwt(bot: &str) -> Hello {
         )
         .expect("a token"),
         session: None,
+        conversation: None,
     }
 }
 

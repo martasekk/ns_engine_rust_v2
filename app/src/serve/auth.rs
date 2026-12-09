@@ -169,6 +169,7 @@ mod tests {
             )
             .expect("a token"),
             session: None,
+            conversation: None,
         }
     }
 
@@ -176,6 +177,7 @@ mod tests {
         Hello {
             token: token.into(),
             session: Some("c1".into()),
+            conversation: None,
         }
     }
 

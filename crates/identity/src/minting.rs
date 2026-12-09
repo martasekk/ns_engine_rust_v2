@@ -56,3 +56,17 @@ pub(crate) fn acme(previous: Option<Vec<u8>>, iat_floor: u64) -> SigningKeys {
         iat_floor,
     }
 }
+
+/// This crate has no async runtime of its own and needs none: a resolver's
+/// future does no I/O, and the test doubles of the conversation registry
+/// answer at once, so a test drives the future to completion by hand.
+pub(crate) fn block_on<F: std::future::Future>(fut: F) -> F::Output {
+    use std::task::{Context, Poll, Waker};
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut fut = std::pin::pin!(fut);
+    loop {
+        if let Poll::Ready(out) = fut.as_mut().poll(&mut cx) {
+            return out;
+        }
+    }
+}

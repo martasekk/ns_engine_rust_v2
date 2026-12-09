@@ -58,6 +58,7 @@ pub(crate) async fn one_message(
     let hello = Hello {
         token,
         session: body.session,
+        conversation: None,
     };
     let (bot, session) = match serve.resolver.resolve(hello).await {
         Ok(identity) => (identity.bot, identity.session),

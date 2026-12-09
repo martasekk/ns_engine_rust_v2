@@ -1486,6 +1486,7 @@ mod tests {
         let hello = |bot: &str| Hello {
             token: token(bot),
             session: None,
+            conversation: None,
         };
         let sales = resolver
             .resolve(hello("sales"))
@@ -1528,6 +1529,7 @@ mod tests {
             token: nsidentity::mint_hs256(key, bot, "u1", nsidentity::now_secs(), 600)
                 .expect("a token"),
             session: None,
+            conversation: None,
         };
         for bot in ["sales", "returns"] {
             let id = resolver
