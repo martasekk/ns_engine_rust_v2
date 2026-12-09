@@ -2689,3 +2689,232 @@ async fn a_bad_message_id_is_a_400_and_nothing_is_stored() {
     }
     assert_eq!(inbox.len(), 0);
 }
+
+// ------------------------------------------------------------ conversations
+
+use nscore::{
+    ConversationCaps, ConversationId, ConversationRecord, ConversationState, Conversations,
+};
+use nsidentity::ConversationResolver;
+
+/// acme/web/u1's conversations as the resolver reads them: `c1` and `c2`
+/// open, `c3` closed, nothing else. Only `state` is ever asked.
+struct Registry;
+
+#[async_trait]
+impl Conversations for Registry {
+    async fn open(
+        &self,
+        _: &SessionId,
+        _: Option<&str>,
+        _: Timestamp,
+        _: ConversationCaps,
+    ) -> Result<nscore::Opened, StoreError> {
+        Err(StoreError::Io("a hello never opens".into()))
+    }
+
+    async fn list(&self, _: &SessionId) -> Result<Vec<ConversationRecord>, StoreError> {
+        Err(StoreError::Io("a hello never lists".into()))
+    }
+
+    async fn state(
+        &self,
+        owner: &SessionId,
+        conversation: &ConversationId,
+    ) -> Result<Option<ConversationState>, StoreError> {
+        Ok(match (owner.0.as_str(), conversation.as_str()) {
+            ("acme/web/u1", "c1" | "c2") => Some(ConversationState::Open),
+            ("acme/web/u1", "c3") => Some(ConversationState::Closed),
+            _ => None,
+        })
+    }
+
+    async fn close(
+        &self,
+        _: &SessionId,
+        _: &ConversationId,
+        _: Timestamp,
+    ) -> Result<bool, StoreError> {
+        Err(StoreError::Io("a hello never closes".into()))
+    }
+}
+
+/// The HTTP way in on `hub`, its hellos and requests allowed to name one of
+/// acme/web/u1's conversations, checked against [`Registry`], as serve
+/// wraps its resolver.
+async fn bound_conversations(hub: Arc<Hub>) -> Arc<HttpChannel> {
+    let resolver = ConversationResolver::new(verifier(ACME, &["acme"]), Arc::new(Registry));
+    HttpChannel::bind_on(hub, config(), Arc::new(resolver), Vec::new())
+        .await
+        .expect("bind http")
+}
+
+impl WebClient {
+    /// A hello naming `conversation`.
+    async fn hello_in(&mut self, token: &str, conversation: &str) {
+        self.send(&serde_json::json!({ "token": token, "conversation": conversation }).to_string())
+            .await;
+    }
+}
+
+/// K5a: one token, two conversations: each window's messages run in its own
+/// session, and each reply comes back on its own window.
+#[tokio::test]
+async fn two_conversations_of_one_token_are_two_sessions_with_their_own_replies() {
+    let hub = Hub::new();
+    let acme = open(&hub, "acme");
+    let http = bound_conversations(hub).await;
+    let mut one = WebClient::open(http.local_addr(), None).await;
+    let mut two = WebClient::open(http.local_addr(), None).await;
+    one.hello_in(&token(ACME, "acme", "u1"), "c1").await;
+    two.hello_in(&token(ACME, "acme", "u1"), "c2").await;
+    one.say("in c1").await;
+    two.say("in c2").await;
+
+    let mut got = [bot_recv(&acme).await, bot_recv(&acme).await];
+    got.sort_by(|x, y| x.session.0.cmp(&y.session.0));
+    assert_eq!(got[0].session.0, "acme/web/u1/c1");
+    assert_eq!(got[0].text, "in c1");
+    assert_eq!(got[1].session.0, "acme/web/u1/c2");
+    assert_eq!(got[1].text, "in c2");
+
+    acme.send(&got[1].session, "r2").await.expect("send");
+    acme.send(&got[0].session, "r1").await.expect("send");
+    assert_eq!(one.reply().await.as_deref(), Some("r1"));
+    assert_eq!(two.reply().await.as_deref(), Some("r2"));
+}
+
+/// K5a: a reply in a conversation reaches no window of the customer's
+/// default conversation, and the other way round.
+#[tokio::test]
+async fn a_reply_in_one_conversation_reaches_no_window_of_the_other() {
+    let hub = Hub::new();
+    let acme = open(&hub, "acme");
+    let http = bound_conversations(hub).await;
+    let mut default = WebClient::open(http.local_addr(), None).await;
+    let mut c1 = WebClient::open(http.local_addr(), None).await;
+    default.hello(&token(ACME, "acme", "u1")).await;
+    c1.hello_in(&token(ACME, "acme", "u1"), "c1").await;
+    // Each has attached once its message has reached the bot.
+    default.say("in the default").await;
+    c1.say("in c1").await;
+    bot_recv(&acme).await;
+    bot_recv(&acme).await;
+
+    acme.send(&SessionId("acme/web/u1/c1".into()), "for c1")
+        .await
+        .expect("send");
+    assert_eq!(c1.reply().await.as_deref(), Some("for c1"));
+    assert!(
+        window_quiet(&mut default).await,
+        "c1's reply never reached the default"
+    );
+
+    acme.send(&acme_u1(), "for the default")
+        .await
+        .expect("send");
+    assert_eq!(default.reply().await.as_deref(), Some("for the default"));
+    assert!(
+        window_quiet(&mut c1).await,
+        "the default's reply never reached c1"
+    );
+}
+
+/// K5a: a window whose genuine token names a conversation that is not open
+/// (unknown or closed) is closed with 4004; a bad token naming an open one
+/// gets the flat 4001.
+#[tokio::test]
+async fn a_window_naming_an_unknown_conversation_is_closed_4004_and_a_bad_token_4001() {
+    let hub = Hub::new();
+    let acme = open(&hub, "acme");
+    let http = bound_conversations(hub).await;
+    for named in ["c9", "c3"] {
+        let mut window = WebClient::open(http.local_addr(), None).await;
+        window.hello_in(&token(ACME, "acme", "u1"), named).await;
+        assert_eq!(window.close_code().await, Some(4004), "{named}");
+    }
+    let mut window = WebClient::open(http.local_addr(), None).await;
+    window
+        .hello_in(&token(b"not-the-key", "acme", "u1"), "c1")
+        .await;
+    assert_eq!(window.close_code().await, Some(4001));
+    assert!(nothing_received(&acme).await, "nothing reached the bot");
+}
+
+/// K5a: a request whose genuine token names a conversation that is not open
+/// (unknown or closed) is a 404 saying so; a bad token naming an open one is
+/// the flat 401.
+#[tokio::test]
+async fn a_post_naming_an_unknown_conversation_is_a_404_and_a_bad_token_a_401() {
+    let hub = Hub::new();
+    let acme = open(&hub, "acme");
+    let http = bound_conversations(hub).await;
+    let auth = format!("authorization: Bearer {}\r\n", token(ACME, "acme", "u1"));
+    for named in ["c9", "c3"] {
+        let body = format!(r#"{{"text":"hello","conversation":"{named}"}}"#);
+        let (status, refused) =
+            request(http.local_addr(), &post("/v1/messages", &auth, &body)).await;
+        assert_eq!(status, 404, "{named}: {refused}");
+        let refused: serde_json::Value = serde_json::from_str(&refused).expect("a JSON body");
+        assert_eq!(refused["error"], "no such conversation", "{named}");
+    }
+    let bad = format!(
+        "authorization: Bearer {}\r\n",
+        token(b"not-the-key", "acme", "u1")
+    );
+    let (status, refused) = request(
+        http.local_addr(),
+        &post(
+            "/v1/messages",
+            &bad,
+            r#"{"text":"hello","conversation":"c1"}"#,
+        ),
+    )
+    .await;
+    assert_eq!(status, 401, "{refused}");
+    assert!(nothing_received(&acme).await, "nothing reached the bot");
+}
+
+/// K5a, D4: a `message_id` already answered in the default conversation is
+/// a new message in `c1`, run and answered there; sent again in `c1`, it is
+/// that conversation's retry and gets `c1`'s saved reply.
+#[tokio::test]
+async fn a_retried_message_id_is_per_conversation() {
+    let inbox = SessionInbox::new();
+    let hub = Hub::with_inbox(inbox.clone());
+    let acme = open(&hub, "acme");
+    let http = bound_conversations(hub.clone()).await;
+    assert!(hub.start_session_pump("acme"));
+    let auth = format!("authorization: Bearer {}\r\n", token(ACME, "acme", "u1"));
+    let default = r#"{"text":"one order","message_id":"r1"}"#;
+    let in_c1 = r#"{"text":"one order","message_id":"r1","conversation":"c1"}"#;
+    // Answers each turn with the session it ran in.
+    let engine = tokio::spawn({
+        let acme = acme.clone();
+        async move {
+            for _ in 0..2 {
+                let incoming = bot_recv(&acme).await;
+                let text = format!("answered in {}", incoming.session.0);
+                answer_turn(&acme, &incoming.session, &text).await;
+            }
+        }
+    });
+
+    for (body, session) in [(default, "acme/web/u1"), (in_c1, "acme/web/u1/c1")] {
+        let (status, answered) =
+            request(http.local_addr(), &post("/v1/messages", &auth, body)).await;
+        assert_eq!(status, 200, "{answered}");
+        let answered: serde_json::Value = serde_json::from_str(&answered).expect("a JSON body");
+        assert_eq!(answered["session"], session);
+        assert_eq!(answered["text"], format!("answered in {session}"));
+    }
+    timeout(T, engine).await.expect("in time").expect("joined");
+    assert_eq!(inbox.len(), 2, "one message per conversation");
+
+    let (status, again) = request(http.local_addr(), &post("/v1/messages", &auth, in_c1)).await;
+    assert_eq!(status, 200, "{again}");
+    let again: serde_json::Value = serde_json::from_str(&again).expect("a JSON body");
+    assert_eq!(again["text"], "answered in acme/web/u1/c1");
+    assert!(nothing_received(&acme).await, "the retry ran nothing");
+    assert_eq!(inbox.len(), 2);
+}

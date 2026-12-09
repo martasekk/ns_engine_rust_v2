@@ -118,6 +118,10 @@ pub(crate) const CUSTOMER_BUSY: &str =
 /// What a window and a socket are told when the inbox could not store the
 /// message.
 pub(crate) const NOT_STORED: &str = "the message could not be stored; send it again";
+/// What a request is told, with `404`, when its token was verified and the
+/// conversation it names is not an open one of that customer with that bot
+/// (conversations plan, Q6). A window is told the same by close 4004.
+pub(crate) const NO_SUCH_CONVERSATION: &str = "no such conversation";
 
 impl<'a> Refusal<'a> {
     /// The bot is busy with this session: [`BUSY`], as `429`.
@@ -236,4 +240,8 @@ pub(crate) struct PostMessage {
     /// (Q19). Without it, each request is a new message.
     #[serde(default)]
     pub(crate) message_id: Option<String>,
+    /// One of the verified customer's conversations (`c3`), with the same
+    /// rule as the hello's: absent or empty is the default conversation.
+    #[serde(default)]
+    pub(crate) conversation: Option<String>,
 }

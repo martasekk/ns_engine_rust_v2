@@ -1013,3 +1013,194 @@ async fn a_malformed_answer_line_is_ignored_and_the_connection_stays() {
         Some(r#"{"session":"local/shared/s","text":"still here"}"#)
     );
 }
+
+// ------------------------------------------------------------ conversations
+
+use nscore::{
+    ConversationCaps, ConversationId, ConversationRecord, ConversationState, Conversations, Opened,
+    StoreError, Timestamp,
+};
+use nsidentity::ConversationResolver;
+use std::future::Future;
+use std::pin::Pin;
+
+/// What the registry answers, as `async_trait` shapes it: this crate's
+/// tests have no `async-trait` of their own, so the fake is written out.
+type Registered<'a, T> = Pin<Box<dyn Future<Output = Result<T, StoreError>> + Send + 'a>>;
+
+/// acme/web/u1's conversations as the resolver reads them: `c1` and `c2`
+/// open, `c3` closed, nothing else. Only `state` is ever asked.
+struct Registry;
+
+impl Conversations for Registry {
+    fn open<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        _owner: &'life1 SessionId,
+        _title: Option<&'life2 str>,
+        _now: Timestamp,
+        _caps: ConversationCaps,
+    ) -> Registered<'async_trait, Opened>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async { Err(StoreError::Io("a hello never opens".into())) })
+    }
+
+    fn list<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        _owner: &'life1 SessionId,
+    ) -> Registered<'async_trait, Vec<ConversationRecord>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async { Err(StoreError::Io("a hello never lists".into())) })
+    }
+
+    fn state<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        owner: &'life1 SessionId,
+        conversation: &'life2 ConversationId,
+    ) -> Registered<'async_trait, Option<ConversationState>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        let state = match (owner.0.as_str(), conversation.as_str()) {
+            ("acme/web/u1", "c1" | "c2") => Some(ConversationState::Open),
+            ("acme/web/u1", "c3") => Some(ConversationState::Closed),
+            _ => None,
+        };
+        Box::pin(async move { Ok(state) })
+    }
+
+    fn close<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        _owner: &'life1 SessionId,
+        _conversation: &'life2 ConversationId,
+        _now: Timestamp,
+    ) -> Registered<'async_trait, bool>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async { Err(StoreError::Io("a hello never closes".into())) })
+    }
+}
+
+/// A listener whose hellos may name one of acme/web/u1's conversations,
+/// checked against [`Registry`], as serve wraps its resolver.
+async fn bound_conversations() -> Arc<TcpChannel> {
+    let resolver = ConversationResolver::new(verifier(ACME, &["acme"]), Arc::new(Registry));
+    TcpChannel::bind("127.0.0.1:0", Arc::new(resolver), 8, false)
+        .await
+        .expect("bind loopback")
+}
+
+impl Client {
+    /// A hello naming `conversation`.
+    async fn hello_in(&mut self, token: &str, conversation: &str) {
+        let hello = serde_json::json!({"token": token, "conversation": conversation});
+        self.line(&hello.to_string()).await;
+    }
+}
+
+/// K5a: one token, two conversations: each socket's messages run in its own
+/// session, and each reply comes back on its own socket only.
+#[tokio::test]
+async fn two_conversations_of_one_token_are_two_sessions_with_their_own_replies() {
+    let ch = bound_conversations().await;
+    let acme = open(&ch, "acme");
+    let mut one = Client::connect(ch.local_addr()).await;
+    let mut two = Client::connect(ch.local_addr()).await;
+    one.hello_in(&token(ACME, "acme", "u1"), "c1").await;
+    two.hello_in(&token(ACME, "acme", "u1"), "c2").await;
+    one.say("in c1").await;
+    two.say("in c2").await;
+
+    let mut got = [bot_recv(&acme).await, bot_recv(&acme).await];
+    got.sort_by(|x, y| x.session.0.cmp(&y.session.0));
+    assert_eq!(got[0].session, sid("acme/web/u1/c1"));
+    assert_eq!(got[0].text, "in c1");
+    assert_eq!(got[1].session, sid("acme/web/u1/c2"));
+    assert_eq!(got[1].text, "in c2");
+
+    acme.send(&sid("acme/web/u1/c2"), "r2").await.unwrap();
+    acme.send(&sid("acme/web/u1/c1"), "r1").await.unwrap();
+    assert_eq!(
+        one.read().await.as_deref(),
+        Some(r#"{"session":"acme/web/u1/c1","text":"r1"}"#)
+    );
+    assert_eq!(
+        two.read().await.as_deref(),
+        Some(r#"{"session":"acme/web/u1/c2","text":"r2"}"#)
+    );
+}
+
+/// K5a: a reply in a conversation reaches no socket of the customer's
+/// default conversation, and the other way round.
+#[tokio::test]
+async fn a_reply_in_one_conversation_reaches_no_connection_of_the_other() {
+    let ch = bound_conversations().await;
+    let acme = open(&ch, "acme");
+    let mut default = Client::connect(ch.local_addr()).await;
+    let mut c1 = Client::connect(ch.local_addr()).await;
+    default.hello(&token(ACME, "acme", "u1"), "").await;
+    c1.hello_in(&token(ACME, "acme", "u1"), "c1").await;
+    // Each has attached once its message has reached the bot.
+    default.say("in the default").await;
+    c1.say("in c1").await;
+    bot_recv(&acme).await;
+    bot_recv(&acme).await;
+
+    acme.send(&sid("acme/web/u1/c1"), "for c1").await.unwrap();
+    assert_eq!(
+        c1.read().await.as_deref(),
+        Some(r#"{"session":"acme/web/u1/c1","text":"for c1"}"#)
+    );
+    assert!(
+        default.quiet().await,
+        "c1's reply never reached the default"
+    );
+
+    acme.send(&sid("acme/web/u1"), "for the default")
+        .await
+        .unwrap();
+    assert_eq!(
+        default.read().await.as_deref(),
+        Some(r#"{"session":"acme/web/u1","text":"for the default"}"#)
+    );
+    assert!(c1.quiet().await, "the default's reply never reached c1");
+}
+
+/// K5a: a genuine token naming a conversation that is not open (unknown or
+/// closed) gets the one line saying so, then the close; a bad token naming
+/// an open one gets the flat refusal, closed with nothing sent.
+#[tokio::test]
+async fn an_unknown_conversation_gets_its_own_line_and_a_bad_token_the_flat_close() {
+    let ch = bound_conversations().await;
+    let acme = open(&ch, "acme");
+    for named in ["c9", "c3"] {
+        let mut c = Client::connect(ch.local_addr()).await;
+        c.hello_in(&token(ACME, "acme", "u1"), named).await;
+        assert_eq!(
+            c.read().await.as_deref(),
+            Some(r#"{"code":404,"error":"no such conversation"}"#),
+            "{named}"
+        );
+        assert_eq!(c.read().await, None, "{named}: then closed");
+    }
+
+    let mut c = Client::connect(ch.local_addr()).await;
+    c.hello_in(&token(b"not-the-key", "acme", "u1"), "c1").await;
+    assert_eq!(c.read().await, None, "closed, nothing sent");
+    assert!(nothing_received(&acme).await);
+}

@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use nschannel_hub::{Outgoing, SinkHandle, TakeInError, TakenIn};
 use nscore::{Sent, Via};
-use nsidentity::Hello;
+use nsidentity::{Denied, Hello};
 use tokio::io::BufReader;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::mpsc;
@@ -104,12 +104,18 @@ pub(crate) async fn serve(
     };
     // The session is the resolver's to say, never the client's to claim, and
     // the company is the resolver's too. One flat refusal whatever was
-    // wrong: which it was goes in the log and not to the caller.
+    // wrong: which it was goes in the log and not to the caller. The one
+    // exception is a conversation that is not open, told only to a genuine
+    // token's holder (conversations plan, Q6).
     let (bot, session) = match serve.resolver.resolve(hello).await {
         Ok(identity) => (identity.bot, identity.session),
         Err(denied) => {
             eprintln!("http: {peer}: refused ({denied})");
-            let _ = ws::write_close(&mut w, close::REFUSED).await;
+            let code = match denied {
+                Denied::UnknownConversation { .. } => close::UNKNOWN_CONVERSATION,
+                _ => close::REFUSED,
+            };
+            let _ = ws::write_close(&mut w, code).await;
             return;
         }
     };

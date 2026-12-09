@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use nschannel_hub::{Hub, Ingress, SinkHandle, TakeInError, TakenIn};
 use nscore::{Sent, Via};
-use nsidentity::{Hello, IdentityResolver, SharedTokenResolver};
+use nsidentity::{Denied, Hello, IdentityResolver, SharedTokenResolver};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::tcp::OwnedWriteHalf;
 use tokio::net::{TcpListener, TcpStream};
@@ -292,6 +292,16 @@ async fn connection(listen: &Listen, stream: TcpStream, peer: SocketAddr) {
     // the resolver does not know.
     let (bot, session) = match listen.resolver.resolve(hello).await {
         Ok(identity) => (identity.bot, identity.session),
+        // The one refusal told apart, and only after the token was verified
+        // (conversations plan, Q6): one line, then the close.
+        Err(denied @ Denied::UnknownConversation { .. }) => {
+            eprintln!("tcp: {peer}: refused ({denied})");
+            let mut line = crate::wire::unknown_conversation_line();
+            line.push('\n');
+            let _ = w.write_all(line.as_bytes()).await;
+            let _ = w.flush().await;
+            return;
+        }
         Err(denied) => {
             eprintln!("tcp: {peer}: refused ({denied})");
             return;

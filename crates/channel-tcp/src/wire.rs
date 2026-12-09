@@ -134,6 +134,17 @@ pub(crate) const CUSTOMER_BUSY: &str =
 /// What a window and a socket are told when the inbox could not store the
 /// message.
 pub(crate) const NOT_STORED: &str = "the message could not be stored; send it again";
+/// What a socket is told, in its one line before the close, when its token
+/// was verified and the conversation its hello names is not an open one of
+/// that customer with that bot (conversations plan, Q6).
+pub(crate) const NO_SUCH_CONVERSATION: &str = "no such conversation";
+
+/// The line a socket gets before it is closed for naming a conversation
+/// that is not open: `{"code":404,"error":"no such conversation"}`. No
+/// session: the hello was refused, so none was attached.
+pub(crate) fn unknown_conversation_line() -> String {
+    serde_json::json!({ "code": 404, "error": NO_SUCH_CONVERSATION }).to_string()
+}
 
 impl<'a> Refusal<'a> {
     /// The bot is busy with this session: [`BUSY`], as `429`.

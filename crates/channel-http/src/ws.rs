@@ -190,6 +190,10 @@ pub(crate) mod close {
     /// 4001-4999 are for the application. This one is "the hello was not
     /// accepted", whatever was wrong with it.
     pub(crate) const REFUSED: u16 = 4001;
+    /// The token was verified, and the conversation the hello names is not
+    /// an open one of that customer (conversations plan, Q6): the one
+    /// refusal told apart, because only a genuine token's holder gets it.
+    pub(crate) const UNKNOWN_CONVERSATION: u16 = 4004;
     /// The shard is shutting down.
     pub(crate) const GOING_AWAY: u16 = 1001;
 }

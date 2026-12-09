@@ -24,6 +24,12 @@
 //! the first request and gets the same reply; once the turn has ended, the
 //! retry gets the saved reply's text at once. A `message_id` that is empty,
 //! over 128 bytes or holds a control character is a bad request (400).
+//!
+//! A request may name one of its verified customer's conversations with
+//! `conversation` (`c3`), as a hello may; absent or empty is the default
+//! one. A conversation that is not an open one of that customer is a `404`,
+//! told only once the token was verified. A retried `message_id` is a retry
+//! only within its own conversation.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -31,7 +37,7 @@ use std::time::Duration;
 
 use nschannel_hub::{Outgoing, TakeInError, TakenIn};
 use nscore::{Incoming, Outcome, SessionId, Via};
-use nsidentity::Hello;
+use nsidentity::{Denied, Hello};
 use tokio::sync::mpsc;
 
 use crate::http::{Request, Response};
@@ -58,10 +64,20 @@ pub(crate) async fn one_message(
     let hello = Hello {
         token,
         session: body.session,
-        conversation: None,
+        conversation: body.conversation,
     };
     let (bot, session) = match serve.resolver.resolve(hello).await {
         Ok(identity) => (identity.bot, identity.session),
+        // Told apart, and only after the token was verified (conversations
+        // plan, Q6): the client named a conversation of its own that is not
+        // open.
+        Err(denied @ Denied::UnknownConversation { .. }) => {
+            eprintln!("http: {peer}: refused ({denied})");
+            return Response::json(
+                404,
+                &serde_json::json!({ "error": crate::wire::NO_SUCH_CONVERSATION }),
+            );
+        }
         Err(denied) => {
             eprintln!("http: {peer}: refused ({denied})");
             return Response::refused(401);
