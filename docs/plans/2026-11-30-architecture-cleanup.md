@@ -78,7 +78,7 @@ Clock:
 | `main`, `serve`, `factory`, `clients`, `models`, `cli` parsing | ~2,900 | Wiring. `factory` also builds the evolution pass (`build_pass`, `:843`) and reads the WhatsApp env vars (`:255`, `:305`). | stays in app |
 | `config`, `tenant`, `admin/schema`, the rules in `admin/secrets` | ~5,000 | The config model and its validation (validators return `Result<_, String>`), the tenant overlay and private-path policy, the field schema, and the rules for exporting secrets | `ns-settings` (Phase 4) |
 | `registry/*` | ~1,400 | Per-company lifecycle, failure and backoff, and stats. Already behind three traits. Reads `Instant::now` in `failure.rs` and `stats.rs`. | `ns-registry` (Phase 5) |
-| `admin/mod`, `admin/flows`, `admin/document`, `admin/library`, `flowlib` | ~3,400 | A hand-rolled HTTP admin app on a raw `TcpListener`, plus file-backed stores (`toml_edit`, temp file then rename) | `ns-admin` (Phase 5); `admin/document` and the part of `flowlib` that `bots` needs go to `ns-settings` instead (`2026-12-09-one-process.md` steps A2-A3, 9 Dec) |
+| `admin/mod`, `admin/flows`, `admin/document`, `admin/library`, `flowlib` | ~3,400 | A hand-rolled HTTP admin app on a raw `TcpListener`, plus file-backed stores (`toml_edit`, temp file then rename) | `ns-admin` (Phase 5); `admin/document` and `flowlib` go to `ns-settings` instead (`2026-12-09-one-process.md` steps A2-A3, 9 Dec) |
 | `eval`, `grade`, the report renderers in `budget` and `cli` | ~3,800 | Eval and grading tooling. The only users of `ns-testkit`. Pulls `tempfile` into the release binary. | `ns-eval` binary (Phase 2) |
 
 Where app reads the environment outside tests:

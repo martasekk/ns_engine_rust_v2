@@ -3,10 +3,28 @@
 Drafted 9 Dec 2026 from `docs/architecture.html` sections 10-12. **Approved 9 Dec: the owner took every recommended
 answer, Q1-Q8.** Part D (every way in through the inbox) added the same day at the owner's word; Q9-Q13 also answered
 with every recommendation. **Independent review 9 Dec: rework** (`2026-12-09-one-process-review.md`). **Revised 9 Dec
-to the review; the revision's new decisions, Q14-Q22, wait for the owner. No step starts before they are answered.**
-Branch `one-process` (from `main` at `c54a0ee`,
+to the review. The owner answered Q14-Q22 the same day: every recommendation taken. The open points of section 7
+were then checked against the code (section 7 says what each check found). The plan is approved; the next step is
+S0.** Branch `one-process` (from `main` at `c54a0ee`,
 Telegram merged). This plan also carries the file-level plan for the architecture-cleanup plan's Phase 4
 (`ns-settings`) and the `ns-admin` half of its Phase 5; that plan's rows point here, so there is one plan for each.
+
+## Start here (for the session that builds this)
+
+- **State.** Nothing is built. Branch `one-process`, plan commits only, not pushed. `main` is at `c54a0ee`.
+  `ns-app serve` may still be running in a terminal for the owner's Telegram test; leave it alone.
+- **Every question is answered** (Q1-Q22, section 6). Do not ask them again. Ask only when a step meets something
+  this plan does not cover, or when an existing assertion other than `watch/tests.rs:452` would have to change.
+- **Order.** S0, A0, A1, A2, A3, A4, A5a, A5b, A5c, B1, B2, B3, B4a, B4b, B5, C1, C1b, C2a, C2b, C3, C4, D1, D2, D3, D4,
+  then D5 and D6 together (Q1). Part D needs B and not C, so it may go before C if the owner asks.
+- **Each step** is one commit with `node scripts/verify.mjs` green, its output pasted in the summary, a row in the
+  progress table at the end of this file, and the index row in `docs/plans/README.md` updated the same day.
+- **First step, S0.** In `app/src/main.rs` the `admin` dispatch (the block starting "`ns-app admin [host:port]`",
+  about line 65) sits after the `config.toml` parse that exits on an error (lines 37-43). Move the dispatch above
+  the parse, after `load_into_environment` and the `args` line. Nothing in the block uses `cfg`. Add the test in
+  the S0 row.
+- **Read before a part:** section 3 for the design, section 4 for the hazards each test must cover, and the review
+  (`2026-12-09-one-process-review.md`) for the line references behind each fix.
 
 ## 0. What the review changed
 
@@ -119,11 +137,9 @@ and want: the config model, the bot set, the page's field schema, TOML editing, 
 Its new piece is the bot diff:
 
 ```rust
-pub struct BotInputs { pub config: BotConfig, pub files: BTreeMap<PathBuf, String> }
-pub struct BotDiff { pub added: Vec<BotInputs>, pub changed: Vec<(BotInputs, Vec<ChangedPart>)>, pub removed: Vec<BotId> }
+pub struct BotDiff { pub added: Vec<BotConfig>, pub changed: Vec<(BotConfig, Vec<ChangedPart>)>, pub removed: Vec<BotId> }
 pub enum ChangedPart { Persona, Flow, Modules, Model, Web, Platforms, Other(String) }
-pub fn bot_inputs(root: &Path, bot: BotConfig) -> Result<BotInputs, SettingsError>
-pub fn bot_diff(running: &[BotInputs], wanted: &[BotInputs]) -> BotDiff
+pub fn bot_diff(running: &[BotConfig], wanted: &[BotConfig]) -> BotDiff
 pub fn needs_restart(running: &AppConfig, wanted: &AppConfig) -> Vec<SharedPart>
 ```
 
@@ -131,15 +147,17 @@ What the diff compares (M4):
 
 - **Equality.** `BotConfig`, `AppConfig` and the section structs in `config.rs` gain `#[derive(PartialEq)]`. The one
   foreign field type without it is `nscomponents_std::http_tool::HttpToolConfig` (`config.rs:12`), so A4 also adds
-  the derive there, in `ns-components-std`. `DatastoreConfig` already has it.
+  the derive there, in `ns-components-std`. `DatastoreConfig` and `FlowDef` already have it.
 - **The same overrides on both sides.** Serve applies `NS_PROVIDER`/`NS_MODEL` and `check_trace_dir` to each bot
   before it builds (`serve.rs:64-76`). That becomes one function, `normalise`, run on the wanted set before every
-  diff. `Runtimes` keeps each running bot's normalised `BotInputs`, and the diff is between those and the wanted ones.
-  Without this every reconcile would rebuild every bot.
-- **Files `load_bots` does not resolve.** `load_bots` reads a persona and the modules into the config
-  (`bots.rs:536-559`), but a flow is a name there, read at build time. `bot_inputs` adds the text of each file the
-  build reads for that bot (its own `bots/<id>/flows/` and the library flows it names), so a flow edit is a change.
-  Which files those are is settled at A4 by reading `factory::build_engine` (section 7).
+  diff. `Runtimes` keeps each running bot's normalised `BotConfig`, and the diff is between those and the wanted
+  ones. Without this every reconcile would rebuild every bot.
+- **File contents are already in the config (checked 9 Dec).** `load_bots` reads the persona and the modules into
+  the config (`bots.rs:536-559`) and the named flow into `app.resolved_flow` (`bots.rs:599-640`).
+  `factory::build_engine` reads no flow file itself (`factory.rs:1091`). So comparing two loaded `BotConfig`s sees an
+  edit to any of those files, and no separate file list is needed.
+- **One file the build reads is left out on purpose:** the learned rules (`factory.rs:1362`,
+  `evolution.learned_path`). The evolution pass writes it, and a pass must not rebuild its own bot (hazard 2).
 
 `BotId` is the newtype the rules ask for; today a bot id is a `String`. It is introduced in `ns-settings` and used at
 the new boundaries only (Q7).
@@ -150,7 +168,7 @@ the new boundaries only (Q7).
 ### 3b. Bot runtimes
 
 A bot at runtime is a `BotRuntime` (`app/src/serve/runtimes.rs`, `pub(super)`): its hub queue's channel, its engine,
-its dispatcher task with a stop sender, its pumps, and its normalised `BotInputs`. `Runtimes` holds them by id, plus
+its dispatcher task with a stop sender, its pumps, and its normalised `BotConfig`. `Runtimes` holds them by id, plus
 the shared parts (hub, store, `ShardSlots`, listener address, the resolver, the platform endpoints).
 
 **Who keeps serve alive (M1).** `run_all` and its test stay as they are. What changes is what is in its `JoinSet`:
@@ -207,9 +225,16 @@ Resolver (B3, S2): `serve/auth.rs` holds the current resolver behind a lock that
 implements `IdentityResolver<Hello>` by delegating. `Runtimes` swaps it when the web bots or their keys change. Its
 `loopback_only()` and `describe()` are fixed when it is made, from `[serve] auth`, and never read from the resolver
 inside: shared-token auth is loopback-only whether or not a web bot exists yet. The listeners check that once, at
-bind (`server.rs:178`, `listener.rs:185`), so a swap can never put a shared-token login on a public socket. This
-changes one start: shared-token auth, no web bot, and a public listen address is refused at bind, where today it
-starts with a resolver that refuses everyone (Q18). An open window of a removed bot gets no more replies, and its
+bind (`server.rs:178`, `listener.rs:185`), so a swap can never put a shared-token login on a public socket.
+
+Checked 9 Dec: `[serve] listen` is already refused off loopback under shared-token auth whether or not a web bot
+exists (`factory::check_serve_address`, `factory.rs:820-837`). The gap is `[http] listen` only: public, with
+`[http] allow_remote`, and no web bot, `check_address` (`server.rs:167-185`) passes today because the resolver is
+`refusing_all`. That one start is refused at bind after B3 (Q18).
+
+Two rules `serve_resolver` enforces at start (`factory.rs:180-200`) also hold at a reconcile: under shared-token auth
+a second web bot is `Refused` by name, and so is a web bot when the serve token is unset. The resolver is swapped
+only when the new one could be made. An open window of a removed bot gets no more replies, and its
 next message is refused because the hub has no queue.
 
 ### 3c. The watcher widens
@@ -264,12 +289,27 @@ changes with it (Q14).
 - **Which failures keep the page up, and which still exit.** The rule: a failure a save can fix keeps the page up
   (subject to Q4: only when started from a terminal, or with `--keep-up`); a failure of the shared runtime exits as
   today.
-  - Page kept up: the `config.toml` parse (`main.rs:37-43`), `schema_profile` (50-56), the router depth (59-62),
-    `load_bots` (104-107) and an empty bot set (`serve.rs:62`).
-  - Still exits: the store does not open, a listener does not bind, the trace directory cannot be made, the inbox
-    cannot be read.
-  - `serve_shard` has 16 exits (`serve.rs:62-321`). C2a's progress row lists each with its class; any that fits
-    neither class is put to the owner before it is changed.
+  - Page kept up: the `config.toml` parse (`main.rs:37-43`), `schema_profile` (50-56), the router depth (59-62) and
+    `load_bots` (104-107).
+  - `serve_shard`'s 16 exits, classified 9 Dec by reading each:
+
+    | `serve.rs` line | What fails | Class |
+    |---|---|---|
+    | 62 | no bot is configured | page kept up |
+    | 71 | the trace directory (`NS_TRACE`) | exits |
+    | 89 | `[engine]` shard worker slots do not read | page kept up |
+    | 96 | shared auth off loopback (`check_serve_address`) | page kept up |
+    | 105 | the resolver: no serve token, or shared auth with several web bots | page kept up |
+    | 117 | the store does not open | exits |
+    | 132 | the inbox cannot be seeded from the seen file | exits |
+    | 176, 197, 209 | a platform section does not check (WhatsApp, Telegram) | page kept up |
+    | 233 | a `[datastore]` key is missing | page kept up |
+    | 242 | the hub closed before a bot could start | exits |
+    | 260, 276 | a listener does not bind | exits |
+    | 298 | one bot does not build | that bot `Refused` (below) |
+    | 321 | the inbox cannot be requeued | exits |
+
+    While serve already runs, the same config failures keep everything as it is and show the error (hazard 6).
 - **One bot that does not build at start (S7).** Today that stops serve (`serve.rs:298`). Under B4 it would not: the
   bot is `Refused` and the others run. That follows Q4's rule: from a terminal (or `--keep-up`) the others run and
   the page names the refused bot; unattended (or `--strict`) serve exits as today, so a supervisor sees it (Q17).
@@ -286,8 +326,9 @@ and restarting rotates it. Still loopback only. This replaces the doc's password
 - **Where the randomness comes from (S9).** Today's `one_time_token` has no `/dev/urandom` on Windows and falls back
   to a hash of an address, the process id and the clock (`mod.rs:145-168`); its comment says that is good only for a
   token that lives as long as one process. A token that is kept needs the operating system's random source. That is
-  the `getrandom` crate, already in `Cargo.lock` through other crates, as a new direct dependency of `ns-admin`
-  (Q16). The standard library offers none, and calling Windows directly needs `unsafe`, which the rules forbid.
+  the `getrandom` crate as a new direct dependency of `ns-admin` (Q16): version 0.4.3, already built into `ns-app`
+  through `tempfile`, called as `getrandom::fill(&mut bytes)` (`getrandom-0.4.3/src/lib.rs:87`). A failure to read
+  it is an error at start, never a fall back to the old hash. The standard library offers none, and calling Windows directly needs `unsafe`, which the rules forbid.
 - **The standalone page uses the same token.** `ns-app admin` reads `NS_ADMIN_TOKEN` and mints it if unset, so one
   link works for both, and a page left open keeps working when serve takes over.
 
@@ -361,7 +402,9 @@ for every way in, as they already are for the platforms.
   replies (`Inbox::undelivered(platform, bot, customer)`), sends them in order before anything new, and marks each
   done. A reply sent live is marked `Delivered` and is never in that list. No hello field, no change to the `Hello`
   type or the `Channel` port, and old clients get their missed replies too. A missed reply is sent as text, without
-  its buttons (the log's `Replied` holds text only). "Said" lines are not replayed.
+  its buttons (the log's `Replied` holds text only). "Said" lines are not replayed. Checked 9 Dec: neither the
+  server nor the example window (`channel-http/examples/web-chat.html`, which reconnects on close) reloads any
+  history, so a replayed reply cannot appear twice.
 - **The inbox stays bounded (S11).**
   - A cap of 32 unfinished rows (waiting or handed over) per session. Over it, `take_in` refuses: a window and a
     socket get an error frame that says the bot is busy, a request gets `429`. Today a window waits on a full
@@ -412,8 +455,11 @@ for every way in, as they already are for the platforms.
 14. **A rebuilt engine starts some counts again.** The `max_requests` count restarts with the new engine. A pass
     that ran between the build and the stop leaves the new engine's in-memory rules one pass behind until its own
     pass (`pass.rs:755`). Recorded, not changed.
-15. **The pointer agent during a swap.** The new engine is built while the old one still runs. Whether the agent
-    takes a second connection then is not known (section 7); checked at B4b before the swap is relied on.
+15. **The pointer agent during a swap.** The new engine is built while the old one still runs, so a bot with
+    `[pointer]` holds two connections for the length of a drain. Checked 9 Dec: the agent serves each connection in
+    its own task and takes up to `max_connections`, 4 by default (`pointer/src/agent.rs:83`, `711-750`); past that it
+    answers "too many connections" and the build is `Refused`, with the old engine still serving. Rate limits and
+    the local override are shared by every connection, so a swap does not loosen them.
 
 ## 5. Steps
 
@@ -424,25 +470,25 @@ commits from changes, so a reviewer can read the move as a move.
 | Step | Crates | What |
 |---|---|---|
 | S0 | `app` (`main.rs`) | `ns-app admin` dispatched before the config parse, so a syntax error no longer locks it out (R2). Test: a temp folder with a broken `config.toml`; the admin dispatch is reached. Small, and useful on its own |
-| A0 | `app` (`config.rs`) | The one `expect` outside tests (`config.rs:1313`, `LlmConfig::default`) goes, because `ns-settings` may not carry lint debt (`verify.mjs:21`). How is decided by reading it; its options are put to the owner if none keeps "an absent `[llm]` equals an empty one" exact |
+| A0 | `app` (`config.rs`) | The one `expect` outside tests (`config.rs:1313`, `LlmConfig::default`) goes, because `ns-settings` may not carry lint debt (`verify.mjs:21`). `Default` builds the struct from the same default functions the serde attributes name, `LlmConfig` gains `PartialEq`, and a new test pins `LlmConfig::default()` equal to the parse of an empty table, which is the drift the comment at `config.rs:1305` warns of. If a field has no default function to call, stop and ask |
 | A1 | new `ns-settings`, `app` | Move `config.rs` (the config model and sections), as a move. The validators keep returning `Result<_, String>`, so the config tests that call `err.contains(...)` (`config.rs:2270`, `2385`, `2817`) compile unchanged (S5, Q15). `app` keeps its paths with `use nssettings::config` re-exports. `check-deps` gains the `ns-settings` rule (Q8): it may use the infrastructure crates, `ns-engine` and `ns-evolution` for their config types (`config.rs:612`, `1179`, `1873`); no library crate except `ns-admin` may depend on it |
-| A2 | `ns-settings`, `app` | Move `bots.rs` (`BotConfig`, `load_bots`) and the parts of `flowlib.rs` it needs. `BotError` keeps its name and its variants and is re-exported at `crate::bots::BotError`, so `factory.rs:1961` holds; `SettingsError::Bot(BotError)` wraps it. The test at `bots.rs:1803` uses `crate::models::remote_encoder`, which stays in `app`: that one test stays in `app`. `datastore_of` moves with it under Q8 |
+| A2 | `ns-settings`, `app` | Move `bots.rs` (`BotConfig`, `load_bots`) and `flowlib.rs`, whole (section 7). `BotError` keeps its name and its variants and is re-exported at `crate::bots::BotError`, so `factory.rs:1961` holds; `SettingsError::Bot(BotError)` wraps it. The test at `bots.rs:1803` uses `crate::models::remote_encoder`, which stays in `app`: that one test stays in `app`. `datastore_of` moves with it under Q8 |
 | A3 | `ns-settings`, `app` | Move `admin/schema.rs`, `admin/document.rs` and the format half of `admin/secrets.rs`. `try_chat::JEV_KEY_ENV` (`schema.rs:1228`) moves with the schema. The save rules `make_default`, `a_usable_name` and `to_bot_setting` are in `admin/mod.rs:712-1000` (`make_default` is a method on `Admin`), so they move at C1, not here |
-| A4 | `ns-settings`, `app`, `ns-components-std` | Move the wanted-state decisions out of `factory.rs`: `whatsapp_wanted`, `telegram_wanted`, `platforms_on_reload` and their state types, returning plain data. New `bot_inputs`, `normalise`, `bot_diff`, `needs_restart`, `BotId`; `PartialEq` on the config structs and on `HttpToolConfig` (M4). Tests: a set diffed against itself after `normalise` is empty, with `NS_MODEL` set; a persona, a flow file, a module and a model change each name their part and only their bot |
+| A4 | `ns-settings`, `app`, `ns-components-std` | Move the wanted-state decisions out of `factory.rs`: `whatsapp_wanted`, `telegram_wanted`, `platforms_on_reload` and their state types, returning plain data. New `normalise`, `bot_diff`, `needs_restart`, `BotId`; `PartialEq` on the config structs and on `HttpToolConfig` (M4). Tests: a set diffed against itself after `normalise` is empty, with `NS_MODEL` set; a persona, a flow file, a module and a model change each name their part and only their bot |
 | A5a | `ns-settings`, `app` | `ns-settings` stops reading the environment: its four reads (`config.rs:668`, `792`, `872`, `1248`) take the values as arguments (S6) |
 | A5b | `app` | `app` reads the environment in one function that returns the values; `factory` (11 sites), `secrets`, `models`, `cli` and `try_chat.rs:224` take them from it. Under serve it is also where "the shared keys keep their start values" lives (3d) |
 | A5c | `clippy.toml`, `ns-datastore`, `pointer` | `disallowed-methods` for `std::env::var` and `var_os`. Allowed, each with a `shortcut:` comment, on `app`'s one function, pointer's two bins and `ns-datastore`'s one read (`datastore/src/config.rs:561`), which is out of this plan's reach |
 | B1 | `engine` | `Dispatcher::run_until(stop)`. Tests: no message taken after the stop; turns in flight and mailbox messages finish; a successor dispatcher on the same channel gets the rest in order |
 | B2 | `channel-hub`, `channel-http`, `memory-sqlite` | `Hub::close_queue`; `PlatformEndpoint::stop` and the pump-map rule (M3); `SqliteStore::requeue_inbox_for(bot)` (M2). Tests: a closed queue with a sender parked on it full drains, then reports `Closed` (S3); a stopped idle pump leaves the map and `start` spawns a new one that reads from the first row; a pump that ended on its own does not remove its successor's entry; `requeue_inbox_for` leaves another bot's handed-over row alone |
-| B3 | `app` (`serve/auth.rs`) | The swappable resolver, loopback rule fixed at construction (S2). Tests: a token for a bot added after start is accepted; a removed bot's is refused; shared-token auth on a public address is refused at bind with no web bot |
+| B3 | `app` (`serve/auth.rs`) | The swappable resolver, loopback rule fixed at construction (S2). Tests: a token for a bot added after start is accepted; a removed bot's is refused; shared-token auth on a public address is refused at bind with no web bot; under shared auth a second web bot is refused at a reconcile and the first keeps working |
 | B4a | `app` (`serve.rs`, new `serve/runtimes.rs`) | `BotRuntime`, `Runtimes`, the reconcile task as the one task in `run_all`'s set (M1); `serve_shard` starts its bots through "added" from an empty set. Behaviour as today except Q17. Tests: serve with every bot refused keeps running; a dispatcher that fails still stops serve with its status; the existing restart tests pass unchanged |
 | B4b | `app` (`serve/runtimes.rs`) | Change and remove, one task per bot (S4). Tests (temp folder, deadlines, as W4): add a bot and it answers; change a persona and the next turn uses it; a failing build keeps the old engine; a change to one bot while another drains is applied at once; remove a bot and the messages in its queue are answered and later ones wait in the inbox; hazards 1 and 9 |
 | B5 | `app` (`serve/watch.rs`) | Recursive watch of `bots/` and the library, the reconcile on any change, evolution's files ignored, one "needs a restart" line per changed shared section. Changes the assertion at `watch/tests.rs:452` (Q14). Tests: hazard 2; a persona file edit rebuilds only that bot |
 | C1 | new `ns-admin`, `app` | Move `app/src/admin` (except the test chat's engine building) into `ns-admin` as a move. `TryChatEngines` is implemented in `app`. `ns-app admin` runs it as before |
 | C1b | `ns-admin` | File writes into `spawn_blocking`, the save lock taken inside the closure (S8). Test: two saves at once both land |
-| C2a | `ns-admin`, `app` | `[admin] listen` and its fallback, serve binds the control plane first, the page-only mode and which failures lead to it (S7, Q4, Q17). Tests: a broken config at start serves the page; unattended, it exits; a taken port with a good config serves the bots |
+| C2a | `ns-admin`, `app` | `[admin] listen` and its fallback, serve binds the control plane first, the page-only mode and which failures lead to it (the table in 3d; S7, Q4, Q17). Tests: a broken config at start serves the page; unattended, it exits; a taken port with a good config serves the bots |
 | C2b | `ns-admin`, `app` | `ControlHooks` (`after_save`, `live`, `secrets`), `SecretsMode` (S1). Tests: a save under serve applies and returns `Applied`; a fixing save starts the bots; a key saved through the page under serve and then edited in `.env` reads as the edit |
-| C3 | `ns-admin`, `app` | The persistent token from `getrandom` (Q16) and `ns-app admin-link` (Q3), for serve and the standalone page. Tests: the token survives a restart; no token, a wrong one, and one in a cookie are refused |
+| C3 | `ns-admin`, `app` | The persistent token from `getrandom` 0.4.3 (Q16) and `ns-app admin-link` (Q3), for serve and the standalone page. Tests: the token survives a restart; no token, a wrong one, and one in a cookie are refused |
 | C4 | `ns-admin` (page), docs | The page shows "applied", "restarting" or "needs a restart: ...", and the live state. `connecting-clients.md`, `config.example.toml`, the ADR for the single-SQLite ceiling (Q5, the first file in `docs/decisions/`). Manual check (the owner's) |
 | D1 | `core`, `memory-sqlite`, `channel-http` | `InboxFrom`, `Via`, `InboxMessage.answer`. `replied` unchanged. The WhatsApp and Telegram adapters build `InboxFrom::Platform`; behaviour unchanged. Until D2, `memory-sqlite` refuses a `Session` message with a `StoreError` (S12); nothing builds one before D3. Existing tests that build an `InboxMessage` change their setup to the new shape, with no assertion changed (Q10) |
 | D2 | `core`, `memory-sqlite` | The `via` and `answer` columns (Q9); session rows keyed by session (M5); an answer row matched on `Answered.answer` (M6); `Inbox::outcome` and `Inbox::undelivered`; the session-row trim (S11). Tests: an inbox from before D2 opens and reads as before; a session row with an answer round-trips; a `tcp` row is not overtaken by a `web` row's turn on the same session; M6's press and form tests; a retried id is stored once and two sessions' equal client ids are both stored (M7) |
@@ -455,7 +501,7 @@ About 45 new tests for Parts A-C and about 25 for Part D. **One existing asserti
 B5 (Q14).** No other assertion changes. Moves keep tests with their code, so A1-A3 and C1 move test modules and
 change only their `use` lines; if any other assertion would have to change, the step stops and asks.
 
-**New crates:** `ns-settings`, `ns-admin`. **New dependencies:** `getrandom` as a direct dependency of `ns-admin`
+**New crates:** `ns-settings`, `ns-admin`. **New dependencies:** `getrandom` 0.4.3 as a direct dependency of `ns-admin`
 (Q16). `toml`, `toml_edit`, `serde` and `notify` are already used, but `toml_edit` and `notify` are dependencies of
 `app` only, not `[workspace.dependencies]`; A3 and C1 move them to the workspace table at the versions `app` has.
 
@@ -463,7 +509,7 @@ change only their `use` lines; if any other assertion would have to change, the 
 `pub` in them. From the draft: `BotDiff`, `ChangedPart`, `SharedPart`, `BotId`, `bot_diff`, `needs_restart`,
 `SettingsError`, `TryChatEngines`, `ControlHooks`, `Saved`, `Applied`, `LiveState`, `ns_admin::serve`,
 `Dispatcher::run_until`, `Hub::close_queue`, `InboxFrom`, the changed `InboxMessage`, `Hub::with_inbox`,
-`Hub::take_in` and its error. Added by this revision: `BotInputs`, `bot_inputs`, `normalise`, `TryError`,
+`Hub::take_in` and its error. Added by this revision: `normalise`, `TryError`,
 `SecretsMode`, `PlatformEndpoint::stop`, `SqliteStore::requeue_inbox_for`, `Via`, `Inbox::outcome` and `Outcome`,
 `Inbox::undelivered`, and `PartialEq` on `HttpToolConfig`. Dropped by it: the changed `Inbox::replied` and the
 hello's shown-count.
@@ -515,7 +561,9 @@ enum).
   **Recommended: the enum**: the rules ask for states as enums, and a platform row and a session row need different
   fields.
 
-### Q14-Q22: what the revision needs from the owner (not yet answered)
+### Q14-Q22: the revision's decisions
+
+Answered 9 Dec: every recommendation taken.
 
 - **Q14. One existing test assertion changes, in B5.** `watch/tests.rs:452` checks that a reload's last line says
   "waits for a restart". After B5 a bot's change is applied, so the line "anything else changed in config.toml
@@ -551,24 +599,39 @@ enum).
   (a busy frame, or `429`); session rows given up with their turn on record are deleted after 7 days.
   **Recommended: yes.** Both numbers are constants, as `KEEP_DONE_MS` is.
 
-## 7. Not verified
+## 7. Checked after the revision, and what is still not verified
 
+Checked 9 Dec by reading the code at `8507a77` (no build or test was run):
+
+- **Which files a bot's build reads.** The persona, the modules and the named flow are all resolved into the config
+  by `load_bots`; the build reads only the learned rules besides. So the diff needs no file list (3a).
+- **Whether a reconnecting window reloads history.** It does not (3f), so D6's replay cannot double a reply.
+- **The pointer agent and a second connection.** Accepted, up to 4 by default (hazard 15).
+- **What the evolution pass writes.** Only `learned_path` and `ledger_path`, through `evolution/src/files.rs:14-43`
+  and `ledger.rs:58`; its session digests go to the store. So ignoring those two configured paths is enough (3c).
+- **`serve_shard`'s 16 exits.** Classified one by one (the table in 3d).
+- **`allow_remote` and the loopback check (S2).** As the review says, and narrower: only `[http] listen` has the gap
+  (3b).
+- **How `flowlib.rs` splits.** It is 260 lines with one job, reading and writing flow folders. `bots.rs` uses
+  `load` and `flow_dir`; `admin/` uses `list`, `versions`, `put`, `delete` and `switched_off`. The whole file moves
+  to `ns-settings` at A2, which already holds the other file stores (`document`), rather than being split.
+- **`getrandom`.** 0.4.3 is already a normal dependency of `ns-app` through `tempfile`; its call is `fill` (3e).
+- **A0.** The `expect` is in `impl Default for LlmConfig` (`config.rs:1311-1315`); the way out is in the A0 row.
+- **S0.** The admin dispatch does not use the parsed config, so it can move above the parse as it is.
+
+Still not verified, each with the step that checks it:
+
+- That `notify` 9.0.0's recursive watch on Windows reports edits under `bots/` reliably. B5, with a test; the
+  non-recursive watch is what W4 tested.
+- The narrower `TryChatEngines` port (the model client only). C1, by reading `try_chat.rs:215-241` and `326-332`;
+  the wider port is what Q6 approved, so a narrower one is put to the owner first.
+- Whether every default in `LlmConfig` has a function `Default` can call. A0.
 - The A-step sizes: `config.rs` (3.1k lines), `bots.rs` (1.9k) and `admin/` (9.2k with the test chat) were counted,
-  but whether `flowlib.rs` splits cleanly between `ns-settings` and `ns-admin` is decided at A2 by reading it.
-- Which files a bot's build reads that `load_bots` does not resolve (3a). Read on 9 Dec: the persona and the modules
-  are resolved by `load_bots`; flows are names there. The full list is made at A4 from `factory::build_engine`.
-- That `notify` 9.0.0's recursive watch on Windows reports edits under `bots/` reliably. Checked at B5 with a test;
-  the non-recursive watch is what W4 tested.
-- Whether the pointer agent accepts a second connection while the old engine holds one (hazard 15).
-- Whether the evolution pass writes anything under `bots/` besides a configured learned or ledger path.
-- Each of `serve_shard`'s 16 exits was counted, not classified one by one (3d); C2a does that.
-- Whether the chat window already loads its history some other way when it reconnects. If it does, D6's replay
-  could show a reply twice; checked at D6 before it is built.
-- That `allow_remote` and the bind-time loopback check behave as the review describes for S2. Read at B3.
-- How long a real drain takes with the production model: measured in the manual check.
+  not rehearsed.
+- How long a real drain takes with the production model: the owner's manual check at C4.
 - `docs/architecture.html` was written from the code on 9 Dec and is not checked line by line against this plan.
-- The revision's line references come from the review and from reading the files on 9 Dec at `a6034f7`. No build or
-  test was run for it.
+- The line references of findings I did not open myself (M3's `pump.rs:192-197`, S10's `hooks.rs:350-365`, the NOTE
+  section's couplings) are the review's.
 
 **Progress**
 
@@ -579,4 +642,6 @@ enum).
 | Part D drafted | done 9 Dec | `d40065f` | every way in through the inbox, added at the owner's word |
 | Owner's answers, Part D | done 9 Dec | | Q9-Q13: every recommendation taken |
 | Independent review | done 9 Dec | | Opus (Fable out of credits). Verdict: rework. 7 must-fix (M1 serve ends when the dispatchers do; M2 requeue covers every bot and comes after the pumps; M3 an idle pump never leaves the map; M4 `bot_diff` sees every bot changed; M5 inbox rows keyed by way in, not session; M6 presses and forms never match their turn; M7 client `message_id` collides), 12 should-fix, including S5: D1 and B5 change two existing assertions (`wire.rs:698`, `watch/tests.rs:452`), which needs the owner's yes. Spot-checked M1, M2, M5, M6, S1, S5 against the code: they hold. Full text: `2026-12-09-one-process-review.md`. |
-| Revised to the review | done 9 Dec | `8507a77` | Every must-fix and should-fix taken in (section 0). `wire.rs:698` no longer changes. B4, C2 and A5 split; A0 and C1b added. Waits for the owner on Q14-Q22 |
+| Revised to the review | done 9 Dec | `8507a77` | Every must-fix and should-fix taken in (section 0). `wire.rs:698` no longer changes. B4, C2 and A5 split; A0 and C1b added. |
+| Owner's answers, the revision | done 9 Dec | | Q14-Q22: every recommendation taken |
+| Open points checked | done 9 Dec | | Section 7: the diff needs no file list (flows are resolved by `load_bots`), no history reload, the pointer agent takes a second connection, the 16 exits classified, S2 narrowed to `[http] listen`, `flowlib.rs` moves whole, `getrandom` 0.4.3. Next: S0 |
