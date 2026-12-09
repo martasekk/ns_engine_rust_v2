@@ -1,10 +1,10 @@
 # One process: the settings page inside serve, and one bot restarted instead of the server
 
-Drafted 9 Dec 2026 from `docs/architecture.html` sections 10-12. **Approved 9 Dec: the owner took every recommended answer, Q1-Q8.** Not yet reviewed
-by a second agent. Branch
-`one-process` (from `main` at `c54a0ee`, Telegram merged). This plan also carries the file-level plan for the
-architecture-cleanup plan's Phase 4 (`ns-settings`) and the `ns-admin` half of its Phase 5; that plan's rows point
-here, so there is one plan for each.
+Drafted 9 Dec 2026 from `docs/architecture.html` sections 10-12. **Approved 9 Dec: the owner took every recommended
+answer, Q1-Q8.** Part D (every way in through the inbox) added the same day at the owner's word; its questions Q9-Q13
+are open. Not yet reviewed by a second agent. Branch `one-process` (from `main` at `c54a0ee`, Telegram merged). This
+plan also carries the file-level plan for the architecture-cleanup plan's Phase 4 (`ns-settings`) and the `ns-admin`
+half of its Phase 5; that plan's rows point here, so there is one plan for each.
 
 ## 1. What the owner gets
 
@@ -22,6 +22,10 @@ here, so there is one plan for each.
   either (R2).
 - Hand edits to the files take the same path as a save, through the file watcher, as WhatsApp and Telegram changes
   already do.
+- Every message is stored before it runs (Part D, owner 9 Dec). Chat windows, `POST /v1/messages` and TCP clients
+  take the path WhatsApp and Telegram already take: stored in `ns.sqlite`, then read by the bot. A crash loses no
+  message from any way in, and a long engine swap never fills a bot's in-memory queue. A window that reconnects gets
+  the replies it missed (D6).
 - Still a full restart: the shared sections (listen addresses, `[store]`, `[llm]` provider and keys, `[serve] auth`
   and its keys, the turn ceiling). The page names them.
 
@@ -156,6 +160,50 @@ means a cross-site page cannot make the browser send it, so there is no CSRF to 
 dependency. Removing the variable and restarting rotates it. Still loopback only. This replaces the doc's password
 hash, cookie and CSRF tokens; that option needs a password-hashing crate and more code for no gain on loopback.
 
+### 3f. Every way in through the inbox (Part D)
+
+Today only the platforms store a message before it runs. Chat windows (`channel-http/src/chat.rs:193`),
+`POST /v1/messages` (`messages.rs:71`) and TCP (`channel-tcp/src/listener.rs:356`) hand it straight to the bot's
+queue in memory (64 deep). Part D sends them through the inbox too, so taking a message in and running it are apart
+for every way in, as they already are for the platforms.
+
+- **Core (D1).** `InboxMessage` describes where a message came from with an enum instead of platform-only fields:
+
+  ```rust
+  pub enum InboxFrom {
+      /// A platform customer: the session is worked out when the row is taken (today's rows).
+      Platform { platform: String, customer: String, phone: Option<String>, business: String },
+      /// A way in that already resolved the session at its hello: a chat window, a request, a socket.
+      Session { channel: String, session: SessionId },
+  }
+  pub struct InboxMessage { pub bot: String, pub message_id: String, pub from: InboxFrom,
+                            pub text: String, pub answer: Option<chat::Answer>, pub at: u64 }
+  ```
+
+  `answer` carries a press or a form (chat-elements plan), which a window sends and `InboxMessage` cannot hold today.
+  `Inbox::replied` takes the conversation as `&InboxFrom` instead of `platform, customer`. Nothing else in the port
+  changes: handled-or-not is still read from the conversation log.
+- **Store (D2).** The `inbox` table gains `session TEXT` and `answer TEXT` (JSON), added the way `phone` was
+  (`ADD COLUMN` when missing; Q9). A session row stores `platform` = its channel (`web`, `http`, `tcp`),
+  `customer` = the session's subject, `business` = empty. Existing rows read as `Platform`.
+- **Message ids.** A platform's id dedupes its retries. A window or socket has none, so the hub mints one from the
+  session, the receive time and a per-process counter. `POST /v1/messages` may send its own `message_id`, so a client
+  retrying after a timeout is stored once (Q11).
+- **Hub (D3).** `Hub::with_inbox(inbox)` and `Hub::take_in(bot, channel, incoming)`: it stores the row and wakes that
+  bot's session pump. A hub built without an inbox (the terminal, tests) hands over directly, as now. The session pump
+  (one per bot, in `channel-hub`) reads that bot's session rows in order, claims each, and hands it to the bot's queue.
+  When a reply is delivered to a session with a queued row, the hub calls `replied`: `Delivered` when a window took it,
+  `Abandoned` when none did. In both cases the reply is in the log.
+- **Channels (D4).** The three call sites change from `sender_for` plus `hand_over` to `take_in`. `POST
+  /v1/messages` still waits for its reply up to `reply_timeout_ms`; a 504 now means the message is stored and will be
+  answered.
+- **Serve (D5).** The hub gets the store's inbox. Each `BotRuntime` (3b) starts and stops its session pump with its
+  platform pumps. `requeue_inbox` at start already covers every row, so a session row handed over before a crash runs
+  again after the restart.
+- **Missed replies (D6, Q12).** A window's or socket's hello may carry the number of replies it has shown on that
+  session. Serve then sends the later replies from the conversation log before anything new. Without this, a reply
+  to a message stored before a crash is only in the log.
+
 ## 4. Hazards
 
 1. **Two engines on one session.** The new dispatcher starts only after the old one returned (3b). Test: a session
@@ -175,6 +223,15 @@ hash, cookie and CSRF tokens; that option needs a password-hashing crate and mor
 8. **A removed bot's open windows.** Its sockets stay open until the client closes them; their messages are refused.
    Recorded, not changed.
 9. **Re-adding a bot whose rows were handed over** before it was removed: the add requeues them (3b), as start does.
+10. **A chat message answered twice.** A crash after the reply reached the window but before `replied` was written
+    leaves the row queued; at the restart `claim` finds its turn in the log with a reply and gives `Resend`, so the
+    same text goes again, once, to whoever holds the session, and no turn runs twice. Recorded, as for WhatsApp.
+11. **Order within a session.** A session's messages come from one way in and go through one pump in row order, so a
+    window's two quick messages keep their order. Test: two messages stored together run in order.
+12. **Latency.** A chat message now costs a store write, a wake and a claim before its turn: a few milliseconds
+    against a turn of seconds. Measured in D5's test and reported, not assumed.
+13. **The 24-hour limit** (`MAX_AGE_MS`) applies to session rows too: a window message stored before a long outage is
+    given up after a day, as a platform message is.
 
 ## 5. Steps
 
@@ -199,22 +256,33 @@ commits from changes, so a reviewer can read the move as a move.
 | C2 | `ns-admin`, `app` | `ControlHooks`, `[admin] listen`, serve binds the control plane first, the control-plane-only mode when the bots do not load (Q4), `after_save` and `live`. Tests: a save under serve applies and returns `Applied`; a broken config at start serves the page, and a fixing save starts the bots |
 | C3 | `ns-admin`, `app` | The persistent token and `ns-app admin-link` (Q3). Tests: the token survives a restart; no token, a wrong one, and one in a cookie are refused |
 | C4 | `ns-admin` (page), docs | The page shows "applied" or "needs a restart: ...", and the live state. `connecting-clients.md`, `config.example.toml`, the ADR for the single-SQLite ceiling (Q5, the first file in `docs/decisions/`). Manual check (the owner's) |
+| D1 | `core`, `memory-sqlite`, `channel-http` | `InboxFrom`, `InboxMessage.answer`, `replied(&InboxFrom, ...)`. The WhatsApp and Telegram adapters build `InboxFrom::Platform`; behaviour unchanged. Existing tests that build an `InboxMessage` change their setup to the new shape, with no assertion changed (Q10). The test double `MemoryInbox` (`channel-http/tests/wire.rs:621`) records `replied` calls as tuples its assertions index (`replied()[0].3`); it maps `InboxFrom` back to the same tuple, so those assertions stay as they are |
+| D2 | `memory-sqlite` | The `session` and `answer` columns (Q9), stored and read back; `claim` uses the stored session for a session row. Tests: an inbox from before D2 opens and reads as before; a session row with an answer round-trips; a retried `message_id` is stored once |
+| D3 | `channel-hub` | `Hub::with_inbox`, `take_in`, the session pump, `replied` on delivery. Tests: a message taken in runs once and its row is done; with no window it is `Abandoned` and the reply is in the log; a hub with no inbox hands over as before; hazard 11 |
+| D4 | `channel-http`, `channel-tcp` | The three call sites use `take_in`; `POST /v1/messages` takes an optional `message_id` (Q11). Tests: a window, a request and a socket message are each stored before they run; a request retried with its id runs once |
+| D5 | `app` (`serve.rs`, `serve/runtimes.rs`) | Serve builds the hub with the inbox; runtimes start and stop session pumps. Tests: a chat message taken before a crash is answered after the restart (the restart harness gains a session case beside its WhatsApp one); a message sent during a bot's engine swap is answered by the new engine; hazard 12's timing |
+| D6 | `identity` (`Hello`, `vocabulary.rs:105`), `channel-http`, `channel-tcp`, `app` | Missed replies on reconnect (Q12): the hello's optional shown-count; the later replies sent from the log first. Tests: a window that reconnects after a reply it did not see gets it, once; a window that saw everything gets nothing extra |
 
-About 35 new tests. No existing assertion changes. Moves keep tests with their code, so A1-A4 and C1 move test
-modules and change only their `use` lines; if any assertion would have to change, the step stops and asks.
+About 35 new tests for Parts A-C and about 15 for Part D. No existing assertion changes. Moves keep tests with their
+code, so A1-A4 and C1 move test modules and change only their `use` lines; if any assertion would have to change, the
+step stops and asks.
 
 **New crates:** `ns-settings`, `ns-admin`. **New dependencies:** none (`toml`, `toml_edit`, `serde`, `notify` are
 already in the workspace). **New public items** (Q7): everything moved into the two crates becomes `pub` in them; new
 are `BotDiff`, `ChangedPart`, `SharedPart`, `BotId`, `bot_diff`, `needs_restart`, `SettingsError`, `TryChatEngines`,
-`ControlHooks`, `Saved`, `Applied`, `LiveState`, `ns_admin::serve`, `Dispatcher::run_until`, `Hub::close_queue`.
+`ControlHooks`, `Saved`, `Applied`, `LiveState`, `ns_admin::serve`, `Dispatcher::run_until`, `Hub::close_queue`; Part
+D: `InboxFrom`, the changed `InboxMessage` and `Inbox::replied`, `Hub::with_inbox`, `Hub::take_in` and its error, and
+the hello's shown-count.
 
 ## 6. Questions for the owner
 
-Answered 9 Dec: every recommendation taken (order S0, A, B, C; `ns-settings` reads its own files; a persistent
+Q1-Q8 answered 9 Dec: every recommendation taken (order S0, A, B, C; `ns-settings` reads its own files; a persistent
 bearer token and `ns-app admin-link`; the page kept up only when started from a terminal; the single-SQLite ADR; the
 two `ns-admin` ports; the public items; `ns-settings` in a configuration layer beside the binary).
 
 - **Q1. Order.** **Recommended: S0, then A (`ns-settings`), then B (one bot restarted), then C (the page in serve).**
+  Part D (added later the same day) comes after B, since its pumps start and stop with B's bot runtimes; it does not
+  depend on C.
   A first keeps new decision code out of `app`, as the project rules ask; B works with hand edits and with the
   separate page before C lands. Alternative: B first, inside `app`, for the bot restart a week sooner. That needs your
   explicit exception to "app: do not add more", and A then moves more code.
@@ -236,6 +304,18 @@ two `ns-admin` ports; the public items; `ns-settings` in a configuration layer b
   config types, and only `ns-app` and `ns-admin` may depend on it; `check-deps` enforces both. The cleanup plan
   placed it in the application layer; that holds only after a rewrite of `config.rs` into plain data, which is not in
   this plan. Alternative: that rewrite first, as its own plan.
+- **Q9. The inbox table gains two columns** (`session`, `answer`), added at open when missing, as `phone` was. No
+  row is rewritten; old rows read as platform rows. **Recommended: yes.**
+- **Q10. Existing tests that build an `InboxMessage`** change how they build it (the new `from` and `answer`
+  fields), with no assertion changed. **Recommended: yes**; each such test is listed in D1's progress row.
+- **Q11. `POST /v1/messages` may send a `message_id`**, so a retry is stored once. **Recommended: yes**, optional;
+  without it the hub mints one and a retry is a second message.
+- **Q12. Missed replies on reconnect (D6)** in this plan. **Recommended: yes**: without it, a crash-safe chat message
+  is answered into the log where the person never sees it. It changes the hello of the chat window and the socket,
+  both optional fields, so old clients keep working.
+- **Q13. One enum for where a message came from** (`InboxFrom`) rather than optional fields on today's struct.
+  **Recommended: the enum**: the rules ask for states as enums, and a platform row and a session row need different
+  fields.
 
 ## 7. Not verified
 
@@ -252,3 +332,4 @@ two `ns-admin` ports; the public items; `ns-settings` in a configuration layer b
 |---|---|---|---|
 | Plan | drafted 9 Dec | `2f8e048` | |
 | Owner's answers | done 9 Dec | | Q1-Q8: every recommendation taken |
+| Part D drafted | done 9 Dec | | every way in through the inbox, added at the owner's word; Q9-Q13 open |
