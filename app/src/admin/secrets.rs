@@ -359,6 +359,26 @@ mod tests {
         std::env::remove_var(name);
     }
 
+    /// Review M1 (fix review 4): a `.env` that cannot be read at a reload (here not UTF-8, as
+    /// PowerShell 5.1's `Set-Content` writes it) leaves the environment and `from_file` as they
+    /// were: it does not read as an empty file that every loaded name has left.
+    #[test]
+    fn a_reload_of_an_unreadable_env_file_keeps_what_was_loaded() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let name = "NS_TEST_G2_RELOAD_UNREADABLE";
+        std::env::remove_var(name);
+        std::fs::write(dir.path().join(SECRETS_FILE), format!("{name}=\"kept\"\n")).expect("file");
+        let mut from_file = load_into_environment(dir.path());
+        assert!(from_file.contains(name), "{from_file:?}");
+        let before = from_file.clone();
+        // "café" in Windows-1252: 0xE9 alone is not UTF-8.
+        std::fs::write(dir.path().join(SECRETS_FILE), b"NS_OTHER=\"caf\xE9\"\n").expect("file");
+        reload_into_environment(dir.path(), &mut from_file);
+        assert_eq!(std::env::var(name).as_deref(), Ok("kept"));
+        assert_eq!(from_file, before);
+        std::env::remove_var(name);
+    }
+
     /// S5g: a key's save replaces `.env` by a rename over the old file, as `document::write`
     /// replaces config.toml, and one that fails before its temporary is written leaves the old
     /// file as it was. (Not proven here: that the old file is never removed before the rename;
