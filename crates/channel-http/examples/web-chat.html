@@ -224,6 +224,12 @@ function connect() {
 
   socket.onmessage = (event) => {
     const reply = JSON.parse(event.data);
+    // A message refused before it was taken in (the bot is busy, or it
+    // could not be stored) comes back with an error and no text.
+    if (reply.error) {
+      say(reply.error, "note");
+      return;
+    }
     say(reply.text, "theirs");
     draw(reply.elements);
   };

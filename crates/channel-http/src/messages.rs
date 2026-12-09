@@ -14,12 +14,24 @@
 //! What it cannot do is wait for ever. A turn takes seconds and this holds a
 //! request open while it runs, so `reply_timeout` bounds it and a caller
 //! that hits the bound is told 504 — the turn is still running, and its
-//! answer is in the log and on any window that holds the session.
+//! answer is in the log and on any window that holds the session. On a hub
+//! with an inbox the message was stored first, so a 504 means it is stored
+//! and will be answered.
+//!
+//! A request may name its message with `message_id` (Q11). Sent again with
+//! the same id (a retry after a lost response), it is stored once and the
+//! turn runs once (Q19): while the turn waits or runs, the retry waits with
+//! the first request and gets the same reply; once the turn has ended, the
+//! retry gets the saved reply's text at once.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
+use nschannel_hub::{Outgoing, TakeInError, TakenIn};
+use nscore::{Incoming, Outcome, SessionId, Via};
 use nsidentity::Hello;
+use tokio::sync::mpsc;
 
 use crate::http::{Request, Response};
 use crate::server::Serve;
@@ -54,39 +66,63 @@ pub(crate) async fn one_message(
         }
     };
 
-    // Attached *before* the message is enqueued: a turn that answers
-    // quickly must not answer into a session nobody is holding yet.
-    let (_held, mut replies) = serve.hub.attach(&session);
-    let Some(tx) = serve.hub.sender_for(&bot) else {
-        // The shard is shutting down, or this company has no queue (the
-        // resolver only yields companies opened at startup, so in production
-        // it is the shutdown). Retryable, and said so.
-        return Response::refused(503);
-    };
     // An answer that names neither or both of a choice and values is a
     // malformed body, as on the socket.
     let Some(incoming) = crate::wire::incoming(session.clone(), body.text, body.answer) else {
         return Response::refused(400);
     };
-    if !serve.hub.hand_over(&tx, incoming).await {
-        return Response::refused(503);
-    }
-
-    match tokio::time::timeout(serve.cfg.reply_timeout, replies.recv()).await {
-        Ok(Some(out)) => {
-            match serde_json::to_value(crate::wire::Reply::new(&session.0, &out.reply)) {
-                Ok(body) => Response::json(200, &body),
-                // Strings and maps of strings always serialize; said anyway rather than assumed.
-                Err(e) => {
-                    eprintln!("http: {peer}: a reply did not serialize ({e})");
-                    Response::refused(500)
-                }
-            }
+    // Attached *before* the message is taken in: a turn that answers
+    // quickly must not answer into a session nobody is holding yet, and a
+    // retry must be holding the session before it reads that the turn is
+    // still running.
+    let (_held, replies) = serve.hub.attach(&session);
+    let client_id = body.message_id.filter(|id| !id.is_empty());
+    // Kept only to ask again what became of a retried message.
+    let again = client_id.as_ref().map(|id| (incoming.clone(), id.clone()));
+    let taken = serve
+        .hub
+        .take_in(&bot, Via::Http, incoming, client_id.as_deref())
+        .await;
+    let recheck = match taken {
+        Ok(TakenIn::Stored { .. } | TakenIn::HandedOver) => None,
+        Ok(TakenIn::Retry { outcome, .. }) => match outcome {
+            Outcome::Answered { text } => return saved(&session, &text, peer),
+            Outcome::GaveUp(why) => return given_up(&session, why, peer),
+            // Waits with the first request, for the one reply.
+            Outcome::Waiting | Outcome::Running => again.map(|(incoming, id)| Recheck {
+                bot: &bot,
+                incoming,
+                client_id: id,
+            }),
+        },
+        // The shard is shutting down, or this company has no queue (the
+        // resolver only yields companies opened at startup, so in production
+        // it is the shutdown). Retryable, and said so.
+        Err(TakeInError::NoQueue) => return Response::refused(503),
+        Err(TakeInError::Busy) => {
+            eprintln!(
+                "http: {peer}: refused a message on session {} (busy)",
+                session.masked()
+            );
+            return Response::json(
+                429,
+                &serde_json::json!({ "session": session.0, "error": crate::wire::BUSY }),
+            );
         }
+        Err(TakeInError::Store(e)) => {
+            eprintln!("http: {peer}: could not take a message in ({e})");
+            return Response::refused(500);
+        }
+    };
+
+    match wait_for_reply(serve, replies, recheck).await {
+        Waited::Reply(out) => reply(&session, &out.reply, peer),
+        Waited::Saved(text) => saved(&session, &text, peer),
+        Waited::GaveUp(why) => given_up(&session, why, peer),
         // The sink was released without a reply, which can only be the hub
         // going down under us.
-        Ok(None) => Response::refused(503),
-        Err(_) => {
+        Waited::Closed => Response::refused(503),
+        Waited::TimedOut => {
             eprintln!(
                 "http: {peer}: session {} did not answer within {:?}; the turn is still running",
                 session.0, serve.cfg.reply_timeout
@@ -100,6 +136,121 @@ pub(crate) async fn one_message(
             )
         }
     }
+}
+
+/// How often a retry that waits with the first request asks again what
+/// became of the message. A reply that went out after the first request
+/// attached but before the retry did, with its row not marked yet, reaches
+/// the retry no other way.
+const RECHECK_EVERY: Duration = Duration::from_millis(500);
+
+/// What a retry needs to ask again what became of its message: taking the
+/// same client id in again stores nothing and answers from the inbox.
+struct Recheck<'a> {
+    bot: &'a str,
+    incoming: Incoming,
+    client_id: String,
+}
+
+/// How the wait for a reply ended.
+enum Waited {
+    /// A reply reached this request's sink.
+    Reply(Arc<Outgoing>),
+    /// A retry learned its turn had ended, with this saved reply.
+    Saved(String),
+    /// A retry learned its message was given up.
+    GaveUp(nscore::GaveUp),
+    /// The sink was released.
+    Closed,
+    /// Nothing within `reply_timeout`.
+    TimedOut,
+}
+
+/// Waits up to `reply_timeout` for the next reply on the session; a retry
+/// also asks every [`RECHECK_EVERY`] whether its turn has ended.
+async fn wait_for_reply(
+    serve: &Serve,
+    mut replies: mpsc::Receiver<Arc<Outgoing>>,
+    recheck: Option<Recheck<'_>>,
+) -> Waited {
+    let deadline = tokio::time::Instant::now() + serve.cfg.reply_timeout;
+    let Some(recheck) = recheck else {
+        return match tokio::time::timeout_at(deadline, replies.recv()).await {
+            Ok(Some(out)) => Waited::Reply(out),
+            Ok(None) => Waited::Closed,
+            Err(_) => Waited::TimedOut,
+        };
+    };
+    loop {
+        let next = (tokio::time::Instant::now() + RECHECK_EVERY).min(deadline);
+        match tokio::time::timeout_at(next, replies.recv()).await {
+            Ok(Some(out)) => return Waited::Reply(out),
+            Ok(None) => return Waited::Closed,
+            Err(_) if next >= deadline => return Waited::TimedOut,
+            Err(_) => {}
+        }
+        let asked = serve
+            .hub
+            .take_in(
+                recheck.bot,
+                Via::Http,
+                recheck.incoming.clone(),
+                Some(&recheck.client_id),
+            )
+            .await;
+        match asked {
+            Ok(TakenIn::Retry {
+                outcome: Outcome::Answered { text },
+                ..
+            }) => return Waited::Saved(text),
+            Ok(TakenIn::Retry {
+                outcome: Outcome::GaveUp(why),
+                ..
+            }) => return Waited::GaveUp(why),
+            // Still waiting or running, or nothing to learn this time (the
+            // bot's queue closed for a rebuild, the inbox failed): keep
+            // waiting for the reply.
+            _ => {}
+        }
+    }
+}
+
+/// A reply as the response's body, `200`.
+fn reply(session: &SessionId, reply: &nscore::chat::Reply, peer: SocketAddr) -> Response {
+    match serde_json::to_value(crate::wire::Reply::new(&session.0, reply)) {
+        Ok(body) => Response::json(200, &body),
+        // Strings and maps of strings always serialize; said anyway rather than assumed.
+        Err(e) => {
+            eprintln!("http: {peer}: a reply did not serialize ({e})");
+            Response::refused(500)
+        }
+    }
+}
+
+/// A retry whose turn has ended: the saved reply's text, `200`. Text only,
+/// because the log's `Replied` holds no elements.
+fn saved(session: &SessionId, text: &str, peer: SocketAddr) -> Response {
+    reply(session, &nscore::chat::Reply::text(text.to_string()), peer)
+}
+
+/// A retry whose message was given up with no reply on record: `409`, with
+/// why, so the client sends it again under a new id if it still means it.
+fn given_up(session: &SessionId, why: nscore::GaveUp, peer: SocketAddr) -> Response {
+    eprintln!(
+        "http: {peer}: a retry of a message given up ({}) on session {}",
+        why.as_str(),
+        session.masked()
+    );
+    Response::json(
+        409,
+        &serde_json::json!({
+            "session": session.0,
+            "error": format!(
+                "this message was not answered ({}); send it again with a new message_id",
+                why.as_str()
+            ),
+        }),
+    )
 }
 
 /// The bearer token, or nothing. The scheme is matched case-insensitively

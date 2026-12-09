@@ -16,7 +16,8 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use nschannel_hub::Outgoing;
+use nschannel_hub::{Outgoing, TakeInError, TakenIn};
+use nscore::Via;
 use nsidentity::Hello;
 use tokio::io::BufReader;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
@@ -33,6 +34,9 @@ const PING_EVERY: std::time::Duration = std::time::Duration::from_secs(25);
 /// What the writing task sends, whoever asked for it.
 enum Out {
     Reply(Arc<Outgoing>),
+    /// A message this window sent was refused before it was taken in: the
+    /// refusal's line, for this window only.
+    Refused(String),
     /// A keepalive this task sends itself.
     Ping,
     /// The answer to a peer's ping, carrying its payload back.
@@ -183,15 +187,32 @@ pub(crate) async fn serve(
                 continue;
             }
         };
-        // Looked up per message, so this waits on the queue that company has
-        // at this moment and holds up nobody else's.
-        let Some(tx) = serve.hub.sender_for(&bot) else {
+        // Through the inbox when the hub has one (stored before it runs),
+        // else straight to the queue that company has at this moment, as
+        // before. A window has no client id for its messages.
+        let refusal = match serve.hub.take_in(&bot, Via::Web, incoming, None).await {
+            Ok(TakenIn::Stored { .. } | TakenIn::HandedOver | TakenIn::Retry { .. }) => continue,
             // The hub has gone, or this company has no queue; nothing would
             // read this.
-            break;
+            Err(TakeInError::NoQueue) => break,
+            Err(TakeInError::Busy) => {
+                eprintln!(
+                    "http: {peer}: refused a message on session {} (busy)",
+                    session.masked()
+                );
+                crate::wire::Refusal::busy(&session.0).line()
+            }
+            Err(TakeInError::Store(e)) => {
+                eprintln!("http: {peer}: could not take a message in ({e})");
+                crate::wire::Refusal::not_stored(&session.0).line()
+            }
         };
-        if !serve.hub.hand_over(&tx, incoming).await {
-            break;
+        // Told to this window only; the message was not stored, so it is
+        // not shown to the session's other windows as sent.
+        if let Some(line) = refusal {
+            if control.send(Out::Refused(line)).await.is_err() {
+                break;
+            }
         }
     }
 
@@ -235,6 +256,7 @@ async fn write_out(
                 Some(line) => ws::write_text(&mut w, &line).await,
                 None => Ok(()),
             },
+            Out::Refused(line) => ws::write_text(&mut w, &line).await,
             Out::Ping => ws::write_frame(&mut w, 0x9, b"").await,
             Out::Pong(payload) => ws::write_frame(&mut w, 0xa, &payload).await,
             Out::Close(code) => {

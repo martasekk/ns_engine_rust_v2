@@ -5,7 +5,8 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use nschannel_hub::{Hub, Ingress};
+use nschannel_hub::{Hub, Ingress, TakeInError, TakenIn};
+use nscore::Via;
 use nsidentity::{Hello, IdentityResolver, SharedTokenResolver};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -306,7 +307,10 @@ async fn connection(listen: &Listen, stream: TcpStream, peer: SocketAddr) {
         );
     }
     // Writing is its own task, so a reply never waits behind a read.
-    let mut writer = tokio::spawn(write_replies(w, session.clone(), rx));
+    // This connection's refusals, for it alone. Small: a client is told of
+    // a refusal before its next line is read.
+    let (refused, refusals) = tokio::sync::mpsc::channel::<String>(8);
+    let mut writer = tokio::spawn(write_replies(w, session.clone(), rx, refusals));
 
     loop {
         line.clear();
@@ -345,16 +349,33 @@ async fn connection(listen: &Listen, stream: TcpStream, peer: SocketAddr) {
                 continue;
             }
         };
-        // Looked up now rather than at the hello, so this waits on the
-        // queue this company has at this moment and holds up nobody else.
-        let Some(tx) = listen.hub.sender_for(&bot) else {
+        // Through the inbox when the hub has one (stored before it runs),
+        // else straight to the queue this company has at this moment, as
+        // before. A line has no client id for its message.
+        let refusal = match listen.hub.take_in(&bot, Via::Tcp, incoming, None).await {
+            Ok(TakenIn::Stored { .. } | TakenIn::HandedOver | TakenIn::Retry { .. }) => continue,
             // The hub has gone, or this company has no queue (in production
             // the resolver only yields companies opened at startup); either
             // way nothing would read this.
-            break;
+            Err(TakeInError::NoQueue) => break,
+            Err(TakeInError::Busy) => {
+                eprintln!(
+                    "tcp: {peer}: refused a message on session {} (busy)",
+                    session.masked()
+                );
+                crate::wire::Refusal::busy(&session.0).line()
+            }
+            Err(TakeInError::Store(e)) => {
+                eprintln!("tcp: {peer}: could not take a message in ({e})");
+                crate::wire::Refusal::not_stored(&session.0).line()
+            }
         };
-        if !listen.hub.hand_over(&tx, incoming).await {
-            break;
+        // Told to this connection only; the message was not stored, so it
+        // is not shown to the session's other windows as sent.
+        if let Some(line) = refusal {
+            if refused.send(line).await.is_err() {
+                break;
+            }
         }
     }
 

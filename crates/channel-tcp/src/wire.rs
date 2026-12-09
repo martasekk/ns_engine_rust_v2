@@ -109,6 +109,55 @@ impl<'a> Reply<'a> {
     }
 }
 
+/// A message refused before it was taken in, out on a window or a socket:
+/// `{"session", "code", "error"}`, with the status a request would have
+/// been answered with as its `code` (429 when the bot is busy with this
+/// session, 500 when the message could not be stored). It has no `text`, so
+/// a client never draws it as a reply; the message it refuses was not
+/// stored and will not be answered.
+#[derive(serde::Serialize)]
+pub(crate) struct Refusal<'a> {
+    session: &'a str,
+    code: u16,
+    error: &'a str,
+}
+
+/// What a window, a socket and a request are told when the session already
+/// has as many unanswered messages as the inbox keeps for it.
+pub(crate) const BUSY: &str =
+    "the bot is busy with this session's earlier messages; wait for a reply, then send it again";
+/// What a window and a socket are told when the inbox could not store the
+/// message.
+pub(crate) const NOT_STORED: &str = "the message could not be stored; send it again";
+
+impl<'a> Refusal<'a> {
+    /// The bot is busy with this session: [`BUSY`], as `429`.
+    pub(crate) fn busy(session: &'a str) -> Self {
+        Self {
+            session,
+            code: 429,
+            error: BUSY,
+        }
+    }
+
+    /// The inbox failed: [`NOT_STORED`], as `500`.
+    pub(crate) fn not_stored(session: &'a str) -> Self {
+        Self {
+            session,
+            code: 500,
+            error: NOT_STORED,
+        }
+    }
+
+    /// The refusal as one JSON line, or `None` (logged) in the case serde
+    /// cannot write it, which strings and numbers never are.
+    pub(crate) fn line(&self) -> Option<String> {
+        serde_json::to_string(self)
+            .map_err(|e| eprintln!("wire: a refusal did not serialize ({e})"))
+            .ok()
+    }
+}
+
 /// An element as a client draws it. What it is *for* never goes out.
 #[derive(serde::Serialize)]
 struct WireElement<'a> {
@@ -171,14 +220,31 @@ impl<'a> From<&'a Element> for WireElement<'a> {
 }
 
 /// Writes replies as they come until the sender goes (this connection's
-/// entry was released) or the socket refuses one.
+/// entry was released) or the socket refuses one, and the refusals of this
+/// connection's own messages (already lines) between them.
 pub(crate) async fn write_replies(
     mut w: OwnedWriteHalf,
     session: SessionId,
     mut rx: mpsc::Receiver<Arc<Outgoing>>,
+    mut refusals: mpsc::Receiver<String>,
 ) {
-    while let Some(out) = rx.recv().await {
-        let Some(mut line) = Reply::new(&session.0, &out.reply).line() else {
+    let mut refusals_open = true;
+    loop {
+        let line = tokio::select! {
+            out = rx.recv() => match out {
+                Some(out) => Reply::new(&session.0, &out.reply).line(),
+                None => break,
+            },
+            refusal = refusals.recv(), if refusals_open => match refusal {
+                Some(line) => Some(line),
+                // The reader went; replies still go out until the sink does.
+                None => {
+                    refusals_open = false;
+                    None
+                }
+            },
+        };
+        let Some(mut line) = line else {
             continue;
         };
         line.push('\n');
