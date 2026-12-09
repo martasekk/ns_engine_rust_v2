@@ -922,6 +922,30 @@ fn check_bot_resolves(
                     target.api_key_env
                 ));
             }
+            // `llm.api_key_env` is the bot's key for its emitter's host. A summarizer the bot put
+            // on a host where Shared sends a key of its own, away from its own emitter, takes it
+            // only when named for that role (G3).
+            let url = endpoint(target.base_url_or_default());
+            let own_emitter = app
+                .llm
+                .role(crate::config::Role::Emitter)
+                .ok()
+                .map(|t| endpoint(t.base_url_or_default()));
+            let shared_s_own_host = shared_endpoints
+                .iter()
+                .any(|(at, key)| *at == url && *key != target.api_key_env);
+            if *path == "api_key_env"
+                && Some(&url) != own_emitter.as_ref()
+                && Some(&url) != shared_emitter.as_ref()
+                && shared_s_own_host
+            {
+                return Err(format!(
+                    "its {role} is on {url}, where Shared's {role} sends a key of its own, and \
+                     would send {name} there, the key this bot names for its emitter: name the \
+                     {role}'s key itself, `llm.{role}.api_key_env`, or move the {role} off that \
+                     host"
+                ));
+            }
         } else {
             check_own_endpoint_key(&target, &shared_endpoints)?;
         }
@@ -2906,6 +2930,61 @@ mod tests {
         .expect("loads");
         let summarizer = role_of(&bots[0], crate::config::Role::Summarizer);
         assert_eq!(summarizer.base_url_or_default(), "https://other.example/v1");
+        assert_eq!(summarizer.api_key_env, "MINE");
+    }
+
+    /// G3: a bot that puts its summarizer on the host Shared's summarizer uses with a key of its
+    /// own, and names only its emitter's key (`llm.api_key_env`), would send that key to Shared's
+    /// host: refused, naming the summarizer's own key field.
+    #[test]
+    fn a_bot_s_key_is_not_sent_to_shared_s_summarizer_host_unless_named_for_the_summarizer() {
+        let err = summarizer_load(
+            INTERNAL_SUMMARIZER,
+            &[(
+                "sales",
+                "llm.api_key_env = \"MINE\"\n\
+                 llm.summarizer.base_url = \"https://llm.internal.example/v1\"",
+            )],
+        )
+        .err()
+        .expect("refused");
+        assert!(err.contains("\"sales\""), "{err}");
+        assert!(err.contains("MINE"), "{err}");
+        assert!(err.contains("llm.summarizer.api_key_env"), "{err}");
+    }
+
+    /// G3: the same bot loads once it names the summarizer's key itself.
+    #[test]
+    fn a_bot_s_summarizer_key_named_for_shared_s_summarizer_host_loads() {
+        let bots = summarizer_load(
+            INTERNAL_SUMMARIZER,
+            &[(
+                "sales",
+                "llm.api_key_env = \"MINE\"\n\
+                 llm.summarizer.base_url = \"https://llm.internal.example/v1\"\n\
+                 llm.summarizer.api_key_env = \"MINE\"",
+            )],
+        )
+        .expect("loads");
+        let summarizer = role_of(&bots[0], crate::config::Role::Summarizer);
+        assert_eq!(summarizer.api_key_env, "MINE");
+    }
+
+    /// G3: a bot that moves its emitter to that host too keeps its summarizer with its emitter,
+    /// on its own key: the host is the bot's own account then.
+    #[test]
+    fn a_bot_on_shared_s_summarizer_host_for_both_roles_loads_on_its_own_key() {
+        let bots = summarizer_load(
+            INTERNAL_SUMMARIZER,
+            &[(
+                "sales",
+                "model = \"x\"\nllm.base_url = \"https://llm.internal.example/v1\"\n\
+                 llm.api_key_env = \"MINE\"\n\
+                 llm.summarizer.base_url = \"https://llm.internal.example/v1\"",
+            )],
+        )
+        .expect("loads");
+        let summarizer = role_of(&bots[0], crate::config::Role::Summarizer);
         assert_eq!(summarizer.api_key_env, "MINE");
     }
 
