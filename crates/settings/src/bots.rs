@@ -662,7 +662,9 @@ fn account_rule(table: &mut toml::Table, shared: &crate::config::LlmConfig, own:
     ] {
         // On the same account, a role Shared puts on an endpoint of its own keeps that endpoint
         // and the key Shared resolves for it: the bot's key was pasted for the emitter's provider.
-        let own_endpoint = if differs {
+        // Not a role whose endpoint the bot sets itself: that key is for Shared's host only.
+        let moved = at_path(own, &format!("{}.base_url", role.as_str())).is_some();
+        let own_endpoint = if differs || moved {
             None
         } else {
             shared
@@ -702,8 +704,10 @@ fn account_rule(table: &mut toml::Table, shared: &crate::config::LlmConfig, own:
 /// A bot that spells out a known preset's endpoint (`llm.base_url` or `llm.emitter.base_url`)
 /// and names neither a provider nor a key is on that preset: the role takes the preset's key,
 /// never Shared's or the default (review M4). Only the key is set, not `provider`, so a
-/// summarizer the endpoint does not reach stays where it was. Applied to Shared's table before
-/// the bot's own `llm` is laid over it.
+/// summarizer the endpoint does not reach is not moved onto the preset: with only
+/// `llm.emitter.base_url` set, the account rule has removed Shared's `[llm]` provider and
+/// `base_url`, and a summarizer that follows the emitter goes to the default endpoint on the
+/// default key. Applied to Shared's table before the bot's own `llm` is laid over it.
 fn preset_key_rule(llm: &mut toml::Table, own: &toml::Table) {
     let names = |path: &str| at_path(own, path).is_some();
     if names("provider") || names("api_key_env") || names("emitter.api_key_env") {
@@ -881,12 +885,12 @@ fn check_bot_resolves(
         .role(crate::config::Role::Emitter)
         .ok()
         .map(|t| endpoint(t.base_url_or_default()));
-    let shared_endpoints: Vec<String> = shared
+    let shared_endpoints: Vec<(String, String)> = shared
         .llm
         .roles()
         .unwrap_or_default()
         .iter()
-        .map(|t| endpoint(t.base_url_or_default()))
+        .map(|t| (endpoint(t.base_url_or_default()), t.api_key_env.clone()))
         .collect();
     for target in app.llm.roles()? {
         let role = target.role.as_str();
@@ -925,15 +929,20 @@ fn check_bot_resolves(
     Ok(())
 }
 
-/// A role the bot put on an endpoint none of Shared's roles use, with no key the bot names:
-/// its key must be the one that endpoint's preset names, or the endpoint must need none (a local
-/// server). Otherwise it would send Shared's key, or the default, to another host (review M4).
+/// A role with no key the bot names, on an endpoint and key variable that are not one of Shared's
+/// roles' `(endpoint, key variable)` pairs: its key must be the one that endpoint's preset
+/// names, or the endpoint must need none (a local server). Otherwise it would send Shared's key,
+/// or the default, to another host (review M4), or a key Shared uses on one host to another
+/// (fix review 1).
 fn check_own_endpoint_key(
     target: &crate::config::RoleTarget,
-    shared_endpoints: &[String],
+    shared_endpoints: &[(String, String)],
 ) -> Result<(), String> {
     let url = endpoint(target.base_url_or_default());
-    if target.local || shared_endpoints.contains(&url) {
+    let shared_pair = shared_endpoints
+        .iter()
+        .any(|(at, key)| *at == url && *key == target.api_key_env);
+    if target.local || shared_pair {
         return Ok(());
     }
     let presets_key = nsllm::provider::for_base_url(&url)
@@ -949,9 +958,9 @@ fn check_own_endpoint_key(
         }
     };
     Err(format!(
-        "its {role} is on {url}, an endpoint none of Shared's roles use, and would send {} \
-         there, a key this bot does not name: set this bot's own key: {field}",
-        target.api_key_env
+        "its {role} is on {url} and would send {key} there, a key none of Shared's roles sends \
+         to that endpoint and this bot does not name: set this bot's own key: {field}",
+        key = target.api_key_env
     ))
 }
 
@@ -2829,6 +2838,86 @@ mod tests {
         let summarizer = role_of(&bots[0], crate::config::Role::Summarizer);
         assert_eq!(summarizer.base_url_or_default(), "https://other.example/v1");
         assert_eq!(summarizer.api_key_env, "NS_BOT_SALES_LLM_KEY");
+    }
+
+    /// Shared's summarizer on a host of its own, with that host's own key.
+    const INTERNAL_SUMMARIZER: &str =
+        "base_url = \"https://llm.internal.example/v1\"\napi_key_env = \"INTERNAL_KEY\"";
+
+    /// `OVERLAY_BASE` with this `[llm.summarizer]` table and these bots; the refusal as its text.
+    fn summarizer_load(summarizer: &str, bots: &[(&str, &str)]) -> Result<Vec<BotConfig>, String> {
+        let base = format!("{OVERLAY_BASE}[llm.summarizer]\n{summarizer}\n");
+        let dir = tempfile::tempdir().expect("tempdir");
+        load_bots(&with_bots(&base, bots), dir.path()).map_err(|e| e.to_string())
+    }
+
+    /// G1 (fix review 1a): a bot pointed at the host of Shared's summarizer, with no key of its
+    /// own, would send the default key there: the host is Shared's, but not with that key.
+    #[test]
+    fn a_bot_on_shared_s_summarizer_host_without_that_host_s_key_is_refused() {
+        let err = summarizer_load(
+            INTERNAL_SUMMARIZER,
+            &[(
+                "sales",
+                "model = \"x\"\nllm.base_url = \"https://llm.internal.example/v1\"",
+            )],
+        )
+        .err()
+        .expect("refused");
+        assert!(err.contains("\"sales\""), "{err}");
+        assert!(err.contains("OPENROUTER_API_KEY"), "{err}");
+        assert!(err.contains("llm.api_key_env"), "{err}");
+    }
+
+    /// G1 (fix review 1b): a bot that moves its summarizer onto Shared's emitter host sends that
+    /// host's key there, never the key Shared's summarizer uses on its own host.
+    #[test]
+    fn a_summarizer_moved_to_shared_s_emitter_host_leaves_shared_s_summarizer_key_behind() {
+        let bots = summarizer_load(
+            INTERNAL_SUMMARIZER,
+            &[(
+                "sales",
+                "llm.summarizer.base_url = \"https://openrouter.ai/api\"",
+            )],
+        )
+        .expect("loads");
+        let summarizer = role_of(&bots[0], crate::config::Role::Summarizer);
+        assert_eq!(
+            summarizer.base_url_or_default(),
+            "https://openrouter.ai/api"
+        );
+        assert_ne!(summarizer.api_key_env, "INTERNAL_KEY");
+        assert_eq!(summarizer.api_key_env, "OPENROUTER_API_KEY");
+    }
+
+    /// G1 (fix review 2): with Shared's summarizer on a host of its own, a bot that moves its
+    /// summarizer and names its own key loads on that key, as it does when Shared has none.
+    #[test]
+    fn a_bot_s_own_summarizer_base_url_with_its_own_key_loads_over_shared_s_own_host() {
+        let bots = summarizer_load(
+            "model = \"llama3\"\nbase_url = \"http://localhost:11434/v1\"\n\
+             api_key_env = \"LOCAL_KEY\"",
+            &[(
+                "sales",
+                "llm.api_key_env = \"MINE\"\n\
+                 llm.summarizer.base_url = \"https://other.example/v1\"",
+            )],
+        )
+        .expect("loads");
+        let summarizer = role_of(&bots[0], crate::config::Role::Summarizer);
+        assert_eq!(summarizer.base_url_or_default(), "https://other.example/v1");
+        assert_eq!(summarizer.api_key_env, "MINE");
+    }
+
+    /// G1 (fix review 10): a bot that spells out a preset's endpoint for its emitter alone, with
+    /// no key named, sends that preset's key there.
+    #[test]
+    fn a_bot_on_a_preset_s_emitter_base_url_without_its_own_key_uses_the_preset_s_key() {
+        let bots = overlay_bots(&[("sales", "llm.emitter.base_url = \"https://api.mistral.ai\"")])
+            .expect("loads");
+        let emitter = role_of(&bots[0], crate::config::Role::Emitter);
+        assert_eq!(emitter.base_url_or_default(), "https://api.mistral.ai");
+        assert_eq!(emitter.api_key_env, "MISTRAL_API_KEY");
     }
 
     /// F3: a bot on a preset of its own with no key named uses that preset's key, and loads.
