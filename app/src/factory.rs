@@ -443,10 +443,11 @@ pub(crate) fn whatsapp_wanted(
     }))
 }
 
-/// What a reload does with the WhatsApp webhook.
-pub(crate) enum Reload {
+/// What a reload does with a platform's webhook: WhatsApp's by default, Telegram's as
+/// `Reload<TelegramWanted>`.
+pub(crate) enum Reload<W = Wanted> {
     /// Open, replace or close as the files now say.
-    Apply(Wanted),
+    Apply(W),
     /// The files do not load: keep what serve has, and say why once (hazard 4c.4).
     Keep { why: String },
 }
@@ -542,6 +543,216 @@ fn whatsapp_account(
         })
     })();
     Ok(Some((account, numbers)))
+}
+
+/// What `config.toml` and the keys want of the Telegram webhook (Telegram plan T3): the start
+/// and a reload both ask [`telegram_wanted`]. Deliberately not `Debug`: it holds the tokens.
+#[cfg_attr(not(test), expect(dead_code))] // read by serve from T4 (Telegram plan)
+pub(crate) enum TelegramWanted {
+    Open(TelegramOpen),
+    Closed { why: TelegramClosed },
+}
+
+/// The Telegram bots ready to answer, and where Telegram is to deliver.
+#[cfg_attr(not(test), expect(dead_code))] // read by serve from T4 (Telegram plan)
+pub(crate) struct TelegramOpen {
+    /// Every running bot whose token is set.
+    pub(crate) bots: Vec<nschannel_http::telegram::TelegramBot>,
+    /// Running bots that name a variable which is unset: `(bot, variable)`. Not answered until
+    /// it is set.
+    pub(crate) unset: Vec<(String, String)>,
+    /// Bots that name a token but that this process does not run (as WhatsApp's Q4): left out
+    /// until a restart.
+    pub(crate) left_out: Vec<String>,
+    /// `<public_url>/hooks/telegram`.
+    pub(crate) webhook_url: String,
+    pub(crate) api_base: String,
+}
+
+impl TelegramOpen {
+    /// The adapter for these bots.
+    #[cfg_attr(not(test), expect(dead_code))] // read by serve from T4 (Telegram plan)
+    pub(crate) fn adapter(&self) -> nschannel_http::telegram::Telegram {
+        nschannel_http::telegram::Telegram::new(self.bots.clone())
+            .with_api_base(self.api_base.clone())
+    }
+}
+
+/// Why the Telegram webhook is closed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TelegramClosed {
+    /// No running bot names a Telegram token. At start this is no Telegram at all.
+    NoBot,
+    /// `[http] listen` is empty.
+    NoListen,
+    /// `[http] public_url` is empty, so Telegram cannot be told where to deliver.
+    NoPublicUrl,
+    /// `[http] public_url` is one Telegram does not deliver to.
+    PublicUrl { url: String, why: &'static str },
+    /// Every token the bots name is unset.
+    NoTokenSet { envs: Vec<String> },
+}
+
+impl std::fmt::Display for TelegramClosed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoBot => write!(f, "no bot names a Telegram token"),
+            Self::NoListen => write!(
+                f,
+                "[http] listen is empty, so Telegram has nowhere to deliver to"
+            ),
+            Self::NoPublicUrl => write!(
+                f,
+                "[http] public_url is empty, so Telegram cannot be told where to deliver"
+            ),
+            Self::PublicUrl { url, why } => write!(f, "[http] public_url {url:?}: {why}"),
+            Self::NoTokenSet { envs } => write!(
+                f,
+                "{} {} unset",
+                envs.join(", "),
+                if envs.len() == 1 { "is" } else { "are" }
+            ),
+        }
+    }
+}
+
+/// Where Telegram is told to deliver: `<public_url>/hooks/telegram`. Telegram delivers only over
+/// HTTPS, and only to port 443, 80, 88 or 8443 (Bot API, `setWebhook`).
+fn telegram_webhook_url(public_url: &str) -> Result<String, TelegramClosed> {
+    let url = public_url.trim();
+    if url.is_empty() {
+        return Err(TelegramClosed::NoPublicUrl);
+    }
+    let refused = |why| {
+        Err(TelegramClosed::PublicUrl {
+            url: url.to_string(),
+            why,
+        })
+    };
+    let Some(rest) = url.strip_prefix("https://") else {
+        return refused("Telegram delivers only over https://");
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    // After an IPv6 literal's `]`, or the whole authority.
+    let host_end = authority.rfind(']').map_or(0, |at| at + 1);
+    if let Some((_, port)) = authority[host_end..].rsplit_once(':') {
+        if !matches!(port, "443" | "80" | "88" | "8443") {
+            return refused("Telegram delivers only to port 443, 80, 88 or 8443");
+        }
+    }
+    if authority[..host_end.max(authority.find(':').unwrap_or(authority.len()))].is_empty() {
+        return refused("it names no host");
+    }
+    Ok(format!(
+        "{}/hooks/{}",
+        url.trim_end_matches('/'),
+        nschannel_http::telegram::CHANNEL
+    ))
+}
+
+/// What the Telegram webhook should be, from a loaded bot set, `[http]`, the bots this process
+/// runs and the keys as `lookup` gives them.
+///
+/// An `Err` is two variables holding one token, so one Telegram bot would answer as two: the
+/// start refuses it and a reload keeps what it has. Unset tokens close only their bots.
+#[cfg_attr(not(test), expect(dead_code))] // called by serve from T4 (Telegram plan)
+pub(crate) fn telegram_wanted(
+    set: &[BotConfig],
+    http: &crate::config::HttpSection,
+    running: &[String],
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<TelegramWanted, StartupError> {
+    let closed = |why| Ok(TelegramWanted::Closed { why });
+    let named: Vec<(&BotConfig, &str)> = set
+        .iter()
+        .filter_map(|b| b.telegram_token_env.as_deref().map(|env| (b, env)))
+        .collect();
+    let left_out: Vec<String> = named
+        .iter()
+        .filter(|(b, _)| !running.contains(&b.id))
+        .map(|(b, _)| b.id.clone())
+        .collect();
+    let named: Vec<(&BotConfig, &str)> = named
+        .into_iter()
+        .filter(|(b, _)| running.contains(&b.id))
+        .collect();
+    if named.is_empty() {
+        return closed(TelegramClosed::NoBot);
+    }
+    let mut bots: Vec<(nschannel_http::telegram::TelegramBot, &str)> = Vec::new();
+    let mut unset = Vec::new();
+    for (bot, env) in &named {
+        let Some(token) = lookup(env)
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+        else {
+            unset.push((bot.id.clone(), (*env).to_string()));
+            continue;
+        };
+        if let Some((other, other_env)) = bots.iter().find(|(b, _)| b.token == token) {
+            return Err(StartupError::Config(format!(
+                "bots {:?} and {:?} hold the same Telegram token ({other_env} and {env}): one \
+                 Telegram bot would answer as both",
+                other.bot, bot.id
+            )));
+        }
+        bots.push((
+            nschannel_http::telegram::TelegramBot {
+                bot: bot.id.clone(),
+                token,
+            },
+            env,
+        ));
+    }
+    if !http.enabled() {
+        return closed(TelegramClosed::NoListen);
+    }
+    let webhook_url = match telegram_webhook_url(&http.public_url) {
+        Ok(url) => url,
+        Err(why) => return closed(why),
+    };
+    if bots.is_empty() {
+        return closed(TelegramClosed::NoTokenSet {
+            envs: unset.into_iter().map(|(_, env)| env).collect(),
+        });
+    }
+    let api_base = set
+        .first()
+        .and_then(|b| b.app.telegram.as_ref())
+        .map(|t| t.api_base.clone())
+        .unwrap_or_else(crate::config::default_telegram_api_base);
+    Ok(TelegramWanted::Open(TelegramOpen {
+        bots: bots.into_iter().map(|(b, _)| b).collect(),
+        unset,
+        left_out,
+        webhook_url,
+        api_base,
+    }))
+}
+
+/// The Telegram webhook as `config_text` and the keys want it, for a process that runs the bots
+/// in `running` (Telegram plan T3; the watch calls it on a file change). A config that does not
+/// load is kept, `[whatsapp]` with no number included: the file is refused as a whole.
+#[cfg_attr(not(test), expect(dead_code))] // called by serve from T4 (Telegram plan)
+pub(crate) fn telegram_on_reload(
+    config_text: &str,
+    root: &std::path::Path,
+    running: &[String],
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Reload<TelegramWanted> {
+    let set = match crate::bots::load_bots(config_text, root) {
+        Ok(set) => set,
+        Err(e) => return Reload::Keep { why: e.to_string() },
+    };
+    let Some(first) = set.first() else {
+        return Reload::Keep {
+            why: "config.toml configures no bot".to_string(),
+        };
+    };
+    match telegram_wanted(&set, &first.app.http, running, lookup) {
+        Ok(wanted) => Reload::Apply(wanted),
+        Err(e) => Reload::Keep { why: e.to_string() },
+    }
 }
 
 /// The variables WhatsApp's keys are read from: `[whatsapp]`'s access token and app secret, and
@@ -1724,6 +1935,200 @@ mod tests {
                 .contains("[whatsapp] is set but no number is"),
             "{err}"
         );
+    }
+
+    /// A `config.toml` with `[http]` and each bot's Telegram token variable (Telegram plan T3).
+    /// `bots` is `(id, variable)`.
+    fn telegram_config(public_url: &str, bots: &[(&str, Option<&str>)]) -> String {
+        let mut text = format!(
+            "[llm]\nprovider = \"ollama\"\n\
+             [http]\nlisten = \"127.0.0.1:0\"\npublic_url = {public_url:?}\n"
+        );
+        for (id, env) in bots {
+            text.push_str(&format!("[[bots]]\nid = {id:?}\n"));
+            if let Some(env) = env {
+                text.push_str(&format!("telegram_token_env = {env:?}\n"));
+            }
+        }
+        text
+    }
+
+    /// What a reload of `text` wants of Telegram.
+    fn telegram_reload(
+        text: &str,
+        run: &[&str],
+        lookup: &dyn Fn(&str) -> Option<String>,
+    ) -> Reload<TelegramWanted> {
+        let root = tempfile::tempdir().expect("tempdir");
+        telegram_on_reload(text, root.path(), &running(run), lookup)
+    }
+
+    fn telegram_opened(
+        text: &str,
+        run: &[&str],
+        lookup: &dyn Fn(&str) -> Option<String>,
+    ) -> TelegramOpen {
+        match telegram_reload(text, run, lookup) {
+            Reload::Apply(TelegramWanted::Open(open)) => open,
+            Reload::Apply(TelegramWanted::Closed { why }) => panic!("closed: {why}"),
+            Reload::Keep { why } => panic!("kept: {why}"),
+        }
+    }
+
+    fn telegram_closed_by(
+        text: &str,
+        run: &[&str],
+        lookup: &dyn Fn(&str) -> Option<String>,
+    ) -> TelegramClosed {
+        match telegram_reload(text, run, lookup) {
+            Reload::Apply(TelegramWanted::Closed { why }) => why,
+            Reload::Apply(TelegramWanted::Open(_)) => panic!("opened"),
+            Reload::Keep { why } => panic!("kept: {why}"),
+        }
+    }
+
+    fn tg_bots(open: &TelegramOpen) -> Vec<(String, String)> {
+        open.bots
+            .iter()
+            .map(|b| (b.bot.clone(), b.token.clone()))
+            .collect()
+    }
+
+    /// T3, open: every running bot with its token set, delivered to `<public_url>/hooks/telegram`.
+    #[test]
+    fn telegram_opens_with_every_bot_s_token() {
+        let text = telegram_config(
+            "https://bot.example.com/",
+            &[("sales", Some("T3_SALES")), ("returns", Some("T3_RETURNS"))],
+        );
+        let lookup = keys(&[("T3_SALES", "1:sales"), ("T3_RETURNS", "2:returns")]);
+        let open = telegram_opened(&text, &["sales", "returns"], &lookup);
+        assert_eq!(
+            tg_bots(&open),
+            [
+                ("sales".to_string(), "1:sales".to_string()),
+                ("returns".to_string(), "2:returns".to_string())
+            ]
+        );
+        assert_eq!(open.webhook_url, "https://bot.example.com/hooks/telegram");
+        assert_eq!(open.api_base, nschannel_http::telegram::DEFAULT_API_BASE);
+        assert!(open.unset.is_empty() && open.left_out.is_empty());
+    }
+
+    /// T3, close: a removed token closes that bot only; with every token gone, Telegram closes,
+    /// naming them. No bot naming a token is no Telegram.
+    #[test]
+    fn a_removed_telegram_token_closes_that_bot_only() {
+        let text = telegram_config(
+            "https://bot.example.com",
+            &[("sales", Some("T3_SALES")), ("returns", Some("T3_RETURNS"))],
+        );
+        let run = ["sales", "returns"];
+        let open = telegram_opened(&text, &run, &keys(&[("T3_SALES", "1:sales")]));
+        assert_eq!(
+            tg_bots(&open),
+            [("sales".to_string(), "1:sales".to_string())]
+        );
+        assert_eq!(
+            open.unset,
+            [("returns".to_string(), "T3_RETURNS".to_string())]
+        );
+        let why = telegram_closed_by(&text, &run, &keys(&[]));
+        assert_eq!(
+            why,
+            TelegramClosed::NoTokenSet {
+                envs: vec!["T3_SALES".into(), "T3_RETURNS".into()]
+            }
+        );
+        assert!(why.to_string().contains("T3_RETURNS"), "{why}");
+        let none = telegram_config("https://bot.example.com", &[("sales", None)]);
+        assert_eq!(
+            telegram_closed_by(&none, &["sales"], &keys(&[])),
+            TelegramClosed::NoBot
+        );
+    }
+
+    /// T3: Telegram delivers only over HTTPS and to four ports; without an address it cannot be
+    /// told where to deliver.
+    #[test]
+    fn a_public_url_telegram_cannot_deliver_to_closes_it() {
+        let lookup = keys(&[("T3_SALES", "1:sales")]);
+        let closed = |url: &str| {
+            telegram_closed_by(
+                &telegram_config(url, &[("sales", Some("T3_SALES"))]),
+                &["sales"],
+                &lookup,
+            )
+        };
+        assert_eq!(closed(""), TelegramClosed::NoPublicUrl);
+        for url in [
+            "https://bot.example.com:8787",
+            "http://bot.example.com",
+            "bot.example.com",
+            "https://",
+        ] {
+            assert!(
+                matches!(closed(url), TelegramClosed::PublicUrl { .. }),
+                "{url}"
+            );
+        }
+        for (url, webhook) in [
+            (
+                "https://bot.example.com:8443/ns/",
+                "https://bot.example.com:8443/ns/hooks/telegram",
+            ),
+            (
+                "https://[2001:db8::1]:443",
+                "https://[2001:db8::1]:443/hooks/telegram",
+            ),
+        ] {
+            let open = telegram_opened(
+                &telegram_config(url, &[("sales", Some("T3_SALES"))]),
+                &["sales"],
+                &lookup,
+            );
+            assert_eq!(open.webhook_url, webhook);
+        }
+    }
+
+    /// T3, as WhatsApp's Q4: a token under a bot this process does not run is left out.
+    #[test]
+    fn a_telegram_bot_serve_does_not_run_is_left_out() {
+        let text = telegram_config(
+            "https://bot.example.com",
+            &[("sales", Some("T3_SALES")), ("support", Some("T3_SUPPORT"))],
+        );
+        let lookup = keys(&[("T3_SALES", "1:sales"), ("T3_SUPPORT", "3:support")]);
+        let open = telegram_opened(&text, &["sales"], &lookup);
+        assert_eq!(
+            tg_bots(&open),
+            [("sales".to_string(), "1:sales".to_string())]
+        );
+        assert_eq!(open.left_out, ["support"]);
+    }
+
+    /// T3: one token in two variables would make one Telegram bot answer as two: refused at start,
+    /// kept on a reload. The adapter is built from the bots and the API base.
+    #[test]
+    fn one_telegram_token_in_two_variables_is_refused() {
+        let text = telegram_config(
+            "https://bot.example.com",
+            &[("sales", Some("T3_SALES")), ("returns", Some("T3_RETURNS"))],
+        );
+        let lookup = keys(&[("T3_SALES", "1:same"), ("T3_RETURNS", "1:same")]);
+        let Reload::Keep { why } = telegram_reload(&text, &["sales", "returns"], &lookup) else {
+            panic!("a token in two variables must be kept, not applied");
+        };
+        assert!(
+            why.contains("T3_SALES") && why.contains("T3_RETURNS"),
+            "{why}"
+        );
+        let root = tempfile::tempdir().expect("tempdir");
+        let set = crate::bots::load_bots(&text, root.path()).expect("loads");
+        assert!(telegram_wanted(&set, &set[0].app.http, &running(&["sales"]), &lookup).is_ok());
+        let open = telegram_opened(&text, &["sales"], &lookup);
+        use nschannel_http::platform::Platform as _;
+        assert_eq!(open.adapter().name(), nschannel_http::telegram::CHANNEL);
     }
 
     /// One bot's side of a listener the caller has bound: what `serve`

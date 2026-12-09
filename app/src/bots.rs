@@ -67,8 +67,6 @@ pub(crate) struct BotConfig {
     /// The WhatsApp numbers this bot answers, with `app.whatsapp`'s secrets.
     pub(crate) whatsapp_numbers: Vec<String>,
     /// The variable holding this bot's Telegram token, when it is on Telegram (Telegram plan).
-    // Read by `factory::telegram_wanted` from T3 (Telegram plan); until then only the tests.
-    #[cfg_attr(not(test), expect(dead_code))]
     pub(crate) telegram_token_env: Option<String>,
     /// Whether serve's web list holds this bot, so a web or TCP token may name it.
     pub(crate) web: bool,
