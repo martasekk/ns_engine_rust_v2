@@ -226,8 +226,10 @@ enum Next {
 
 type TaskResult = Result<Stopped, JoinError>;
 
-/// Which of the dispatcher's two waits woke it.
+/// Which of the dispatcher's waits woke it.
 enum Woke {
+    /// The caller's stop signal ([`Dispatcher::run_until`]).
+    Stop,
     Task(Option<TaskResult>),
     Channel(Result<Next, EngineError>),
 }
@@ -284,22 +286,81 @@ impl Dispatcher {
     /// What a turn that fails costs is the dispatcher's [`TurnFailure`]
     /// policy: under `Fatal` the process, as it was when the loop ran the
     /// turn itself; under `Isolate` usually just that session.
-    pub async fn run(mut self) -> Result<(), EngineError> {
+    ///
+    /// [`Dispatcher::run_until`] with a stop that never fires.
+    pub async fn run(self) -> Result<(), EngineError> {
+        self.run_until(std::future::pending()).await
+    }
+
+    /// As [`Dispatcher::run`], but also ends when `stop` completes, so a
+    /// successor dispatcher can take over the same channel (plan
+    /// `docs/plans/2026-12-09-one-process.md`, 3b, B1).
+    ///
+    /// # Contract
+    ///
+    /// - **Nothing is taken after the stop.** `stop` is polled before the
+    ///   channel on every pass of the loop, so once it has completed no
+    ///   further `recv` can win. A stop that completed before this future was
+    ///   first polled, or between two receives, is seen on the next pass: the
+    ///   stop is a future, not a notification, so it cannot be missed. Build it
+    ///   from something that stays complete, e.g. `async { let _ = rx.await; }`
+    ///   on a `oneshot::Receiver` (whose sender being dropped is then a stop
+    ///   too) or a `watch` wait.
+    /// - **Nothing taken is lost.** On the stop the pending `recv` is dropped
+    ///   and the dispatcher takes the same path as a closed channel: every
+    ///   message already received is in a session's mailbox or in the
+    ///   hand-back queue, every mailbox closes, every turn in flight and every
+    ///   message already in a mailbox runs to the end, in session order, and
+    ///   only then does this return `Ok`.
+    /// - **Not prompt while busy.** The stop is not polled while a message is
+    ///   being handed to a full mailbox or while an evolution pass runs inside
+    ///   the loop; it is seen as soon as that finishes. A drain lasts as long
+    ///   as the longest turn left to run.
+    /// - **The channel's `recv` must be cancel-safe.** Dropping it must leave
+    ///   any message it had not yet returned in the channel. The hub's
+    ///   `BotChannel::recv` (an mpsc `recv` behind a `tokio::sync::Mutex`) is;
+    ///   `CliChannel`'s (`read_line`) is not, and must only be stopped by
+    ///   closing it.
+    /// - **Handing the channel on.** The dispatcher holds the channel as an
+    ///   `Arc<dyn Channel>`: the caller keeps a clone and gives it to the
+    ///   successor. Start the successor only after this has returned, so a
+    ///   session never has turns in two dispatchers at once and the messages
+    ///   left in the channel reach it in order.
+    ///
+    /// A failure that ends the run under the [`TurnFailure`] policy is `Err`,
+    /// before or after the stop, exactly as from `run`.
+    pub async fn run_until<S>(mut self, stop: S) -> Result<(), EngineError>
+    where
+        S: Future<Output = ()>,
+    {
+        let mut stop = std::pin::pin!(stop);
         let channel = self.shared.channel.clone();
         // One `recv` at a time, and never dropped half-way: `CliChannel`'s is
         // a `read_line`, and a timeout or a task stopping first must not lose
         // the bytes it has already taken. The future is created once, polled
         // through `&mut` by whatever waits on it, and replaced only after it
-        // has completed.
+        // has completed. The one exception is the caller's stop, which drops
+        // it unfinished; hence `run_until`'s cancel-safety requirement.
         let mut recv = channel.recv();
         loop {
             self.deliver_pending().await?;
             let woke = tokio::select! {
                 biased;
+                // First, so a stop that is ready always wins over a message
+                // that is ready: nothing is taken after it. Polled again only
+                // while pending; on completion the loop returns.
+                () = &mut stop => Woke::Stop,
                 stopped = self.tasks.join_next(), if !self.tasks.is_empty() => Woke::Task(stopped),
                 next = wait(&mut recv, self.shared.idle_after) => Woke::Channel(next),
             };
             match woke {
+                // `recv` is dropped here, unfinished, before the drain: no
+                // message is taken, and a channel whose `recv` holds a lock
+                // (the hub's) is free for a successor the moment this returns.
+                Woke::Stop => {
+                    drop(recv);
+                    return self.close().await;
+                }
                 Woke::Task(None) => {}
                 Woke::Task(Some(result)) => {
                     let stopped = self.reap(result)?;
@@ -455,7 +516,8 @@ impl Dispatcher {
         self.shared.turns_since_pass.store(0, Ordering::SeqCst);
     }
 
-    /// The channel closed. Every mailbox closes with it; each task finishes
+    /// The channel closed, or the caller asked the dispatcher to stop
+    /// ([`Dispatcher::run_until`]). Every mailbox closes with it; each task finishes
     /// what it holds and stops. A task that was stopping on idle at that
     /// moment may hand a message back, and that one still gets its turn.
     async fn close(mut self) -> Result<(), EngineError> {
