@@ -57,7 +57,10 @@ const TRIM_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 pub enum TakenIn {
     /// Stored under this id; the bot's session pump hands it over.
     Stored {
-        /// `{session id}:h:{minted}` or `{session id}:c:{client id}`.
+        /// `{session id}:h:{minted}` or `{session id}:c:{client id}`, or,
+        /// when the session id or the client id holds a `:` or a `%`, the
+        /// same with both escaped and the kind `eh` or `ec` (see
+        /// `session_message_id`).
         message_id: String,
     },
     /// The client's id was already stored: a retry, stored once. Nothing new
@@ -115,6 +118,49 @@ impl From<StoreError> for TakeInError {
     }
 }
 
+/// Whose id a session message is stored under.
+#[derive(Debug, Clone, Copy)]
+enum IdKind {
+    /// The client named the message.
+    Client,
+    /// The hub minted the id: `{receive time}-{n}`.
+    Minted,
+}
+
+/// The inbox id of a session message: an injective encoding of
+/// `(session id, kind, id)`, whatever bytes the session id or the id hold.
+///
+/// When neither part holds a `:` or a `%`, the id is `{session}:c:{id}` or
+/// `{session}:h:{id}`, as readable as before. Otherwise both parts are
+/// escaped (`%` as `%25` first, then `:` as `%3A`) and the kind is `ec` or
+/// `eh`. Injective because neither part ever holds a `:` in the output, so
+/// the id has exactly two, and splitting at them gives the parts and the
+/// kind back; the kind says which form was used, and in the escaped form
+/// every `%` starts one of the two escapes, so undoing them is unique.
+///
+/// A row stored today under the old, unescaped form
+/// (`{session}:{c|h}:{id}` with nothing escaped) is never read as another
+/// triple's: if its parts held no `:` or `%`, it is exactly the new id of
+/// the same triple; if they held a `:`, it has more than two; if they held
+/// only a `%`, its kind is `c` or `h`, which the new form uses only for
+/// parts with no `%`.
+fn session_message_id(session: &str, kind: IdKind, id: &str) -> String {
+    let plain = |s: &str| !s.contains([':', '%']);
+    if plain(session) && plain(id) {
+        let kind = match kind {
+            IdKind::Client => "c",
+            IdKind::Minted => "h",
+        };
+        return format!("{session}:{kind}:{id}");
+    }
+    let escape = |s: &str| s.replace('%', "%25").replace(':', "%3A");
+    let kind = match kind {
+        IdKind::Client => "ec",
+        IdKind::Minted => "eh",
+    };
+    format!("{}:{kind}:{}", escape(session), escape(id))
+}
+
 /// What a pump may do with its next row.
 enum Next {
     Send(mpsc::Sender<Incoming>),
@@ -132,9 +178,11 @@ impl Hub {
     /// `client_id` from what became of the first try, then refuses a session
     /// at its cap, storing nothing in each case; else stores the message and
     /// wakes the bot's session pump. Its id is `{session id}:c:{client id}`
-    /// when the client sent one, else `{session id}:h:{receive time}-{n}`, so
-    /// one client's id can never drop another client's message nor collide
-    /// with a minted one (M7). An empty `client_id` is none.
+    /// when the client sent one, else `{session id}:h:{receive time}-{n}`,
+    /// escaped when either part holds a `:` or a `%` (`session_message_id`),
+    /// so one client's id can never drop another client's message nor
+    /// collide with a minted one, whatever the session id or the client id
+    /// hold (M7). An empty `client_id` is none.
     ///
     /// Without an inbox: hands the message to the bot's queue, waiting while
     /// it is full, as [`sender_for`](Self::sender_for) and
@@ -164,13 +212,16 @@ impl Hub {
         let now = nscore::now_ms();
         let client_id = client_id.filter(|c| !c.is_empty());
         let message_id = match client_id {
-            Some(client) => format!("{}:c:{client}", session.0),
-            None => format!(
-                "{}:h:{now}-{}",
-                session.0,
-                self.next_minted.fetch_add(1, Ordering::SeqCst)
-            ),
+            Some(client) => session_message_id(&session.0, IdKind::Client, client),
+            None => {
+                let minted = format!("{now}-{}", self.next_minted.fetch_add(1, Ordering::SeqCst));
+                session_message_id(&session.0, IdKind::Minted, &minted)
+            }
         };
+        // shortcut: the retry path trusts that a row found under this id is
+        // this session's, which the injective id makes so; checking the
+        // row's session too needs `Inbox::outcome` to take or return it (a
+        // port change), so do that if ids ever come from elsewhere.
         if client_id.is_some() {
             if let Some(outcome) = inbox.outcome(SESSION_PLATFORM, &message_id).await? {
                 return Ok(TakenIn::Retry {

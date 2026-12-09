@@ -2592,3 +2592,20 @@ async fn a_hub_without_an_inbox_sends_nothing_on_attach() {
     answer_turn(&acme, &acme_u1(), "later").await;
     assert_eq!(window.reply().await.as_deref(), Some("later"));
 }
+
+/// A `message_id` that is empty, over 128 bytes or holds a control character
+/// is a bad request (400), and nothing of the message is stored.
+#[tokio::test]
+async fn a_bad_message_id_is_a_400_and_nothing_is_stored() {
+    let inbox = SessionInbox::new();
+    let (http, _tcp, _hub, _acme) = bound_with_inbox(config(), inbox.clone()).await;
+    let auth = format!("authorization: Bearer {}\r\n", token(ACME, "acme", "u1"));
+    let long = "a".repeat(129);
+    for id in ["", long.as_str(), "r\\u00011"] {
+        let body = format!(r#"{{"text":"one order","message_id":"{id}"}}"#);
+        let (status, refused) =
+            request(http.local_addr(), &post("/v1/messages", &auth, &body)).await;
+        assert_eq!(status, 400, "{id:?}: {refused}");
+    }
+    assert_eq!(inbox.len(), 0);
+}

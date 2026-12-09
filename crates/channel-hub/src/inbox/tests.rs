@@ -599,3 +599,131 @@ async fn a_session_pump_starts_the_trim() {
     assert!(hub.start_session_pump("acme"));
     until("the trim", || inbox.trims.load(Ordering::SeqCst) >= 1).await;
 }
+
+/// Takes in `text` on `session` under client id `client`, expecting it
+/// stored, and returns its id.
+async fn stored_as(hub: &Hub, session: &SessionId, client: &str, text: &str) -> String {
+    match hub
+        .take_in("acme", Via::Http, hi(session, text), Some(client))
+        .await
+    {
+        Ok(TakenIn::Stored { message_id }) => message_id,
+        other => panic!("not stored: {other:?}"),
+    }
+}
+
+/// The reviewer's collision: sub `u1` with client id `z:c:w` and sub
+/// `u1:c:z` with client id `w` are two messages, stored as two rows, and a
+/// retry of each is answered with its own reply.
+#[tokio::test]
+async fn colon_in_a_sub_and_a_client_id_store_two_rows_each_with_its_own_reply() {
+    let inbox = MemInbox::new();
+    let (hub, _ingress, acme) = hub_with(&inbox);
+    let other = SessionId("acme/web/u1:c:z".into());
+    let first = stored_as(&hub, &u1(), "z:c:w", "first order").await;
+    let second = stored_as(&hub, &other, "w", "second order").await;
+    assert_ne!(first, second);
+    assert_eq!(inbox.ids(), [first, second]);
+
+    assert!(hub.start_session_pump("acme"));
+    let got = next(&acme).await;
+    assert_eq!((got.session, got.text.as_str()), (u1(), "first order"));
+    answer(&inbox, &acme, &u1(), "reply to u1").await;
+    let got = next(&acme).await;
+    assert_eq!(
+        (got.session, got.text.as_str()),
+        (other.clone(), "second order")
+    );
+    answer(&inbox, &acme, &other, "reply to u1:c:z").await;
+
+    for (session, client, reply) in [
+        (u1(), "z:c:w", "reply to u1"),
+        (other, "w", "reply to u1:c:z"),
+    ] {
+        let retry = hub
+            .take_in("acme", Via::Http, hi(&session, "again"), Some(client))
+            .await
+            .expect("a retry");
+        assert!(
+            matches!(
+                &retry,
+                TakenIn::Retry { outcome: Outcome::Answered { text }, .. } if text == reply
+            ),
+            "{retry:?}"
+        );
+    }
+    assert_eq!(inbox.states().len(), 2, "the retries stored nothing");
+}
+
+/// A client id crafted from a minted one can never land on the minted row:
+/// the client id that collided under the old shape is stored as its own row.
+#[tokio::test]
+async fn a_crafted_client_id_cannot_collide_with_a_minted_id() {
+    let inbox = MemInbox::new();
+    let (hub, _ingress, _acme) = hub_with(&inbox);
+    let crafted_session = SessionId("acme/web/u1:c:y".into());
+    let minted_id = stored(&hub, Via::Web, &crafted_session, "minted").await;
+    let minted = minted_id.rsplit(':').next().expect("a minted part");
+    // Under the old shape both were `acme/web/u1:c:y:h:{minted}`.
+    for client in [
+        format!("y:h:{minted}"),
+        minted.to_string(),
+        minted_id.clone(),
+    ] {
+        let id = stored_as(&hub, &u1(), &client, "crafted").await;
+        assert_ne!(id, minted_id, "{client}");
+    }
+    assert_eq!(inbox.states().len(), 4);
+}
+
+/// Shared-token session names holding `:c:`, `/` or `%` do not collide with
+/// one another's client ids.
+#[tokio::test]
+async fn shared_session_names_with_separators_do_not_collide() {
+    let inbox = MemInbox::new();
+    let (hub, _ingress, _acme) = hub_with(&inbox);
+    let pairs = [
+        ("acme/shared/a:c:b", "x"),
+        ("acme/shared/a", "b:c:x"),
+        ("acme/shared/a/b:c:x", "y"),
+        ("acme/shared/a/b", "x:c:y"),
+        ("acme/shared/a%3Ab", "x"),
+        ("acme/shared/a:b", "x"),
+        ("acme/shared/a%3Ab:ec:x", "y"),
+        ("acme/shared/a%253Ab", "x"),
+    ];
+    let mut ids = Vec::new();
+    for (session, client) in pairs {
+        ids.push(stored_as(&hub, &SessionId(session.into()), client, "hi").await);
+    }
+    let distinct: std::collections::HashSet<_> = ids.iter().collect();
+    assert_eq!(distinct.len(), pairs.len(), "{ids:?}");
+    assert_eq!(inbox.ids(), ids);
+}
+
+/// A row stored under the old, unescaped shape is never taken for another
+/// session's retry.
+#[tokio::test]
+async fn an_old_shape_row_is_never_read_as_another_sessions_retry() {
+    let inbox = MemInbox::new();
+    let (hub, _ingress, _acme) = hub_with(&inbox);
+    let old = |session: &str, id: &str| InboxMessage {
+        bot: "acme".into(),
+        message_id: id.into(),
+        from: InboxFrom::Session {
+            via: Via::Http,
+            session: SessionId(session.into()),
+        },
+        text: "old".into(),
+        answer: None,
+        at: 0,
+    };
+    let rows = [
+        old("acme/web/u1", "acme/web/u1:c:z:c:w"),
+        old("acme/shared/a%3Ab", "acme/shared/a%3Ab:c:x"),
+    ];
+    assert_eq!(inbox.receive(&rows, Timestamp(0)).await.expect("stored"), 2);
+    stored_as(&hub, &SessionId("acme/web/u1:c:z".into()), "w", "new").await;
+    stored_as(&hub, &SessionId("acme/shared/a:b".into()), "x", "new").await;
+    assert_eq!(inbox.states().len(), 4);
+}

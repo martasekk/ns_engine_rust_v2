@@ -22,7 +22,8 @@
 //! the same id (a retry after a lost response), it is stored once and the
 //! turn runs once (Q19): while the turn waits or runs, the retry waits with
 //! the first request and gets the same reply; once the turn has ended, the
-//! retry gets the saved reply's text at once.
+//! retry gets the saved reply's text at once. A `message_id` that is empty,
+//! over 128 bytes or holds a control character is a bad request (400).
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -76,7 +77,13 @@ pub(crate) async fn one_message(
     // retry must be holding the session before it reads that the turn is
     // still running.
     let (_held, replies) = serve.hub.attach(&session);
-    let client_id = body.message_id.filter(|id| !id.is_empty());
+    let client_id = match body.message_id.map(checked_client_id).transpose() {
+        Ok(id) => id,
+        Err(bad) => {
+            eprintln!("http: {peer}: refused a message_id ({bad})");
+            return Response::refused(400);
+        }
+    };
     // Kept only to ask again what became of a retried message.
     let again = client_id.as_ref().map(|id| (incoming.clone(), id.clone()));
     let taken = serve
@@ -135,6 +142,44 @@ pub(crate) async fn one_message(
                 }),
             )
         }
+    }
+}
+
+/// The longest `message_id` a request may send, in bytes.
+const CLIENT_ID_MAX: usize = 128;
+
+/// Why a request's `message_id` was refused.
+#[derive(Debug, PartialEq, Eq)]
+enum BadClientId {
+    /// It was empty.
+    Empty,
+    /// It was longer than [`CLIENT_ID_MAX`] bytes.
+    TooLong(usize),
+    /// It held a control character.
+    Control,
+}
+
+impl std::fmt::Display for BadClientId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BadClientId::Empty => write!(f, "it is empty"),
+            BadClientId::TooLong(n) => write!(f, "{n} bytes, over {CLIENT_ID_MAX}"),
+            BadClientId::Control => write!(f, "it holds a control character"),
+        }
+    }
+}
+
+/// A request's `message_id`, if it may name a message: not empty, at most
+/// [`CLIENT_ID_MAX`] bytes, and no control characters.
+fn checked_client_id(id: String) -> Result<String, BadClientId> {
+    if id.is_empty() {
+        Err(BadClientId::Empty)
+    } else if id.len() > CLIENT_ID_MAX {
+        Err(BadClientId::TooLong(id.len()))
+    } else if id.chars().any(char::is_control) {
+        Err(BadClientId::Control)
+    } else {
+        Ok(id)
     }
 }
 
@@ -277,6 +322,19 @@ mod tests {
             body: Vec::new(),
             keep_alive: false,
         }
+    }
+
+    #[test]
+    fn a_client_id_is_refused_empty_over_128_bytes_or_with_a_control_character() {
+        let at_most = "a".repeat(CLIENT_ID_MAX);
+        assert_eq!(checked_client_id(at_most.clone()), Ok(at_most));
+        assert_eq!(checked_client_id("z:c:w".into()), Ok("z:c:w".into()));
+        assert_eq!(checked_client_id(String::new()), Err(BadClientId::Empty));
+        assert_eq!(
+            checked_client_id("a".repeat(CLIENT_ID_MAX + 1)),
+            Err(BadClientId::TooLong(CLIENT_ID_MAX + 1))
+        );
+        assert_eq!(checked_client_id("r\n1".into()), Err(BadClientId::Control));
     }
 
     #[test]
