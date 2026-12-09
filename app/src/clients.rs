@@ -130,6 +130,12 @@ pub(crate) fn client_for(
     }
 }
 
+/// An env var's raw value, `None` when unset (or not unicode). The lookup
+/// `ns-settings` methods take: they do their own trimming and "blank is unset".
+pub(crate) fn env_value(name: &str) -> Option<String> {
+    std::env::var(name).ok()
+}
+
 /// A non-empty env var, trimmed.
 pub(crate) fn env_override(name: &str) -> Option<String> {
     std::env::var(name)

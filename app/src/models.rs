@@ -181,7 +181,7 @@ pub fn remote_encoder(
     // another provider must not send every bot's embeddings there.
     let target = cfg.shared_llm().role(crate::config::Role::Emitter)?;
     let api_key = target
-        .key()
+        .key(&crate::env_value)
         .ok_or_else(|| format!("{} is not set", target.api_key_env))?;
     Ok(std::sync::Arc::new(nsllm::encoder::RemoteEncoder::new(
         nsllm::encoder::RemoteEncoderConfig {

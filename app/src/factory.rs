@@ -10,7 +10,7 @@
 
 use crate::bots::BotConfig;
 use crate::config::{AppConfig, AuthMode, Role, RoleTarget, ServeSection};
-use crate::env_override;
+use crate::{env_override, env_value};
 use nscore::{Channel, HarnessBuilder, SessionId, Tool};
 use nsengine::store::NoopConsolidator;
 use nsengine::turn::{Engine, EngineConfig};
@@ -212,7 +212,7 @@ pub(crate) fn serve_resolver(
             bots: web.iter().map(|t| t.id.clone()).collect(),
         }),
         AuthMode::Shared => {
-            let Some(token) = cfg.serve.token() else {
+            let Some(token) = cfg.serve.token(&env_value) else {
                 return Err(StartupError::MissingServeToken {
                     env: cfg.serve.token_env.clone(),
                 });
@@ -245,13 +245,13 @@ pub(crate) fn signing_keys(cfg: &AppConfig, bots: &str) -> Result<SigningKeys, S
             env: "[auth] signing_key_envs".to_string(),
         });
     }
-    let keys = cfg
-        .auth
-        .signing_keys()
-        .map_err(|env| StartupError::MissingSigningKeys {
-            bots: bots.to_string(),
-            env,
-        })?;
+    let keys =
+        cfg.auth
+            .signing_keys(&env_value)
+            .map_err(|env| StartupError::MissingSigningKeys {
+                bots: bots.to_string(),
+                env,
+            })?;
     let mut keys = keys.into_iter();
     let Some(current) = keys.next() else {
         return Err(StartupError::MissingSigningKeys {
@@ -521,7 +521,7 @@ pub(crate) async fn build_engine(
     // key), so it can be swapped without touching the emitter or replier.
     if cfg.memory.summary_every_turns > 0 {
         let target = role(cfg, Role::Summarizer)?;
-        match target.key() {
+        match target.key(&env_value) {
             Some(role_key) => {
                 let c = crate::client_for(&target, transport.clone(), &role_key, trace_bot)
                     .with_usage_sink(usage.clone(), "summarizer");
@@ -692,7 +692,7 @@ pub(crate) async fn build_tools(
         // with no key: refuse rather than run without the thing that was
         // asked for. An unreachable one is a warning: the machine being off
         // must not take the chat down with it, but it must be said.
-        let Some(token) = target.token() else {
+        let Some(token) = target.token(&env_value) else {
             return Err(StartupError::MissingPointerToken {
                 env: target.token_env.clone(),
                 addr: target.addr.clone(),
@@ -779,7 +779,7 @@ pub(crate) async fn datastore_tools(
 async fn desktop_messages(cfg: &AppConfig) -> Option<nspointer::messages::Messages> {
     let target = cfg.pointer_target(env_override("NS_POINTER_ADDR"))?;
     let addr = target.messages_target()?;
-    let token = target.token()?;
+    let token = target.token(&env_value)?;
     match nspointer::messages::Messages::connect(&addr, &token).await {
         Ok(m) => {
             println!(
@@ -850,7 +850,7 @@ fn judge_account(cfg: &AppConfig, emitter: &RoleTarget, key: &str) -> Option<(Ro
         return Some((emitter.clone(), key.to_string()));
     };
     match shared.role(Role::Emitter) {
-        Ok(target) => match target.key() {
+        Ok(target) => match target.key(&env_value) {
             Some(key) => Some((target, key)),
             None => {
                 eprintln!("{} is not set — judge skipped.", target.api_key_env);
@@ -893,7 +893,7 @@ fn shape(
 }
 
 fn key(target: &RoleTarget) -> Result<String, StartupError> {
-    match target.key() {
+    match target.key(&env_value) {
         Some(k) => Ok(k),
         None => Err(StartupError::MissingApiKey {
             env: target.api_key_env.clone(),
@@ -982,7 +982,7 @@ pub(crate) fn build_pass(
             ),
         ));
     }
-    match emitter.key() {
+    match emitter.key(&env_value) {
         None => {
             eprintln!(
                 "{} is not set — notes lane skipped (symbolic lane needs no key).",

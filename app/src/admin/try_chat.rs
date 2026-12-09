@@ -223,7 +223,7 @@ fn configured_model(mut cfg: AppConfig) -> Result<Model, TryError> {
         crate::env_override("NS_MODEL"),
     );
     let target = cfg.llm.role(Role::Emitter).map_err(TryError::Model)?;
-    let key = target.key().ok_or_else(|| {
+    let key = target.key(&crate::env_value).ok_or_else(|| {
         TryError::Model(format!(
             "{} is not set, so the emitter's provider cannot be called. Set it in Settings, or pick a \
              local provider there.",

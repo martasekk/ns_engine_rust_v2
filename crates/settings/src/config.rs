@@ -663,9 +663,8 @@ fn default_pointer_token_env() -> String {
 }
 
 impl PointerSection {
-    pub fn token(&self) -> Option<String> {
-        std::env::var(&self.token_env)
-            .ok()
+    pub fn token(&self, lookup: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+        lookup(&self.token_env)
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty())
     }
@@ -785,11 +784,13 @@ impl AuthSection {
     /// unset is the operator's mistake rather than an invitation to run on
     /// one fewer key, so it comes back as its own name for the refusal to
     /// print.
-    pub fn signing_keys(&self) -> Result<Vec<Vec<u8>>, String> {
+    pub fn signing_keys(
+        &self,
+        lookup: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<Vec<Vec<u8>>, String> {
         let mut keys = Vec::new();
         for name in &self.signing_key_envs {
-            let value = std::env::var(name)
-                .ok()
+            let value = lookup(name)
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty())
                 .ok_or_else(|| name.clone())?;
@@ -867,9 +868,8 @@ impl Default for ServeSection {
 
 impl ServeSection {
     /// The token, or `None` when the variable is unset or blank.
-    pub fn token(&self) -> Option<String> {
-        std::env::var(&self.token_env)
-            .ok()
+    pub fn token(&self, lookup: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+        lookup(&self.token_env)
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty())
     }
@@ -1242,12 +1242,10 @@ impl RoleTarget {
         self.base_url.as_deref().unwrap_or(DEFAULT_BASE_URL)
     }
 
-    /// The key from the environment; a local server gets a placeholder.
-    pub fn key(&self) -> Option<String> {
-        match std::env::var(&self.api_key_env)
-            .ok()
-            .filter(|k| !k.is_empty())
-        {
+    /// The key `lookup` gives for `api_key_env` (the caller reads the
+    /// environment); a local server gets a placeholder.
+    pub fn key(&self, lookup: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+        match lookup(&self.api_key_env).filter(|k| !k.is_empty()) {
             Some(k) => Some(k),
             None if self.local => Some("local".into()),
             None => None,
@@ -2456,7 +2454,8 @@ mod tests {
             .llm
             .role(Role::Emitter)
             .unwrap();
-        assert_eq!(local.key().as_deref(), Some("local"));
+        let env = |name: &str| std::env::var(name).ok();
+        assert_eq!(local.key(&env).as_deref(), Some("local"));
         let remote = AppConfig::parse(
             "[llm]\nprovider = \"mistral\"\napi_key_env = \"NS_TEST_KEY_ENV_THAT_IS_UNSET\"",
         )
@@ -2464,7 +2463,7 @@ mod tests {
         .llm
         .role(Role::Emitter)
         .unwrap();
-        assert_eq!(remote.key(), None);
+        assert_eq!(remote.key(&env), None);
     }
 
     #[test]
@@ -2978,12 +2977,13 @@ mod tests {
         // A variable no other test touches, so this cannot race one.
         let cfg =
             AppConfig::parse("[serve]\ntoken_env = \"NS_TEST_SERVE_TOKEN_2026_09_10\"\n").unwrap();
+        let env = |name: &str| std::env::var(name).ok();
         std::env::remove_var("NS_TEST_SERVE_TOKEN_2026_09_10");
-        assert_eq!(cfg.serve.token(), None);
+        assert_eq!(cfg.serve.token(&env), None);
         std::env::set_var("NS_TEST_SERVE_TOKEN_2026_09_10", "  ");
-        assert_eq!(cfg.serve.token(), None, "blank is unset");
+        assert_eq!(cfg.serve.token(&env), None, "blank is unset");
         std::env::set_var("NS_TEST_SERVE_TOKEN_2026_09_10", " s3cret ");
-        assert_eq!(cfg.serve.token().as_deref(), Some("s3cret"));
+        assert_eq!(cfg.serve.token(&env).as_deref(), Some("s3cret"));
         std::env::remove_var("NS_TEST_SERVE_TOKEN_2026_09_10");
     }
 

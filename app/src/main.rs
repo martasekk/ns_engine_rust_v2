@@ -15,7 +15,7 @@ mod serve;
 
 // The names `factory.rs` knows the client plumbing under: it asks the crate
 // root for both, and a split is not a reason to rewrite its imports.
-pub(crate) use clients::{client_for, env_override};
+pub(crate) use clients::{client_for, env_override, env_value};
 
 use config::AppConfig;
 
