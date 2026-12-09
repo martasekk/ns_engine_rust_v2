@@ -24,6 +24,14 @@ function placeOf(section) {
   return view.placeOf ? view.placeOf(section, (state.bots || []).length > 0) : null;
 }
 function hrefOf(to) { return view.routeHash ? view.routeHash(to) : "#/bots"; }
+// The rest of view.mjs (a bot's settings over Shared, page plan 3e, 3f), imported here rather than
+// handed on by the shell; the same module the shell loaded. Empty until load() has it, or if it
+// does not load, and then the page draws as before: no key picker, no Set for this bot.
+let more = {};
+async function loadMore() {
+  if (more.keyChoices) return;
+  try { more = await import("/ui/view.mjs"); } catch (e) { more = {}; }
+}
 function go(to) { if (window.nsShell && window.nsShell.go) window.nsShell.go(to); }
 
 async function api(path, body) {
@@ -123,6 +131,10 @@ function envNamePicker(field, value) {
 
 // One control, drawn for what the field says it is.
 function control(field, value) {
+  // A bot's key field (its Telegram token) is the key picker, which saves on its own.
+  if (field.kind === "envname" && field.owner === "bot" && more.keyChoices && botRow(chosenBot)) {
+    return keyField(field);
+  }
   const id = "f:" + field.path;
   let input;
   if (field.kind === "envname") {
@@ -287,7 +299,7 @@ function sectionForm(section, extra, inCard, shape) {
         isBotSection(section) ? chosenBot + "'s entry in config.toml" : "config.toml")),
     section.note ? el("p", { class: "note" }, section.note) : null,
     extra || null,
-    ...section.fields.filter(fieldShown).map((f) => control(f, values[f.path])));
+    ...section.fields.filter(fieldShown).map((f) => noted(control(f, values[f.path]), fieldNote(f, section))));
   box.append(el("div", { class: "row" },
     el("button", { class: "do", onclick: async () => {
       msg.className = "msg"; msg.textContent = "Saving…";
@@ -500,6 +512,7 @@ function botPage() {
     : el("div", { class: "banner" }, "config.toml lists no bot, so it runs one, local, made " +
         "from config.toml's own settings: these are written there.");
   return el("div", {}, head,
+    ...(row ? overrideSections().map(overrideSection) : []),
     ...sectionsOn("bot", "bot").map((s) =>
       s.fields.some((f) => f.path === "library.persona") ? personaSection(s) : sectionForm(s)));
 }
@@ -901,6 +914,179 @@ function libraryEditor() {
         } }, "Create"))));
 }
 
+// ---- A bot's settings over Shared (page plan 3e, 3f) ----
+
+// A field of config.toml's own tables, by path: Shared's side of a bot's setting.
+function sharedField(path) {
+  for (const s of state.sections || []) {
+    const found = s.fields.find((f) => f.owner === "config" && f.path === path);
+    if (found) return found;
+  }
+  return null;
+}
+function sharedValue(path) { return ((state.process || {}).values || {})[path]; }
+// Shared's value of `path` in words: "openrouter", "on", "default: 6".
+function sharedSays(path) {
+  const field = sharedField(path);
+  return field && more.valueText ? more.valueText(field, sharedValue(path)) : "";
+}
+
+// A field's control with a line under it, when there is one.
+function noted(node, note) {
+  if (note) node.append(note);
+  return node;
+}
+
+// The line under a field: on a bot's page, the Shared value its own key stands in for; on Shared,
+// which bots set their own value (/api/state's overrides).
+function fieldNote(field, section) {
+  if (isBotSection(section)) {
+    const said = field.shared && chosenBot ? sharedSays(field.shared) : "";
+    return said ? el("p", { class: "help" }, "Left empty, it takes Shared's: " + said + ".") : null;
+  }
+  const text = more.overrideText ? more.overrideText((state.overrides || {})[field.path]) : "";
+  return text ? el("p", { class: "help sharing" }, text + ".") : null;
+}
+
+// The Shared fields a bot may set for itself (view.mjs's fieldPlace "both"), in a Shared section.
+function overrideFields(section) {
+  return section.fields.filter((f) => view.fieldPlace && view.fieldPlace(f) === "both" && fieldShown(f));
+}
+
+// The Shared sections holding such fields, drawn on a bot's page with those fields alone.
+function overrideSections() {
+  return (state.sections || []).filter((s) => s.shown !== "nobots" && !isBotSection(s) &&
+    overrideFields(s).length);
+}
+
+function overrideSection(section) {
+  const fields = overrideFields(section);
+  const account = fields.some((f) => more.isAccountPath && more.isAccountPath(f.path));
+  return el("section", {},
+    el("h2", {}, section.title, " ",
+      el("span", { class: "pill" }, "Shared's, or " + chosenBot + "'s own")),
+    el("p", { class: "note" }, "Each takes Shared's value until it is set for this bot. A value " +
+      "set here is written in " + chosenBot + "'s entry in config.toml and changes " + chosenBot +
+      " alone; Reset to shared takes it out again."),
+    account ? el("p", { class: "help" }, "Provider, endpoint and key are one account: Reset to " +
+      "shared on any of them resets all of them. NS_PROVIDER and NS_MODEL, when exported, still " +
+      "override every bot.") : null,
+    ...fields.map((f) => (more.KEY_PATHS || []).includes(f.path) && more.keyChoices
+      ? keyField(f) : overrideRow(f)));
+}
+
+// One Shared field on a bot's page: Shared's value and Set for this bot, or the bot's own value,
+// marked, with Reset to shared (a save of null, which takes the key out of the entry).
+function overrideRow(field) {
+  const own = ((botRow(chosenBot) || {}).own || {})[field.path];
+  const isOwn = own !== null && own !== undefined;
+  const key = "override:" + field.path;
+  const msg = savedLine(key);
+  const box = el("div", { "data-override": field.path });
+  const send = async (values, reset) => {
+    msg.className = "msg"; msg.textContent = "Saving…";
+    try {
+      const out = await api("/api/settings", { bot: chosenBot, values });
+      const words = await whatSaveDid(out, reset ? "Reset to shared." : "Saved for " + chosenBot + ".");
+      const gone = reset && (out.reset || []).length
+        ? " Reset to shared: " + out.reset.join(", ") + "." : "";
+      await reloadSaying(key, { text: words.text + gone, tone: words.tone });
+    } catch (e) { msg.className = "msg bad"; msg.textContent = e.message; }
+  };
+  function draw(editing) {
+    const shared = "Shared's: " + sharedSays(field.path);
+    if (!isOwn && !editing) {
+      box.replaceChildren(el("div", { class: "field" },
+        el("label", {}, field.label, " ", el("span", { class: "pill" }, "shared")),
+        el("p", { class: "help" }, shared),
+        el("div", { class: "row" },
+          el("button", { class: "quiet", onclick: () => draw(true) }, "Set for this bot"), msg)));
+      return;
+    }
+    // The control opens filled with the bot's own value, or with Shared's to start from.
+    const ctl = control(field, isOwn ? own : sharedValue(field.path));
+    const label = ctl.querySelector("label");
+    if (label) {
+      label.append(" ", el("span", { class: isOwn ? "pill set" : "pill" },
+        isOwn ? "this bot's" : "setting it for this bot"));
+    }
+    box.replaceChildren(ctl, el("p", { class: "help" }, shared),
+      el("div", { class: "row" },
+        el("button", { class: "do", onclick: () => send(collect(box), false) }, "Save"),
+        isOwn
+          ? el("button", { class: "quiet", onclick: () => send({ [field.path]: null }, true) },
+              "Reset to shared")
+          : el("button", { class: "quiet", onclick: () => draw(false) }, "Cancel"),
+        msg));
+  }
+  draw(false);
+  return box;
+}
+
+// A bot's key field (page plan 3e): Shared's default (none for Telegram), a saved variable, or a
+// key pasted now, which POST /api/bot/key saves as a variable named for this bot. The lists are
+// view.mjs's keyChoices; each choice is saved with its own button, apart from its section's Save.
+function keyField(field) {
+  const path = field.path;
+  const choices = more.keyChoices(path, chosenBot, botRow(chosenBot), state.vault || []);
+  const { current, shared } = choices;
+  const key = "botkey:" + path;
+  const msg = savedLine(key);
+  const PASTE = "+paste";
+  const setWord = (v) => (v.set ? "set" : "not set");
+  const none = path === "telegram_token_env" ? "none: " + field.default : "Shared's: " + field.default;
+  const select = el("select", { id: "k:" + path },
+    el("option", { value: "" }, shared ? "Shared's: " + shared.name + " · " + setWord(shared) : none),
+    ...choices.saved.map((s) => el("option", { value: s.name }, s.name + " · " + setWord(s))),
+    el("option", { value: PASTE }, "paste a new key…"));
+  const chosen = current.kind === "own" ? current.name : "";
+  select.value = chosen;
+  const pasted = el("input", { type: "password", placeholder: "paste the key", autocomplete: "off" });
+  const use = el("button", { class: "do" });
+  const show = () => {
+    pasted.hidden = select.value !== PASTE;
+    use.hidden = select.value === chosen;
+    use.textContent = select.value === PASTE ? "Save key" : "Use";
+  };
+  select.addEventListener("change", show);
+  const apply = async () => {
+    msg.className = "msg"; msg.textContent = "Saving…";
+    try {
+      if (select.value === PASTE) {
+        if (!pasted.value.trim()) { msg.textContent = "Paste the key first."; return; }
+        const out = await api("/api/bot/key", { bot: chosenBot, path, value: pasted.value });
+        pasted.value = "";
+        const words = await whatSaveDid(out, "Saved.");
+        await reloadSaying(key, { text: "Saved as " + out.name + ". " + words.text, tone: words.tone });
+      } else {
+        const out = await api("/api/settings", { bot: chosenBot, values: { [path]: select.value || null } });
+        const words = await whatSaveDid(out, "Saved.");
+        const gone = (out.reset || []).length ? " Reset to shared: " + out.reset.join(", ") + "." : "";
+        await reloadSaying(key, { text: words.text + gone, tone: words.tone });
+      }
+    } catch (e) { msg.className = "msg bad"; msg.textContent = e.message; }
+  };
+  use.addEventListener("click", apply);
+  pasted.addEventListener("keydown", (e) => { if (e.key === "Enter") apply(); });
+  show();
+  const own = current.kind === "own";
+  const now = own ? "this bot's: " + current.name + " · " + setWord(current)
+    : current.kind === "shared" ? "Shared's: " + current.name + " · " + setWord(current) : none;
+  const reset = own && path === "llm.api_key_env"
+    ? el("button", { class: "quiet", onclick: () => { select.value = ""; apply(); } }, "Reset to shared")
+    : null;
+  return el("div", { class: "field" },
+    el("label", { for: "k:" + path }, field.label, " ",
+      el("span", { class: own ? "pill " + (current.set ? "set" : "missing") : "pill" },
+        own ? "this bot's" : current.kind === "shared" ? "shared" : "none")),
+    el("p", { class: "help" }, now),
+    el("div", { class: "row" }, select, pasted, use, reset),
+    el("p", { class: "help" }, field.help + " A key pasted here is saved to " +
+      (state.secretsFile || ".env") + " as a variable named for " + chosenBot +
+      ", and never shown again." + (reset ? " Shared's resets this bot's whole account." : "")),
+    msg);
+}
+
 // The screen of the place shown; nothing for a place another part of the page draws (the editor,
 // conversations, customers).
 function screen() {
@@ -927,6 +1113,7 @@ async function load() {
   // not — a key minted before anything names it.
   state.vault = (await api("/api/vault")).entries || [];
   state.library = (await api("/api/library")).entries || [];
+  await loadMore();
   document.getElementById("settings-root").textContent = state.root;
   render();
 }

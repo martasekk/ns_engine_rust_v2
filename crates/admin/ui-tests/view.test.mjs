@@ -172,3 +172,66 @@ test("activeLabel words the offered windows, and none as any time", () => {
   assert.equal(activeLabel(0), "any time");
   assert.equal(activeLabel(undefined), "any time");
 });
+
+// ---- A bot's settings over Shared (page plan 3e, 3f; step O6) ----
+import {
+  keyChoices, overrideText, valueText, isAccountPath, PAGE_TOKEN,
+} from "../src/ui/view.mjs";
+
+const vaultOf = (...entries) => entries.map(([name, set, paths]) => ({
+  name, set, referenced_by: (paths || []).map((path) => ({ name, path, used_for: "" })),
+}));
+
+test("keyChoices offers Shared's key apart and the saved ones without it or the page's token", () => {
+  const row = { keys: { "llm.api_key_env": { own: null, shared: { name: "OPENROUTER_API_KEY", set: true } } } };
+  const vault = vaultOf(["OPENROUTER_API_KEY", true, ["llm.api_key_env"]], [PAGE_TOKEN, true],
+    ["NS_BOT_SALES_LLM_KEY", true, ["bots.sales.llm.api_key_env"]], ["SPARE", false]);
+  const got = keyChoices("llm.api_key_env", "returns", row, vault);
+  assert.deepEqual(got.current, { kind: "shared", name: "OPENROUTER_API_KEY", set: true });
+  assert.deepEqual(got.shared, { name: "OPENROUTER_API_KEY", set: true });
+  assert.deepEqual(got.saved, [{ name: "NS_BOT_SALES_LLM_KEY", set: true }, { name: "SPARE", set: false }]);
+});
+
+test("keyChoices marks the bot's own variable current, listed even when the vault lacks it", () => {
+  const row = { keys: { "llm.api_key_env": {
+    own: { name: "NS_BOT_SALES_LLM_KEY", set: false }, shared: { name: "OPENROUTER_API_KEY", set: true } } } };
+  const got = keyChoices("llm.api_key_env", "sales", row, vaultOf(["SPARE", true]));
+  assert.deepEqual(got.current, { kind: "own", name: "NS_BOT_SALES_LLM_KEY", set: false });
+  assert.deepEqual(got.saved.map((s) => s.name), ["NS_BOT_SALES_LLM_KEY", "SPARE"]);
+});
+
+test("keyChoices gives Telegram no Shared default and leaves out a token another bot names", () => {
+  const row = { keys: { telegram_token_env: { own: { name: "TG_SALES", set: true }, shared: null } } };
+  const vault = vaultOf(["TG_SALES", true, ["bots.sales.telegram_token_env"]],
+    ["TG_RETURNS", true, ["bots.returns.telegram_token_env"]], ["TG_SPARE", false]);
+  const got = keyChoices("telegram_token_env", "sales", row, vault);
+  assert.equal(got.shared, null);
+  assert.deepEqual(got.saved.map((s) => s.name), ["TG_SALES", "TG_SPARE"]);
+  const none = keyChoices("telegram_token_env", "new", { keys: {} }, vault);
+  assert.deepEqual(none.current, { kind: "none", name: null, set: false });
+});
+
+test("overrideText counts and names the bots that set their own value, and is empty for none", () => {
+  assert.equal(overrideText(["sales", "returns"]), "2 bots set their own: sales, returns");
+  assert.equal(overrideText(["sales"]), "1 bot sets its own: sales");
+  assert.equal(overrideText([]), "");
+  assert.equal(overrideText(undefined), "");
+});
+
+test("valueText words a flag, a list, a number and an unwritten value as its default", () => {
+  assert.equal(valueText({ default: "off" }, true), "on");
+  assert.equal(valueText({ default: "on" }, false), "off");
+  assert.equal(valueText({ default: "6" }, 10), "10");
+  assert.equal(valueText({ default: "none" }, ["a", "b"]), "a, b");
+  assert.equal(valueText({ default: "openrouter" }, null), "default: openrouter");
+  assert.equal(valueText({ default: "openrouter" }, "  "), "default: openrouter");
+});
+
+test("isAccountPath knows the provider account keys and nothing else", () => {
+  for (const path of ["llm.provider", "llm.base_url", "llm.api_key_env", "llm.emitter.api_key_env"]) {
+    assert.equal(isAccountPath(path), true, path);
+  }
+  for (const path of ["llm.emitter.model", "memory.window_turns", "chat.elements"]) {
+    assert.equal(isAccountPath(path), false, path);
+  }
+});

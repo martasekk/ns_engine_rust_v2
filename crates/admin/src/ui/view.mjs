@@ -233,3 +233,75 @@ export function activeLabel(minutes) {
   if (n >= 60 && n % 60 === 0) return "active in the last " + n / 60 + " h";
   return "active in the last " + n + " min";
 }
+
+// ---- A bot's settings over Shared (page plan 3e, 3f; step O6) ----
+
+// The Shared paths that make a bot's provider account (3c), as `ns-admin`'s ACCOUNT_PATHS: resetting
+// one of them resets them all.
+export const ACCOUNT_PATHS = [
+  "llm.provider", "llm.base_url", "llm.api_key_env",
+  "llm.emitter.base_url", "llm.emitter.api_key_env",
+  "llm.summarizer.base_url", "llm.summarizer.api_key_env",
+];
+// A bot's key fields (3e): the variable each names is picked from the saved ones or pasted.
+export const KEY_PATHS = ["llm.api_key_env", "telegram_token_env"];
+// The page's own token (`ns-admin`'s ADMIN_TOKEN_VAR): never a bot's key.
+export const PAGE_TOKEN = "NS_ADMIN_TOKEN";
+
+// Whether `path` is one of a bot's provider account keys.
+export function isAccountPath(path) {
+  return ACCOUNT_PATHS.includes(path);
+}
+
+// A value as words, for "shared: …": a flag on or off, a list joined, and nothing written as the
+// field's default ("default: openrouter").
+export function valueText(field, value) {
+  const unset = value === null || value === undefined ||
+    (typeof value === "string" && value.trim() === "") || (Array.isArray(value) && !value.length);
+  if (unset) return "default: " + ((field && field.default) || "none");
+  if (value === true) return "on";
+  if (value === false) return "off";
+  if (Array.isArray(value)) return value.join(", ");
+  return String(value);
+}
+
+// What Shared says beside a field some bots set for themselves (`/api/state`'s `overrides`):
+// "2 bots set their own: sales, returns"; "" when none does.
+export function overrideText(ids) {
+  const named = Array.isArray(ids) ? ids.filter((id) => typeof id === "string" && id) : [];
+  if (!named.length) return "";
+  return named.length === 1
+    ? "1 bot sets its own: " + named[0]
+    : named.length + " bots set their own: " + named.join(", ");
+}
+
+// The key picker's lists for one bot's key field (3e). `row` is the bot's `/api/state` row, whose
+// `keys[path]` is `{ own, shared }`, each `{ name, set }` or null; `vault` is `/api/vault`'s
+// entries. The answer:
+//   current: { kind: "own" | "shared" | "none", name, set }  what the field resolves to now
+//   shared:  { name, set } or null                           Shared's default (none for Telegram)
+//   saved:   [{ name, set }]                                 the variables it may pick instead
+// `saved` is the vault in its order without the page's own token and Shared's default (offered
+// apart), for Telegram without a token another bot names, and with the bot's own variable first
+// when the vault does not list it.
+export function keyChoices(path, bot, row, vault) {
+  const key = (row && row.keys && row.keys[path]) || {};
+  const pair = (v) => (v && typeof v.name === "string" && v.name
+    ? { name: v.name, set: !!v.set } : null);
+  const own = pair(key.own);
+  const shared = path === "telegram_token_env" ? null : pair(key.shared);
+  const current = own ? { kind: "own", ...own }
+    : shared ? { kind: "shared", ...shared } : { kind: "none", name: null, set: false };
+  const otherBots = (entry) => (Array.isArray(entry.referenced_by) ? entry.referenced_by : [])
+    .some((r) => {
+      const m = /^bots\.(.+)\.telegram_token_env$/.exec(String((r && r.path) || ""));
+      return !!m && m[1] !== bot;
+    });
+  const saved = (Array.isArray(vault) ? vault : [])
+    .filter((s) => s && typeof s.name === "string" && s.name)
+    .filter((s) => s.name !== PAGE_TOKEN && !(shared && s.name === shared.name))
+    .filter((s) => path !== "telegram_token_env" || !otherBots(s))
+    .map((s) => ({ name: s.name, set: !!s.set }));
+  if (own && !saved.some((s) => s.name === own.name)) saved.unshift(own);
+  return { current, shared, saved };
+}
