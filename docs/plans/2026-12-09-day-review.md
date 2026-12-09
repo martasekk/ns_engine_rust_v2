@@ -58,6 +58,8 @@ at the end. One commit per must-fix, after `verify`; a should-fix group may shar
 | F8 | B | S5 | | |
 | F9 | B | S9, S10 | | |
 | F10 | B | S8 (a port change: the owner chose it) | | |
-| F11 | B | S11 (watch the two files while the page serves alone) | | |
+| F11 | B | S11 | `5d70c17` | While the page serves alone, `HandEdits` (serve's own `config.toml`/`.env` filter and debounce) wakes `refuse`, so a hand fix starts the bots; README line updated. 1 test (fails without the watch, 20/20). **Known:** a page save that does not fix the start leaves one pending wake, so the error and "still no bot" print once more; it does not loop |
 
 Lane B (F6-F10) merged into `one-process` 9 Dec (`26b4910`); `verify` there: all steps passed, 2219 Rust tests and 43 `node --test` cases, 0 failed.
+
+F11 merged 9 Dec (`bbe9462`); `verify` on `one-process`: all steps passed, 2220 Rust tests and 43 `node --test` cases, 0 failed.
