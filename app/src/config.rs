@@ -72,6 +72,11 @@ pub struct AppConfig {
     /// arrive on is the process's and lives in `[http]`.
     #[serde(default)]
     pub whatsapp: Option<WhatsAppSection>,
+    /// [telegram] — what every bot's Telegram bot shares (Telegram plan): the Bot API's address,
+    /// and with no `[[bots]]` the variable holding the bot `local`'s token. Each listed bot names
+    /// its own token (`[[bots]] telegram_token_env`).
+    #[serde(default)]
+    pub telegram: Option<TelegramSection>,
     /// [chat] — buttons, choice lists and forms in replies (chat-elements plan). The switch and the
     /// words are every bot's.
     #[serde(default)]
@@ -130,6 +135,10 @@ pub struct BotSection {
     /// number belongs to one bot.
     #[serde(default)]
     pub whatsapp_numbers: Vec<String>,
+    /// The variable holding this bot's Telegram bot token (Telegram plan): one Telegram bot per
+    /// bot, and a variable named by one bot only. Blank or absent: not on Telegram.
+    #[serde(default)]
+    pub telegram_token_env: Option<String>,
     /// Whether a web or TCP token may name this bot. `false` for a bot reached only by WhatsApp.
     #[serde(default = "default_true")]
     pub web: bool,
@@ -199,6 +208,11 @@ pub struct HttpSection {
     /// verification handshake. One per process, because the endpoint is.
     #[serde(default)]
     pub whatsapp_verify_token_env: String,
+    /// The address platforms reach this process at, behind whatever terminates TLS in front of
+    /// it (`https://bot.example.com`). Serve tells Telegram to deliver to
+    /// `<public_url>/hooks/telegram` (Telegram plan). Empty: Telegram stays closed.
+    #[serde(default)]
+    pub public_url: String,
 }
 
 impl Default for HttpSection {
@@ -213,6 +227,7 @@ impl Default for HttpSection {
             origins: Vec::new(),
             seen_path: default_seen_path(),
             whatsapp_verify_token_env: String::new(),
+            public_url: String::new(),
         }
     }
 }
@@ -816,6 +831,22 @@ fn default_max_body_bytes() -> usize {
 
 fn default_seen_path() -> String {
     "ns-webhooks-seen.tsv".into()
+}
+
+/// [telegram] — shared by every bot's Telegram bot (Telegram plan).
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+pub struct TelegramSection {
+    /// The variable holding the bot `local`'s token, with no `[[bots]]`. Left out when `[[bots]]`
+    /// exists: each bot names its own `telegram_token_env`.
+    #[serde(default)]
+    pub token_env: String,
+    /// The Bot API's address: Telegram's own unless a local Bot API server is run.
+    #[serde(default = "default_telegram_api_base")]
+    pub api_base: String,
+}
+
+pub(crate) fn default_telegram_api_base() -> String {
+    nschannel_http::telegram::DEFAULT_API_BASE.into()
 }
 
 pub(crate) fn default_graph_version() -> String {

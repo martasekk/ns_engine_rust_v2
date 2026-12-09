@@ -66,6 +66,10 @@ pub(crate) struct BotConfig {
     pub(crate) app: AppConfig,
     /// The WhatsApp numbers this bot answers, with `app.whatsapp`'s secrets.
     pub(crate) whatsapp_numbers: Vec<String>,
+    /// The variable holding this bot's Telegram token, when it is on Telegram (Telegram plan).
+    // Read by `factory::telegram_wanted` from T3 (Telegram plan); until then only the tests.
+    #[cfg_attr(not(test), expect(dead_code))]
+    pub(crate) telegram_token_env: Option<String>,
     /// Whether serve's web list holds this bot, so a web or TCP token may name it.
     pub(crate) web: bool,
 }
@@ -231,14 +235,20 @@ pub(crate) fn load_bots(base_text: &str, root: &Path) -> Result<Vec<BotConfig>, 
         if base.whatsapp.is_some() && whatsapp_numbers.is_empty() {
             return Err(unanswered_whatsapp());
         }
+        let telegram_token_env = base
+            .telegram
+            .as_ref()
+            .and_then(|t| named(Some(t.token_env.as_str())));
         return Ok(vec![BotConfig {
             id: id.to_string(),
             whatsapp_numbers,
+            telegram_token_env,
             web: true,
             app: base,
         }]);
     }
     check_bot_numbers(&base, &bots)?;
+    check_bot_telegram(&base, &bots)?;
     for (i, bot) in bots.iter().enumerate() {
         if !valid_library_name(&bot.id) {
             return Err(BotError::Bot {
@@ -327,6 +337,7 @@ pub(crate) fn load_bots(base_text: &str, root: &Path) -> Result<Vec<BotConfig>, 
                 .iter()
                 .map(|n| n.trim().to_string())
                 .collect(),
+            telegram_token_env: named(bot.telegram_token_env.as_deref()),
             web: bot.web,
         });
     }
@@ -390,6 +401,49 @@ fn check_bot_numbers(base: &AppConfig, bots: &[crate::config::BotSection]) -> Re
     }
     if base.whatsapp.is_some() && claimed.is_empty() {
         return Err(unanswered_whatsapp());
+    }
+    Ok(())
+}
+
+/// A variable name as a key gives it: trimmed, and blank as none.
+fn named(name: Option<&str>) -> Option<String> {
+    name.map(str::trim)
+        .filter(|n| !n.is_empty())
+        .map(str::to_string)
+}
+
+/// With `[[bots]]`, each bot names its own Telegram token: none on `[telegram]`, and no variable
+/// named by two bots, since one Telegram bot would then answer as both (Telegram plan).
+fn check_bot_telegram(
+    base: &AppConfig,
+    bots: &[crate::config::BotSection],
+) -> Result<(), BotError> {
+    if base
+        .telegram
+        .as_ref()
+        .is_some_and(|t| !t.token_env.trim().is_empty())
+    {
+        return Err(BotError::Base(
+            "[telegram] token_env is set beside [[bots]]: name each bot's token under the bot, \
+             as telegram_token_env, and leave token_env out"
+                .to_string(),
+        ));
+    }
+    let mut named_by: Vec<(String, &str)> = Vec::new();
+    for bot in bots {
+        let Some(env) = named(bot.telegram_token_env.as_deref()) else {
+            continue;
+        };
+        if let Some((_, first)) = named_by.iter().find(|(n, _)| *n == env) {
+            return Err(BotError::Bot {
+                bot: bot.id.clone(),
+                detail: format!(
+                    "telegram_token_env {env} is also named by bot {first:?}: one Telegram bot \
+                     would answer as both"
+                ),
+            });
+        }
+        named_by.push((env, &bot.id));
     }
     Ok(())
 }
@@ -1444,6 +1498,69 @@ mod tests {
         let set = load_bots(&implicit, dir.path()).expect("the implicit bot");
         assert_eq!(set[0].id, crate::DEFAULT_BOT);
         assert_eq!(set[0].whatsapp_numbers, ["1111"]);
+    }
+
+    /// Telegram plan T2: each bot names its own token variable, and `[http] public_url` and
+    /// `[telegram] api_base` load; a blank name is no Telegram.
+    #[test]
+    fn each_bot_names_its_own_telegram_token() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let text = format!(
+            "{BASE}[http]\npublic_url = \"https://bot.example.com\"\n\
+             [telegram]\napi_base = \"https://telegram.test\"\n\
+             [[bots]]\nid = \"sales\"\ntelegram_token_env = \" NS_TG_SALES \"\n\
+             [[bots]]\nid = \"returns\"\ntelegram_token_env = \"\"\n\
+             [[bots]]\nid = \"support\"\n"
+        );
+        let set = load_bots(&text, dir.path()).expect("loads");
+        let envs: Vec<Option<&str>> = set
+            .iter()
+            .map(|b| b.telegram_token_env.as_deref())
+            .collect();
+        assert_eq!(envs, [Some("NS_TG_SALES"), None, None]);
+        assert_eq!(set[0].app.http.public_url, "https://bot.example.com");
+        let telegram = set[0].app.telegram.as_ref().expect("[telegram]");
+        assert_eq!(telegram.api_base, "https://telegram.test");
+
+        // Left out, the Bot API is Telegram's own.
+        let plain = format!("{BASE}[telegram]\n");
+        let set = load_bots(&plain, dir.path()).expect("loads");
+        let telegram = set[0].app.telegram.as_ref().expect("[telegram]");
+        assert_eq!(
+            telegram.api_base,
+            nschannel_http::telegram::DEFAULT_API_BASE
+        );
+        assert_eq!(set[0].telegram_token_env, None);
+    }
+
+    /// Telegram plan T2: two bots naming one variable are refused, both named, and so is a token
+    /// on `[telegram]` beside `[[bots]]`. Without `[[bots]]`, `[telegram] token_env` is `local`'s.
+    #[test]
+    fn a_telegram_token_named_twice_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let refused = |text: &str| {
+            load_bots(text, dir.path())
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| panic!("accepted:\n{text}"))
+        };
+        let twice = format!(
+            "{BASE}[[bots]]\nid = \"sales\"\ntelegram_token_env = \"NS_TG\"\n\
+             [[bots]]\nid = \"returns\"\ntelegram_token_env = \"NS_TG\"\n"
+        );
+        let err = refused(&twice);
+        assert!(
+            err.contains("\"sales\"") && err.contains("returns") && err.contains("NS_TG"),
+            "{err}"
+        );
+
+        let beside = format!("{BASE}[telegram]\ntoken_env = \"NS_TG\"\n[[bots]]\nid = \"sales\"\n");
+        assert!(refused(&beside).contains("token_env"));
+
+        let implicit = format!("{BASE}[telegram]\ntoken_env = \"NS_TG_LOCAL\"\n");
+        let set = load_bots(&implicit, dir.path()).expect("the implicit bot");
+        assert_eq!(set[0].id, crate::DEFAULT_BOT);
+        assert_eq!(set[0].telegram_token_env.as_deref(), Some("NS_TG_LOCAL"));
     }
 
     /// A `[whatsapp]` section that no number uses would open no webhook and
