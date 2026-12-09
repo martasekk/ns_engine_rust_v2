@@ -620,29 +620,59 @@ pub trait Consolidator: Send + Sync {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct InboxRowId(pub i64);
 
-/// One message a platform delivered, as the inbox keeps it until it is
-/// handled. It holds the customer's and the business's ids, never a session
-/// id (worked out when the row is taken, so a customer moved meanwhile runs
-/// under their new id) and never a secret (the adapter adds its token at each
-/// send).
+/// The way in of a message whose session was resolved at its hello (one-process plan, 3f).
+/// The same verified token gives the same session whichever way it came in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Via {
+    /// A chat window over the WebSocket.
+    Web,
+    /// `POST /v1/messages`.
+    Http,
+    /// The TCP listener.
+    Tcp,
+}
+
+/// Where an inbox message came from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InboxFrom {
+    /// A platform customer: the session is worked out when the row is taken,
+    /// so a customer moved meanwhile runs under their new id. Never a secret:
+    /// the adapter adds its token at each send.
+    Platform {
+        /// The platform's name, as in its route: `whatsapp`.
+        platform: String,
+        /// The customer, in the platform's terms. WhatsApp: their
+        /// business-scoped user id, or their number when Meta sent no such id.
+        customer: String,
+        /// The customer's phone number, when the platform sent it. WhatsApp
+        /// leaves it out for a user with a username it may not share.
+        phone: Option<String>,
+        /// The business side it was addressed to: WhatsApp's `phone_number_id`.
+        business: String,
+    },
+    /// A way in that already resolved the session at its hello.
+    Session {
+        /// Which way in it came by.
+        via: Via,
+        /// The session its hello resolved.
+        session: SessionId,
+    },
+}
+
+/// One message as the inbox keeps it until it is handled.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InboxMessage {
-    /// The platform's name, as in its route: `whatsapp`.
-    pub platform: String,
     pub bot: String,
-    /// The platform's own id for the message. Unique per platform: a retry
-    /// carries the same one and is stored once.
+    /// The message's id. For a platform, the platform's own id, unique per
+    /// platform: a retry carries the same one and is stored once.
     pub message_id: String,
-    /// The customer, in the platform's terms. WhatsApp: their business-scoped
-    /// user id, or their number when Meta sent no such id.
-    pub customer: String,
-    /// The customer's phone number, when the platform sent it. WhatsApp
-    /// leaves it out for a user with a username it may not share.
-    pub phone: Option<String>,
-    /// The business side it was addressed to: WhatsApp's `phone_number_id`.
-    pub business: String,
+    /// Where it came from.
+    pub from: InboxFrom,
     pub text: String,
-    /// The platform's timestamp, unix seconds.
+    /// An answer to an offered element (a press or a form), when the message
+    /// is one. Platforms send none yet.
+    pub answer: Option<crate::chat::Answer>,
+    /// The sender's timestamp, unix seconds.
     pub at: u64,
 }
 

@@ -37,7 +37,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use nschannel_hub::{Hub, SinkHandle};
-use nscore::{Inbox, InboxMessage, Sent, SessionId, Timestamp};
+use nscore::{Inbox, InboxFrom, InboxMessage, Sent, SessionId, Timestamp};
 use tokio::sync::Notify;
 
 use crate::http::{Request, Response};
@@ -430,13 +430,16 @@ pub(crate) async fn delivery(serve: &Arc<Serve>, request: &Request, peer: Socket
     let batch: Vec<InboxMessage> = arrivals
         .iter()
         .map(|a| InboxMessage {
-            platform: endpoint.name().to_string(),
             bot: a.bot.clone(),
             message_id: a.message_id.clone(),
-            customer: a.reply_to.user.clone(),
-            phone: a.reply_to.phone.clone(),
-            business: a.reply_to.from.clone(),
+            from: InboxFrom::Platform {
+                platform: endpoint.name().to_string(),
+                customer: a.reply_to.user.clone(),
+                phone: a.reply_to.phone.clone(),
+                business: a.reply_to.from.clone(),
+            },
             text: a.text.clone(),
+            answer: None,
             at: a.at,
         })
         .collect();

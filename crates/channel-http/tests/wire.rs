@@ -22,8 +22,8 @@ use async_trait::async_trait;
 use nschannel_http::{HttpChannel, HttpConfig, Origins, PlatformEndpoint};
 use nschannel_hub::{BotChannel, Hub};
 use nscore::{
-    Channel, Claim, Inbox, InboxMessage, InboxRow, InboxRowId, Incoming, Sent, SessionId,
-    StoreError, Timestamp,
+    Channel, Claim, Inbox, InboxFrom, InboxMessage, InboxRow, InboxRowId, Incoming, Sent,
+    SessionId, StoreError, Timestamp,
 };
 use nsidentity::{hmac_sha256, Hello, Hs256Verifier, IdentityResolver, SigningKeys};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -617,6 +617,14 @@ impl MemoryInbox {
     }
 }
 
+/// The platform a stored message came by; `None` for a session message.
+fn platform_of(message: &InboxMessage) -> Option<&str> {
+    match &message.from {
+        InboxFrom::Platform { platform, .. } => Some(platform),
+        InboxFrom::Session { .. } => None,
+    }
+}
+
 #[async_trait]
 impl Inbox for MemoryInbox {
     async fn receive(&self, batch: &[InboxMessage], now: Timestamp) -> Result<usize, StoreError> {
@@ -627,7 +635,8 @@ impl Inbox for MemoryInbox {
         let mut stored = 0;
         for message in batch {
             let known = rows.iter().any(|(r, _)| {
-                r.message.platform == message.platform && r.message.message_id == message.message_id
+                platform_of(&r.message) == platform_of(message)
+                    && r.message.message_id == message.message_id
             });
             if !known {
                 let id = InboxRowId(rows.len() as i64 + 1);
@@ -659,7 +668,7 @@ impl Inbox for MemoryInbox {
             .iter()
             .filter(|(r, taken)| {
                 !taken
-                    && r.message.platform == platform
+                    && platform_of(&r.message) == Some(platform)
                     && r.message.bot == bot
                     && after.is_none_or(|a| r.id > a)
             })
@@ -961,13 +970,16 @@ async fn a_full_queue_delays_a_message_and_loses_none() {
 async fn messages_stored_before_start_are_handed_over_with_a_reply_route() {
     let inbox = Arc::new(MemoryInbox::default());
     let stored = |id: &str, text: &str| InboxMessage {
-        platform: "whatsapp".into(),
         bot: "acme".into(),
         message_id: id.into(),
-        customer: CUSTOMER_ID.into(),
-        phone: Some("15551234567".into()),
-        business: "111".into(),
+        from: InboxFrom::Platform {
+            platform: "whatsapp".into(),
+            customer: CUSTOMER_ID.into(),
+            phone: Some("15551234567".into()),
+            business: "111".into(),
+        },
         text: text.into(),
+        answer: None,
         at: 1_700_000_000,
     };
     inbox
@@ -1677,13 +1689,16 @@ async fn messages_waiting_while_closed_are_answered_when_it_opens() {
     inbox
         .receive(
             &[InboxMessage {
-                platform: "whatsapp".into(),
                 bot: "acme".into(),
                 message_id: "wamid.waiting".into(),
-                customer: CUSTOMER_ID.into(),
-                phone: Some("15551234567".into()),
-                business: "111".into(),
+                from: InboxFrom::Platform {
+                    platform: "whatsapp".into(),
+                    customer: CUSTOMER_ID.into(),
+                    phone: Some("15551234567".into()),
+                    business: "111".into(),
+                },
                 text: "while you were closed".into(),
+                answer: None,
                 at: 1_700_000_000,
             }],
             Timestamp(1),

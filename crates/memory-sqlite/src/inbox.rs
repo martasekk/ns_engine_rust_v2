@@ -15,8 +15,8 @@
 
 use async_trait::async_trait;
 use nscore::{
-    Claim, EventKind, GaveUp, Inbox, InboxMessage, InboxRow, InboxRowId, Sent, SessionId,
-    StoreError, Timestamp,
+    Claim, EventKind, GaveUp, Inbox, InboxFrom, InboxMessage, InboxRow, InboxRowId, Sent,
+    SessionId, StoreError, Timestamp,
 };
 use rusqlite::{Connection, OptionalExtension};
 
@@ -151,6 +151,47 @@ const REQUEUE_FOR: &str = "UPDATE inbox SET state = ?1 WHERE state = ?2 AND bot 
 
 const ANY: &str = "SELECT EXISTS (SELECT 1 FROM inbox)";
 
+/// A platform message's columns: `(platform, customer, phone, business)`.
+///
+/// shortcut: a `Session` message is refused and nothing of its batch is
+/// stored, because the table has no `via` or `answer` column yet; one-process
+/// plan D2 adds them and stores it. Nothing builds a `Session` message before
+/// D3.
+fn platform_of(m: &InboxMessage) -> Result<(&str, &str, Option<&str>, &str), StoreError> {
+    match &m.from {
+        InboxFrom::Platform {
+            platform,
+            customer,
+            phone,
+            business,
+        } => Ok((platform, customer, phone.as_deref(), business)),
+        InboxFrom::Session { session, .. } => Err(StoreError::Io(format!(
+            "inbox: message {:?} of session {:?} is not a platform message, and this store \
+             keeps platform messages only",
+            m.message_id, session.0
+        ))),
+    }
+}
+
+/// A platform message as read back from the columns `id, platform, bot,
+/// message_id, customer, business, text, at` that every reader selects first,
+/// with `phone` at column `phone`.
+fn read_message(r: &rusqlite::Row<'_>, phone: usize) -> rusqlite::Result<InboxMessage> {
+    Ok(InboxMessage {
+        bot: r.get(2)?,
+        message_id: r.get(3)?,
+        from: InboxFrom::Platform {
+            platform: r.get(1)?,
+            customer: r.get(4)?,
+            phone: r.get(phone)?,
+            business: r.get(5)?,
+        },
+        text: r.get(6)?,
+        answer: None,
+        at: r.get(7)?,
+    })
+}
+
 /// One row as stored.
 #[derive(Debug, Clone)]
 struct Stored {
@@ -170,16 +211,7 @@ impl Stored {
         Ok((
             Stored {
                 id: r.get(0)?,
-                message: InboxMessage {
-                    platform: r.get(1)?,
-                    bot: r.get(2)?,
-                    message_id: r.get(3)?,
-                    customer: r.get(4)?,
-                    business: r.get(5)?,
-                    phone: r.get(14)?,
-                    text: r.get(6)?,
-                    at: r.get(7)?,
-                },
+                message: read_message(r, 14)?,
                 received: r.get(8)?,
                 log_mark: r.get(9)?,
                 state: State::Waiting,
@@ -317,13 +349,14 @@ impl Walk {
         later: bool,
     ) -> Result<Walk, StoreError> {
         let m = &first.message;
+        let (platform, customer, _, _) = platform_of(m)?;
         let mut base = 0i64;
         let mut base_row = None;
         let mut chain = Vec::new();
         {
             let mut stmt = conn.prepare_cached(EARLIER).map_err(io_err)?;
             let mut rows = stmt
-                .query(rusqlite::params![m.platform, m.bot, m.customer, first.id])
+                .query(rusqlite::params![platform, m.bot, customer, first.id])
                 .map_err(io_err)?;
             while let Some(r) = rows.next().map_err(io_err)? {
                 let earlier = Stored::from_parts(Stored::read(r).map_err(io_err)?)?;
@@ -343,7 +376,7 @@ impl Walk {
             let mut stmt = conn.prepare_cached(FROM).map_err(io_err)?;
             let rows = stmt
                 .query_map(
-                    rusqlite::params![m.platform, m.bot, m.customer, first.id],
+                    rusqlite::params![platform, m.bot, customer, first.id],
                     Stored::read,
                 )
                 .map_err(io_err)?;
@@ -529,21 +562,23 @@ impl Inbox for SqliteStore {
         let mark: i64 = tx.query_row(LOG_MARK, [], |r| r.get(0)).map_err(io_err)?;
         let mut stored = 0;
         for m in batch {
+            // A refused message drops the transaction: nothing of the batch is stored.
+            let (platform, customer, phone, business) = platform_of(m)?;
             stored += tx
                 .execute(
                     INSERT,
                     rusqlite::params![
-                        m.platform,
+                        platform,
                         m.bot,
                         m.message_id,
-                        m.customer,
-                        m.business,
+                        customer,
+                        business,
                         m.text,
                         m.at,
                         now.0,
                         mark,
                         State::Waiting.as_str(),
-                        m.phone
+                        phone
                     ],
                 )
                 .map_err(io_err)?;
@@ -573,16 +608,7 @@ impl Inbox for SqliteStore {
                 |r| {
                     Ok(InboxRow {
                         id: InboxRowId(r.get(0)?),
-                        message: InboxMessage {
-                            platform: r.get(1)?,
-                            bot: r.get(2)?,
-                            message_id: r.get(3)?,
-                            customer: r.get(4)?,
-                            business: r.get(5)?,
-                            phone: r.get(9)?,
-                            text: r.get(6)?,
-                            at: r.get(7)?,
-                        },
+                        message: read_message(r, 9)?,
                         received: Timestamp(r.get(8)?),
                     })
                 },
@@ -748,14 +774,26 @@ mod tests {
 
     fn msg(id: &str, text: &str) -> InboxMessage {
         InboxMessage {
-            platform: "whatsapp".into(),
             bot: "sales".into(),
             message_id: id.into(),
-            customer: "420777123456".into(),
-            phone: Some("420777123456".into()),
-            business: "111".into(),
+            from: InboxFrom::Platform {
+                platform: "whatsapp".into(),
+                customer: "420777123456".into(),
+                phone: Some("420777123456".into()),
+                business: "111".into(),
+            },
             text: text.into(),
+            answer: None,
             at: 1_700_000_000,
+        }
+    }
+
+    /// A platform message's phone number, the field the message held before
+    /// one-process plan D1.
+    fn phone(m: &InboxMessage) -> Option<&String> {
+        match &m.from {
+            InboxFrom::Platform { phone, .. } => phone.as_ref(),
+            InboxFrom::Session { .. } => panic!("a platform message, read back as a session's"),
         }
     }
 
@@ -854,6 +892,31 @@ mod tests {
             .await
             .unwrap()
             .is_empty());
+    }
+
+    /// One-process plan D1 (S12): until the table can hold a session
+    /// message, one is refused with an error, and the platform message
+    /// before it in the same batch is not stored either.
+    #[tokio::test]
+    async fn a_session_message_is_refused_and_nothing_of_its_batch_is_stored() {
+        let dir = tempfile::tempdir().expect("a dir");
+        let store = open(&dir.path().join("t.sqlite"));
+        let session = InboxMessage {
+            from: InboxFrom::Session {
+                via: nscore::Via::Web,
+                session: SessionId("sales/web/u1".into()),
+            },
+            ..msg("w1", "hi")
+        };
+        let refused = store.receive(&[msg("m1", "hi"), session], NOW).await;
+        assert!(matches!(refused, Err(StoreError::Io(_))), "{refused:?}");
+        let rows: i64 = store
+            .conn
+            .lock()
+            .await
+            .query_row("SELECT COUNT(*) FROM inbox", [], |r| r.get(0))
+            .expect("counted");
+        assert_eq!(rows, 0);
     }
 
     #[tokio::test]
@@ -1104,7 +1167,9 @@ mod tests {
         let store = open(&dir.path().join("t.sqlite"));
         let log = Log::new();
         let mut young = msg("m1", "hi");
-        young.customer = "420777000001".into();
+        if let InboxFrom::Platform { customer, .. } = &mut young.from {
+            *customer = "420777000001".into();
+        }
         store.receive(&[young, msg("m2", "hi")], NOW).await.unwrap();
         let rows = ids(&store).await;
         let almost = Timestamp(NOW.0 + DAY_MS - 1);
@@ -1253,7 +1318,7 @@ mod tests {
         let store = open(&path);
         let rows = store.waiting("whatsapp", "sales", None, 10).await.unwrap();
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].message.phone, None);
+        assert_eq!(phone(&rows[0].message), None);
         store.receive(&[msg("m1", "new")], NOW).await.unwrap();
         let rows = store.waiting("whatsapp", "sales", None, 10).await.unwrap();
         assert_eq!(rows[1].message, msg("m1", "new"));

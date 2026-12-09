@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use nschannel_hub::Hub;
-use nscore::{Claim, InboxRowId, Incoming, Timestamp};
+use nscore::{Claim, InboxFrom, InboxRowId, Incoming, Timestamp};
 use tokio::sync::Notify;
 
 use crate::hooks::PlatformEndpoint;
@@ -245,13 +245,25 @@ async fn run(endpoint: &Arc<PlatformEndpoint>, hub: &Arc<Hub>, bot: &str, wake: 
                 }
             };
             let message = &row.message;
-            let conversation = adapter.conversation(bot, &message.customer);
+            let InboxFrom::Platform {
+                customer,
+                phone,
+                business,
+                ..
+            } = &message.from
+            else {
+                // A platform's waiting rows hold platform messages only; a
+                // session message is not this pump's to take.
+                last = Some(row.id);
+                continue;
+            };
+            let conversation = adapter.conversation(bot, customer);
             // The way back before the turn can answer, also for a message
             // stored before a restart.
             let reply_to = ReplyTo {
-                user: message.customer.clone(),
-                phone: message.phone.clone(),
-                from: message.business.clone(),
+                user: customer.clone(),
+                phone: phone.clone(),
+                from: business.clone(),
             };
             endpoint.ensure_reply_path(hub, bot, &conversation.session, &reply_to);
             let claim = endpoint
@@ -351,13 +363,16 @@ mod tests {
                 let row = InboxRow {
                     id: InboxRowId(n as i64 + 1),
                     message: InboxMessage {
-                        platform: "whatsapp".into(),
                         bot: "acme".into(),
                         message_id: format!("wamid.{n}"),
-                        customer: "15551234567".into(),
-                        phone: Some("15551234567".into()),
-                        business: "111".into(),
+                        from: InboxFrom::Platform {
+                            platform: "whatsapp".into(),
+                            customer: "15551234567".into(),
+                            phone: Some("15551234567".into()),
+                            business: "111".into(),
+                        },
                         text: (*text).into(),
+                        answer: None,
                         at: 1_700_000_000,
                     },
                     received: Timestamp(nscore::now_ms()),
@@ -399,7 +414,7 @@ mod tests {
                 .iter()
                 .filter(|(r, taken)| {
                     !taken
-                        && r.message.platform == platform
+                        && matches!(&r.message.from, InboxFrom::Platform { platform: p, .. } if p == platform)
                         && r.message.bot == bot
                         && after.is_none_or(|a| r.id > a)
                 })
