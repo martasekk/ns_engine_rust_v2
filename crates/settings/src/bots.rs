@@ -17,15 +17,15 @@ use std::path::Path;
 ///
 /// Files, and not a database: a file is reviewable and diffable, as
 /// `config.toml` is.
-pub(crate) const PERSONA_DIR: &str = "personas";
-pub(crate) const MODULE_DIR: &str = "modules";
+pub const PERSONA_DIR: &str = "personas";
+pub const MODULE_DIR: &str = "modules";
 /// Where each listed bot's own files live, relative to the working directory: `bots/<id>/`.
 /// Its flows are in `bots/<id>/flows/`, laid out as the shared `flows/` is (S5c).
-pub(crate) const BOT_DIR: &str = "bots";
+pub const BOT_DIR: &str = "bots";
 
 /// `bots/<id>/`, the root a bot's own flows are read from before the shared library. The id must
 /// already be checked ([`valid_library_name`]): it becomes a path segment.
-pub(crate) fn bot_flow_root(root: &Path, id: &str) -> std::path::PathBuf {
+pub fn bot_flow_root(root: &Path, id: &str) -> std::path::PathBuf {
     root.join(BOT_DIR).join(id)
 }
 
@@ -51,7 +51,7 @@ struct ModuleFile {
 /// joined onto `personas/` and read, so a value carrying `..` or a separator
 /// would put a file from anywhere on the box into every prompt this bot
 /// sends. Letters, digits, dashes and underscores leave no way to say it.
-pub(crate) fn valid_library_name(name: &str) -> bool {
+pub fn valid_library_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 64
         && name
@@ -61,20 +61,20 @@ pub(crate) fn valid_library_name(name: &str) -> bool {
 
 /// One bot, resolved: the id it is addressed by and the config a factory
 /// builds its engine from.
-pub(crate) struct BotConfig {
-    pub(crate) id: String,
-    pub(crate) app: AppConfig,
+pub struct BotConfig {
+    pub id: String,
+    pub app: AppConfig,
     /// The WhatsApp numbers this bot answers, with `app.whatsapp`'s secrets.
-    pub(crate) whatsapp_numbers: Vec<String>,
+    pub whatsapp_numbers: Vec<String>,
     /// The variable holding this bot's Telegram token, when it is on Telegram (Telegram plan).
-    pub(crate) telegram_token_env: Option<String>,
+    pub telegram_token_env: Option<String>,
     /// Whether serve's web list holds this bot, so a web or TCP token may name it.
-    pub(crate) web: bool,
+    pub web: bool,
 }
 
 /// A bot set that refused itself, with the bot and the file named.
 #[derive(Debug)]
-pub(crate) enum BotError {
+pub enum BotError {
     /// The shared `config.toml` does not parse. No bot is loadable.
     Base(String),
     /// H5. The config names a persona or a module the library does not
@@ -188,7 +188,7 @@ impl std::error::Error for BotError {}
 /// emitter's `base_url`, `api_key_env` and shape, and the same of a summarizer that follows it.
 /// The prefix then picks the endpoint and the key variable.
 // shortcut: a bot's model keeps config.toml's emitter shape; upgrade when two bots need different shapes.
-pub(crate) fn apply_bot_model(llm: &mut crate::config::LlmConfig, model: &str) {
+pub fn apply_bot_model(llm: &mut crate::config::LlmConfig, model: &str) {
     if let (Some(wanted), _) = nsllm::provider::split_model(model) {
         let current = llm
             .role(crate::config::Role::Emitter)
@@ -220,7 +220,7 @@ pub(crate) fn apply_bot_model(llm: &mut crate::config::LlmConfig, model: &str) {
 /// over it: a field left out takes the file's value, `modules` replaces `[library] modules`, and a
 /// bot that sets either persona field decides its persona, `persona_text` beating `persona`. Each
 /// listed bot gets its own learned and ledger files, `<stem>.<id>.<ext>` of `[evolution]`'s.
-pub(crate) fn load_bots(base_text: &str, root: &Path) -> Result<Vec<BotConfig>, BotError> {
+pub fn load_bots(base_text: &str, root: &Path) -> Result<Vec<BotConfig>, BotError> {
     let mut base = AppConfig::parse(base_text).map_err(BotError::Base)?;
     let bots = std::mem::take(&mut base.bots);
     if bots.is_empty() {
@@ -456,7 +456,7 @@ fn unanswered_whatsapp() -> BotError {
 /// `learned.toml` is `learned.sales.toml`. Derived even for one listed bot, so adding a second
 /// does not move the first one's rules; ids are unique ignoring case and hold no `.`, so two bots
 /// cannot land on one file.
-pub(crate) fn bot_paths(e: &EvolutionSection, id: &str) -> (String, String) {
+pub fn bot_paths(e: &EvolutionSection, id: &str) -> (String, String) {
     (
         with_bot_id(&e.learned_path, id),
         with_bot_id(&e.ledger_path, id),
@@ -478,7 +478,7 @@ fn with_bot_id(path: &str, id: &str) -> String {
 /// DS-7: config.toml's `[datastore]`, read by `crates/datastore`'s own code
 /// (plan Q12). `None` when the file has no such section. `index_prefix`
 /// defaults to `local`. A failure names the bot `id`.
-pub(crate) fn datastore_of(
+pub fn datastore_of(
     base: &str,
     id: &str,
 ) -> Result<Option<nsdatastore::DatastoreConfig>, BotError> {
@@ -669,7 +669,7 @@ fn validated(
 /// The settings page writes library files, and a module that does not parse
 /// would be refused at the next start rather than at the save — which is the
 /// failure mode the whole "every save must load" rule exists to prevent.
-pub(crate) fn check_module(text: &str) -> Result<usize, String> {
+pub fn check_module(text: &str) -> Result<usize, String> {
     let module: ModuleFile = toml::from_str(text).map_err(|e| e.to_string())?;
     if module.http_components.is_empty() {
         return Err(
@@ -1764,52 +1764,6 @@ mod tests {
         assert_eq!(bots[1].app.llm.emitter.reasoning, None);
         assert_eq!(bots[1].app.llm.emitter.max_tokens, None);
         assert_eq!(bots[0].app.llm.emitter.max_tokens, Some(900));
-    }
-
-    /// S5b: what every bot shares stays on config.toml's account whatever a bot names: the
-    /// store's hosted encoder and the judge read `shared_llm()`. The first bot being the one on
-    /// another provider changes nothing, and neither does the order.
-    #[test]
-    fn a_bot_s_model_leaves_the_store_and_encoder_on_shared_llm() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let text = |first: &str, second: &str| {
-            format!(
-                "{MODEL_BASE}[llm]\nprovider = \"openrouter\"\n\
-                 [llm.emitter]\nmodel = \"shop/default\"\napi_key_env = \"S5B_ENCODER_TEST_KEY\"\n\
-                 [recall]\nencoder = \"remote\"\nembed_model = \"shop/embed\"\n\
-                 rerank_model = \"shop/rerank\"\n\
-                 {first}{second}"
-            )
-        };
-        let mistral = "[[bots]]\nid = \"returns\"\nmodel = \"mistral:mistral-small-latest\"\n";
-        let plain = "[[bots]]\nid = \"plain\"\n";
-        for order in [text(mistral, plain), text(plain, mistral)] {
-            let bots = load_bots(&order, dir.path()).expect("loads");
-            for bot in &bots {
-                let shared = bot
-                    .app
-                    .shared_llm()
-                    .role(crate::config::Role::Emitter)
-                    .expect("resolves");
-                assert_eq!(shared.model, "shop/default", "{}", bot.id);
-                assert_eq!(shared.api_key_env, "S5B_ENCODER_TEST_KEY", "{}", bot.id);
-                assert!(
-                    !shared.base_url_or_default().contains("mistral"),
-                    "{}: {}",
-                    bot.id,
-                    shared.base_url_or_default()
-                );
-                // The encoder itself asks for config.toml's key variable (unset here).
-                let refused = crate::models::remote_encoder(&bot.app)
-                    .err()
-                    .expect("no key in the test environment");
-                assert!(
-                    refused.contains("S5B_ENCODER_TEST_KEY"),
-                    "{}: {refused}",
-                    bot.id
-                );
-            }
-        }
     }
 
     /// S5b: the summarizer follows a bot's model, prefix included, unless config.toml names the

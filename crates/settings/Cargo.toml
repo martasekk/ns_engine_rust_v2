@@ -16,9 +16,11 @@ ns-components-std = { path = "../components-std" }
 ns-datastore = { path = "../datastore" }
 serde = { workspace = true }
 toml = { workspace = true }
+thiserror = { workspace = true }
+serde_json = { workspace = true }
 
 [dev-dependencies]
-serde_json = { workspace = true }
+tempfile = { workspace = true }
 
 [lints]
 workspace = true

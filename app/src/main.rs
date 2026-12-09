@@ -1,13 +1,13 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // shortcut: lint debt, removed crate by crate in Phase 1
 mod admin;
-mod bots;
+#[cfg(test)]
+mod bots_tests;
 mod budget;
 mod cli;
 mod clients;
-use nssettings::config;
+use nssettings::{bots, config, flowlib};
 mod eval;
 mod factory;
-mod flowlib;
 mod grade;
 mod models;
 mod recall_eval;
@@ -19,9 +19,8 @@ pub(crate) use clients::{client_for, env_override};
 
 use config::AppConfig;
 
-/// The one bot a process with no bot set is: `ns-app` on its own is
-/// the bot called `local` (plan §2).
-pub(crate) const DEFAULT_BOT: &str = "local";
+// The one bot a process with no bot set, under the name the rest of `app` knows it by (A2).
+pub(crate) use nssettings::DEFAULT_BOT;
 
 /// What was asked for, in the order it has to be asked in: a subcommand
 /// that answers and stops, `serve`, or the terminal.
