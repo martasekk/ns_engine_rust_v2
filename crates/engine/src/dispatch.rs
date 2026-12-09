@@ -596,8 +596,10 @@ impl Dispatcher {
         let Ok(_all_slots) = self.shared.slots.try_acquire_many(self.n_slots as u32) else {
             return;
         };
-        let parts = self.shared.engine.parts();
-        if let Err(e) = parts.consolidator.run(&*parts.memory).await {
+        // The store itself, not `parts.memory`: that is the per-turn view
+        // which mixes a conversation's facts with its customer's (review M2).
+        let engine = &self.shared.engine;
+        if let Err(e) = engine.parts().consolidator.run(engine.store()).await {
             eprintln!("evolution pass failed: {e}");
         }
         self.shared.turns_since_pass.store(0, Ordering::SeqCst);
