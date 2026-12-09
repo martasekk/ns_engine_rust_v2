@@ -27,7 +27,6 @@ hello_timeout_ms = 5000              # a caller that connects and says nothing
 reply_timeout_ms = 120000            # how long POST /v1/messages waits for a turn
 max_body_bytes = 262144              # a webhook batch is the large case
 origins = ["https://shop.example"]   # browsers allowed to open a window; ["*"] for a widget on customer sites
-seen_path = "ns-webhooks-seen.tsv"   # platform message ids already answered, so a retry is not a second turn
 whatsapp_verify_token_env = "NS_WA_VERIFY_TOKEN"
 
 # The company's signing keys, one set for every web bot; a token's `bot`
@@ -40,6 +39,9 @@ iat_floor = 0
 # process's; the account is the company's. A delivery is routed to a bot by
 # the business number inside its own signed payload, and a customer is
 # their WhatsApp business-scoped user id (`<bot>/whatsapp/CZ.1349...`).
+# A running `ns-app serve` applies a change to this section, to the bots'
+# `whatsapp_numbers`, to `whatsapp_verify_token_env` and to the three keys
+# in .env without a restart; anything else in this file needs one.
 [whatsapp]
 phone_number_id = "123456789012345"
 access_token_env = "NS_WA_TOKEN_ACME"

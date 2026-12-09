@@ -49,8 +49,9 @@ rather than a process that will not start next time. It binds loopback only,
 with no flag to say otherwise: it edits credentials and has no TLS. Forward a
 port if you need it from elsewhere.
 
-Changes land in the files; a running `ns-app serve` is not reconfigured under
-itself, so restart it to pick them up.
+Changes land in the files. A running `ns-app serve` picks up a WhatsApp change by itself (the
+account, the three WhatsApp keys, the verification variable, a bot's numbers; section 5), and the
+page says so when you save one. Everything else needs a restart of `ns-app serve`.
 
 The rest of this section is the same setup done by hand, which is also what
 the page writes.
@@ -307,14 +308,16 @@ seconds later. Three things follow, and each is handled at the edge:
    secret. The bot is then taken from the business number id *inside that
    verified payload*, never from a header, a query
    parameter or anything the sender chose.
-2. **A retry must not run the turn twice.** Platforms retry anything they did
-   not get a `200` for (Meta, for up to seven days) and may batch several
-   messages into one delivery. Message ids are remembered in
-   `[http] seen_path`, so a redelivery after a restart is still a redelivery.
-   A batch is sorted by platform timestamp before anything is enqueued.
+2. **A retry must not run the turn twice, and a restart must not lose a
+   message.** Platforms retry anything they did not get a `200` for (Meta, for
+   up to seven days) and may batch several messages into one delivery. Every
+   message is stored in the store's inbox (`ns.sqlite`) before the `200`, so
+   a redelivery is recognised by its message id, also after a restart. A
+   batch is sorted by platform timestamp before it is stored. One pump per
+   bot takes the messages from the inbox to the bot's queue, in order.
 3. **There is no socket to reply on.** The way back is a task holding a hub
-   sink and calling the platform's API with the account's access token,
-   retried three times and then logged.
+   sink and calling the platform's API with the access token as it is at that
+   moment, retried three times and then logged.
 
 ### WhatsApp, end to end
 
@@ -323,14 +326,12 @@ seconds later. Three things follow, and each is handled at the edge:
 [http]
 listen = "127.0.0.1:8787"
 whatsapp_verify_token_env = "NS_WA_VERIFY_TOKEN"
-seen_path = "ns-webhooks-seen.tsv"
 
 # the account's secrets, one [whatsapp] for every bot; with [[bots]],
 # phone_number_id is left out (startup refuses it there)
 [whatsapp]
 access_token_env = "NS_WA_TOKEN"
 app_secret_env   = "NS_WA_SECRET"
-session_salt_env = "NS_WA_SALT"
 
 # each business number belongs to the bot that lists it
 [[bots]]
@@ -346,11 +347,38 @@ whatsapp_numbers = ["123456789012346"]
 With no `[[bots]]`, `[whatsapp] phone_number_id` is the number of the one bot `local`, as before.
 
 Until the account is finished — a secret or the verification token unset, no
-`whatsapp_verify_token_env`, no `[http] listen` — `ns-app serve` still starts: every other way
-in serves, the webhook stays closed, and the start says what is missing. Before Meta has
-verified the webhook it delivers nothing, so nothing is lost meanwhile. An account Meta already
-delivers to is different: while the webhook is closed each delivery is refused with 404 and not
-logged; Meta retries for a limited time and then drops it. Finish the setup and restart promptly. A number two bots claim, or numbers with no `[whatsapp]` section, still stop the start.
+`whatsapp_verify_token_env` — `ns-app serve` still starts: every other way in serves, the
+webhook stays closed, and the start says what is missing. Before Meta has verified the webhook
+it delivers nothing, so nothing is lost meanwhile. An account Meta already delivers to is
+different: while the webhook is closed each delivery is refused with 404, logged the first time
+and then counted once a minute; Meta retries for a limited time and then drops it. Finish the
+setup promptly. A number two bots claim, or numbers with no `[whatsapp]` section, still stop the
+start. Without `[http] listen` there is no endpoint at all.
+
+**Changes without a restart.** A running `ns-app serve` watches the folder it was started in. When
+`config.toml` or `.env` changes there, it reads them again about a third of a second later and
+opens, closes or updates the webhook to match:
+
+- a verification token, secret or access token set, changed or removed in `.env`;
+- the `[whatsapp]` account, or `whatsapp_verify_token_env`, changed in `config.toml`;
+- a number added to a bot, moved to another bot, or taken away (the last number taken away
+  closes the webhook).
+
+A conversation that is already open sends its next reply with the new access token. Each change
+is logged, without any key's value, followed by "anything else changed in config.toml waits for
+a restart": only the WhatsApp parts are applied. A file that does not load (half saved, or a
+number claimed twice) is not applied; serve keeps what it has and logs the reason once. Two
+limits:
+
+- A variable exported before serve started wins over `.env` and is never read again; serve
+  names such WhatsApp variables when it starts. Under systemd's `EnvironmentFile=` every
+  variable is exported, so a key change there needs a restart.
+- A number listed under a bot this process does not run is left out and logged, until a restart
+  that runs the bot.
+
+Serve logs `watching <folder>` when it starts. File changes are not reported on some network
+and container mounts; there a change is applied only by a restart, and a restart always
+applies everything.
 
 Point Meta at `https://<your host>/hooks/whatsapp`. It will `GET` it once
 with `hub.challenge`, which is answered only if `hub.verify_token` matches;
@@ -360,12 +388,25 @@ Bots on one endpoint are separated by the business number inside the signed
 payload: each number reaches the bot that lists it, and a number two bots
 list is refused at startup, naming both.
 
-**A phone number never becomes a session id.** The subject is
-`HMAC(the account's salt, customer id)`, so the id the engine sees, stores
-facts under and writes into its log is opaque. The account has one salt, so a customer
-writing to the sales number and to the returns number is one subject, and the two bots
-share that customer's facts. The number itself exists only in the
-reply path, in memory, while the conversation is live.
+**A customer is their WhatsApp user id.** Meta gives every customer a business-scoped user id
+(`from_user_id`, for example `CZ.13491208655302741918`) and sends it with every message, even
+when it leaves the phone number out. The session is `<bot>/whatsapp/<that id>`, and facts are
+filed under `whatsapp/<that id>`, so a customer writing to the sales number and to the returns
+number is one customer, and the two bots share what they learned about them. Only when a
+delivery carries no such id is the number the customer. A message with neither is skipped and
+logged, and the rest of its delivery is taken. The number, when Meta sends it, is kept beside the
+message in the inbox, and a reply goes to it; with no number the reply goes to the id. Log lines
+show a number or an id only by its last four characters.
+
+**Nothing a customer sends is lost.** A message is in the inbox before Meta gets its `200`. If
+serve stops before the bot answered, the message is answered after the restart. If it stops
+after the bot answered but before the reply reached Meta, the saved reply is sent after the
+restart and the turn is not run again. One limit: a reply sent again this way is its text only,
+so choices it drew as numbered lines are not drawn again. A turn that had already acted (a tool
+ran) but saved no reply is not run again; serve logs it. Answered messages are deleted from the
+inbox after seven days. A message whose turn failed three times, or that waited more than 24
+hours, is given up, kept and logged. `[http] seen_path`, the file older versions kept answered
+ids in, is read once into an empty inbox when serve starts, and can be deleted after that.
 
 **The send window.** Meta allows free-form business messages only inside a
 window after the customer's last message (24 hours at the time of writing);
@@ -400,7 +441,6 @@ hello_timeout_ms = 5000
 reply_timeout_ms = 120000
 max_body_bytes = 262144
 origins = ["https://shop.example"]   # or ["*"]
-seen_path = "ns-webhooks-seen.tsv"
 whatsapp_verify_token_env = "NS_WA_VERIFY_TOKEN"
 
 [auth]                        # shared by every [[bots]] entry

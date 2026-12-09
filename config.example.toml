@@ -413,7 +413,8 @@ recall_sessions = 3
 # `ns-app serve` — who may connect, and how: `[serve]` (the socket),
 # `[http]` (chat windows, one-shot requests, platform webhooks) and
 # `[whatsapp]` (the account's secrets, shared by every bot; each bot lists its
-# own `whatsapp_numbers`). None of it is read by
+# own `whatsapp_numbers`; a running serve applies a WhatsApp change without a
+# restart). None of it is read by
 # the CLI, so it lives beside a worked client of each kind rather than here:
 # crates/channel-http/examples/serve-config.toml, explained in
 # docs/connecting-clients.md.

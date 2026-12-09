@@ -231,11 +231,57 @@ function fieldShown(field) {
   return true;
 }
 
+// What a running `ns-app serve` reads again by itself when config.toml changes (WhatsApp plan W4):
+// the WhatsApp account, the verification variable and a bot's numbers. Everything else waits for
+// a restart. The same paths name the three WhatsApp keys in the vault's references.
+const LIVE = new Set(["whatsapp.phone_number_id", "whatsapp.access_token_env",
+  "whatsapp.app_secret_env", "http.whatsapp_verify_token_env", "whatsapp_numbers"]);
+const PICKED_UP = "a running ns-app serve picks this up at once";
+
+// A value as the form draws it, so a saved value and a collected one compare: a list as its
+// lines, an unset flag as its default.
+function asDrawn(field, value) {
+  if (field.kind === "flag") {
+    return String(value === true || ((value === null || value === undefined) && field.default === "on"));
+  }
+  if (Array.isArray(value)) return value.join("\n");
+  return value === null || value === undefined ? "" : String(value).trim();
+}
+
+// What a save says about when it takes effect, from the fields it changed.
+function takesEffect(section, values) {
+  const saved = valuesFor(section);
+  const changed = section.fields
+    .filter((f) => f.path in values && asDrawn(f, values[f.path]) !== asDrawn(f, saved[f.path]))
+    .map((f) => f.path);
+  const live = changed.filter((path) => LIVE.has(path));
+  if (live.length && live.length === changed.length) return PICKED_UP + ".";
+  if (live.length) {
+    return "a running ns-app serve picks up the WhatsApp change at once; restart ns-app for the rest.";
+  }
+  return "restart ns-app for it to take effect.";
+}
+
+// True for a variable config.toml names as one of the three WhatsApp keys.
+function isWhatsAppKey(name) {
+  const known = vaultEntry(name);
+  return !!known && (known.referenced_by || []).some((r) => LIVE.has(r.path));
+}
+
+// What a saved key says: a WhatsApp key is read again by a running serve, unless it was exported
+// before serve started (serve names those when it starts).
+function keySaved(name) {
+  return isWhatsAppKey(name)
+    ? "Saved to the vault — " + PICKED_UP + ", unless it was exported before serve started."
+    : "Saved to the vault.";
+}
+
 async function saveValues(section, values, key) {
+  const when = takesEffect(section, values);
   const out = isBotSection(section)
     ? await api("/api/settings", { bot: chosenBot, values })
     : await api("/api/settings", { values });
-  await reloadSaying(key, "Saved to " + out.saved + " — restart ns-app for it to take effect.");
+  await reloadSaying(key, "Saved to " + out.saved + " — " + when);
 }
 
 // One section with its own Save, into config.toml. Inside a connector card it is a part of the
@@ -439,7 +485,7 @@ function keySetter(name, what) {
     try {
       await api("/api/secret", { name, value: input.value });
       input.value = "";
-      await reloadSaying(key, "Saved to the vault.");
+      await reloadSaying(key, keySaved(name));
     } catch (e) { msg.className = "msg bad"; msg.textContent = e.message; }
   };
   input.addEventListener("keydown", (e) => { if (e.key === "Enter") save(); });
@@ -626,14 +672,15 @@ function keysTab() {
   const entries = state.vault || [];
   const rows = entries.map((s) => {
     const input = el("input", { type: "password", placeholder: s.set ? "replace it" : "paste the value" });
-    const msg = el("span", { class: "msg" });
+    const key = "vault:" + s.name;
+    const msg = savedLine(key);
     const save = async () => {
       if (!input.value) return;
       msg.className = "msg"; msg.textContent = "Saving…";
       try {
         await api("/api/secret", { name: s.name, value: input.value });
         input.value = "";
-        await load();
+        await reloadSaying(key, keySaved(s.name));
       } catch (e) { msg.className = "msg bad"; msg.textContent = e.message; }
     };
     input.addEventListener("keydown", (e) => { if (e.key === "Enter") save(); });

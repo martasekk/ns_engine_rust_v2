@@ -26,9 +26,16 @@
 //! to its own API some seconds later. Three consequences, each handled in
 //! [`hooks`]: the sender's id is an identifier and not a credential, so what
 //! is verified is a signature over the raw bytes; a retry must not run the
-//! turn twice, so message ids are remembered across restarts ([`seen`]); and
+//! turn twice and a restart must not lose a message, so every message is
+//! stored in the inbox before the `200` and recognised by its id there, and
+//! one pump per bot takes it from the inbox to its queue ([`pump`]); and
 //! there is no socket to reply on, so the way back is a task holding a hub
-//! sink and calling the platform's API.
+//! sink and calling the platform's API with the adapter of that moment.
+//!
+//! A [`PlatformEndpoint`] is made once per process and opens, closes or
+//! takes a new adapter while it runs, so `ns-app serve` applies a WhatsApp
+//! change without a restart and never has two endpoints answering one
+//! conversation.
 //!
 //! # What is deliberately not here
 //!
