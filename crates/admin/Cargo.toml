@@ -16,6 +16,7 @@ ns-datastore = { path = "../datastore" }
 tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+toml = { workspace = true }
 toml_edit = { workspace = true }
 thiserror = { workspace = true }
 async-trait = { workspace = true }

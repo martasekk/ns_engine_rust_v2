@@ -220,39 +220,6 @@ impl std::fmt::Display for BotError {
 
 impl std::error::Error for BotError {}
 
-/// A `[[bots]]` entry's `model` over config.toml's `[llm]` (S5b).
-///
-/// It replaces `[llm.emitter] model`, so the summarizer follows it unless `[llm.summarizer]`
-/// names its own. A `provider:` prefix naming another provider than config.toml's emitter
-/// resolves to also clears what belongs to the provider left behind, as `NS_PROVIDER` does: the
-/// emitter's `base_url`, `api_key_env` and shape, and the same of a summarizer that follows it.
-/// The prefix then picks the endpoint and the key variable.
-// shortcut: a bot's model keeps config.toml's emitter shape; upgrade when two bots need different shapes.
-pub fn apply_bot_model(llm: &mut crate::config::LlmConfig, model: &str) {
-    if let (Some(wanted), _) = nsllm::provider::split_model(model) {
-        let current = llm
-            .role(crate::config::Role::Emitter)
-            .ok()
-            .and_then(|t| nsllm::provider::for_base_url(t.base_url_or_default()));
-        if !matches!(current, Some(c) if c.name == wanted.name) {
-            let follows = llm.summarizer.model.is_none();
-            let mut roles = vec![&mut llm.emitter];
-            if follows {
-                roles.push(&mut llm.summarizer);
-            }
-            for s in roles {
-                s.base_url = None;
-                s.api_key_env = None;
-                s.reasoning = None;
-                s.max_tokens = None;
-                s.sampling = None;
-                s.thinking = None;
-            }
-        }
-    }
-    llm.emitter.model = Some(model.to_string());
-}
-
 /// Every bot `config.toml` configures (S3), in the order it lists them.
 ///
 /// No `[[bots]]`, or `bots = []`, is one bot `local` from the file alone, with today's

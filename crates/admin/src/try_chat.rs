@@ -2,8 +2,8 @@
 //! turns against a made-up shop. Each chat has its own in-memory store and its own copy of the sample
 //! shop, and the sample shop's three tools are the only tools it has. It never builds a bot's
 //! configured tools, so it cannot reach a real shop or anything else the config names. The model is
-//! the bot's emitter (`config.toml` with the bot's own `model`) when the page names a bot with
-//! `?bot=`, and config.toml's otherwise.
+//! the bot's emitter (the bot's own config over `config.toml`, as `bots::bot_app` builds it) when
+//! the page names a bot with `?bot=`, and config.toml's otherwise.
 //!
 //! The flow is the one the page sends with each request, saved or not, so an edit can be tried before
 //! it is saved.
@@ -90,8 +90,8 @@ pub struct TryChat<'a> {
 }
 
 impl TryChat<'_> {
-    /// The config the turn's model comes from: `config.toml` with the bot's own `model` laid over
-    /// it, overrides not yet applied.
+    /// The config the turn's model comes from: `config.toml`, or the bot's own config over it
+    /// (`bots::bot_app`), overrides not yet applied.
     pub fn config(&self) -> &AppConfig {
         &self.config
     }
@@ -294,14 +294,15 @@ pub(super) fn rest_flow(root: &Path, bot: Option<&str>) -> Option<String> {
         .filter(|id| !id.trim().is_empty())
 }
 
-/// The config a test chat's model comes from: `config.toml` in the admin's folder, with the named
-/// bot's own `model` (S5b) and `rest_flow` laid over it. The bot's library is not resolved, so a
-/// bot whose flows keep it from starting can still be tried here.
+/// The config a test chat's model comes from: `config.toml` in the admin's folder, or, for a named
+/// bot, that bot's own config as `bots::bot_app` builds it for `ns-app` (its account, model,
+/// `rest_flow` and own sections over Shared's; page plan 3b), refused as `bot_app` refuses it.
+/// The bot's library is not resolved, so a bot whose flows keep it from starting can still be
+/// tried here.
 fn model_config(root: &Path, bot: Option<&str>) -> Result<AppConfig, TryError> {
     // A folder with no config.toml runs on the defaults, as `ns-app` itself does.
     let text = std::fs::read_to_string(root.join("config.toml")).unwrap_or_default();
-    let mut cfg =
-        AppConfig::parse(&text).map_err(|e| TryError::Model(format!("config.toml: {e}")))?;
+    let cfg = AppConfig::parse(&text).map_err(|e| TryError::Model(format!("config.toml: {e}")))?;
     let Some(id) = bot else {
         return Ok(cfg);
     };
@@ -310,21 +311,9 @@ fn model_config(root: &Path, bot: Option<&str>) -> Result<AppConfig, TryError> {
         .iter()
         .find(|b| b.id == id)
         .ok_or_else(|| TryError::Model(format!("config.toml has no [[bots]] entry {id:?}")))?;
-    let model = entry
-        .model
-        .as_deref()
-        .map(str::trim)
-        .filter(|m| !m.is_empty())
-        .map(str::to_string);
-    if let Some(rest) = entry.rest_flow.clone() {
-        cfg.library.rest_flow = Some(rest);
-    }
-    if let Some(model) = model {
-        let shared = cfg.llm.clone();
-        crate::bots::apply_bot_model(&mut cfg.llm, &model);
-        cfg.shared_llm = Some(shared);
-    }
-    Ok(cfg)
+    let shared: toml::Table = toml::from_str(&text)
+        .map_err(|e: toml::de::Error| TryError::Model(format!("config.toml: {e}")))?;
+    crate::bots::bot_app(&shared, entry).map_err(|e| TryError::Model(e.to_string()))
 }
 
 /// The test chat's endpoints, or None when the request is not one of them. Called after the token check.
@@ -1142,6 +1131,85 @@ mod tests {
         };
         assert_eq!(model_of(Some("acme")), "acme-model");
         assert_eq!(model_of(None), "base-model");
+    }
+
+    /// S1 (F4). The test chat's config for a bot on its own provider account and key is that
+    /// account's: its provider's endpoint, its key variable and its model, not Shared's.
+    #[test]
+    fn the_test_chat_of_a_bot_with_its_own_account_uses_its_provider_and_key() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[llm.emitter]
+model = \"base-model\"
+             [[bots]]
+id = \"sales\"
+model = \"mistral-small\"
+             [bots.llm]
+provider = \"mistral\"
+api_key_env = \"NS_BOT_SALES_LLM_KEY\"
+",
+        )
+        .unwrap();
+        let cfg = model_config(dir.path(), Some("sales")).expect("a config");
+        let emitter = cfg.llm.role(Role::Emitter).expect("an emitter");
+        assert_eq!(emitter.model, "mistral-small");
+        assert_eq!(emitter.base_url.as_deref(), Some("https://api.mistral.ai"));
+        assert_eq!(emitter.api_key_env, "NS_BOT_SALES_LLM_KEY");
+    }
+
+    /// S1 (F4). A bot's own `[memory]` reaches its test chat's config.
+    #[test]
+    fn the_test_chat_of_a_bot_takes_its_own_memory_window() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[memory]
+window_turns = 9
+             [[bots]]
+id = \"sales\"
+[bots.memory]
+window_turns = 3
+             [[bots]]
+id = \"returns\"
+",
+        )
+        .unwrap();
+        let window = |bot| {
+            model_config(dir.path(), Some(bot))
+                .expect("a config")
+                .memory
+                .window_turns
+        };
+        assert_eq!(window("sales"), 3);
+        assert_eq!(window("returns"), 9);
+    }
+
+    /// S1 (F4). A bot with no keys of its own is tried on Shared's provider and key, as before.
+    #[test]
+    fn the_test_chat_of_a_bot_without_its_own_keys_uses_shared_s() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[llm]
+provider = \"mistral\"
+api_key_env = \"SHARED_KEY\"
+             [llm.emitter]
+model = \"base-model\"
+             [[bots]]
+id = \"sales\"
+model = \"sales-model\"
+",
+        )
+        .unwrap();
+        let shared = model_config(dir.path(), None).expect("a config");
+        let shared = shared.llm.role(Role::Emitter).expect("an emitter");
+        let cfg = model_config(dir.path(), Some("sales")).expect("a config");
+        let emitter = cfg.llm.role(Role::Emitter).expect("an emitter");
+        assert_eq!(emitter.model, "sales-model");
+        assert_eq!(emitter.base_url, shared.base_url);
+        assert_eq!(emitter.api_key_env, "SHARED_KEY");
+        assert_eq!(emitter.api_key_env, shared.api_key_env);
     }
 
     /// S5d. A bot's own `rest_flow` beats `[library] rest_flow`; a bot without one takes the
