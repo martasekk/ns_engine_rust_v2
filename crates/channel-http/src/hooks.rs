@@ -67,7 +67,9 @@ pub struct PlatformEndpoint {
     pub(crate) inbox: Arc<dyn Inbox>,
     /// One entry per conversation with a reply path open.
     open: Mutex<HashMap<SessionId, ReplyPath>>,
-    /// The wakeup of each bot's pump, made by `start`.
+    /// The wakeup of each bot's pump, made by `start`, and the pump's
+    /// identity: `stop` takes it out, and so does the pump when it ends, if
+    /// the entry is still its own.
     pub(crate) pumps: Mutex<HashMap<String, Arc<Notify>>>,
     /// Set once `start` has started the daily trim, so it runs once.
     pub(crate) trimming: AtomicBool,

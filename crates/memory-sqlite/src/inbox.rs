@@ -147,6 +147,8 @@ const TRIM: &str = "DELETE FROM inbox WHERE state = ?1 AND received < ?2";
 
 const REQUEUE: &str = "UPDATE inbox SET state = ?1 WHERE state = ?2";
 
+const REQUEUE_FOR: &str = "UPDATE inbox SET state = ?1 WHERE state = ?2 AND bot = ?3";
+
 const ANY: &str = "SELECT EXISTS (SELECT 1 FROM inbox)";
 
 /// One row as stored.
@@ -461,6 +463,20 @@ impl SqliteStore {
         let conn = self.conn.lock().await;
         conn.execute(REQUEUE, [State::Waiting.as_str(), State::Queued.as_str()])
             .map_err(io_err)
+    }
+
+    /// What [`requeue_inbox`](Self::requeue_inbox) does, for one bot's rows
+    /// only, on every platform: the rows handed to `bot` and not finished go
+    /// back to waiting, and another bot's rows are left as they are, so a
+    /// row in flight for a running bot is not handed out twice. For a bot
+    /// (re)added while serve runs, before its pumps start. Returns how many.
+    pub async fn requeue_inbox_for(&self, bot: &str) -> Result<usize, StoreError> {
+        let conn = self.conn.lock().await;
+        conn.execute(
+            REQUEUE_FOR,
+            rusqlite::params![State::Waiting.as_str(), State::Queued.as_str(), bot],
+        )
+        .map_err(io_err)
     }
 
     /// Stores `(bot, message_id)` pairs of `platform` as done rows, so the
@@ -1157,6 +1173,56 @@ mod tests {
         assert_eq!(state(&store, id).await, (State::Queued, None));
         assert_eq!(dump.requeue_inbox().await.unwrap(), 1);
         assert_eq!(ids(&store).await, [id]);
+    }
+
+    /// A row handed to `sales` and the same for `returns`, both in flight.
+    async fn two_bots_in_flight(store: &SqliteStore) -> (InboxRowId, InboxRowId) {
+        let returns = InboxMessage {
+            bot: "returns".into(),
+            ..msg("r1", "hi")
+        };
+        store
+            .receive(&[msg("s1", "hi"), returns], NOW)
+            .await
+            .unwrap();
+        let sales = ids(store).await[0];
+        let other = store
+            .waiting("whatsapp", "returns", None, 10)
+            .await
+            .unwrap()[0]
+            .id;
+        let sid = SessionId("returns/whatsapp/420777123456".into());
+        store.claim(sales, &Log::new().sid, NOW).await.unwrap();
+        store.claim(other, &sid, NOW).await.unwrap();
+        (sales, other)
+    }
+
+    /// M2. A re-added bot's rows handed over before it was removed wait
+    /// again, so its new pump reads them.
+    #[tokio::test]
+    async fn requeue_for_a_bot_puts_its_handed_over_row_back_to_waiting() {
+        let dir = tempfile::tempdir().expect("a dir");
+        let store = open(&dir.path().join("t.sqlite"));
+        let (sales, _) = two_bots_in_flight(&store).await;
+        assert_eq!(store.requeue_inbox_for("sales").await.unwrap(), 1);
+        assert_eq!(state(&store, sales).await, (State::Waiting, None));
+        assert_eq!(ids(&store).await, [sales]);
+    }
+
+    /// M2. Another bot's row in flight stays handed over: its pump has read
+    /// past it and would never read it again.
+    #[tokio::test]
+    async fn requeue_for_a_bot_leaves_another_bot_s_handed_over_row_alone() {
+        let dir = tempfile::tempdir().expect("a dir");
+        let store = open(&dir.path().join("t.sqlite"));
+        let (_, other) = two_bots_in_flight(&store).await;
+        store.requeue_inbox_for("sales").await.unwrap();
+        assert_eq!(state(&store, other).await, (State::Queued, None));
+        assert!(store
+            .waiting("whatsapp", "returns", None, 10)
+            .await
+            .unwrap()
+            .is_empty());
     }
 
     /// A store file from before W0c has an inbox with no `phone` column.
