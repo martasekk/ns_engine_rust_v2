@@ -21,12 +21,19 @@
 //! - **Secrets**: the page writes `.env` only ([`SecretsMode::FileOnly`]); serve reads a bot's own
 //!   keys from the file as it is now, and only a variable exported before the start counts as
 //!   exported on the page.
+//!
+//! Page plan 3j: the page's conversations and customers are read from serve's one store, and its
+//! open windows counted in serve's hub, once the bots run ([`ControlPlane::show_store`]); before
+//! that, and while the page serves alone, each view is a `503` saying why.
 
 use super::runtimes::{BotOutcome, OnRefusal, Reconciler, Started};
 use super::watch::{BotsPass, PassReport, Passes, PATIENCE};
 use crate::admin::secrets;
 use crate::bots::BotConfig;
-use nsadmin::{Applied, BotApplied, ControlHooks, LiveState, Saved, SecretsMode};
+use nsadmin::{Applied, BotApplied, ControlHooks, LiveState, Saved, SecretsMode, StoreViews};
+use nschannel_hub::Hub;
+use nscore::SessionId;
+use nsmemory_sqlite::SqliteStore;
 use nssettings::diff::BotId;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -188,6 +195,12 @@ impl ControlPlane {
         }
     }
 
+    /// The page's views read `sqlite`, the store every bot runs on, and count open windows in
+    /// `hub` (page plan 3j). Called once the bots run.
+    pub(super) fn show_store(&self, sqlite: Arc<SqliteStore>, hub: Arc<Hub>) {
+        self.hooks.show(sqlite, hub);
+    }
+
     /// The bots run: from here a save is applied by the watch's pass (`passes`; `None` when the
     /// watch could not start), and the page's live view reads `reconciler`. The saves that
     /// fixed the start are told `started`.
@@ -249,7 +262,24 @@ pub(super) struct ServeHooks {
     mode: Mutex<Mode>,
     /// Where a save made while the page serves alone is a new try at the start.
     fixes: mpsc::Sender<Fix>,
+    /// What the page's views read, once serve shows it ([`ServeHooks::show`]). A std lock, held
+    /// only to read or replace it, never across `.await`.
+    views: Mutex<Option<Views>>,
 }
+
+/// The store the page's views read, and the hub whose windows they count (page plan 3j).
+#[derive(Clone)]
+struct Views {
+    store: StoreViews,
+    hub: Arc<Hub>,
+}
+
+/// The views' answer while the page serves alone.
+const PAGE_ONLY: &str = "no conversations to show: serve's start failed, so the page serves \
+                         alone; a save that fixes the error starts the bots";
+
+/// The views' answer before the bots run.
+const NOT_YET: &str = "no conversations to show yet: serve is starting its bots";
 
 /// Where serve is.
 enum Mode {
@@ -280,6 +310,7 @@ impl ServeHooks {
         let hooks = Arc::new(Self {
             mode: Mutex::new(Mode::Starting),
             fixes,
+            views: Mutex::new(None),
         });
         (hooks, received)
     }
@@ -287,6 +318,29 @@ impl ServeHooks {
     /// The bots run: a save is applied by `passes`, and `reconciler` says what runs.
     pub(super) fn serve(&self, reconciler: Reconciler, passes: Option<Passes>) {
         self.set(Mode::Serving { reconciler, passes });
+    }
+
+    /// The page's views read `sqlite` and count windows in `hub` from now on, except while the
+    /// page serves alone.
+    pub(super) fn show(&self, sqlite: Arc<SqliteStore>, hub: Arc<Hub>) {
+        let store = StoreViews {
+            index: sqlite.clone(),
+            memory: sqlite,
+        };
+        *self.views.lock().unwrap_or_else(|p| p.into_inner()) = Some(Views { store, hub });
+    }
+
+    /// What the views read now: none while the page serves alone, whatever was shown before,
+    /// else what [`ServeHooks::show`] gave.
+    fn views(&self) -> Result<Views, &'static str> {
+        if matches!(&*self.mode(), Mode::PageOnly { .. }) {
+            return Err(PAGE_ONLY);
+        }
+        self.views
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+            .ok_or(NOT_YET)
     }
 
     fn set(&self, mode: Mode) {
@@ -358,6 +412,16 @@ impl ControlHooks for ServeHooks {
     fn secrets(&self) -> SecretsMode {
         SecretsMode::FileOnly
     }
+
+    fn store(&self) -> Result<StoreViews, String> {
+        self.views()
+            .map(|views| views.store)
+            .map_err(str::to_string)
+    }
+
+    fn windows(&self, sessions: &[SessionId]) -> Option<Vec<usize>> {
+        self.views().ok().map(|views| views.hub.holders(sessions))
+    }
 }
 
 /// A save serve could not apply because it is stopping.
@@ -419,3 +483,6 @@ pub(super) fn started_applied(set: &[BotConfig], started: &Started) -> Applied {
         needs_restart: Vec::new(),
     }
 }
+
+#[cfg(test)]
+mod tests;

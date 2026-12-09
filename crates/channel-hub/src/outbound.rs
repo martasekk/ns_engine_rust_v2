@@ -130,6 +130,19 @@ impl Hub {
         )
     }
 
+    /// How many sinks hold each of `sessions` now, in that order: 0 for one
+    /// nobody holds (page plan 3j). A sink is a chat window or socket, or a
+    /// platform's reply path (WhatsApp and Telegram keep one for an hour
+    /// after their customer last wrote); which of those a count means is
+    /// the reader's to tell by the session's channel. One lock, once.
+    pub fn holders(&self, sessions: &[SessionId]) -> Vec<usize> {
+        let sinks = self.sinks();
+        sessions
+            .iter()
+            .map(|session| sinks.get(session).map_or(0, Vec::len))
+            .collect()
+    }
+
     /// Ends every window holding `session` and keeps any other from
     /// attaching to it again, for a conversation its customer closed
     /// (conversations plan 3e, Q13). Each sink is dropped, so each window's
@@ -310,6 +323,29 @@ mod tests {
         );
         assert!(hub.sinks().get(&c1).is_none(), "no entry was made");
         assert_eq!(deliver(&hub, &c1, Arc::new(Outgoing::text("late"))), 0);
+    }
+
+    /// Page plan 3j: the page's count of open windows is each session's
+    /// sinks now, in the order asked, 0 for one nobody holds; a window that
+    /// leaves is no longer counted.
+    #[tokio::test]
+    async fn holders_counts_each_session_s_sinks_in_the_order_asked() {
+        let hub = Hub::new();
+        let _open = hub.ingress();
+        let c1 = SessionId("acme/web/u1/c1".into());
+        let c2 = SessionId("acme/web/u1/c2".into());
+        let nobody = SessionId("acme/web/u2".into());
+        let (first, _a) = hub.attach(&c1);
+        let (_second, _b) = hub.attach(&c1);
+        let (_other, _c) = hub.attach(&c2);
+
+        assert_eq!(
+            hub.holders(&[nobody.clone(), c1.clone(), c2.clone()]),
+            [0, 2, 1]
+        );
+        drop(first);
+        assert_eq!(hub.holders(&[c1, c2, nobody]), [1, 1, 0]);
+        assert!(hub.holders(&[]).is_empty());
     }
 
     /// K5b, hazard 7: a window's handle dropped after its session was

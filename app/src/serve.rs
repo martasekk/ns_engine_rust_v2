@@ -483,6 +483,8 @@ async fn serve_shard(
         shared_keys,
     };
     let passes = watch_files(platforms, bots_watch, from_env_file, running);
+    // The page's conversations and customers from here on (page plan 3j).
+    control.show_store(sqlite.clone(), hub.clone());
     control.serving(live, passes, started_applied);
     println!(
         "serving {ids} on {addr} — one session per connection, facts kept per customer and shared by the bots  ·  \
