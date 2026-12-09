@@ -463,6 +463,37 @@ mod tests {
         async fn trim(&self, _: Timestamp) -> Result<usize, StoreError> {
             Ok(0)
         }
+
+        /// Waiting until claimed, then running: this double ends no row.
+        async fn outcome(
+            &self,
+            platform: &str,
+            message_id: &str,
+        ) -> Result<Option<nscore::Outcome>, StoreError> {
+            Ok(self
+                .rows
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(r, _)| {
+                    matches!(&r.message.from, InboxFrom::Platform { platform: p, .. } if p == platform)
+                        && r.message.message_id == message_id
+                })
+                .map(|(_, taken)| match taken {
+                    true => nscore::Outcome::Running,
+                    false => nscore::Outcome::Waiting,
+                }))
+        }
+
+        /// This double gives no row up, so no reply is undelivered.
+        async fn undelivered(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<Vec<(InboxRowId, String)>, StoreError> {
+            Ok(Vec::new())
+        }
     }
 
     /// An open WhatsApp endpoint whose number 111 reaches acme.

@@ -632,6 +632,13 @@ pub enum Via {
     Tcp,
 }
 
+/// The `platform` word under which the inbox keeps a session's messages
+/// (one-process plan 3f, M5). The session id is their `customer`, so the
+/// rows of one session are one conversation whichever way they came in: pass
+/// this word and the session id to `waiting`, `replied`, `outcome` and
+/// `undelivered`.
+pub const SESSION_PLATFORM: &str = "session";
+
 /// Where an inbox message came from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InboxFrom {
@@ -739,6 +746,22 @@ impl GaveUp {
     }
 }
 
+/// What became of a stored message, for a retry of it (one-process plan Q19).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    /// Stored, not yet handed to its bot.
+    Waiting,
+    /// Handed to its bot, or its saved reply is being sent again.
+    Running,
+    /// Its turn ended with this reply, sent or not. The text only: the log's
+    /// `Replied` holds no elements. Empty when the log does not name the
+    /// reply: a platform row (its session is not stored with it) or a row
+    /// seeded as done.
+    Answered { text: String },
+    /// Not run, and not run again, with no reply on record.
+    GaveUp(GaveUp),
+}
+
 /// How a reply ended at the platform.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Sent {
@@ -787,12 +810,32 @@ pub trait Inbox: Send + Sync {
         text: &str,
         sent: Sent,
     ) -> Result<(), StoreError>;
-    /// The saved reply of a `Claim::Resend` row was sent or abandoned.
+    /// The saved reply of a `Claim::Resend` row was sent or abandoned; or
+    /// the reply of a row `undelivered` listed was sent (`Delivered` makes it
+    /// done, `Abandoned` leaves it as it was).
     async fn settle(&self, row: InboxRowId, sent: Sent) -> Result<(), StoreError>;
-    /// Deletes done rows received before `done_before`. Rows given up are
-    /// kept: they can be the only copy of what the customer wrote. Returns
-    /// how many went.
+    /// Deletes done rows received before `done_before`, and session rows
+    /// given up with their turn on record received before it (the log holds
+    /// what the person wrote). Other rows given up are kept: they can be the
+    /// only copy of what the customer wrote. Returns how many went.
     async fn trim(&self, done_before: Timestamp) -> Result<usize, StoreError>;
+    /// What became of the message stored as `(platform, message_id)`, or
+    /// `None` when no such message is stored.
+    async fn outcome(
+        &self,
+        platform: &str,
+        message_id: &str,
+    ) -> Result<Option<Outcome>, StoreError>;
+    /// The replies of a conversation that nobody saw (its rows given up as
+    /// `ReplyNotDelivered`), oldest first, each with its row, so the caller
+    /// can `settle` it once sent. Text only. Only a session's rows name the
+    /// log their reply is in, so a platform's conversation gives none.
+    async fn undelivered(
+        &self,
+        platform: &str,
+        bot: &str,
+        customer: &str,
+    ) -> Result<Vec<(InboxRowId, String)>, StoreError>;
 }
 
 #[cfg(test)]
