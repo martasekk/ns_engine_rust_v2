@@ -43,6 +43,9 @@ struct MemInbox {
     trims: AtomicUsize,
     /// While set, `receive` fails.
     broken: AtomicBool,
+    /// When set, the next `claim` finds its turn already replied with this
+    /// text, never marked (a crash between the two): `Claim::Resend`.
+    resend: Mutex<Option<String>>,
 }
 
 /// The conversation a message is in, as the store keys it.
@@ -168,6 +171,10 @@ impl Inbox for MemInbox {
         }
         kept.state = St::Queued;
         self.claims.lock().unwrap().push(row);
+        if let Some(text) = self.resend.lock().unwrap().take() {
+            kept.reply = Some(text.clone());
+            return Ok(Claim::Resend { text });
+        }
         Ok(Claim::Run)
     }
 
@@ -215,6 +222,10 @@ impl Inbox for MemInbox {
             .ok_or(StoreError::NotFound)?;
         if sent == Sent::Delivered && kept.reply.is_some() {
             kept.state = St::Done;
+        } else if kept.state == St::Queued && kept.reply.is_some() {
+            // A `Claim::Resend` row's saved reply abandoned, as the store
+            // marks it; a listed row abandoned again stays as it was.
+            kept.state = St::GaveUp(GaveUp::ReplyNotDelivered);
         }
         Ok(())
     }
@@ -450,6 +461,54 @@ async fn with_no_window_the_reply_is_abandoned_and_listed_undelivered() {
             .expect("read"),
         [(InboxRowId(1), "nobody saw this".to_string())]
     );
+}
+
+/// S9: after a crash, a row whose turn already replied is not run again: its
+/// saved reply goes to the window once and the row is done.
+#[tokio::test]
+async fn a_saved_reply_goes_to_the_window_once_and_its_row_is_done() {
+    let inbox = MemInbox::new();
+    let (hub, _ingress, acme) = hub_with(&inbox);
+    let (_window, mut replies) = hub.attach(&u1());
+    stored(&hub, Via::Web, &u1(), "hello").await;
+    *inbox.resend.lock().unwrap() = Some("saved reply".into());
+    assert!(hub.start_session_pump("acme"));
+
+    until("the row done", || inbox.states() == [St::Done]).await;
+    assert_eq!(
+        replies.try_recv().map(|o| o.reply.text.clone()).ok(),
+        Some("saved reply".to_string())
+    );
+    assert!(replies.try_recv().is_err(), "sent once");
+    // The turn did not run: the next message is what the queue gives first.
+    stored(&hub, Via::Web, &u1(), "again").await;
+    assert_eq!(next(&acme).await.text, "again");
+}
+
+/// S9: with no window, the saved reply is settled abandoned, and the next
+/// window to attach is given it.
+#[tokio::test]
+async fn with_no_window_a_saved_reply_is_abandoned_and_given_to_the_next_window() {
+    let inbox = MemInbox::new();
+    let (hub, _ingress, _acme) = hub_with(&inbox);
+    stored(&hub, Via::Http, &u1(), "hello").await;
+    *inbox.resend.lock().unwrap() = Some("saved reply".into());
+    assert!(hub.start_session_pump("acme"));
+
+    until("the row abandoned", || {
+        inbox.states() == [St::GaveUp(GaveUp::ReplyNotDelivered)]
+    })
+    .await;
+    let (window, _replies) = hub.attach(&u1());
+    assert_eq!(
+        window.missed_replies("acme").await.expect("read"),
+        [(InboxRowId(1), "saved reply".to_string())]
+    );
+    window
+        .replayed(InboxRowId(1), Sent::Delivered)
+        .await
+        .expect("reported");
+    assert_eq!(inbox.states(), [St::Done]);
 }
 
 /// A "Said" line goes out through `send` and marks no row: the inbox is not

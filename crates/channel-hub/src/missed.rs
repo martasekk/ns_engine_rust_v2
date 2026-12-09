@@ -20,8 +20,8 @@
 //!   reading at the same moment skips it. A claim goes with the sink.
 //! - **A read racing a report.** A claim is let go when the row is reported
 //!   done; a read that started before that report and claims after it would
-//!   list a row already done. Each report counts, and such a read reads
-//!   again.
+//!   list a row already done. Each report counts on its session, and such
+//!   a read of that session reads again.
 //!
 //! No lock is held across an await: the counts and claims are std maps
 //! touched between awaits, and waiting is on a [`Notify`](tokio::sync::Notify).
@@ -38,12 +38,61 @@ use crate::outbound::SinkHandle;
 /// undelivered for the next window.
 const READ_AGAIN: usize = 16;
 
-/// Which sink each listed row is claimed for, and how many listed rows were
-/// reported done so far.
+/// Which sink each listed row is claimed for, and, per session being read,
+/// how many reads are in flight and how many rows were reported done since
+/// the first of them started.
 #[derive(Default)]
 pub(crate) struct Claims {
     by_row: HashMap<InboxRowId, u64>,
+    reading: HashMap<SessionId, Reads>,
+}
+
+/// One session's reads of missed replies in flight, and the reports that
+/// landed on it meanwhile. A report on another session cannot change this
+/// session's rows, so it is not counted here. The entry goes when its last
+/// read ends, so the map holds only sessions being read: a report with no
+/// read in flight has no read to start again.
+#[derive(Default)]
+struct Reads {
+    in_flight: usize,
     reported: u64,
+}
+
+/// One read of a session's missed replies, counted from its first read of
+/// the inbox until it returns, is cancelled or fails.
+struct Reading<'a> {
+    hub: &'a Hub,
+    session: &'a SessionId,
+}
+
+impl<'a> Reading<'a> {
+    fn start(hub: &'a Hub, session: &'a SessionId) -> Self {
+        hub.claims()
+            .reading
+            .entry(session.clone())
+            .or_default()
+            .in_flight += 1;
+        Reading { hub, session }
+    }
+}
+
+impl Drop for Reading<'_> {
+    fn drop(&mut self) {
+        let mut claims = self.hub.claims();
+        if let Some(reads) = claims.reading.get_mut(self.session) {
+            reads.in_flight = reads.in_flight.saturating_sub(1);
+            if reads.in_flight == 0 {
+                claims.reading.remove(self.session);
+            }
+        }
+    }
+}
+
+impl Claims {
+    /// The reports on `session` while a read of it was in flight.
+    fn reported(&self, session: &SessionId) -> u64 {
+        self.reading.get(session).map_or(0, |r| r.reported)
+    }
 }
 
 /// One reply on its way to a session's windows and into the inbox: counted
@@ -140,13 +189,14 @@ impl SinkHandle {
             return Ok(Vec::new());
         }
         self.hub.no_reply_in_flight(&self.session).await;
+        let _reading = Reading::start(&self.hub, &self.session);
         for _ in 0..READ_AGAIN {
-            let before = self.hub.claims().reported;
+            let before = self.hub.claims().reported(&self.session);
             let rows = inbox
                 .undelivered(SESSION_PLATFORM, bot, &self.session.0)
                 .await?;
             let mut claims = self.hub.claims();
-            if claims.reported != before {
+            if claims.reported(&self.session) != before {
                 // A row reported meanwhile may be in `rows` although it is
                 // done now: read again.
                 continue;
@@ -180,7 +230,9 @@ impl SinkHandle {
         };
         let mut claims = self.hub.claims();
         if sent == Sent::Delivered {
-            claims.reported += 1;
+            if let Some(reads) = claims.reading.get_mut(&self.session) {
+                reads.reported += 1;
+            }
         }
         if claims.by_row.get(&row) == Some(&self.id) {
             claims.by_row.remove(&row);
