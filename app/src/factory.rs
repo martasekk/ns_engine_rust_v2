@@ -1160,15 +1160,9 @@ fn scope_mapping(serve: bool) -> Arc<dyn Fn(&SessionId) -> String + Send + Sync>
     }
 }
 
-/// The fact scope of a serve session: its id after the first `/`, which is the
-/// bot (`sales/web/u1` → `web/u1`), so the bots of one deployment share what they
-/// learn about one customer. The channel stays in the scope, so a WhatsApp customer
-/// and a web user never share facts. An id with no `/` is its own scope.
-pub(crate) fn fact_scope(sid: &SessionId) -> &str {
-    sid.0
-        .split_once('/')
-        .map_or(sid.0.as_str(), |(_bot, rest)| rest)
-}
+// The fact scope of a serve session moved to ns-settings, so the settings page's test chat
+// (ns-admin) scopes its facts by the same rule (one-process plan, C1).
+pub(crate) use nssettings::bots::fact_scope;
 
 // Tests read the environment directly; clippy has no in-tests switch for disallowed_methods.
 #[cfg(test)]

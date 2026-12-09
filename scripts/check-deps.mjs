@@ -28,7 +28,7 @@ const BINARIES = ["ns-app"];
 // The configuration layer beside the binary (docs/plans/2026-12-09-one-process.md, 3a, Q8). It is not
 // infrastructure: it may use the infrastructure crates, ns-engine and ns-evolution for their config types.
 const SETTINGS = "ns-settings";
-// The only library crates that may depend on ns-settings. ns-admin does not exist yet.
+// The only library crates that may depend on ns-settings: ns-admin, the settings page (one-process plan, C1).
 const SETTINGS_USERS = ["ns-admin"];
 
 // Each rule: the packages it covers, a test for a forbidden dependency name, and the fix to print.

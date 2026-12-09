@@ -519,8 +519,8 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    const HELLO: &str = include_str!("../../../crates/core/tests/fixtures/flows/hello.json");
-    const TRIP: &str = include_str!("../../../crates/core/tests/fixtures/flows/trip_test.json");
+    const HELLO: &str = include_str!("../../core/tests/fixtures/flows/hello.json");
+    const TRIP: &str = include_str!("../../core/tests/fixtures/flows/trip_test.json");
 
     #[test]
     fn a_minimal_flow_is_clean() {
@@ -657,6 +657,7 @@ mod tests {
             root: root.to_path_buf(),
             token: "the-token".into(),
             saving: Default::default(),
+            is_set: crate::process_is_set(),
             chats: Default::default(),
         })
     }

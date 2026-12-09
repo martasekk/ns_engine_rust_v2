@@ -5,6 +5,7 @@ pub mod config;
 pub mod diff;
 pub mod document;
 pub mod flowlib;
+pub mod save;
 pub mod schema;
 pub mod secrets;
 pub mod wanted;

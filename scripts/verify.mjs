@@ -107,8 +107,8 @@ const packages = JSON.parse(
 for (const pkg of packages) run(`fmt ${pkg}`, "cargo", ["fmt", "-p", pkg, "--", "--check"]);
 run("check-deps", process.execPath, [join(root, "scripts", "check-deps.mjs")]);
 lintDebt();
-// The admin page's scripts (served by app/src/admin/mod.rs at /ui/<name>): syntax only, nothing runs them here.
-const uiDir = join(root, "app", "src", "admin", "ui");
+// The admin page's scripts (served by crates/admin/src/lib.rs at /ui/<name>): syntax only, nothing runs them here.
+const uiDir = join(root, "crates", "admin", "src", "ui");
 for (const file of readdirSync(uiDir).filter((n) => n.endsWith(".js")).sort()) {
   run(`node --check ${file}`, process.execPath, ["--check", join(uiDir, file)]);
 }

@@ -29,6 +29,16 @@ pub fn bot_flow_root(root: &Path, id: &str) -> std::path::PathBuf {
     root.join(BOT_DIR).join(id)
 }
 
+/// The fact scope of a serve session: its id after the first `/`, which is the
+/// bot (`sales/web/u1` → `web/u1`), so the bots of one deployment share what they
+/// learn about one customer. The channel stays in the scope, so a WhatsApp customer
+/// and a web user never share facts. An id with no `/` is its own scope.
+pub fn fact_scope(sid: &nscore::SessionId) -> &str {
+    sid.0
+        .split_once('/')
+        .map_or(sid.0.as_str(), |(_bot, rest)| rest)
+}
+
 /// One module file: the same shape `[[http_component]]` has in the config,
 /// so a module is moved into the library by cutting the entries out of a
 /// config and pasting them into a file.

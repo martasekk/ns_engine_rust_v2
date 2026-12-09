@@ -660,12 +660,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "ns-admin"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "ns-channel-http",
+ "ns-components-std",
+ "ns-core",
+ "ns-datastore",
+ "ns-engine",
+ "ns-identity",
+ "ns-settings",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "toml_edit",
+]
+
+[[package]]
 name = "ns-app"
 version = "0.1.0"
 dependencies = [
  "arc-swap",
  "async-trait",
  "notify",
+ "ns-admin",
  "ns-channel-cli",
  "ns-channel-http",
  "ns-channel-hub",
