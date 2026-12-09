@@ -103,11 +103,14 @@ pub(crate) async fn serve_shard(
     // `[serve] auth`, over every web bot: one key set, and a token's `bot`
     // claim names the bot it reaches; a `web = false` bot is not in the list. A missing
     // token, an unnamed signing key, or one shared token asked to stand for
-    // several web bots is refused before the socket.
-    let auth = match factory::serve_resolver(&set) {
-        Ok(auth) => auth,
-        Err(e) => e.exit(),
-    };
+    // several web bots is refused before the socket. Both listeners hold it
+    // for the life of the process; its loopback rule is `[serve] auth`'s, fixed
+    // here, whatever web bots it is later swapped to (one-process plan B3).
+    let auth: Arc<dyn nsidentity::IdentityResolver<nsidentity::Hello>> =
+        match auth::ServeAuth::new(&set, &crate::env_value) {
+            Ok(auth) => Arc::new(auth),
+            Err(e) => e.exit(),
+        };
     // Every way in meets at one hub: a bot's queue is filled by its
     // sockets, its browser windows and its platform webhooks alike, and its
     // engine drains that one queue rather than one per transport. It is also
@@ -277,7 +280,7 @@ pub(crate) async fn serve_shard(
                 );
                 Some(http)
             }
-            Err(e) => factory::StartupError::Serve(e.to_string()).exit(),
+            Err(e) => auth::http_bind_refusal(e, &process.app.http.listen).exit(),
         }
     } else {
         None
@@ -536,6 +539,7 @@ fn http_config(cfg: &crate::config::HttpSection) -> nschannel_http::HttpConfig {
     }
 }
 
+mod auth;
 #[cfg(test)]
 mod restart;
 

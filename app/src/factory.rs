@@ -100,6 +100,20 @@ pub(crate) enum StartupError {
     SharedAuthOffLoopback {
         listen: String,
     },
+    /// One-process plan B3 (Q18): the same rule for `[http] listen` with
+    /// `[http] allow_remote` set, refused at the bind, whether or not a web bot
+    /// exists yet: one added later would otherwise put the shared token on a
+    /// socket other machines can reach.
+    SharedAuthOffLoopbackHttp {
+        listen: String,
+    },
+    /// One-process plan B3: `[serve] auth` changed while the process runs.
+    /// The loopback rule the listeners checked at bind is the running mode's,
+    /// so the resolver is not swapped to another mode; that takes a restart.
+    AuthModeChanged {
+        running: AuthMode,
+        wanted: AuthMode,
+    },
     /// Plan B9: one shared token cannot tell two bots apart, so more than
     /// one web bot under `auth = "shared"` could only ever route every client
     /// to whichever bot the token was said to stand for. Refused at startup
@@ -168,6 +182,21 @@ impl std::fmt::Display for StartupError {
                  everyone proves nothing, so it is loopback only — set auth = \"jwt\" to serve \
                  an address other machines can reach."
             ),
+            Self::SharedAuthOffLoopbackHttp { listen } => write!(
+                f,
+                "refusing to serve [http] listen = {listen:?} with [serve] auth = \"shared\" \
+                 and [http] allow_remote = true: one token for everyone proves nothing, so it \
+                 is loopback only, even before any bot has web = true - set auth = \"jwt\" to \
+                 serve an address other machines can reach."
+            ),
+            Self::AuthModeChanged { running, wanted } => write!(
+                f,
+                "[serve] auth changed from {:?} to {:?} while serve runs: the listeners were \
+                 bound for {:?}, so the new mode takes a restart.",
+                auth_name(*running),
+                auth_name(*wanted),
+                auth_name(*running)
+            ),
             Self::SharedAuthManyBots { bots } => write!(
                 f,
                 "{} web bots are configured ({}) with [serve] auth = \"shared\": one token for \
@@ -185,6 +214,14 @@ impl std::fmt::Display for StartupError {
 
 impl std::error::Error for StartupError {}
 
+/// `[serve] auth` as config.toml spells it.
+fn auth_name(mode: AuthMode) -> &'static str {
+    match mode {
+        AuthMode::Shared => "shared",
+        AuthMode::Jwt => "jwt",
+    }
+}
+
 /// The resolver the listener decides identity with, for every bot this
 /// process serves (plan A6; S3: one key set).
 ///
@@ -195,8 +232,22 @@ impl std::error::Error for StartupError {}
 /// that names one bot, so it serves exactly one web bot and refuses more,
 /// naming them. With no web bot at all, in either mode, the verifier refuses
 /// every token and no key is read: WhatsApp is the only way in.
+///
+/// The process environment's keys; `serve` itself goes through
+/// [`serve_resolver_with`] by way of `serve::auth::ServeAuth`.
+#[cfg(test)]
 pub(crate) fn serve_resolver(
     set: &[BotConfig],
+) -> Result<Arc<dyn IdentityResolver<Hello>>, StartupError> {
+    serve_resolver_with(set, &env_value)
+}
+
+/// [`serve_resolver`], with the serve token and the signing keys read through
+/// `lookup` (one-process plan B3): the start and every later swap of the
+/// swappable resolver make it the same way, with the same refusals.
+pub(crate) fn serve_resolver_with(
+    set: &[BotConfig],
+    lookup: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Arc<dyn IdentityResolver<Hello>>, StartupError> {
     let Some(first) = set.first() else {
         // `serve` refuses an empty set before it reaches this.
@@ -212,7 +263,7 @@ pub(crate) fn serve_resolver(
             bots: web.iter().map(|t| t.id.clone()).collect(),
         }),
         AuthMode::Shared => {
-            let Some(token) = cfg.serve.token(&env_value) else {
+            let Some(token) = cfg.serve.token(lookup) else {
                 return Err(StartupError::MissingServeToken {
                     env: cfg.serve.token_env.clone(),
                 });
@@ -229,7 +280,7 @@ pub(crate) fn serve_resolver(
                 .join(", ");
             let bots: BTreeSet<String> = web.iter().map(|t| t.id.clone()).collect();
             Ok(Arc::new(Hs256Verifier::new(
-                signing_keys(cfg, &names)?,
+                signing_keys_with(cfg, &names, lookup)?,
                 bots,
             )))
         }
@@ -239,19 +290,28 @@ pub(crate) fn serve_resolver(
 /// The signing material of the one shared `[auth]`, or the refusal that
 /// names what is missing and the bots (`bots`) that needed it.
 pub(crate) fn signing_keys(cfg: &AppConfig, bots: &str) -> Result<SigningKeys, StartupError> {
+    signing_keys_with(cfg, bots, &env_value)
+}
+
+/// [`signing_keys`], with each key read through `lookup`.
+fn signing_keys_with(
+    cfg: &AppConfig,
+    bots: &str,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<SigningKeys, StartupError> {
     if cfg.auth.signing_key_envs.is_empty() {
         return Err(StartupError::MissingSigningKeys {
             bots: bots.to_string(),
             env: "[auth] signing_key_envs".to_string(),
         });
     }
-    let keys =
-        cfg.auth
-            .signing_keys(&env_value)
-            .map_err(|env| StartupError::MissingSigningKeys {
-                bots: bots.to_string(),
-                env,
-            })?;
+    let keys = cfg
+        .auth
+        .signing_keys(lookup)
+        .map_err(|env| StartupError::MissingSigningKeys {
+            bots: bots.to_string(),
+            env,
+        })?;
     let mut keys = keys.into_iter();
     let Some(current) = keys.next() else {
         return Err(StartupError::MissingSigningKeys {
