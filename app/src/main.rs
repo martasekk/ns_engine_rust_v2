@@ -33,6 +33,26 @@ async fn main() {
     // The names it set are the ones serve may read from the file again
     // (WhatsApp plan W2).
     let from_env_file = admin::secrets::load_into_environment(std::path::Path::new("."));
+    let args: Vec<String> = std::env::args().collect();
+
+    // `ns-app admin [host:port]`: the settings page. Before `config.toml` is
+    // parsed, before `run_oneshot` and before the bot set, because the whole
+    // point of it is the config that does not load yet — a page that refused
+    // to open until the config was already right would be no help at all.
+    if args.get(1).map(String::as_str) == Some("admin") {
+        let listen = args
+            .get(2)
+            .cloned()
+            .unwrap_or_else(|| "127.0.0.1:7777".into());
+        let root = std::path::PathBuf::from(".");
+        admin::keep_secrets_out_of_git(&root);
+        if let Err(e) = admin::run(root, &listen).await {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     let cfg_text = std::fs::read_to_string("config.toml").unwrap_or_default();
     let mut cfg = match AppConfig::parse(&cfg_text) {
         Ok(c) => c,
@@ -60,26 +80,6 @@ async fn main() {
         eprintln!("{e}");
         std::process::exit(1);
     }
-    let args: Vec<String> = std::env::args().collect();
-
-    // `ns-app admin [host:port]`: the settings page. Before `run_oneshot`
-    // and before the bot set, because the whole point of it is the
-    // config that does not load yet — a page that refused to open until the
-    // config was already right would be no help at all.
-    if args.get(1).map(String::as_str) == Some("admin") {
-        let listen = args
-            .get(2)
-            .cloned()
-            .unwrap_or_else(|| "127.0.0.1:7777".into());
-        let root = std::path::PathBuf::from(".");
-        admin::keep_secrets_out_of_git(&root);
-        if let Err(e) = admin::run(root, &listen).await {
-            eprintln!("{e}");
-            std::process::exit(1);
-        }
-        return;
-    }
-
     // Every subcommand that answers out of a local log or a local config
     // and then stops. The live session below is what is left when none of
     // them was asked for.
