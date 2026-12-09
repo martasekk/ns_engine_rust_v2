@@ -126,6 +126,10 @@ pub(crate) enum BotError {
     /// A `[[bots]]` entry that cannot be one: an id that is not a file name, or one that equals
     /// another bot's ignoring case.
     Bot { bot: String, detail: String },
+    /// `[whatsapp]` is set and no bot lists a number. Its own variant so a reload can tell it
+    /// from a file that does not load: there it closes the webhook (WhatsApp plan N9), while a
+    /// start still refuses it.
+    WhatsAppWithoutNumber,
 }
 
 impl std::fmt::Display for BotError {
@@ -163,6 +167,11 @@ impl std::fmt::Display for BotError {
             ),
             Self::Datastore { bot, detail } => write!(f, "bot {bot:?}: {detail}"),
             Self::Bot { bot, detail } => write!(f, "bot {bot:?}: {detail}"),
+            Self::WhatsAppWithoutNumber => write!(
+                f,
+                "config.toml: [whatsapp] is set but no number is: give phone_number_id, or with \
+                 [[bots]] list each number under its bot as whatsapp_numbers"
+            ),
         }
     }
 }
@@ -388,11 +397,7 @@ fn check_bot_numbers(base: &AppConfig, bots: &[crate::config::BotSection]) -> Re
 /// A `[whatsapp]` section that no number uses: refused rather than opening
 /// no webhook in silence, as a missing `phone_number_id` was before S3.
 fn unanswered_whatsapp() -> BotError {
-    BotError::Base(
-        "[whatsapp] is set but no number is: give phone_number_id, or with [[bots]] list each \
-         number under its bot as whatsapp_numbers"
-            .to_string(),
-    )
+    BotError::WhatsAppWithoutNumber
 }
 
 /// A listed bot's learned and ledger files: `<stem>.<id>.<ext>` of `[evolution]`'s, so

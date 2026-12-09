@@ -511,7 +511,8 @@ pub(crate) const SECTIONS: &[Section] = &[
         shown: Shown::Always,
         title: "WhatsApp: the account",
         note: "Fill this in only when a bot is reachable on WhatsApp. The one account every \
-               bot's numbers use; the endpoint deliveries arrive on is below.",
+               bot's numbers use; the endpoint deliveries arrive on is below. A running serve \
+               picks up a change here, and to the keys, at once.",
         fields: &[
             field(
                 "whatsapp.phone_number_id",
@@ -548,9 +549,9 @@ pub(crate) const SECTIONS: &[Section] = &[
                 "http.seen_path",
                 "Answered-messages file",
                 Kind::Text,
-                "Where platform message ids are remembered, so a webhook retry after a \
-                 restart is still a retry and not a second turn. Empty keeps them in \
-                 memory only.",
+                "The file of answered message ids kept before the inbox in the store took \
+                 over. serve reads it once, at start, into an empty inbox, so a redelivery of \
+                 an old message is not answered twice; after that it can be deleted.",
                 "ns-webhooks-seen.tsv",
             ),
             field(

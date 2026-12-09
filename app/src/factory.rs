@@ -270,7 +270,8 @@ pub(crate) struct Platforms {
 /// no verification variable named) is not: the endpoint stays closed, named in
 /// [`Platforms::whatsapp_closed`], and every other way in serves. Before Meta has verified the
 /// webhook it delivers nothing, so nothing is lost meanwhile; an account Meta already delivers
-/// to gets 404s, not logged, until it is finished and serve restarted (WhatsApp plan W1 logs them).
+/// to gets 404s, logged and counted, until it is finished: serve's watch opens it then (WhatsApp
+/// plan W4), and serve makes the closed endpoint itself.
 ///
 /// `lookup` gives a variable's value, or `None` when it is unset: serve reads the three
 /// WhatsApp keys through `secrets::current` (WhatsApp plan W2).
@@ -280,19 +281,137 @@ pub(crate) fn shard_platforms(
     inbox: Arc<dyn nscore::Inbox>,
     lookup: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Platforms, StartupError> {
-    let closed = |why: String| Platforms {
-        endpoints: Vec::new(),
-        whatsapp_closed: Some(why),
+    // Every bot of the set is running: at start nothing is left out.
+    let running: Vec<String> = set.iter().map(|b| b.id.clone()).collect();
+    let open = match whatsapp_wanted(set, http, &running, lookup)? {
+        Wanted::Open(open) => open,
+        Wanted::Closed {
+            why: WhyClosed::NoNumber,
+        } => {
+            return Ok(Platforms {
+                endpoints: Vec::new(),
+                whatsapp_closed: None,
+            })
+        }
+        Wanted::Closed { why } => {
+            return Ok(Platforms {
+                endpoints: Vec::new(),
+                whatsapp_closed: Some(why.to_string()),
+            })
+        }
     };
+    // `[http] seen_path` is not read here: the inbox de-duplicates, and serve seeds it from that
+    // file once (`serve::seed_from_seen_file`), so a message the file remembers is not run again.
+    let endpoint = whatsapp_endpoint(inbox);
+    endpoint.open_with(Arc::new(open.adapter()));
+    Ok(Platforms {
+        endpoints: vec![endpoint],
+        whatsapp_closed: None,
+    })
+}
+
+/// The process's one WhatsApp endpoint, closed and with no adapter, answering through the Graph
+/// API (hazard 4c.1: a second endpoint would send each reply twice). Opening, closing and
+/// replacing change what is inside it.
+pub(crate) fn whatsapp_endpoint(
+    inbox: Arc<dyn nscore::Inbox>,
+) -> Arc<nschannel_http::PlatformEndpoint> {
+    nschannel_http::PlatformEndpoint::new(
+        nschannel_http::whatsapp::CHANNEL,
+        Arc::new(nschannel_http::platform::ReqwestReplyTransport::new()),
+        inbox,
+    )
+}
+
+/// What `config.toml` and the keys want of the WhatsApp webhook (WhatsApp plan W3): the start
+/// and a reload both ask [`whatsapp_wanted`], so they cannot disagree. Deliberately not `Debug`:
+/// the account holds both secrets.
+pub(crate) enum Wanted {
+    Open(WhatsAppOpen),
+    Closed { why: WhyClosed },
+}
+
+/// An account ready to answer: what the adapter is built from.
+pub(crate) struct WhatsAppOpen {
+    pub(crate) account: nschannel_http::whatsapp::Account,
+    /// The numbers routed, each to a bot this process runs.
+    pub(crate) numbers: Vec<nschannel_http::whatsapp::Number>,
+    /// Numbers whose bot this process does not run (Q4): refused until a restart.
+    pub(crate) left_out: Vec<nschannel_http::whatsapp::Number>,
+    pub(crate) verify_token: String,
+    pub(crate) graph_version: String,
+}
+
+impl WhatsAppOpen {
+    /// The adapter for these numbers and keys.
+    pub(crate) fn adapter(self) -> nschannel_http::whatsapp::WhatsApp {
+        nschannel_http::whatsapp::WhatsApp::new(self.account, self.numbers, self.verify_token)
+            .with_graph_version(self.graph_version)
+    }
+}
+
+/// Why the WhatsApp webhook is closed. The texts are the ones serve printed before W3.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum WhyClosed {
+    /// No bot lists a number. At start this is no WhatsApp at all, not a closed webhook; on a
+    /// reload it is the last number taken away (N9).
+    NoNumber,
+    /// `[whatsapp]` names a variable for a secret that is unset. `bot` is the first bot with a
+    /// number, as the message always named one.
+    SecretUnset { bot: String, env: String },
+    /// `[http] listen` is empty.
+    NoListen,
+    /// `[http] whatsapp_verify_token_env` names no variable.
+    NoVerifyName,
+    /// The verification variable is named and unset.
+    VerifyUnset { env: String },
+}
+
+impl std::fmt::Display for WhyClosed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoNumber => write!(f, "no bot lists a WhatsApp number"),
+            Self::SecretUnset { bot, env } => write!(
+                f,
+                "bot {bot:?} answers WhatsApp but [whatsapp] names {env}, which is unset: an \
+                 account whose secrets are missing would refuse every delivery Meta sent it"
+            ),
+            Self::NoListen => write!(
+                f,
+                "[http] listen is empty, so a platform has nowhere to deliver to"
+            ),
+            Self::NoVerifyName => write!(
+                f,
+                "[http] whatsapp_verify_token_env names no variable, and Meta does not deliver \
+                 to an endpoint that cannot answer its verification"
+            ),
+            Self::VerifyUnset { env } => write!(
+                f,
+                "[http] whatsapp_verify_token_env names {env}, which is unset"
+            ),
+        }
+    }
+}
+
+/// What the WhatsApp webhook should be, from a loaded bot set, `[http]`, the bots this process
+/// runs and the keys as `lookup` gives them.
+///
+/// An `Err` is a file that is wrong (a number claimed twice, numbers with no `[whatsapp]`): the
+/// start refuses it and a reload keeps what it has. An account not finished yet is
+/// [`Wanted::Closed`], with the reason.
+pub(crate) fn whatsapp_wanted(
+    set: &[BotConfig],
+    http: &crate::config::HttpSection,
+    running: &[String],
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<Wanted, StartupError> {
+    let closed = |why: WhyClosed| Ok(Wanted::Closed { why });
     let Some((account, numbers)) = whatsapp_account(set, lookup)? else {
-        return Ok(Platforms {
-            endpoints: Vec::new(),
-            whatsapp_closed: None,
-        });
+        return closed(WhyClosed::NoNumber);
     };
     let account = match account {
         Ok(account) => account,
-        Err(why) => return Ok(closed(why)),
+        Err(why) => return closed(why),
     };
     let graph_version = set
         .first()
@@ -300,45 +419,73 @@ pub(crate) fn shard_platforms(
         .map(|w| w.graph_version.clone())
         .unwrap_or_else(crate::config::default_graph_version);
     if !http.enabled() {
-        return Ok(closed(
-            "[http] listen is empty, so a platform has nowhere to deliver to".to_string(),
-        ));
+        return closed(WhyClosed::NoListen);
     }
     let verify_env = http.whatsapp_verify_token_env.trim();
     if verify_env.is_empty() {
-        return Ok(closed(
-            "[http] whatsapp_verify_token_env names no variable, and Meta does not deliver to an \
-             endpoint that cannot answer its verification"
-                .to_string(),
-        ));
+        return closed(WhyClosed::NoVerifyName);
     }
     let Some(verify_token) = lookup(verify_env)
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
     else {
-        return Ok(closed(format!(
-            "[http] whatsapp_verify_token_env names {verify_env}, which is unset"
-        )));
+        return closed(WhyClosed::VerifyUnset {
+            env: verify_env.to_string(),
+        });
     };
-    let adapter = nschannel_http::whatsapp::WhatsApp::new(account, numbers, verify_token)
-        .with_graph_version(graph_version);
-    // `[http] seen_path` is not read here: the inbox de-duplicates, and serve seeds it from that
-    // file once (`serve::seed_from_seen_file`), so a message the file remembers is not run again.
-    let endpoint = nschannel_http::PlatformEndpoint::new(
-        nschannel_http::whatsapp::CHANNEL,
-        Arc::new(nschannel_http::platform::ReqwestReplyTransport::new()),
-        inbox,
-    );
-    endpoint.open_with(Arc::new(adapter));
-    Ok(Platforms {
-        endpoints: vec![endpoint],
-        whatsapp_closed: None,
-    })
+    let routes = nschannel_http::whatsapp::routes(numbers, running);
+    Ok(Wanted::Open(WhatsAppOpen {
+        account,
+        numbers: routes.kept,
+        left_out: routes.left_out,
+        verify_token,
+        graph_version,
+    }))
 }
 
-/// The account (or why it is not ready) and the numbers routed to their bots.
+/// What a reload does with the WhatsApp webhook.
+pub(crate) enum Reload {
+    /// Open, replace or close as the files now say.
+    Apply(Wanted),
+    /// The files do not load: keep what serve has, and say why once (hazard 4c.4).
+    Keep { why: String },
+}
+
+/// The WhatsApp webhook as `config_text` (`config.toml` as it is now) and the keys want it, for a
+/// process that runs the bots in `running` (WhatsApp plan W3; W4 calls it on a file change).
+///
+/// A config that does not load is not applied. One exception (N9): a file refused only because
+/// `[whatsapp]` has no number left closes the webhook, since the owner took the number away.
+pub(crate) fn whatsapp_on_reload(
+    config_text: &str,
+    root: &std::path::Path,
+    running: &[String],
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Reload {
+    let set = match crate::bots::load_bots(config_text, root) {
+        Ok(set) => set,
+        Err(crate::bots::BotError::WhatsAppWithoutNumber) => {
+            return Reload::Apply(Wanted::Closed {
+                why: WhyClosed::NoNumber,
+            })
+        }
+        Err(e) => return Reload::Keep { why: e.to_string() },
+    };
+    let Some(first) = set.first() else {
+        // `load_bots` always yields at least the bot `local`.
+        return Reload::Keep {
+            why: "config.toml configures no bot".to_string(),
+        };
+    };
+    match whatsapp_wanted(&set, &first.app.http, running, lookup) {
+        Ok(wanted) => Reload::Apply(wanted),
+        Err(e) => Reload::Keep { why: e.to_string() },
+    }
+}
+
+/// The account (or why it is not ready) and the numbers, each with the bot that lists it.
 type WhatsAppSetup = (
-    Result<nschannel_http::whatsapp::Account, String>,
+    Result<nschannel_http::whatsapp::Account, WhyClosed>,
     Vec<nschannel_http::whatsapp::Number>,
 );
 
@@ -379,16 +526,13 @@ fn whatsapp_account(
             });
         }
     }
-    let secret = |env: &str| -> Result<String, String> {
+    let secret = |env: &str| -> Result<String, WhyClosed> {
         lookup(env)
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty())
-            .ok_or_else(|| {
-                format!(
-                    "bot {:?} answers WhatsApp but [whatsapp] names {env}, which is unset: an \
-                     account whose secrets are missing would refuse every delivery Meta sent it",
-                    first.id
-                )
+            .ok_or_else(|| WhyClosed::SecretUnset {
+                bot: first.id.clone(),
+                env: env.to_string(),
             })
     };
     let account = (|| {
@@ -1387,6 +1531,199 @@ mod tests {
         http.listen = String::new();
         let why = closed(&http);
         assert!(why.contains("[http] listen"), "{why}");
+    }
+
+    /// A `config.toml` with `[http]`, one `[whatsapp]` account and each bot's numbers, as a reload
+    /// reads it (WhatsApp plan W3). `bots` is `(id, numbers)`.
+    fn reload_config(bots: &[(&str, &[&str])]) -> String {
+        let mut text = "[llm]\nprovider = \"ollama\"\n\
+             [http]\nlisten = \"127.0.0.1:0\"\nwhatsapp_verify_token_env = \"W3_VERIFY\"\n\
+             [whatsapp]\naccess_token_env = \"W3_TOKEN\"\napp_secret_env = \"W3_SECRET\"\n"
+            .to_string();
+        for (id, numbers) in bots {
+            text.push_str(&format!(
+                "[[bots]]\nid = {id:?}\nwhatsapp_numbers = {numbers:?}\n"
+            ));
+        }
+        text
+    }
+
+    /// The three keys, as a lookup over a map: no process environment is touched.
+    fn keys(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let map: std::collections::HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        move |name: &str| map.get(name).cloned()
+    }
+
+    fn all_keys(token: &str) -> impl Fn(&str) -> Option<String> {
+        keys(&[
+            ("W3_TOKEN", token),
+            ("W3_SECRET", "an-app-secret"),
+            ("W3_VERIFY", "verify-me"),
+        ])
+    }
+
+    fn running(ids: &[&str]) -> Vec<String> {
+        ids.iter().map(|id| (*id).to_string()).collect()
+    }
+
+    fn number(id: &str, bot: &str) -> nschannel_http::whatsapp::Number {
+        nschannel_http::whatsapp::Number {
+            phone_number_id: id.into(),
+            bot: bot.into(),
+        }
+    }
+
+    /// What a reload of `text` wants, when it is to open.
+    fn opened(text: &str, run: &[&str], lookup: &dyn Fn(&str) -> Option<String>) -> WhatsAppOpen {
+        let root = tempfile::tempdir().expect("tempdir");
+        match whatsapp_on_reload(text, root.path(), &running(run), lookup) {
+            Reload::Apply(Wanted::Open(open)) => open,
+            Reload::Apply(Wanted::Closed { why }) => panic!("closed: {why}"),
+            Reload::Keep { why } => panic!("kept: {why}"),
+        }
+    }
+
+    /// What a reload of `text` wants, when it is to close.
+    fn closed_by(text: &str, run: &[&str], lookup: &dyn Fn(&str) -> Option<String>) -> WhyClosed {
+        let root = tempfile::tempdir().expect("tempdir");
+        match whatsapp_on_reload(text, root.path(), &running(run), lookup) {
+            Reload::Apply(Wanted::Closed { why }) => why,
+            Reload::Apply(Wanted::Open(_)) => panic!("opened"),
+            Reload::Keep { why } => panic!("kept: {why}"),
+        }
+    }
+
+    /// W3, open: a finished account opens with every number routed to its bot.
+    #[test]
+    fn a_finished_account_opens_with_every_number_routed_to_its_bot() {
+        let text = reload_config(&[("sales", &["111"]), ("returns", &["222"])]);
+        let open = opened(&text, &["sales", "returns"], &all_keys("a-graph-token"));
+        assert_eq!(
+            open.numbers,
+            [number("111", "sales"), number("222", "returns")]
+        );
+        assert!(open.left_out.is_empty());
+        assert_eq!(open.account.access_token, "a-graph-token");
+        assert_eq!(open.account.app_secret, "an-app-secret");
+        assert_eq!(open.verify_token, "verify-me");
+        assert_eq!(open.graph_version, crate::config::default_graph_version());
+    }
+
+    /// W3, close: a secret taken away closes the webhook, naming the variable.
+    #[test]
+    fn a_removed_app_secret_closes_naming_the_variable() {
+        let text = reload_config(&[("sales", &["111"])]);
+        let lookup = keys(&[("W3_TOKEN", "a-graph-token"), ("W3_VERIFY", "verify-me")]);
+        let why = closed_by(&text, &["sales"], &lookup);
+        assert_eq!(
+            why,
+            WhyClosed::SecretUnset {
+                bot: "sales".into(),
+                env: "W3_SECRET".into()
+            }
+        );
+        assert!(why.to_string().contains("W3_SECRET"), "{why}");
+
+        // The verification token too.
+        let lookup = keys(&[("W3_TOKEN", "a-graph-token"), ("W3_SECRET", "s")]);
+        assert_eq!(
+            closed_by(&text, &["sales"], &lookup),
+            WhyClosed::VerifyUnset {
+                env: "W3_VERIFY".into()
+            }
+        );
+    }
+
+    /// W3, re-route: a number moved between two running bots is routed to the new one.
+    #[test]
+    fn a_number_moved_to_another_running_bot_is_routed_there() {
+        let lookup = all_keys("a-graph-token");
+        let run = ["sales", "returns"];
+        let before = opened(
+            &reload_config(&[("sales", &["111", "222"]), ("returns", &[])]),
+            &run,
+            &lookup,
+        );
+        assert_eq!(
+            before.numbers,
+            [number("111", "sales"), number("222", "sales")]
+        );
+        let after = opened(
+            &reload_config(&[("sales", &["111"]), ("returns", &["222"])]),
+            &run,
+            &lookup,
+        );
+        assert_eq!(
+            after.numbers,
+            [number("111", "sales"), number("222", "returns")]
+        );
+    }
+
+    /// W3, refresh: a rotated access token is in what the reload wants.
+    #[test]
+    fn a_rotated_access_token_is_what_the_reload_opens_with() {
+        let text = reload_config(&[("sales", &["111"])]);
+        let first = opened(&text, &["sales"], &all_keys("token-one"));
+        let second = opened(&text, &["sales"], &all_keys("token-two"));
+        assert_eq!(first.account.access_token, "token-one");
+        assert_eq!(second.account.access_token, "token-two");
+    }
+
+    /// W3, Q4: a number under a bot this process does not run is left out; the rest opens.
+    #[test]
+    fn a_number_under_a_bot_serve_does_not_run_is_left_out() {
+        let text = reload_config(&[("sales", &["111"]), ("support", &["333"])]);
+        let open = opened(&text, &["sales"], &all_keys("a-graph-token"));
+        assert_eq!(open.numbers, [number("111", "sales")]);
+        assert_eq!(open.left_out, [number("333", "support")]);
+    }
+
+    /// W3, hazard 4c.4: a config that does not load is not applied, and says why.
+    #[test]
+    fn a_config_that_does_not_load_is_kept() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let lookup = all_keys("a-graph-token");
+        let run = running(&["sales", "returns"]);
+        // Half-written.
+        let half = &reload_config(&[("sales", &["111"])])[..40];
+        let Reload::Keep { why } = whatsapp_on_reload(half, root.path(), &run, &lookup) else {
+            panic!("a half-written file must be kept, not applied");
+        };
+        assert!(why.contains("config.toml"), "{why}");
+        // A number claimed twice.
+        let twice = reload_config(&[("sales", &["111"]), ("returns", &["111"])]);
+        let Reload::Keep { why } = whatsapp_on_reload(&twice, root.path(), &run, &lookup) else {
+            panic!("a number claimed twice must be kept, not applied");
+        };
+        assert!(why.contains("111"), "{why}");
+    }
+
+    /// W3, N9: `[whatsapp]` with no number left closes the webhook on a reload, and a start
+    /// still refuses the same file.
+    #[test]
+    fn whatsapp_with_no_number_closes_on_a_reload_and_is_refused_at_start() {
+        let text = reload_config(&[("sales", &[]), ("returns", &[])]);
+        assert_eq!(
+            closed_by(&text, &["sales", "returns"], &all_keys("a-graph-token")),
+            WhyClosed::NoNumber
+        );
+        let root = tempfile::tempdir().expect("tempdir");
+        let err = match crate::bots::load_bots(&text, root.path()) {
+            Err(e) => e,
+            Ok(_) => panic!("a start refuses [whatsapp] with no number"),
+        };
+        assert!(
+            matches!(err, crate::bots::BotError::WhatsAppWithoutNumber),
+            "{err}"
+        );
+        assert!(
+            err.to_string()
+                .contains("[whatsapp] is set but no number is"),
+            "{err}"
+        );
     }
 
     /// One bot's side of a listener the caller has bound: what `serve`

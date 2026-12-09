@@ -63,6 +63,23 @@ pub struct Number {
     pub bot: String,
 }
 
+/// The numbers the adapter routes, and the ones it does not because their bot is not running.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Routes {
+    pub kept: Vec<Number>,
+    pub left_out: Vec<Number>,
+}
+
+/// Which numbers a running process can route (WhatsApp plan, Q4).
+///
+/// A number whose bot this process does not run is left out: a bot is built only at start, so
+/// a delivery for it has no engine to reach until a restart, and the adapter refuses it as a
+/// number nobody lists. Both lists keep the order the numbers were given in.
+pub fn routes(numbers: Vec<Number>, running: &[String]) -> Routes {
+    let (kept, left_out) = numbers.into_iter().partition(|n| running.contains(&n.bot));
+    Routes { kept, left_out }
+}
+
 #[derive(Debug, Clone)]
 pub struct WhatsApp {
     account: Account,
@@ -763,6 +780,32 @@ mod tests {
         assert_eq!(arrivals[0].session.0, "acme/whatsapp/420777123456");
         assert_eq!(arrivals[0].reply_to.user, "420777123456");
         assert_eq!(arrivals[0].reply_to.phone.as_deref(), Some("420777123456"));
+    }
+
+    /// Q4: a number under a bot this process does not run is left out, and the rest routed.
+    #[test]
+    fn a_number_whose_bot_is_not_running_is_left_out() {
+        let number = |id: &str, bot: &str| Number {
+            phone_number_id: id.into(),
+            bot: bot.into(),
+        };
+        let running = ["sales".to_string(), "returns".to_string()];
+        let routed = routes(
+            vec![
+                number("111", "sales"),
+                number("222", "support"),
+                number("333", "returns"),
+            ],
+            &running,
+        );
+        assert_eq!(
+            routed,
+            Routes {
+                kept: vec![number("111", "sales"), number("333", "returns")],
+                left_out: vec![number("222", "support")],
+            }
+        );
+        assert_eq!(routes(Vec::new(), &running), Routes::default());
     }
 
     #[test]

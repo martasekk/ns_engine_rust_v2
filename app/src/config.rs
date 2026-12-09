@@ -189,9 +189,10 @@ pub struct HttpSection {
     /// customer sites needs.
     #[serde(default)]
     pub origins: Vec<String>,
-    /// Where the ids of already-answered platform messages are kept, so a
-    /// retry after a restart is still a retry. Empty means in memory only,
-    /// which is a deliberate choice to answer some redeliveries twice.
+    /// The file of answered platform message ids kept before the store's
+    /// inbox replaced it (WhatsApp plan D7). serve reads it once, at start,
+    /// into an empty inbox, so a redelivery of one is not run again; after
+    /// that it is not read and can be deleted. Empty: nothing to read.
     #[serde(default = "default_seen_path")]
     pub seen_path: String,
     /// The env var holding the token a platform echoes during its one-off

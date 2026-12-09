@@ -133,6 +133,7 @@ pub(crate) async fn serve_shard(
     }
     let store: Arc<dyn nscore::MemoryStore> = sqlite.clone();
     let inbox: Arc<dyn nscore::Inbox> = sqlite.clone();
+    let bots: Vec<String> = set.iter().map(|b| b.id.clone()).collect();
     // The platforms this shard answers webhooks for, read while the ports are still free. A
     // number claimed twice stops the start; a WhatsApp account not finished yet only keeps its
     // webhook closed, said here, and everything else serves (S5 review).
@@ -157,13 +158,14 @@ pub(crate) async fn serve_shard(
             fixed.join(", "),
         );
     }
-    let (platforms, whatsapp_closed) =
-        match factory::shard_platforms(&set, &process.app.http, inbox, &lookup) {
+    let (mut platforms, whatsapp_closed) =
+        match factory::shard_platforms(&set, &process.app.http, inbox.clone(), &lookup) {
             Ok(platforms) => {
                 if let Some(why) = &platforms.whatsapp_closed {
                     eprintln!(
                         "ns-app serve: WhatsApp is not answered yet: {why}. Every other way in \
-                         serves; finish the setup and restart to open the webhook."
+                         serves; the webhook opens once the setup is finished in config.toml \
+                         and .env."
                     );
                 }
                 let closed = platforms.whatsapp_closed.is_some();
@@ -171,6 +173,31 @@ pub(crate) async fn serve_shard(
             }
             Err(e) => e.exit(),
         };
+    // One WhatsApp endpoint for the process even while it is closed, so the watch below can
+    // open it without a restart (WhatsApp plan W4, hazard 4c.1). Without `[http] listen` there is
+    // nowhere to deliver to, and no watch.
+    let whatsapp = if process.app.http.enabled() {
+        let endpoint = match platforms
+            .iter()
+            .find(|e| e.name() == nschannel_http::whatsapp::CHANNEL)
+        {
+            Some(open) => open.clone(),
+            None => {
+                let closed = factory::whatsapp_endpoint(inbox);
+                platforms.push(closed.clone());
+                closed
+            }
+        };
+        // What the start set it to, so the watch logs only a real change: the call
+        // `shard_platforms` made, over the same files.
+        let at_start = match factory::whatsapp_wanted(&set, &process.app.http, &bots, &lookup) {
+            Ok(wanted) => watch::State::of(&wanted),
+            Err(e) => e.exit(),
+        };
+        Some((endpoint, at_start))
+    } else {
+        None
+    };
     // The catalogue's keys, also while the ports are free, so a missing key
     // is refused by name instead of failing a build below. One `[datastore]`
     // serves every bot.
@@ -259,7 +286,6 @@ pub(crate) async fn serve_shard(
     }
     // The webhook's pumps, once every engine runs: one per bot, from the inbox to its queue. A
     // message stored meanwhile waits in the inbox (WhatsApp plan D5).
-    let bots: Vec<String> = set.iter().map(|b| b.id.clone()).collect();
     match start_pumps(&sqlite, &platforms, &hub, &bots).await {
         Ok(0) => {}
         Ok(taken) => eprintln!(
@@ -270,6 +296,9 @@ pub(crate) async fn serve_shard(
     }
     if whatsapp_closed {
         log_waiting(sqlite.as_ref(), &set).await;
+    }
+    if let Some((endpoint, at_start)) = whatsapp {
+        watch_files(endpoint, at_start, from_env_file, bots);
     }
     let ids: Vec<&str> = set.iter().map(|b| b.id.as_str()).collect();
     println!(
@@ -294,6 +323,34 @@ pub(crate) async fn serve_shard(
 fn open_channel(hub: &nschannel_hub::Hub, bot: &str) -> Option<Arc<dyn nscore::Channel>> {
     let channel = hub.open(bot)?;
     Some(channel as Arc<dyn nscore::Channel>)
+}
+
+/// Watches the working directory, where `main` read `config.toml` and `.env` from, and applies
+/// what they want of the WhatsApp webhook while serve runs (WhatsApp plan W4). A watch that
+/// cannot start is one line, and then a WhatsApp change needs a restart.
+fn watch_files(
+    endpoint: Arc<nschannel_http::PlatformEndpoint>,
+    at_start: watch::State,
+    from_env_file: std::collections::BTreeSet<String>,
+    running: Vec<String>,
+) {
+    let dir = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    let shown = dir.display().to_string();
+    let files = watch::Files {
+        dir,
+        from_env_file,
+        running,
+    };
+    match watch::start(files, endpoint, at_start) {
+        Ok(()) => eprintln!(
+            "ns-app serve: watching {shown}: a WhatsApp change to config.toml or .env is applied \
+             without a restart"
+        ),
+        Err(e) => eprintln!(
+            "ns-app serve: cannot watch {shown} ({e}): a WhatsApp change to config.toml or .env \
+             needs a restart"
+        ),
+    }
 }
 
 /// The platform whose messages the old seen file and the waiting count are about: the only one.
@@ -438,6 +495,8 @@ fn http_config(cfg: &crate::config::HttpSection) -> nschannel_http::HttpConfig {
 
 #[cfg(test)]
 mod restart;
+
+mod watch;
 
 #[cfg(test)]
 mod tests {
