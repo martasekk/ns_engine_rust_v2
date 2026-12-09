@@ -1,5 +1,7 @@
 # Conversations owned by the customer: several threads with one bot, facts shared
 
+**9 Dec, later: the owner said to continue with the build without answering Q1-Q19 one by one. It is built on every recommendation, Q14 (b) included: facts about the customer carry over, the details a flow collects stay in their conversation. Each answer is still the owner's to overturn; the progress table at the end records what was built.**
+
 Drafted 9 Dec 2026 on branch `one-process` from the owner's two decisions of 9 Dec: "make conversations owned by the
 customer" and "I want facts carried over". **Independent review 9 Dec: approve with changes**
 (`2026-12-09-conversations-review.md`, 3 must-fix, 9 should-fix). **Revised to it the same day; waits for the
@@ -427,3 +429,8 @@ None answered yet. Q4, Q7, Q10, Q12 and Q13 are updated by the review; Q14-Q19 a
 | Plan | drafted 9 Dec | `8090206` | |
 | Independent review | done 9 Dec | `071aa71` | Approve with changes: M1-M3, S1-S9, notes (`2026-12-09-conversations-review.md`) |
 | Revised to the review | done 9 Dec | | Every finding taken in (section 0); M1 answered by fact key, not `write_scope`; K8, K9 added. Waits for Q1-Q19 |
+
+**Progress**
+
+| Step | State | Commit | Notes |
+|---|---|---|---|
