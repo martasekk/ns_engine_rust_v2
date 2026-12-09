@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use nscore::{Channel, ChannelError, Incoming, SessionId};
+use nscore::{Channel, ChannelError, Incoming, Sent, SessionId, SESSION_PLATFORM};
 use tokio::sync::{mpsc, Mutex};
 
 use crate::hub::Hub;
@@ -15,6 +15,8 @@ use crate::outbound::{deliver, Outgoing};
 /// so one map cannot cross a reply from one bot into another.
 pub struct BotChannel {
     hub: Arc<Hub>,
+    /// The bot this channel is, for marking a reply's inbox row.
+    bot: String,
     /// One `recv` at a time, as the dispatcher guarantees; the lock is what
     /// lets the trait's `&self` hold.
     inbound: Mutex<mpsc::Receiver<Incoming>>,
@@ -24,9 +26,10 @@ impl BotChannel {
     /// The only way to one of these, so a bot's receiver is reachable
     /// from nowhere but here: [`Hub::open`] hands over the receiving end of
     /// the queue it just made and keeps none of it.
-    pub(crate) fn new(hub: Arc<Hub>, inbound: mpsc::Receiver<Incoming>) -> Self {
+    pub(crate) fn new(hub: Arc<Hub>, bot: String, inbound: mpsc::Receiver<Incoming>) -> Self {
         Self {
             hub,
+            bot,
             inbound: Mutex::new(inbound),
         }
     }
@@ -71,6 +74,13 @@ impl Channel for BotChannel {
 
     /// The reply whole, with the bot's words for drawing it as text: each
     /// window's ingress draws the elements it can (chat-elements plan).
+    ///
+    /// With an inbox, the reply also marks the session row it answers
+    /// (one-process plan 3f, S10): `Delivered` when a window took it,
+    /// `Abandoned` when none did, so the inbox lists it as undelivered for the
+    /// next window that attaches. Only here, never in [`send`](Self::send):
+    /// a "Said" line answers no row. A platform session has no row under
+    /// [`SESSION_PLATFORM`], so for it the mark finds nothing.
     async fn send_reply(
         &self,
         session: &SessionId,
@@ -81,7 +91,32 @@ impl Channel for BotChannel {
             reply: reply.clone(),
             labels: labels.clone(),
         };
-        reached(session, deliver(&self.hub, session, Arc::new(out)))
+        let windows = deliver(&self.hub, session, Arc::new(out));
+        if let Some(inbox) = &self.hub.inbox {
+            let sent = match windows {
+                0 => Sent::Abandoned,
+                _ => Sent::Delivered,
+            };
+            if let Err(e) = inbox
+                .replied(
+                    SESSION_PLATFORM,
+                    &self.bot,
+                    &session.0,
+                    session,
+                    &reply.text,
+                    sent,
+                )
+                .await
+            {
+                // The reply is in the log either way; the row stays handed
+                // over, and a restart resends the reply once (hazard 10).
+                eprintln!(
+                    "hub: could not mark the reply on session {} in the inbox ({e})",
+                    session.masked()
+                );
+            }
+        }
+        reached(session, windows)
     }
 }
 

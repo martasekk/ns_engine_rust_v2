@@ -180,6 +180,10 @@ const UNDELIVERED: &str = "SELECT id, turn_event FROM inbox
        AND turn_event IS NOT NULL
      ORDER BY id";
 
+/// How many rows of a conversation are waiting or handed over.
+const UNFINISHED: &str = "SELECT COUNT(*) FROM inbox
+     WHERE platform = ?1 AND bot = ?2 AND customer = ?3 AND state IN (?4, ?5)";
+
 /// The reply of the turn whose `UserSaid` is event `?2` of session `?1`.
 const REPLY: &str = "SELECT kind_json FROM events
      WHERE session_id = ?1 AND id > ?2
@@ -993,6 +997,29 @@ impl Inbox for SqliteStore {
             }
         }
         Ok(replies)
+    }
+
+    async fn unfinished(
+        &self,
+        platform: &str,
+        bot: &str,
+        customer: &str,
+    ) -> Result<usize, StoreError> {
+        let conn = self.conn.lock().await;
+        let n: i64 = conn
+            .query_row(
+                UNFINISHED,
+                rusqlite::params![
+                    platform,
+                    bot,
+                    customer,
+                    State::Waiting.as_str(),
+                    State::Queued.as_str()
+                ],
+                |r| r.get(0),
+            )
+            .map_err(io_err)?;
+        usize::try_from(n).map_err(io_err)
     }
 }
 
@@ -2232,6 +2259,73 @@ mod tests {
         assert_eq!(
             state(&store, platform).await,
             (State::GaveUp, Some(GaveUp::ReplyNotDelivered))
+        );
+    }
+
+    /// D3's cap reads how many of one session's rows are unfinished: waiting
+    /// and handed over count, done and given up do not, and another
+    /// session's rows are not its.
+    #[tokio::test]
+    async fn unfinished_counts_one_sessions_waiting_and_handed_over_rows() {
+        let dir = tempfile::tempdir().expect("a dir");
+        let store = open(&dir.path().join("t.sqlite"));
+        let other = InboxMessage {
+            from: InboxFrom::Session {
+                via: Via::Web,
+                session: SessionId("sales/web/u2".into()),
+            },
+            ..msg("o1", "elsewhere")
+        };
+        let batch = [
+            said(Via::Web, "s1", "one"),
+            said(Via::Tcp, "s2", "two"),
+            said(Via::Http, "s3", "three"),
+            other,
+        ];
+        assert_eq!(store.receive(&batch, NOW).await.expect("stored"), 4);
+        let count = || store.unfinished(SESSION_PLATFORM, "sales", SESSION);
+        assert_eq!(count().await.expect("counted"), 3);
+
+        let rows: Vec<InboxRowId> = store
+            .waiting(SESSION_PLATFORM, "sales", None, 10)
+            .await
+            .expect("read")
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(
+            store
+                .claim(rows[0], &session(), NOW)
+                .await
+                .expect("claimed"),
+            Claim::Run
+        );
+        assert_eq!(
+            count().await.expect("counted"),
+            3,
+            "handed over is unfinished"
+        );
+
+        let mut log = Log::of(session());
+        log.answered(&store, "one", "first reply").await;
+        store
+            .replied(
+                SESSION_PLATFORM,
+                "sales",
+                SESSION,
+                &session(),
+                "first reply",
+                Sent::Delivered,
+            )
+            .await
+            .expect("recorded");
+        assert_eq!(count().await.expect("counted"), 2, "a done row is finished");
+        assert_eq!(
+            store
+                .unfinished("whatsapp", "sales", SESSION)
+                .await
+                .expect("counted"),
+            0
         );
     }
 

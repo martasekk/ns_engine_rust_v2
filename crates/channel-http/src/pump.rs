@@ -494,6 +494,11 @@ mod tests {
         ) -> Result<Vec<(InboxRowId, String)>, StoreError> {
             Ok(Vec::new())
         }
+
+        /// Every row not yet taken is unfinished; this double ends no row.
+        async fn unfinished(&self, _: &str, _: &str, _: &str) -> Result<usize, StoreError> {
+            Ok(self.rows.lock().unwrap().len())
+        }
     }
 
     /// An open WhatsApp endpoint whose number 111 reaches acme.

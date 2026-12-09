@@ -751,6 +751,16 @@ impl Inbox for MemoryInbox {
     ) -> Result<Vec<(InboxRowId, String)>, StoreError> {
         Ok(Vec::new())
     }
+
+    /// This double ends no row, so every stored row is unfinished.
+    async fn unfinished(
+        &self,
+        _platform: &str,
+        _bot: &str,
+        _customer: &str,
+    ) -> Result<usize, StoreError> {
+        Ok(self.rows.lock().unwrap().len())
+    }
 }
 
 fn whatsapp() -> (Arc<PlatformEndpoint>, Arc<MockReplyTransport>) {

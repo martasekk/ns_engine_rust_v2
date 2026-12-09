@@ -25,7 +25,10 @@
 //!    [`Hub::hand_over`]. A full queue waits, which is backpressure on that
 //!    bot's own callers and on nobody else's. `None` from `sender_for`
 //!    means the hub is closed or that bot has no queue: either way there
-//!    is no engine to take the message.
+//!    is no engine to take the message. Or, in one call, [`Hub::take_in`]:
+//!    on a hub built [with an inbox](Hub::with_inbox) it stores the message
+//!    first and that bot's session pump hands it over; without one it does
+//!    the two calls above.
 //! 4. Around every other await: [`Hub::is_closed`] and [`Hub::notified`], in
 //!    that order, so a shutdown is never missed by a task parked on a read.
 //!
@@ -44,14 +47,17 @@
 //! | [`queues`]   | one inbound queue per bot                            |
 //! | [`outbound`] | which sinks hold a session, and delivery             |
 //! | [`bot`]      | one bot's side of the hub                            |
+//! | [`inbox`]    | session messages stored, then pumped to the queues   |
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // shortcut: lint debt, removed crate by crate in Phase 1
 
 mod bot;
 mod hub;
+mod inbox;
 mod outbound;
 mod queues;
 
 pub use bot::BotChannel;
 pub use hub::{Hub, Ingress};
+pub use inbox::{TakeInError, TakenIn};
 pub use outbound::{Outgoing, SinkHandle, OUTBOUND_DEPTH};
 pub use queues::INBOUND_DEPTH;

@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
-use nscore::{Incoming, SessionId};
+use nscore::{Inbox, Incoming, SessionId};
 use tokio::sync::futures::Notified;
 use tokio::sync::{mpsc, Notify};
 
@@ -42,10 +42,35 @@ pub struct Hub {
     /// flag, so neither order loses the wakeup.
     pub(crate) closed: AtomicBool,
     pub(crate) shutdown: Notify,
+    /// Where session messages are stored before they run (one-process plan
+    /// 3f). `None` for a hub that hands them straight to the queue (the
+    /// terminal, tests).
+    pub(crate) inbox: Option<Arc<dyn Inbox>>,
+    /// One session pump per bot, each with the wake it waits on. A stopped
+    /// pump leaves at once; one that ends on its own removes only its own
+    /// entry (`crate::inbox`).
+    pub(crate) session_pumps: StdMutex<HashMap<String, Arc<Notify>>>,
+    /// Numbers the message ids the hub mints, with the receive time.
+    pub(crate) next_minted: AtomicU64,
+    /// Set once the first session pump has started the daily trim.
+    pub(crate) trimming: AtomicBool,
 }
 
 impl Hub {
+    /// A hub with no inbox: a message is handed straight to its bot's
+    /// queue, as before the one-process plan.
     pub fn new() -> Arc<Hub> {
+        Self::build(None)
+    }
+
+    /// A hub that stores every session message in `inbox` before it runs
+    /// ([`Hub::take_in`]) and hands it over through a session pump per bot
+    /// ([`Hub::start_session_pump`]); a reply then marks its row.
+    pub fn with_inbox(inbox: Arc<dyn Inbox>) -> Arc<Hub> {
+        Self::build(Some(inbox))
+    }
+
+    fn build(inbox: Option<Arc<dyn Inbox>>) -> Arc<Hub> {
         // Cyclic because two of the things a hub hands out hold it: a bot
         // channel, which delivers replies through the sink map, and a sink
         // handle, which removes its own entry. Keeping the reference here
@@ -59,6 +84,10 @@ impl Hub {
             ingresses: AtomicUsize::new(0),
             closed: AtomicBool::new(false),
             shutdown: Notify::new(),
+            inbox,
+            session_pumps: StdMutex::new(HashMap::new()),
+            next_minted: AtomicU64::new(0),
+            trimming: AtomicBool::new(false),
         })
     }
 

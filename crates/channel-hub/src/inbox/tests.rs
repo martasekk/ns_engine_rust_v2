@@ -1,0 +1,601 @@
+//! D3: session messages through the inbox. The inbox here is a double that
+//! keeps rows, their states and a conversation log of replies the way the
+//! store does (one row per `(platform, message_id)`, a conversation per
+//! `(platform, bot, customer)`, a reply marking the oldest handed-over row
+//! whose turn holds it), so the hub's side is what is tested.
+
+use std::sync::atomic::{AtomicBool, AtomicUsize};
+use std::sync::Mutex;
+
+use async_trait::async_trait;
+use nscore::{Channel, GaveUp, InboxRow, InboxRowId, SessionId};
+
+use super::*;
+
+const T: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum St {
+    Waiting,
+    Queued,
+    Done,
+    GaveUp(GaveUp),
+}
+
+struct Kept {
+    row: InboxRow,
+    state: St,
+    /// The reply of its turn, once a `replied` marked it.
+    reply: Option<String>,
+}
+
+#[derive(Default)]
+struct MemInbox {
+    rows: Mutex<Vec<Kept>>,
+    /// The conversation log: each session's replies, as the engine wrote
+    /// them before sending.
+    log: Mutex<Vec<(SessionId, String)>>,
+    /// Each `claim`, in order.
+    claims: Mutex<Vec<InboxRowId>>,
+    /// How many times `replied` was called.
+    replies: AtomicUsize,
+    /// How many times `trim` was called.
+    trims: AtomicUsize,
+    /// While set, `receive` fails.
+    broken: AtomicBool,
+}
+
+/// The conversation a message is in, as the store keys it.
+fn conversation(m: &InboxMessage) -> (String, String) {
+    match &m.from {
+        InboxFrom::Platform {
+            platform, customer, ..
+        } => (platform.clone(), customer.clone()),
+        InboxFrom::Session { session, .. } => (SESSION_PLATFORM.to_string(), session.0.clone()),
+    }
+}
+
+impl MemInbox {
+    fn new() -> Arc<MemInbox> {
+        Arc::new(MemInbox::default())
+    }
+
+    /// What the engine does before it sends a reply: writes it to the log.
+    fn logged(&self, session: &SessionId, reply: &str) {
+        self.log
+            .lock()
+            .unwrap()
+            .push((session.clone(), reply.to_string()));
+    }
+
+    fn states(&self) -> Vec<St> {
+        self.rows.lock().unwrap().iter().map(|k| k.state).collect()
+    }
+
+    fn ids(&self) -> Vec<String> {
+        self.rows
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|k| k.row.message.message_id.clone())
+            .collect()
+    }
+
+    fn claims(&self) -> Vec<InboxRowId> {
+        self.claims.lock().unwrap().clone()
+    }
+
+    fn reply_of(&self, n: usize) -> Option<String> {
+        self.rows.lock().unwrap()[n].reply.clone()
+    }
+
+    /// What `requeue_inbox_for` does: every handed-over row waits again.
+    fn requeue(&self) {
+        for k in self.rows.lock().unwrap().iter_mut() {
+            if k.state == St::Queued {
+                k.state = St::Waiting;
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl Inbox for MemInbox {
+    async fn receive(&self, batch: &[InboxMessage], now: Timestamp) -> Result<usize, StoreError> {
+        if self.broken.load(Ordering::SeqCst) {
+            return Err(StoreError::Io("the disk is full".into()));
+        }
+        let mut rows = self.rows.lock().unwrap();
+        let mut stored = 0;
+        for m in batch {
+            let known = rows.iter().any(|k| {
+                conversation(&k.row.message).0 == conversation(m).0
+                    && k.row.message.message_id == m.message_id
+            });
+            if !known {
+                let id = InboxRowId(rows.len() as i64 + 1);
+                rows.push(Kept {
+                    row: InboxRow {
+                        id,
+                        message: m.clone(),
+                        received: now,
+                    },
+                    state: St::Waiting,
+                    reply: None,
+                });
+                stored += 1;
+            }
+        }
+        Ok(stored)
+    }
+
+    async fn waiting(
+        &self,
+        platform: &str,
+        bot: &str,
+        after: Option<InboxRowId>,
+        limit: usize,
+    ) -> Result<Vec<InboxRow>, StoreError> {
+        Ok(self
+            .rows
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|k| {
+                k.state == St::Waiting
+                    && conversation(&k.row.message).0 == platform
+                    && k.row.message.bot == bot
+                    && after.is_none_or(|a| k.row.id > a)
+            })
+            .take(limit)
+            .map(|k| k.row.clone())
+            .collect())
+    }
+
+    async fn claim(
+        &self,
+        row: InboxRowId,
+        _: &SessionId,
+        _: Timestamp,
+    ) -> Result<Claim, StoreError> {
+        let mut rows = self.rows.lock().unwrap();
+        let kept = rows
+            .iter_mut()
+            .find(|k| k.row.id == row)
+            .ok_or(StoreError::NotFound)?;
+        if kept.state != St::Waiting {
+            return Err(StoreError::Io(format!("row {} is not waiting", row.0)));
+        }
+        kept.state = St::Queued;
+        self.claims.lock().unwrap().push(row);
+        Ok(Claim::Run)
+    }
+
+    async fn replied(
+        &self,
+        platform: &str,
+        bot: &str,
+        customer: &str,
+        session: &SessionId,
+        text: &str,
+        sent: Sent,
+    ) -> Result<(), StoreError> {
+        self.replies.fetch_add(1, Ordering::SeqCst);
+        let in_log = self
+            .log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(s, r)| s == session && r == text);
+        if !in_log {
+            return Ok(());
+        }
+        let mut rows = self.rows.lock().unwrap();
+        let oldest = rows.iter_mut().find(|k| {
+            k.state == St::Queued
+                && k.reply.is_none()
+                && k.row.message.bot == bot
+                && conversation(&k.row.message) == (platform.to_string(), customer.to_string())
+        });
+        if let Some(k) = oldest {
+            k.reply = Some(text.to_string());
+            k.state = match sent {
+                Sent::Delivered => St::Done,
+                Sent::Abandoned => St::GaveUp(GaveUp::ReplyNotDelivered),
+            };
+        }
+        Ok(())
+    }
+
+    async fn settle(&self, row: InboxRowId, sent: Sent) -> Result<(), StoreError> {
+        let mut rows = self.rows.lock().unwrap();
+        let kept = rows
+            .iter_mut()
+            .find(|k| k.row.id == row)
+            .ok_or(StoreError::NotFound)?;
+        if sent == Sent::Delivered && kept.reply.is_some() {
+            kept.state = St::Done;
+        }
+        Ok(())
+    }
+
+    async fn trim(&self, _: Timestamp) -> Result<usize, StoreError> {
+        self.trims.fetch_add(1, Ordering::SeqCst);
+        Ok(0)
+    }
+
+    async fn outcome(
+        &self,
+        platform: &str,
+        message_id: &str,
+    ) -> Result<Option<Outcome>, StoreError> {
+        Ok(self
+            .rows
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|k| {
+                conversation(&k.row.message).0 == platform && k.row.message.message_id == message_id
+            })
+            .map(|k| match (k.state, &k.reply) {
+                (St::Waiting, _) => Outcome::Waiting,
+                (St::Queued, _) => Outcome::Running,
+                (St::Done, reply) => Outcome::Answered {
+                    text: reply.clone().unwrap_or_default(),
+                },
+                (St::GaveUp(GaveUp::ReplyNotDelivered), Some(text)) => {
+                    Outcome::Answered { text: text.clone() }
+                }
+                (St::GaveUp(why), _) => Outcome::GaveUp(why),
+            }))
+    }
+
+    async fn undelivered(
+        &self,
+        platform: &str,
+        bot: &str,
+        customer: &str,
+    ) -> Result<Vec<(InboxRowId, String)>, StoreError> {
+        Ok(self
+            .rows
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|k| {
+                k.state == St::GaveUp(GaveUp::ReplyNotDelivered)
+                    && k.row.message.bot == bot
+                    && conversation(&k.row.message) == (platform.to_string(), customer.to_string())
+            })
+            .filter_map(|k| k.reply.clone().map(|r| (k.row.id, r)))
+            .collect())
+    }
+
+    async fn unfinished(
+        &self,
+        platform: &str,
+        bot: &str,
+        customer: &str,
+    ) -> Result<usize, StoreError> {
+        Ok(self
+            .rows
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|k| {
+                matches!(k.state, St::Waiting | St::Queued)
+                    && k.row.message.bot == bot
+                    && conversation(&k.row.message) == (platform.to_string(), customer.to_string())
+            })
+            .count())
+    }
+}
+
+fn u1() -> SessionId {
+    SessionId("acme/web/u1".into())
+}
+
+fn hi(session: &SessionId, text: &str) -> Incoming {
+    Incoming::text(session.clone(), text.into())
+}
+
+/// A hub with `inbox`, an ingress held open and acme's queue opened.
+fn hub_with(inbox: &Arc<MemInbox>) -> (Arc<Hub>, crate::Ingress, Arc<crate::BotChannel>) {
+    let hub = Hub::with_inbox(inbox.clone());
+    let ingress = hub.ingress();
+    let acme = hub.open("acme").expect("a queue");
+    (hub, ingress, acme)
+}
+
+async fn next(channel: &crate::BotChannel) -> Incoming {
+    tokio::time::timeout(T, channel.recv())
+        .await
+        .expect("in time")
+        .expect("a message")
+}
+
+/// Waits, up to the deadline, until `done` holds.
+async fn until(what: &str, done: impl Fn() -> bool) {
+    tokio::time::timeout(T, async {
+        while !done() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+}
+
+/// Plays the engine for one turn: the reply goes to the log, then out.
+async fn answer(inbox: &MemInbox, acme: &crate::BotChannel, session: &SessionId, text: &str) {
+    inbox.logged(session, text);
+    let _ = acme
+        .send_reply(
+            session,
+            &nscore::chat::Reply::text(text.to_string()),
+            &nscore::chat::Labels::default(),
+        )
+        .await;
+}
+
+async fn stored(hub: &Hub, via: Via, session: &SessionId, text: &str) -> String {
+    match hub.take_in("acme", via, hi(session, text), None).await {
+        Ok(TakenIn::Stored { message_id }) => message_id,
+        other => panic!("not stored: {other:?}"),
+    }
+}
+
+/// A message taken in is stored before it runs, under a minted id of its
+/// session, runs once, and its row is done once a window took the reply.
+#[tokio::test]
+async fn a_message_taken_in_runs_once_and_its_row_is_done() {
+    let inbox = MemInbox::new();
+    let (hub, _ingress, acme) = hub_with(&inbox);
+    let (_window, mut replies) = hub.attach(&u1());
+    let id = stored(&hub, Via::Web, &u1(), "hello").await;
+    assert!(id.starts_with("acme/web/u1:h:"), "{id}");
+    assert_eq!(inbox.states(), [St::Waiting], "stored before it runs");
+
+    assert!(hub.start_session_pump("acme"));
+    assert_eq!(next(&acme).await.text, "hello");
+    answer(&inbox, &acme, &u1(), "hi there").await;
+    assert_eq!(
+        replies.try_recv().map(|o| o.reply.text.clone()).ok(),
+        Some("hi there".to_string())
+    );
+    assert_eq!(inbox.states(), [St::Done]);
+
+    // The next message is what the queue gives next: the first did not run
+    // again.
+    stored(&hub, Via::Web, &u1(), "again").await;
+    assert_eq!(next(&acme).await.text, "again");
+    assert_eq!(inbox.claims(), [InboxRowId(1), InboxRowId(2)]);
+}
+
+/// With no window holding the session, the reply marks its row given up as
+/// not delivered, and the inbox lists that reply for the next window (D6).
+#[tokio::test]
+async fn with_no_window_the_reply_is_abandoned_and_listed_undelivered() {
+    let inbox = MemInbox::new();
+    let (hub, _ingress, acme) = hub_with(&inbox);
+    stored(&hub, Via::Http, &u1(), "hello").await;
+    assert!(hub.start_session_pump("acme"));
+    assert_eq!(next(&acme).await.text, "hello");
+
+    answer(&inbox, &acme, &u1(), "nobody saw this").await;
+    assert_eq!(inbox.states(), [St::GaveUp(GaveUp::ReplyNotDelivered)]);
+    assert_eq!(
+        inbox
+            .undelivered(SESSION_PLATFORM, "acme", &u1().0)
+            .await
+            .expect("read"),
+        [(InboxRowId(1), "nobody saw this".to_string())]
+    );
+}
+
+/// A "Said" line goes out through `send` and marks no row: the inbox is not
+/// even asked.
+#[tokio::test]
+async fn a_said_line_marks_nothing() {
+    let inbox = MemInbox::new();
+    let (hub, _ingress, acme) = hub_with(&inbox);
+    let (_window, mut replies) = hub.attach(&u1());
+    stored(&hub, Via::Web, &u1(), "hello").await;
+    assert!(hub.start_session_pump("acme"));
+    assert_eq!(next(&acme).await.text, "hello");
+
+    inbox.logged(&u1(), "Said: one moment");
+    acme.send(&u1(), "Said: one moment")
+        .await
+        .expect("the window took it");
+    assert!(replies.try_recv().is_ok(), "the window got the line");
+    assert_eq!(inbox.replies.load(Ordering::SeqCst), 0);
+    assert_eq!(inbox.states(), [St::Queued]);
+}
+
+/// A hub with no inbox hands a message straight to the bot's queue, answer
+/// and all, and has no session pump to start.
+#[tokio::test]
+async fn a_hub_with_no_inbox_hands_over_as_before() {
+    let hub = Hub::new();
+    let _ingress = hub.ingress();
+    let acme = hub.open("acme").expect("a queue");
+    let pressed = Incoming {
+        answer: Some(nscore::chat::Answer {
+            element: nscore::chat::ElementId("e1".into()),
+            given: nscore::chat::Given::Choice("yes".into()),
+        }),
+        ..hi(&u1(), "Yes")
+    };
+    let taken = hub
+        .take_in("acme", Via::Tcp, pressed.clone(), Some("c1"))
+        .await
+        .expect("handed over");
+    assert_eq!(taken, TakenIn::HandedOver);
+    assert_eq!(next(&acme).await, pressed);
+    assert!(!hub.start_session_pump("acme"));
+}
+
+/// The 33rd unfinished message of one session is refused as busy, and
+/// nothing of it is stored.
+#[tokio::test]
+async fn the_33rd_unfinished_message_is_refused_and_nothing_is_stored() {
+    let inbox = MemInbox::new();
+    let (hub, _ingress, _acme) = hub_with(&inbox);
+    for n in 0..UNFINISHED_CAP {
+        stored(&hub, Via::Web, &u1(), &format!("m{n}")).await;
+    }
+    let refused = hub
+        .take_in("acme", Via::Http, hi(&u1(), "one too many"), Some("x"))
+        .await;
+    assert!(matches!(refused, Err(TakeInError::Busy)), "{refused:?}");
+    assert_eq!(inbox.states().len(), UNFINISHED_CAP);
+}
+
+/// A client id sent twice is stored once, under the session's id for it, and
+/// the second try is reported as a retry with what became of the first.
+#[tokio::test]
+async fn a_retried_client_id_is_stored_once_and_reported_as_a_retry() {
+    let inbox = MemInbox::new();
+    let (hub, _ingress, _acme) = hub_with(&inbox);
+    let first = hub
+        .take_in("acme", Via::Http, hi(&u1(), "order"), Some("r1"))
+        .await
+        .expect("stored");
+    let id = "acme/web/u1:c:r1".to_string();
+    assert_eq!(
+        first,
+        TakenIn::Stored {
+            message_id: id.clone()
+        }
+    );
+    let retry = hub
+        .take_in("acme", Via::Http, hi(&u1(), "order"), Some("r1"))
+        .await
+        .expect("a retry");
+    assert_eq!(
+        retry,
+        TakenIn::Retry {
+            message_id: id.clone(),
+            outcome: Outcome::Waiting
+        }
+    );
+    assert_eq!(inbox.ids(), [id]);
+}
+
+/// Two sessions sending the same client id each have their message stored.
+#[tokio::test]
+async fn two_sessions_equal_client_ids_are_both_taken_in() {
+    let inbox = MemInbox::new();
+    let (hub, _ingress, _acme) = hub_with(&inbox);
+    let u2 = SessionId("acme/web/u2".into());
+    for session in [u1(), u2] {
+        let taken = hub
+            .take_in("acme", Via::Http, hi(&session, "hi"), Some("1"))
+            .await
+            .expect("stored");
+        assert!(matches!(taken, TakenIn::Stored { .. }), "{taken:?}");
+    }
+    assert_eq!(inbox.ids(), ["acme/web/u1:c:1", "acme/web/u2:c:1"]);
+}
+
+/// One session's messages from a window, a socket and a request reach the
+/// bot's queue in the order they were stored.
+#[tokio::test]
+async fn one_sessions_rows_reach_the_queue_in_order_across_ways_in() {
+    let inbox = MemInbox::new();
+    let (hub, _ingress, acme) = hub_with(&inbox);
+    let ways = [Via::Web, Via::Tcp, Via::Web, Via::Http, Via::Tcp];
+    for (n, via) in ways.into_iter().enumerate() {
+        stored(&hub, via, &u1(), &format!("m{n}")).await;
+    }
+    assert!(hub.start_session_pump("acme"));
+    for n in 0..ways.len() {
+        let got = next(&acme).await;
+        assert_eq!((got.session, got.text), (u1(), format!("m{n}")));
+    }
+}
+
+/// M3 for session pumps: a stopped idle pump ends and leaves the map, and a
+/// new one reads from the first waiting row, so a row the old one handed
+/// over and that was put back is handed over again.
+#[tokio::test]
+async fn a_stopped_session_pump_leaves_the_map_and_a_new_one_reads_from_the_first_row() {
+    let inbox = MemInbox::new();
+    let (hub, _ingress, acme) = hub_with(&inbox);
+    stored(&hub, Via::Web, &u1(), "hello").await;
+    assert!(hub.start_session_pump("acme"));
+    assert_eq!(next(&acme).await.text, "hello");
+    let old = hub.session_pumps().get("acme").cloned().expect("a pump");
+
+    assert!(hub.stop_session_pump("acme"));
+    assert!(hub.session_pumps().get("acme").is_none(), "out at once");
+    until("the old pump to end", || Arc::strong_count(&old) == 1).await;
+
+    inbox.requeue();
+    assert!(hub.start_session_pump("acme"));
+    let new = hub
+        .session_pumps()
+        .get("acme")
+        .cloned()
+        .expect("a new pump");
+    assert!(!Arc::ptr_eq(&old, &new));
+    assert_eq!(next(&acme).await.text, "hello", "read from the first row");
+    assert_eq!(inbox.claims(), [InboxRowId(1), InboxRowId(1)]);
+}
+
+/// Hazard 11: a window's message and a request's on one session, stored
+/// together, run in that order and each reply marks its own row.
+#[tokio::test]
+async fn hazard_11_a_window_and_a_request_on_one_session_run_in_order() {
+    let inbox = MemInbox::new();
+    let (hub, _ingress, acme) = hub_with(&inbox);
+    let (_window, _replies) = hub.attach(&u1());
+    stored(&hub, Via::Web, &u1(), "from the window").await;
+    stored(&hub, Via::Http, &u1(), "from the request").await;
+    assert!(hub.start_session_pump("acme"));
+
+    assert_eq!(next(&acme).await.text, "from the window");
+    answer(&inbox, &acme, &u1(), "to the window").await;
+    assert_eq!(next(&acme).await.text, "from the request");
+    answer(&inbox, &acme, &u1(), "to the request").await;
+
+    assert_eq!(inbox.states(), [St::Done, St::Done]);
+    assert_eq!(inbox.reply_of(0).as_deref(), Some("to the window"));
+    assert_eq!(inbox.reply_of(1).as_deref(), Some("to the request"));
+}
+
+/// A bot with no queue, never opened or closed for a removal, is refused
+/// before anything is stored.
+#[tokio::test]
+async fn a_bot_with_no_queue_is_refused_and_nothing_is_stored() {
+    let inbox = MemInbox::new();
+    let (hub, _ingress, _acme) = hub_with(&inbox);
+    let globex = SessionId("globex/web/u1".into());
+    let refused = hub
+        .take_in("globex", Via::Web, hi(&globex, "hi"), None)
+        .await;
+    assert!(matches!(refused, Err(TakeInError::NoQueue)), "{refused:?}");
+    assert!(hub.close_queue("acme"));
+    let refused = hub.take_in("acme", Via::Web, hi(&u1(), "hi"), None).await;
+    assert!(matches!(refused, Err(TakeInError::NoQueue)), "{refused:?}");
+    assert!(inbox.states().is_empty());
+}
+
+/// A store that fails is a typed refusal, not a message taken in.
+#[tokio::test]
+async fn a_store_failure_is_refused_as_such() {
+    let inbox = MemInbox::new();
+    inbox.broken.store(true, Ordering::SeqCst);
+    let (hub, _ingress, _acme) = hub_with(&inbox);
+    let refused = hub.take_in("acme", Via::Web, hi(&u1(), "hi"), None).await;
+    assert!(matches!(refused, Err(TakeInError::Store(_))), "{refused:?}");
+}
+
+/// S11: a session pump starts the trim, so it runs with no platform
+/// endpoint in the process.
+#[tokio::test]
+async fn a_session_pump_starts_the_trim() {
+    let inbox = MemInbox::new();
+    let (hub, _ingress, _acme) = hub_with(&inbox);
+    assert!(hub.start_session_pump("acme"));
+    until("the trim", || inbox.trims.load(Ordering::SeqCst) >= 1).await;
+}

@@ -45,7 +45,7 @@ impl Hub {
         let (tx, rx) = mpsc::channel(INBOUND_DEPTH);
         queues.insert(bot.to_string(), Queue { tx });
         drop(queues);
-        Some(Arc::new(BotChannel::new(self.me(), rx)))
+        Some(Arc::new(BotChannel::new(self.me(), bot.to_string(), rx)))
     }
 
     /// The sender for this bot's queue. Look it up per message and

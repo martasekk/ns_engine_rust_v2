@@ -836,6 +836,15 @@ pub trait Inbox: Send + Sync {
         bot: &str,
         customer: &str,
     ) -> Result<Vec<(InboxRowId, String)>, StoreError>;
+    /// How many rows of a conversation are unfinished: waiting, or handed to
+    /// their bot and not yet answered. The hub caps a session's unfinished
+    /// messages with it (one-process plan S11, Q22).
+    async fn unfinished(
+        &self,
+        platform: &str,
+        bot: &str,
+        customer: &str,
+    ) -> Result<usize, StoreError>;
 }
 
 #[cfg(test)]
