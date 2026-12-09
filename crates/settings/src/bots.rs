@@ -9,6 +9,7 @@
 //! defaulted.
 
 use crate::config::{AppConfig, EvolutionSection};
+use std::borrow::Cow;
 use std::path::Path;
 
 /// The shared library, beside `config.toml`. A persona is prose; a module is a
@@ -33,10 +34,35 @@ pub fn bot_flow_root(root: &Path, id: &str) -> std::path::PathBuf {
 /// bot (`sales/web/u1` → `web/u1`), so the bots of one deployment share what they
 /// learn about one customer. The channel stays in the scope, so a WhatsApp customer
 /// and a web user never share facts. An id with no `/` is its own scope.
-pub fn fact_scope(sid: &nscore::SessionId) -> &str {
-    sid.0
-        .split_once('/')
-        .map_or(sid.0.as_str(), |(_bot, rest)| rest)
+///
+/// A web customer's conversation other than the default one
+/// (`sales/web/u1/c2`, `SessionId::web_owner` naming another session) is
+/// `web/{sub}/{bot}/{conversation}` (`web/u1/sales/c2`, conversations plan 3b,
+/// Q14 b): the bot stays in it, because conversation ids are minted per bot,
+/// and it starts with `web/` and has four segments, a shape no other session
+/// yields. Every other kind's scope starts with its own kind (`shared/…`,
+/// `cli/…`, `try/…`, `whatsapp/…`, `telegram/…`), and a default web session's
+/// is `web/{sub}`, two segments. The session id itself would not do: the
+/// shared-login session `shared/shared/web/u1/c1` has the scope
+/// `shared/web/u1/c1`, the id of conversation `c1` of customer `u1` on a bot
+/// named `shared`.
+pub fn fact_scope(sid: &nscore::SessionId) -> Cow<'_, str> {
+    match conversation_scope(sid) {
+        Some(scope) => Cow::Owned(scope),
+        None => Cow::Borrowed(
+            sid.0
+                .split_once('/')
+                .map_or(sid.0.as_str(), |(_bot, rest)| rest),
+        ),
+    }
+}
+
+/// `web/{sub}/{bot}/{conversation}` for a 4-part web session, else `None`.
+fn conversation_scope(sid: &nscore::SessionId) -> Option<String> {
+    let owner = sid.web_owner().filter(|owner| owner != sid)?;
+    let (bot, customer) = owner.0.split_once('/')?;
+    let conversation = sid.0.strip_prefix(owner.0.as_str())?.strip_prefix('/')?;
+    Some(format!("{customer}/{bot}/{conversation}"))
 }
 
 /// One module file: the same shape `[[http_component]]` has in the config,

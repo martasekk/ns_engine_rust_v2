@@ -2203,6 +2203,100 @@ mod tests {
             assert!(read.is_empty(), "{other} must not see u1's web fact");
         }
     }
+
+    /// K6a (conversations plan 3b, Q14 b): serve gives a conversation other than the default
+    /// one its own scope, `web/{sub}/{bot}/{c}`, with the three or more segments the engine's
+    /// conversation routes need; the default conversation keeps its customer's scope.
+    #[test]
+    fn serve_scopes_a_conversation_apart_from_its_customer() {
+        let serve = scope_mapping(true);
+        let sid = |id: &str| SessionId(id.into());
+        let c2 = serve(&sid("sales/web/u1/c2"));
+        assert_eq!(c2, "web/u1/sales/c2");
+        assert!(c2.split('/').count() >= 3, "{c2}");
+        assert_eq!(serve(&sid("sales/web/u1")), "web/u1");
+        assert_eq!(serve(&sid("returns/web/u1")), "web/u1");
+    }
+
+    /// K6a (hazard 1): conversation ids are minted per bot, so two bots' `c3` of one customer
+    /// are two scopes, and so are one bot's `c1` and `c2`.
+    #[test]
+    fn two_bots_conversations_with_one_id_never_share_a_scope() {
+        let serve = scope_mapping(true);
+        let sid = |id: &str| SessionId(id.into());
+        assert_ne!(
+            serve(&sid("sales/web/u1/c3")),
+            serve(&sid("returns/web/u1/c3"))
+        );
+        assert_ne!(
+            serve(&sid("sales/web/u1/c1")),
+            serve(&sid("sales/web/u1/c2"))
+        );
+    }
+
+    /// K6a: on a bot named `shared`, the shared login named `web/u1/c1` (and every other kind
+    /// of session) has a scope apart from conversation `c1` of customer `u1`, so it can neither
+    /// read nor write that conversation's own facts.
+    #[test]
+    fn a_shared_login_on_a_bot_named_shared_never_has_a_conversation_s_scope() {
+        let serve = scope_mapping(true);
+        let sid = |id: &str| SessionId(id.into());
+        let conversation = serve(&sid("shared/web/u1/c1"));
+        for other in [
+            "shared/shared/web/u1/c1",
+            "local/shared/web/u1/c1",
+            "shared/shared/web/u1/shared/c1",
+            "local/shared/web/u1/shared/c1",
+            "web/u1/shared/c1",
+            "shared/web/u1",
+            "shared/cli/cli",
+            "shared/try/c1",
+            "shared/whatsapp/u1",
+            "shared/telegram/u1",
+        ] {
+            assert_ne!(serve(&sid(other)), conversation, "{other}");
+        }
+    }
+
+    /// K6a, the S4d test's twin for conversations: in one store, a detail written in sales's
+    /// conversation `c2` is read by none of the customer's default scope, sales's `c1`,
+    /// returns's `c2`, nor the shared login on a bot named `shared`.
+    #[tokio::test]
+    async fn a_fact_one_conversation_writes_is_read_by_no_other_session() {
+        use nscore::{Fact, MemoryStore};
+        let root = tempfile::tempdir().expect("tempdir");
+        let store = nsmemory_sqlite::SqliteStore::open(&root.path().join("ns.sqlite"))
+            .expect("the store opens");
+        let serve = scope_mapping(true);
+        let scope = |id: &str| serve(&SessionId(id.into()));
+        store
+            .put_fact(Fact {
+                key: "order.number".into(),
+                value: serde_json::json!("A-1042"),
+                scope: scope("sales/web/u1/c2"),
+                ..Fact::default()
+            })
+            .await
+            .expect("conversation c2's write");
+
+        let read = store
+            .facts(&scope("sales/web/u1/c2"), "")
+            .await
+            .expect("c2's read");
+        assert_eq!(read.len(), 1, "c2 reads its own detail");
+        assert_eq!(read[0].value, serde_json::json!("A-1042"));
+
+        for other in [
+            "sales/web/u1",
+            "returns/web/u1",
+            "sales/web/u1/c1",
+            "returns/web/u1/c2",
+            "shared/shared/web/u1/c2",
+        ] {
+            let read = store.facts(&scope(other), "").await.expect("a read");
+            assert!(read.is_empty(), "{other} must not see c2's detail");
+        }
+    }
     /// S5b: the paid judge grades on config.toml's emitter account, not on the model a bot
     /// names for itself; a bot without its own model hands its emitter and key over unchanged.
     #[test]
