@@ -50,6 +50,19 @@ pub enum Owner {
     Bot,
 }
 
+/// Whether a bot may set a field for itself over Shared's value (page plan 3f).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PerBot {
+    /// One value for every bot: a field of the process's own, or a field that is a `[[bots]]`
+    /// entry's own key already ([`Owner::Bot`]; its [`Field::shared`] says what it stands in for).
+    Shared,
+    /// A field of config.toml's own tables that a bot may also write in its entry, as a dotted
+    /// key at the same path (`memory.window_turns = 10`); its path is in
+    /// [`crate::bots::BOT_OVERRIDES`].
+    Override,
+}
+
 /// The shell's tab a section is drawn on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -88,6 +101,11 @@ pub struct Field {
     pub choices: &'static [&'static str],
     /// What the config does when this is left empty.
     pub default: &'static str,
+    /// Whether a bot may set this field for itself (page plan 3f).
+    pub per_bot: PerBot,
+    /// On a bot field that stands in for a Shared one, that field's path: `model` for
+    /// `llm.emitter.model`, `persona` for `library.persona`. `None` on every other field.
+    pub shared: Option<&'static str>,
 }
 
 /// One block of a tab. A field's tab is its section's; every field of a
@@ -117,7 +135,28 @@ const fn field(
         help,
         choices: &[],
         default,
+        per_bot: PerBot::Shared,
+        shared: None,
     }
+}
+
+/// A field of config.toml's own tables that a bot may also set for itself (page plan 3f).
+const fn overridable(
+    path: &'static str,
+    label: &'static str,
+    kind: Kind,
+    help: &'static str,
+    default: &'static str,
+) -> Field {
+    let mut f = field(path, label, kind, help, default);
+    f.per_bot = PerBot::Override;
+    f
+}
+
+/// A bot field that stands in for the Shared field at `shared` (page plan 3f).
+const fn instead_of(mut f: Field, shared: &'static str) -> Field {
+    f.shared = Some(shared);
+    f
 }
 
 /// A key of one `[[bots]]` entry (S5k).
@@ -136,6 +175,8 @@ const fn bot_field(
         help,
         choices: &[],
         default,
+        per_bot: PerBot::Shared,
+        shared: None,
     }
 }
 
@@ -154,6 +195,8 @@ const fn choice(
         help,
         choices,
         default,
+        per_bot: PerBot::Shared,
+        shared: None,
     }
 }
 
@@ -163,7 +206,7 @@ const MODEL_HELP: &str = "The model that chooses the actions and writes the repl
 
 /// The model as `config.toml` holds it: every bot's, unless a bot names its own (S5b).
 const PROCESS_MODEL: &[Field] = &[
-    field(
+    overridable(
         "llm.provider",
         "Provider",
         Kind::Text,
@@ -172,7 +215,7 @@ const PROCESS_MODEL: &[Field] = &[
          model and the provider's rate limit.",
         "openrouter",
     ),
-    field(
+    overridable(
         "llm.base_url",
         "Endpoint",
         Kind::Text,
@@ -180,7 +223,7 @@ const PROCESS_MODEL: &[Field] = &[
          speaking OpenAI-style /v1/chat/completions with function tools works.",
         "the preset's",
     ),
-    field(
+    overridable(
         "llm.api_key_env",
         "API key variable",
         Kind::EnvName,
@@ -196,7 +239,8 @@ const PROCESS_MODEL: &[Field] = &[
     ),
 ];
 
-const ENV_OVERRIDE: &str = "config.toml's model; a bot may name its own. The key itself is never \
+const ENV_OVERRIDE: &str =
+    "config.toml's model and provider account; a bot may set its own. The key itself is never \
      here: a field names a variable and the Keys tab gives it its value. NS_PROVIDER and NS_MODEL, \
      when set in the environment ns-app starts with, override the provider and the model for \
      every bot.";
@@ -232,12 +276,9 @@ pub const SECTIONS: &[Section] = &[
         title: "This bot's model",
         note: "Left empty, the bot runs on the model above. \"model-id\" changes only the model; \
                \"provider:model-id\" also takes that provider's endpoint and key variable.",
-        fields: &[bot_field(
-            "model",
-            "Model",
-            Kind::Text,
-            MODEL_HELP,
-            "config.toml's",
+        fields: &[instead_of(
+            bot_field("model", "Model", Kind::Text, MODEL_HELP, "config.toml's"),
+            "llm.emitter.model",
         )],
     },
     Section {
@@ -247,19 +288,25 @@ pub const SECTIONS: &[Section] = &[
         note: "What this bot is, in its own words. Left out, it takes the persona under \
                Advanced. Its own text beats a shared persona.",
         fields: &[
-            bot_field(
-                "persona",
-                "Shared persona",
-                Kind::PersonaRef,
-                "One of personas/.",
-                "config.toml's",
+            instead_of(
+                bot_field(
+                    "persona",
+                    "Shared persona",
+                    Kind::PersonaRef,
+                    "One of personas/.",
+                    "config.toml's",
+                ),
+                "library.persona",
             ),
-            bot_field(
-                "persona_text",
-                "Its own persona",
-                Kind::Paragraph,
-                "This bot, in its own words.",
-                "config.toml's",
+            instead_of(
+                bot_field(
+                    "persona_text",
+                    "Its own persona",
+                    Kind::Paragraph,
+                    "This bot, in its own words.",
+                    "config.toml's",
+                ),
+                "persona.text",
             ),
         ],
     },
@@ -269,12 +316,15 @@ pub const SECTIONS: &[Section] = &[
         title: "This bot's modules",
         note: "Shared files of tools in modules/. A list of its own replaces the one under \
                Advanced; an empty list is none.",
-        fields: &[bot_field(
-            "modules",
-            "Shared modules",
-            Kind::ModuleRefs,
-            "Editing one below changes it for every bot that names it, and says which.",
-            "config.toml's",
+        fields: &[instead_of(
+            bot_field(
+                "modules",
+                "Shared modules",
+                Kind::ModuleRefs,
+                "Editing one below changes it for every bot that names it, and says which.",
+                "config.toml's",
+            ),
+            "library.modules",
         )],
     },
     Section {
@@ -284,19 +334,25 @@ pub const SECTIONS: &[Section] = &[
         note: "The flow this bot runs on every turn, looked for in its own folder \
                (bots/<id>/flows/) first, then the shared flows/.",
         fields: &[
-            bot_field(
-                "flow",
-                "Default flow",
-                Kind::Text,
-                "The flow it runs. Empty: config.toml's, else none.",
-                "config.toml's",
+            instead_of(
+                bot_field(
+                    "flow",
+                    "Default flow",
+                    Kind::Text,
+                    "The flow it runs. Empty: config.toml's, else none.",
+                    "config.toml's",
+                ),
+                "library.flow",
             ),
-            bot_field(
-                "rest_flow",
-                "Rest flow",
-                Kind::Text,
-                "Test chat only: where the conversation sits when no other flow is on.",
-                "config.toml's",
+            instead_of(
+                bot_field(
+                    "rest_flow",
+                    "Rest flow",
+                    Kind::Text,
+                    "Test chat only: where the conversation sits when no other flow is on.",
+                    "config.toml's",
+                ),
+                "library.rest_flow",
             ),
         ],
     },
@@ -376,49 +432,49 @@ pub const SECTIONS: &[Section] = &[
         title: "Buttons and forms",
         note: "Replies may carry buttons, choice lists and forms the engine decides: Confirm and                Cancel before an action that cannot be undone, Continue and Not now for a paused                flow, and a form for a flow's details that have an input type. The web chat draws                them; WhatsApp gets text for now. The test chat always shows them.",
         fields: &[
-            field(
+            overridable(
                 "chat.elements",
                 "Show buttons and forms",
                 Kind::Flag,
                 "Off: every reply is text and every answer is read as text. Once on, a                  conversation that has shown a button cannot be opened by a build from before                  the buttons existed, so going back to one means keeping those conversations                  closed.",
                 "off",
             ),
-            field(
+            overridable(
                 "chat.labels.confirm",
                 "Confirm",
                 Kind::Text,
                 "The button that does an action that cannot be undone. At most 20 characters.",
                 "Confirm",
             ),
-            field(
+            overridable(
                 "chat.labels.cancel",
                 "Cancel",
                 Kind::Text,
                 "The button that leaves it undone. At most 20 characters.",
                 "Cancel",
             ),
-            field(
+            overridable(
                 "chat.labels.continue",
                 "Continue",
                 Kind::Text,
                 "The button that goes back to a paused flow. At most 20 characters.",
                 "Continue",
             ),
-            field(
+            overridable(
                 "chat.labels.not_now",
                 "Not now",
                 Kind::Text,
                 "The button that leaves the paused flow paused. At most 20 characters.",
                 "Not now",
             ),
-            field(
+            overridable(
                 "chat.labels.choose",
                 "Choose",
                 Kind::Text,
                 "The button that opens a choice list on WhatsApp. At most 20 characters.",
                 "Choose",
             ),
-            field(
+            overridable(
                 "chat.labels.please_send",
                 "Please send",
                 Kind::Text,
@@ -753,7 +809,7 @@ pub const SECTIONS: &[Section] = &[
                 "Needed when a live stock shop is chosen.",
                 "the shop above",
             ),
-            field(
+            overridable(
                 "router.enabled",
                 "Route turns by tier",
                 Kind::Flag,
@@ -856,7 +912,7 @@ pub const SECTIONS: &[Section] = &[
                  signing keys.",
                 "shared",
             ),
-            field(
+            overridable(
                 "engine.serve_worker_slots",
                 "Turns at once, per bot",
                 Kind::Number,
@@ -865,7 +921,7 @@ pub const SECTIONS: &[Section] = &[
                  close to free.",
                 "4",
             ),
-            field(
+            overridable(
                 "memory.window_turns",
                 "Turns kept verbatim",
                 Kind::Number,
@@ -1047,12 +1103,15 @@ pub fn fields() -> impl Iterator<Item = &'static Field> {
 }
 
 /// Every variable config.toml names, with what it is for and the path naming it (S5j): its own
-/// sections, and the provider key each bot's own `model` reaches for when that is not config.toml's.
+/// sections, and each bot's own provider key: one its roles resolve to, as
+/// [`crate::bots::bot_app`] builds the bot from `base_text`, that is none of Shared's (page plan
+/// 3b). A bot's own `llm.api_key_env` is named at `bots.<id>.llm.api_key_env`, a key its
+/// `provider:` model prefix brings at `bots.<id>.model`.
 ///
-/// Built by reading the config rather than by listing the environment: a
-/// page that showed every variable on the machine would be a way to learn
-/// what else is running on it.
-pub fn variables_named(base: &AppConfig) -> Vec<Reference> {
+/// `base` is `base_text` as startup parses it (its datastore resolved by the caller). Built by
+/// reading the config rather than by listing the environment: a page that showed every variable
+/// on the machine would be a way to learn what else is running on it.
+pub fn variables_named(base: &AppConfig, base_text: &str) -> Vec<Reference> {
     let mut named: Vec<Reference> = Vec::new();
     let mut note = |name: Option<&str>, what: &str, path: &str| {
         if let Some(name) = name.map(str::trim).filter(|n| !n.is_empty()) {
@@ -1086,33 +1145,10 @@ pub fn variables_named(base: &AppConfig) -> Vec<Reference> {
             "llm.api_key_env",
         ),
     }
-    // S5j: a bot whose own `model` moves it to another provider reaches for that provider's key;
-    // one that stays on config.toml's provider uses config.toml's key, listed above.
-    let shared_key = base
-        .llm
-        .role(crate::config::Role::Emitter)
-        .ok()
-        .map(|t| t.api_key_env);
-    for bot in &base.bots {
-        let Some(model) = bot
-            .model
-            .as_deref()
-            .map(str::trim)
-            .filter(|m| !m.is_empty())
-        else {
-            continue;
-        };
-        let mut llm = base.llm.clone();
-        crate::bots::apply_bot_model(&mut llm, model);
-        if let Ok(target) = llm.role(crate::config::Role::Emitter) {
-            if !target.local && Some(&target.api_key_env) != shared_key.as_ref() {
-                note(
-                    Some(&target.api_key_env),
-                    &format!("{}'s provider key", bot.id),
-                    &format!("bots.{}.model", bot.id),
-                );
-            }
-        }
+    // S5j, page plan 3b: a bot whose own `model` or `llm` keys move it to another key reaches for
+    // that key; one that stays on Shared's uses Shared's, listed above.
+    for (name, what, path) in bots_own_keys(base, base_text) {
+        note(Some(&name), &what, &path);
     }
     if base.serve.auth == crate::config::AuthMode::Shared {
         note(
@@ -1182,6 +1218,84 @@ pub fn variables_named(base: &AppConfig) -> Vec<Reference> {
         }
     }
     named
+}
+
+/// Each listed bot's own provider keys, as (name, what it is for, path naming it): the keys its
+/// roles resolve to through [`crate::bots::bot_app`] that none of Shared's roles resolve to.
+///
+/// A bot that does not build (the page shows its refusal on its row) still names the key
+/// variables its entry writes, so no variable a bot names is missing from the list.
+fn bots_own_keys(base: &AppConfig, base_text: &str) -> Vec<(String, String, String)> {
+    let shared: Vec<String> = base
+        .llm
+        .roles()
+        .map(|targets| {
+            targets
+                .into_iter()
+                .filter(|t| !t.local)
+                .map(|t| t.api_key_env)
+                .collect()
+        })
+        .unwrap_or_default();
+    let table = toml::from_str::<toml::Table>(base_text).ok();
+    let mut keys: Vec<(String, String, String)> = Vec::new();
+    for bot in &base.bots {
+        // Per bot, each name once: an emitter and a summarizer on one key are one row.
+        let mut own: Vec<(String, String, String)> = Vec::new();
+        let mut push = |name: &str, what: String, path: String| {
+            let name = name.trim();
+            if !name.is_empty()
+                && !shared.iter().any(|s| s == name)
+                && !own.iter().any(|(n, _, _)| n == name)
+            {
+                own.push((name.to_string(), what, path));
+            }
+        };
+        let built = table
+            .as_ref()
+            .and_then(|t| crate::bots::bot_app(t, bot).ok());
+        match built {
+            Some(app) => {
+                for target in app.llm.roles().unwrap_or_default() {
+                    if target.local {
+                        continue;
+                    }
+                    let what = match target.role {
+                        crate::config::Role::Emitter => format!("{}'s provider key", bot.id),
+                        role => format!("{}'s {} provider key", bot.id, role.as_str()),
+                    };
+                    let path = match key_path(&app.llm, target.role) {
+                        // The bot's `model` is its emitter's model.
+                        "llm.emitter.model" => format!("bots.{}.model", bot.id),
+                        other => format!("bots.{}.{other}", bot.id),
+                    };
+                    push(&target.api_key_env, what, path);
+                }
+            }
+            None => {
+                for path in [
+                    "api_key_env",
+                    "emitter.api_key_env",
+                    "summarizer.api_key_env",
+                ] {
+                    let written = bot
+                        .llm
+                        .as_ref()
+                        .and_then(|llm| crate::bots::at_path(llm, path))
+                        .and_then(toml::Value::as_str);
+                    if let Some(name) = written {
+                        push(
+                            name,
+                            format!("{}'s provider key", bot.id),
+                            format!("bots.{}.llm.{path}", bot.id),
+                        );
+                    }
+                }
+            }
+        }
+        keys.extend(own);
+    }
+    keys
 }
 
 /// The key variables a resolved `[datastore]` reads, with what each is for and the path naming it.
@@ -1349,13 +1463,11 @@ mod tests {
     /// config.toml's WhatsApp account is the one in use, and its keys are named.
     #[test]
     fn the_process_s_own_whatsapp_keys_are_named() {
-        let base = AppConfig::parse(
-            "[llm]\nprovider = \"ollama\"\n\
+        let base_text = "[llm]\nprovider = \"ollama\"\n\
              [whatsapp]\nphone_number_id = \"1\"\naccess_token_env = \"WA_TOKEN\"\n\
-             app_secret_env = \"WA_SECRET\"\n",
-        )
-        .expect("parses");
-        let named = variables_named(&base);
+             app_secret_env = \"WA_SECRET\"\n";
+        let base = AppConfig::parse(base_text).expect("parses");
+        let named = variables_named(&base, base_text);
         for (name, path) in [
             ("WA_TOKEN", "whatsapp.access_token_env"),
             ("WA_SECRET", "whatsapp.app_secret_env"),
@@ -1372,13 +1484,11 @@ mod tests {
     /// `local`'s under `[telegram]`; the page's Telegram fields are config.toml's.
     #[test]
     fn each_bot_s_telegram_token_is_named() {
-        let base = AppConfig::parse(
-            "[llm]\nprovider = \"ollama\"\n\
+        let base_text = "[llm]\nprovider = \"ollama\"\n\
              [[bots]]\nid = \"sales\"\ntelegram_token_env = \"TG_SALES\"\n\
-             [[bots]]\nid = \"returns\"\n",
-        )
-        .expect("parses");
-        let named = variables_named(&base);
+             [[bots]]\nid = \"returns\"\n";
+        let base = AppConfig::parse(base_text).expect("parses");
+        let named = variables_named(&base, base_text);
         let found: Vec<(&str, &str)> = named
             .iter()
             .filter(|r| r.name.starts_with("TG_"))
@@ -1386,11 +1496,9 @@ mod tests {
             .collect();
         assert_eq!(found, [("TG_SALES", "bots.sales.telegram_token_env")]);
 
-        let local = AppConfig::parse(
-            "[llm]\nprovider = \"ollama\"\n[telegram]\ntoken_env = \"TG_LOCAL\"\n",
-        )
-        .expect("parses");
-        assert!(variables_named(&local)
+        let local_text = "[llm]\nprovider = \"ollama\"\n[telegram]\ntoken_env = \"TG_LOCAL\"\n";
+        let local = AppConfig::parse(local_text).expect("parses");
+        assert!(variables_named(&local, local_text)
             .iter()
             .any(|r| r.name == "TG_LOCAL" && r.path == "telegram.token_env"));
         for path in ["http.public_url", "telegram.token_env", "telegram.api_base"] {
@@ -1410,15 +1518,13 @@ mod tests {
     #[test]
     fn the_variables_listed_are_the_ones_the_config_names() {
         // S5j: the signing keys and the WhatsApp account are config.toml's own.
-        let base = AppConfig::parse(
-            "[llm]\nprovider = \"openrouter\"\napi_key_env = \"MY_KEY\"\n\
+        let base_text = "[llm]\nprovider = \"openrouter\"\napi_key_env = \"MY_KEY\"\n\
              [serve]\nauth = \"shared\"\ntoken_env = \"MY_SOCKET_TOKEN\"\n\
              [auth]\nsigning_key_envs = [\"ACME_NOW\", \"ACME_BEFORE\"]\n\
              [whatsapp]\nphone_number_id = \"1\"\naccess_token_env = \"ACME_WA_TOKEN\"\n\
-             app_secret_env = \"ACME_WA_SECRET\"\nsession_salt_env = \"ACME_WA_SALT\"\n",
-        )
-        .expect("parses");
-        let named = variables_named(&base);
+             app_secret_env = \"ACME_WA_SECRET\"\nsession_salt_env = \"ACME_WA_SALT\"\n";
+        let base = AppConfig::parse(base_text).expect("parses");
+        let named = variables_named(&base, base_text);
         let names: Vec<&str> = named.iter().map(|r| r.name.as_str()).collect();
 
         assert!(names.contains(&"MY_KEY"), "{names:?}");
@@ -1442,12 +1548,10 @@ mod tests {
     /// variables into something an operator can act on without opening a file.
     #[test]
     fn every_reference_carries_its_path() {
-        let base = AppConfig::parse(
-            "[llm]\nprovider = \"openrouter\"\napi_key_env = \"MY_KEY\"\n\
-             [auth]\nsigning_key_envs = [\"ACME_NOW\"]\n",
-        )
-        .expect("parses");
-        let named = variables_named(&base);
+        let base_text = "[llm]\nprovider = \"openrouter\"\napi_key_env = \"MY_KEY\"\n\
+             [auth]\nsigning_key_envs = [\"ACME_NOW\"]\n";
+        let base = AppConfig::parse(base_text).expect("parses");
+        let named = variables_named(&base, base_text);
 
         let process = named.iter().find(|r| r.name == "MY_KEY").expect("the key");
         assert_eq!(process.path, "llm.api_key_env");
@@ -1461,12 +1565,10 @@ mod tests {
     /// row at all, on a bot that cannot make a single request.
     #[test]
     fn a_bot_that_picks_its_provider_in_its_model_names_a_key() {
-        let base = AppConfig::parse(
-            "[llm]\napi_key_env = \"HOUSE_KEY\"\n\
-             [[bots]]\nid = \"acme\"\nmodel = \"mistral:mistral-small-latest\"\n",
-        )
-        .expect("parses");
-        let named = variables_named(&base);
+        let base_text = "[llm]\napi_key_env = \"HOUSE_KEY\"\n\
+             [[bots]]\nid = \"acme\"\nmodel = \"mistral:mistral-small-latest\"\n";
+        let base = AppConfig::parse(base_text).expect("parses");
+        let named = variables_named(&base, base_text);
         // The row points at the control that actually chose it.
         let theirs = named
             .iter()
@@ -1479,13 +1581,11 @@ mod tests {
     /// config.toml's key, already listed: it names no key of its own.
     #[test]
     fn a_bot_without_a_model_names_no_key_of_its_own() {
-        let base = AppConfig::parse(
-            "[llm]\nprovider = \"openrouter\"\napi_key_env = \"HOUSE_KEY\"\n\
+        let base_text = "[llm]\nprovider = \"openrouter\"\napi_key_env = \"HOUSE_KEY\"\n\
              [[bots]]\nid = \"plain\"\n\
-             [[bots]]\nid = \"same\"\nmodel = \"house/other-model\"\n",
-        )
-        .expect("parses");
-        let named = variables_named(&base);
+             [[bots]]\nid = \"same\"\nmodel = \"house/other-model\"\n";
+        let base = AppConfig::parse(base_text).expect("parses");
+        let named = variables_named(&base, base_text);
         assert!(
             !named.iter().any(|r| r.path.starts_with("bots.")),
             "{named:?}"
@@ -1498,11 +1598,10 @@ mod tests {
     /// is not the one the call is made with.
     #[test]
     fn a_prefix_outranks_the_shared_key_the_way_the_resolver_does() {
-        let base = AppConfig::parse(
-            "[llm]\napi_key_env = \"HOUSE_KEY\"\n[llm.emitter]\nmodel = \"mistral:m\"\n",
-        )
-        .expect("parses");
-        let named = variables_named(&base);
+        let base_text =
+            "[llm]\napi_key_env = \"HOUSE_KEY\"\n[llm.emitter]\nmodel = \"mistral:m\"\n";
+        let base = AppConfig::parse(base_text).expect("parses");
+        let named = variables_named(&base, base_text);
         let emitter = named
             .iter()
             .find(|r| r.used_for.contains("emitter"))
@@ -1515,12 +1614,98 @@ mod tests {
     /// box nobody has to fill in and everybody would try to.
     #[test]
     fn a_local_provider_names_no_key() {
-        let base = AppConfig::parse("[llm]\nprovider = \"ollama\"\n").expect("parses");
-        let named = variables_named(&base);
+        let base_text = "[llm]\nprovider = \"ollama\"\n";
+        let base = AppConfig::parse(base_text).expect("parses");
+        let named = variables_named(&base, base_text);
         let names: Vec<&str> = named.iter().map(|r| r.name.as_str()).collect();
         assert!(
             !names.iter().any(|n| n.contains("API_KEY")),
             "a local provider asked for a key: {names:?}"
+        );
+    }
+
+    /// Page plan O3: a field the page lets a bot set for itself is a key its entry may carry
+    /// (`BOT_OVERRIDES`), and a field it does not is not one, so the page never offers a bot a
+    /// control the loader refuses, nor hides one it accepts.
+    #[test]
+    fn every_override_path_is_a_bot_override_and_no_shared_one_is() {
+        let mut overrides = 0;
+        for field in fields() {
+            let listed = crate::bots::BOT_OVERRIDES.contains(&field.path);
+            match field.per_bot {
+                PerBot::Override => {
+                    assert_eq!(field.owner, Owner::Config, "{}", field.path);
+                    assert!(
+                        listed,
+                        "{} is Override but not in BOT_OVERRIDES",
+                        field.path
+                    );
+                    overrides += 1;
+                }
+                PerBot::Shared => {
+                    assert!(!listed, "{} is in BOT_OVERRIDES but Shared", field.path);
+                }
+            }
+        }
+        assert_eq!(
+            overrides, 13,
+            "provider, endpoint, key variable, chat.elements, six chat labels, router.enabled, \
+             engine.serve_worker_slots, memory.window_turns"
+        );
+    }
+
+    /// Page plan 3f: a bot field that stands in for a Shared one names a config.toml field the
+    /// page draws, so the bot's page can show the Shared value beside the bot's own.
+    #[test]
+    fn a_bot_field_standing_in_for_a_shared_one_names_a_drawn_field() {
+        let standing: Vec<(&str, &str)> = fields()
+            .filter_map(|f| f.shared.map(|shared| (f.path, shared)))
+            .collect();
+        for (path, shared) in &standing {
+            assert!(
+                fields().any(|f| f.owner == Owner::Bot && f.path == *path),
+                "{path}"
+            );
+            assert!(
+                field_of(Owner::Config, shared).is_some(),
+                "{path} -> {shared}"
+            );
+        }
+        assert!(
+            standing.contains(&("model", "llm.emitter.model")),
+            "{standing:?}"
+        );
+        assert!(
+            standing.contains(&("persona", "library.persona")),
+            "{standing:?}"
+        );
+    }
+
+    /// Page plan 3b (O3): `variables_named` builds each bot through `bot_app`, so a bot's own
+    /// `llm.api_key_env` is named at `bots.<id>.llm.api_key_env`; a bot on Shared's key names
+    /// none of its own.
+    #[test]
+    fn a_bot_s_own_key_variable_is_named_at_its_entry_path() {
+        let base_text = "[llm]\nprovider = \"openrouter\"\napi_key_env = \"HOUSE_KEY\"\n\
+             [[bots]]\nid = \"sales\"\nllm.api_key_env = \"NS_BOT_SALES_LLM_KEY\"\n\
+             [[bots]]\nid = \"returns\"\n";
+        let base = AppConfig::parse(base_text).expect("parses");
+        let named = variables_named(&base, base_text);
+        let own: Vec<(&str, &str)> = named
+            .iter()
+            .filter(|r| r.path.starts_with("bots."))
+            .map(|r| (r.name.as_str(), r.path.as_str()))
+            .collect();
+        assert_eq!(
+            own,
+            [("NS_BOT_SALES_LLM_KEY", "bots.sales.llm.api_key_env")],
+            "{named:?}"
+        );
+        assert!(
+            named
+                .iter()
+                .any(|r| r.name == "HOUSE_KEY" && r.path == "llm.api_key_env"),
+            "{named:?}"
         );
     }
 }

@@ -26,6 +26,32 @@ pub fn a_usable_name(field: &schema::Field, setting: &Setting) -> Result<(), Str
     Ok(())
 }
 
+/// The name of the variable a key pasted into a bot's key field is saved under (page plan 3e):
+/// `NS_BOT_{ID}_{PURPOSE}`, the id upper-cased with `-` as `_`, the purpose `LLM_KEY` for
+/// `llm.api_key_env` and `TELEGRAM_TOKEN` for `telegram_token_env`; then `_2`, `_3`, … while
+/// `taken` says the name is taken (in `.env`, exported, or named by the config: the caller's to
+/// say). `None` for a path that is not a key field a paste may fill.
+pub fn pasted_key_name(bot: &str, path: &str, taken: &dyn Fn(&str) -> bool) -> Option<String> {
+    let purpose = match path {
+        "llm.api_key_env" => "LLM_KEY",
+        "telegram_token_env" => "TELEGRAM_TOKEN",
+        _ => return None,
+    };
+    let id = bot.trim().to_ascii_uppercase().replace('-', "_");
+    let first = format!("NS_BOT_{id}_{purpose}");
+    if !taken(&first) {
+        return Some(first);
+    }
+    let mut n: u64 = 2;
+    loop {
+        let name = format!("{first}_{n}");
+        if !taken(&name) {
+            return Some(name);
+        }
+        n = n.saturating_add(1);
+    }
+}
+
 /// A bot's value as the page sent it (S5l). The same as [`to_setting`], except a bot's
 /// `modules` keeps three states: `null` removes the key (the bot takes config.toml's list), and an
 /// array is written as it is, an empty one included (`[]` is no modules at all).
@@ -102,4 +128,36 @@ pub fn to_setting(field: &schema::Field, value: &serde_json::Value) -> Result<Se
             Setting::Text(value.as_str().unwrap_or_default().to_string())
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Page plan 3e (O3): a pasted key's variable is `NS_BOT_{ID}_{PURPOSE}`, the id upper-cased
+    /// with `-` as `_`; a taken name gets `_2`, then `_3`; a field that is not a key gets none.
+    #[test]
+    fn generated_key_names_and_their_collisions() {
+        let free = |_: &str| false;
+        assert_eq!(
+            pasted_key_name("sales", "llm.api_key_env", &free).as_deref(),
+            Some("NS_BOT_SALES_LLM_KEY")
+        );
+        assert_eq!(
+            pasted_key_name("web-shop_2", "telegram_token_env", &free).as_deref(),
+            Some("NS_BOT_WEB_SHOP_2_TELEGRAM_TOKEN")
+        );
+        let one = |name: &str| name == "NS_BOT_SALES_LLM_KEY";
+        assert_eq!(
+            pasted_key_name("sales", "llm.api_key_env", &one).as_deref(),
+            Some("NS_BOT_SALES_LLM_KEY_2")
+        );
+        let two = |name: &str| ["NS_BOT_SALES_LLM_KEY", "NS_BOT_SALES_LLM_KEY_2"].contains(&name);
+        assert_eq!(
+            pasted_key_name("sales", "llm.api_key_env", &two).as_deref(),
+            Some("NS_BOT_SALES_LLM_KEY_3")
+        );
+        assert_eq!(pasted_key_name("sales", "memory.window_turns", &free), None);
+        assert_eq!(pasted_key_name("sales", "llm.emitter.model", &free), None);
+    }
 }

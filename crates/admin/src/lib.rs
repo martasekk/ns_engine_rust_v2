@@ -629,7 +629,7 @@ impl Admin {
         let mut base = AppConfig::parse(&base_text).map_err(|e| e.to_string())?;
         base.datastore = resolved_datastore(&base_text, crate::DEFAULT_BOT);
         let doc = document::read(&self.config_path()).map_err(|e| e.to_string())?;
-        let named = schema::variables_named(&base);
+        let named = schema::variables_named(&base, &base_text);
         let (bots, bots_warning) = self.bot_rows(&base_text, &base, &doc);
         Ok(Survey {
             process_values: values_of(&doc),

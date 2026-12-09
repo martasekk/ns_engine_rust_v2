@@ -639,7 +639,7 @@ fn lay_over(base: &mut toml::Table, over: &toml::Table) {
 }
 
 /// The value at a dotted path of a table.
-fn at_path<'a>(table: &'a toml::Table, path: &str) -> Option<&'a toml::Value> {
+pub(crate) fn at_path<'a>(table: &'a toml::Table, path: &str) -> Option<&'a toml::Value> {
     let mut segments = path.split('.');
     let mut here = table.get(segments.next()?)?;
     for segment in segments {
