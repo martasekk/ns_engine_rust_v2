@@ -38,3 +38,24 @@ Page: a reused paste name that is exported does nothing; the Conversations list 
 - One-process's four points, the reviewer's advice: D1's `phone(&rows[0].message)` accept; the narrower `TryChatEngines` port take it; removing the first bot rebuilds the next accept (reordering `[[bots]]` rebuilds two); the live area's missing inbox backlog matters most, add a step or strike it from section 1.
 - Page Q1-Q13, hardest first: Q10 (a bot with its own account still sends its customers' text to Shared's provider through the judge and the remote encoder); Q3 (numbers in full, a token that never expires, customer ids in browser history, `last_text` kept with no retention); Q5 (`SessionIndex` and seven public types went into `core` on the recommendation, not an explicit yes; the first start rewrites `ns.sqlite`); Q8 (the file accepts 72 override paths, the page offers 13, and nothing proves the engine honours each per bot: cutting to the 13 is cheap now); Q4 (under `serve.auth = "shared"` web customers are channel `shared` and Customers lists none of them); Q11 (a second paste overwrites with no way back).
 - Conversations: `forget_all` in one conversation does not reach the others' scopes (by design until the customers plan's erase).
+
+## The fixes (the owner, 9 Dec: "M1-M4 and should-fixes")
+
+M5 is the owner's check, not code. The nice-to-haves wait. Two lanes, so two builds at most:
+**A** in this checkout on `one-process` (`settings`, `admin`, `app/src/admin`), **B** in `~/ns_wt2` on `lane2`
+(`engine`, `core`, `memory-sqlite`, `channel-hub`, `channel-http`, `app/src/serve`), merged into `one-process`
+at the end. One commit per must-fix, after `verify`; a should-fix group may share one. Each step's test first.
+
+| Step | Lane | Fixes | Commit | Notes |
+|---|---|---|---|---|
+| F1 | A | M1 | | |
+| F2 | A | M3 | | |
+| F3 | A | M4 | | |
+| F4 | A | S1 | | |
+| F5 | A | S2, S3, S4 | | |
+| F6 | B | M2 | | |
+| F7 | B | S6, S7 | | |
+| F8 | B | S5 | | |
+| F9 | B | S9, S10 | | |
+| F10 | B | S8 (a port change: the owner chose it) | | |
+| F11 | B | S11 (watch the two files while the page serves alone) | | |
