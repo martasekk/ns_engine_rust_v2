@@ -4,9 +4,26 @@
 //! `ns-app serve` a save is applied as a hand edit is, through the same reconcile as the file
 //! watch, and the save's answer says what came of it ([`Applied`]). Under `ns-app admin` nothing
 //! runs the bots, so a save only says it was saved ([`Standalone`]). The page also shows what runs
-//! now ([`LiveState`]), and how a secret it saves is handed over ([`SecretsMode`]).
+//! now ([`LiveState`]), and how a secret it saves is handed over ([`SecretsMode`]). Its read-only
+//! views of conversations and customers read the process's store ([`StoreViews`], page plan 3j).
 
+use std::sync::Arc;
+
+use nscore::{MemoryStore, SessionId, SessionIndex};
 use nssettings::diff::{BotId, SharedPart};
+
+/// The store the page's conversations and customers are read from (page plan 3j): the session
+/// index beside the log, and the facts. Read-only: the page never writes through either.
+#[derive(Clone)]
+pub struct StoreViews {
+    /// Sessions, transcripts, customers and the inbox's counts.
+    pub index: Arc<dyn SessionIndex>,
+    /// A customer's facts, read by their scope.
+    pub memory: Arc<dyn MemoryStore>,
+}
+
+/// What the views answer when the process has no store to show.
+const NO_STORE: &str = "no conversations to show: nothing in this process holds the bots' store";
 
 /// What a save through the page wrote. Every save is applied the same way (the files are read as
 /// they are now); the kind is for the process to say what it did.
@@ -126,6 +143,19 @@ pub trait ControlHooks: Send + Sync {
 
     /// Where a secret saved through the page goes.
     fn secrets(&self) -> SecretsMode;
+
+    /// The store the page's conversations and customers are read from, or the sentence the page
+    /// shows instead (its `503`). By default there is none.
+    fn store(&self) -> Result<StoreViews, String> {
+        Err(NO_STORE.to_string())
+    }
+
+    /// How many open windows hold each of `sessions` now, in that order; `None` when this
+    /// process cannot tell (it holds no windows). By default it cannot.
+    fn windows(&self, sessions: &[SessionId]) -> Option<Vec<usize>> {
+        let _ = sessions;
+        None
+    }
 }
 
 /// The standalone page's hooks (`ns-app admin`): no bots behind it. A save is only saved, and a

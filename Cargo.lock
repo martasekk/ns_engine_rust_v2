@@ -670,6 +670,7 @@ dependencies = [
  "ns-core",
  "ns-datastore",
  "ns-engine",
+ "ns-memory-sqlite",
  "ns-settings",
  "serde",
  "serde_json",

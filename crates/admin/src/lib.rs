@@ -4,7 +4,9 @@
 //! naming the variable its key lives in, putting the key there, adding a
 //! bot, giving that bot a signing key — done in a form instead of in
 //! four files and a shell. It is a *setup* tool, not an operations console:
-//! it shows no conversations, no logs and no spend.
+//! it shows no logs and no spend. It does show, read-only, the conversations
+//! and customers the bots' store holds (page plan 3j, [`StoreViews`]): who
+//! wrote, to which bot, and what was said, behind the same token.
 //!
 //! # Two rules it does not bend
 //!
@@ -44,6 +46,7 @@
 //! | [`schema`]   | which keys the page may set, and what each means    |
 //! | [`secrets`]  | the values the config only names                    |
 //! | `control`    | what a save does to the bots behind the page ([`ControlHooks`]) |
+//! | `views`      | conversations and customers, read from the store    |
 //! | this file    | the socket, the routes, and who may call them       |
 //!
 //! Moved out of `ns-app` into this crate (one-process plan, C1). What only the binary can do
@@ -58,9 +61,11 @@ pub(crate) use nssettings::{document, schema};
 pub mod secrets;
 pub mod token;
 mod try_chat;
+mod views;
 // The config model, the bot set and the flow library, under the paths this code had in `ns-app`.
 pub use control::{
     Applied, BotApplied, BotState, ControlHooks, LiveState, Saved, SecretsMode, Standalone,
+    StoreViews,
 };
 use nssettings::save::{a_usable_name, pasted_key_name, to_bot_setting, to_setting};
 use nssettings::{bots, config, flowlib, DEFAULT_BOT};
@@ -328,12 +333,27 @@ async fn route(admin: &Arc<Admin>, request: &Request) -> Response {
             _ => Response::refused(404),
         };
     }
+    // Page plan 3j: no API answer is kept by the browser; some carry what customers said.
+    let response = api(admin, request).await;
+    if request.path().starts_with("/api/") {
+        response.with_header("cache-control", "no-store")
+    } else {
+        response
+    }
+}
+
+/// Everything past the page's own files: the token, then the routes.
+async fn api(admin: &Arc<Admin>, request: &Request) -> Response {
     if !authorised(admin, request) {
         return Response::refused(401);
     }
     // C2b: what runs behind the page now, read from what the process holds.
     if request.method == "GET" && request.path() == "/api/live" {
         return Response::json(200, &admin.hooks.live().json());
+    }
+    // Page plan 3j: the read-only views of conversations and customers, read from the store.
+    if let Some(response) = views::route(admin, request).await {
+        return response;
     }
     // The test chat is async and answers only `POST /api/try/...`, which no route below takes, so
     // asking it first changes no answer.

@@ -24,6 +24,8 @@ getrandom = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+# The page's views read a real store in their tests (page plan P3).
+ns-memory-sqlite = { path = "../memory-sqlite" }
 
 [lints]
 workspace = true
