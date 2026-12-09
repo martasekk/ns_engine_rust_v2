@@ -175,7 +175,7 @@ test("activeLabel words the offered windows, and none as any time", () => {
 
 // ---- A bot's settings over Shared (page plan 3e, 3f; step O6) ----
 import {
-  keyChoices, overrideText, valueText, isAccountPath, PAGE_TOKEN,
+  keyChoices, keyText, overrideText, valueText, isAccountPath, PAGE_TOKEN,
 } from "../src/ui/view.mjs";
 
 const vaultOf = (...entries) => entries.map(([name, set, paths]) => ({
@@ -375,4 +375,25 @@ test("factText shows a string as it is and anything else as JSON", () => {
   assert.equal(factText(null), "null");
   assert.equal(factText(undefined), "");
   assert.deepEqual(CUSTOMER_CHANNELS, ["web", "whatsapp", "telegram"]);
+});
+
+test("keyChoices names a bot's own provider's key, not Shared's, when the bot names none", () => {
+  const row = { keys: { "llm.api_key_env": { own: null,
+    shared: { name: "OPENROUTER_API_KEY", set: true }, resolved: { name: "MISTRAL_API_KEY", set: true } } } };
+  const vault = vaultOf(["OPENROUTER_API_KEY", true], ["MISTRAL_API_KEY", true], ["SPARE", false]);
+  const got = keyChoices("llm.api_key_env", "sales", row, vault);
+  assert.deepEqual(got.current, { kind: "provider", name: "MISTRAL_API_KEY", set: true });
+  assert.deepEqual(got.fallback, { kind: "provider", name: "MISTRAL_API_KEY", set: true });
+  assert.deepEqual(got.saved.map((s) => s.name), ["OPENROUTER_API_KEY", "SPARE"]);
+  assert.equal(keyText(got.current), "its provider's: MISTRAL_API_KEY · set");
+});
+
+test("keyChoices calls the key Shared's when the bot's provider resolves to Shared's key", () => {
+  const row = { keys: { "llm.api_key_env": { own: null,
+    shared: { name: "OPENROUTER_API_KEY", set: false }, resolved: { name: "OPENROUTER_API_KEY", set: false } } } };
+  const got = keyChoices("llm.api_key_env", "returns", row, []);
+  assert.deepEqual(got.current, { kind: "shared", name: "OPENROUTER_API_KEY", set: false });
+  assert.equal(keyText(got.current), "Shared's: OPENROUTER_API_KEY · not set");
+  assert.equal(keyText({ kind: "own", name: "NS_BOT_SALES_LLM_KEY", set: true }),
+    "this bot's: NS_BOT_SALES_LLM_KEY · set");
 });

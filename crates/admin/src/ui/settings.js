@@ -103,7 +103,8 @@ function mintName(field) {
 // yet — plus one option that mints a new name and asks for the value once.
 function envNamePicker(field, value) {
   const NEW = "+new";
-  const names = (state.vault || []).map((s) => s.name);
+  // The page's own token is never a key's variable (review S3): the save refuses it.
+  const names = (state.vault || []).map((s) => s.name).filter((n) => n !== more.PAGE_TOKEN);
   if (value && !names.includes(value)) names.unshift(value);
 
   const select = el("select", { id: "f:" + field.path },
@@ -1075,14 +1076,14 @@ function overrideRow(field) {
 function keyField(field) {
   const path = field.path;
   const choices = more.keyChoices(path, chosenBot, botRow(chosenBot), state.vault || []);
-  const { current, shared } = choices;
+  const { current, fallback } = choices;
   const key = "botkey:" + path;
   const msg = savedLine(key);
   const PASTE = "+paste";
   const setWord = (v) => (v.set ? "set" : "not set");
   const none = path === "telegram_token_env" ? "none: " + field.default : "Shared's: " + field.default;
   const select = el("select", { id: "k:" + path },
-    el("option", { value: "" }, shared ? "Shared's: " + shared.name + " · " + setWord(shared) : none),
+    el("option", { value: "" }, fallback ? more.keyText(fallback) : none),
     ...choices.saved.map((s) => el("option", { value: s.name }, s.name + " · " + setWord(s))),
     el("option", { value: PASTE }, "paste a new key…"));
   const chosen = current.kind === "own" ? current.name : "";
@@ -1116,15 +1117,15 @@ function keyField(field) {
   pasted.addEventListener("keydown", (e) => { if (e.key === "Enter") apply(); });
   show();
   const own = current.kind === "own";
-  const now = own ? "this bot's: " + current.name + " · " + setWord(current)
-    : current.kind === "shared" ? "Shared's: " + current.name + " · " + setWord(current) : none;
+  const now = current.kind === "none" ? none : more.keyText(current);
   const reset = own && path === "llm.api_key_env"
     ? el("button", { class: "quiet", onclick: () => { select.value = ""; apply(); } }, "Reset to shared")
     : null;
   return el("div", { class: "field" },
     el("label", { for: "k:" + path }, field.label, " ",
       el("span", { class: own ? "pill " + (current.set ? "set" : "missing") : "pill" },
-        own ? "this bot's" : current.kind === "shared" ? "shared" : "none")),
+        own ? "this bot's" : current.kind === "shared" ? "shared"
+          : current.kind === "provider" ? "its provider's" : "none")),
     el("p", { class: "help" }, now),
     el("div", { class: "row" }, select, pasted, use, reset),
     el("p", { class: "help" }, field.help + " A key pasted here is saved to " +

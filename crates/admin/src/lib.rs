@@ -807,6 +807,15 @@ impl Admin {
                     })
                     .collect();
                 row["own"] = serde_json::Value::Object(own);
+                // Review S2: the provider key the bot's loaded config resolves to, which is
+                // Shared's only when the bot is on Shared's provider; none on a local server.
+                let resolved_key = loaded
+                    .as_ref()
+                    .ok()
+                    .and_then(|set| set.iter().find(|b| b.id == id))
+                    .and_then(|bot| bot.app.llm.role(crate::config::Role::Emitter).ok())
+                    .filter(|target| !target.local)
+                    .map(|target| target.api_key_env);
                 let keys: serde_json::Map<String, serde_json::Value> = KEY_FIELDS
                     .iter()
                     .map(|path| {
@@ -821,10 +830,15 @@ impl Admin {
                             "llm.api_key_env" => shared_key.clone(),
                             _ => None,
                         };
-                        let key = serde_json::json!({
+                        let names_own = written.is_some();
+                        let mut key = serde_json::json!({
                             "own": variable(written),
                             "shared": variable(shared),
                         });
+                        // What a bot naming no key of its own is on (review S2).
+                        if *path == "llm.api_key_env" && !names_own {
+                            key["resolved"] = variable(resolved_key.clone());
+                        }
                         (path.to_string(), key)
                     })
                     .collect();
@@ -932,6 +946,9 @@ impl Admin {
             };
             if let Err(e) = a_usable_name(field, &setting) {
                 return bad_request(e);
+            }
+            if let Some(refused) = refuse_the_page_token_as_a_key(field, &setting) {
+                return refused;
             }
             // A library field's *value* is a file name, which makes it the
             // one place on this page where an accepted key can still carry
@@ -1455,6 +1472,22 @@ fn refuse_the_page_token(name: &str) -> Option<Response> {
             secrets::SECRETS_FILE
         ))
     })
+}
+
+/// The page's own token is never the variable a key field names (review S3), Shared's or a
+/// bot's: the provider, channel or store would be sent the credential this page is opened with.
+fn refuse_the_page_token_as_a_key(field: &schema::Field, setting: &Setting) -> Option<Response> {
+    let names_a_variable = field.kind == schema::Kind::EnvName || field.path.ends_with("_env");
+    match setting {
+        Setting::Text(name) if names_a_variable && name.trim() == ADMIN_TOKEN_VAR => {
+            Some(bad_request(format!(
+                "{ADMIN_TOKEN_VAR} is this page's own token, so {} cannot name it: whatever \
+                 reads {} would be sent the page's credential. Name a variable of its own.",
+                field.path, field.path
+            )))
+        }
+        _ => None,
+    }
 }
 
 /// What the one bot `local` leaves behind when the first `[[bots]]` entry is added (S5l): its
@@ -4222,6 +4255,122 @@ page_url = "https://www.shop.example"
         assert_eq!(overrides["llm.api_key_env"], serde_json::json!(["sales"]));
         assert_eq!(overrides["llm.emitter.model"], serde_json::json!(["sales"]));
         assert_eq!(overrides["chat.elements"], serde_json::json!([]));
+    }
+
+    /// Review S2: a bot on a provider of its own that names no key carries the variable its
+    /// provider resolves to beside Shared's, so the page can tell the two apart.
+    #[tokio::test]
+    async fn a_bot_on_its_own_provider_carries_the_key_its_provider_resolves_to() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        keyed_bots(
+            dir.path(),
+            "model = \"mistral-small-latest\"\nllm.provider = \"mistral\"\n",
+        );
+        let admin = file_only_admin(dir.path(), Arc::default());
+        let state = rows(&admin).await;
+        let sales = &state["bots"][0];
+        assert!(sales["problem"].is_null(), "{sales}");
+        let key = &sales["keys"]["llm.api_key_env"];
+        assert_eq!(
+            key["resolved"],
+            serde_json::json!({ "name": "MISTRAL_API_KEY", "set": false }),
+            "{sales}"
+        );
+        assert_eq!(key["shared"]["name"], "OPENROUTER_API_KEY", "{sales}");
+    }
+
+    /// Review S2: a bot on Shared's provider with no key of its own resolves to Shared's key.
+    #[tokio::test]
+    async fn a_bot_on_shared_s_provider_resolves_to_shared_s_key() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        keyed_bots(dir.path(), "");
+        let admin = file_only_admin(dir.path(), Arc::default());
+        let state = rows(&admin).await;
+        let returns = &state["bots"][1];
+        assert_eq!(
+            returns["keys"]["llm.api_key_env"]["resolved"]["name"], "OPENROUTER_API_KEY",
+            "{returns}"
+        );
+    }
+
+    /// Review S3: the page's own token is refused as the variable of every Shared field that
+    /// names one, saying why, and config.toml is left as it was.
+    #[tokio::test]
+    async fn the_page_token_is_refused_as_any_shared_key_variable() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        keyed_bots(dir.path(), "");
+        let admin = file_only_admin(dir.path(), Arc::default());
+        let before = config_of(dir.path());
+        let paths: Vec<&str> = schema::fields()
+            .filter(|f| f.owner == schema::Owner::Config)
+            .filter(|f| f.kind == schema::Kind::EnvName || f.path.ends_with("_env"))
+            .map(|f| f.path)
+            .collect();
+        assert!(paths.contains(&"llm.api_key_env"), "{paths:?}");
+        for path in paths {
+            let body = serde_json::json!({ "values": { path: ADMIN_TOKEN_VAR } }).to_string();
+            let refused = post(&admin, "/api/settings", &body).await;
+            assert_eq!(refused.status, 400, "{path}");
+            assert!(
+                body_text(&refused).contains("is this page's own token"),
+                "{path}: {}",
+                body_text(&refused)
+            );
+        }
+        assert_eq!(config_of(dir.path()), before);
+    }
+
+    /// Review S3: the page's own token is refused as the variable of a bot's key fields too.
+    #[tokio::test]
+    async fn the_page_token_is_refused_as_a_bot_s_key_variable() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        keyed_bots(dir.path(), "");
+        let admin = file_only_admin(dir.path(), Arc::default());
+        let before = config_of(dir.path());
+        for path in KEY_FIELDS {
+            let body = serde_json::json!({ "bot": "sales", "values": { path: ADMIN_TOKEN_VAR } })
+                .to_string();
+            let refused = post(&admin, "/api/settings", &body).await;
+            assert_eq!(refused.status, 400, "{path}");
+            assert!(
+                body_text(&refused).contains("is this page's own token"),
+                "{path}: {}",
+                body_text(&refused)
+            );
+        }
+        assert_eq!(config_of(dir.path()), before);
+    }
+
+    /// Review S4: a paste never writes over a variable another bot names. Returns names the
+    /// variable the page made for Sales, so Sales's next paste gets `_2` and the first value
+    /// stays in `.env`.
+    #[tokio::test]
+    async fn a_paste_never_overwrites_a_variable_another_bot_names() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[llm]\nprovider = \"openrouter\"\n\n[[bots]]\nid = \"sales\"\n\
+             llm.api_key_env = \"NS_BOT_SALES_LLM_KEY\"\n\n[[bots]]\nid = \"returns\"\n\
+             llm.api_key_env = \"NS_BOT_SALES_LLM_KEY\"\n",
+        )
+        .expect("the config");
+        let mut env = std::collections::BTreeMap::new();
+        env.insert("NS_BOT_SALES_LLM_KEY".to_string(), "first".to_string());
+        secrets::write(&dir.path().join(secrets::SECRETS_FILE), &env).expect(".env");
+        let admin = file_only_admin(dir.path(), Arc::default());
+        let pasted = paste(&admin, "sales", "llm.api_key_env", "sk-s4-second").await;
+        assert_eq!(pasted.status, 200, "{}", body_text(&pasted));
+        let answer: serde_json::Value = serde_json::from_slice(&pasted.body).expect("json");
+        assert_eq!(answer["name"], "NS_BOT_SALES_LLM_KEY_2", "{answer}");
+        let env = env_of(dir.path());
+        assert_eq!(
+            env.get("NS_BOT_SALES_LLM_KEY").map(String::as_str),
+            Some("first")
+        );
+        assert_eq!(
+            env.get("NS_BOT_SALES_LLM_KEY_2").map(String::as_str),
+            Some("sk-s4-second")
+        );
     }
 
     /// Page plan O5 (3e): each vault entry says which bots name it and whether Shared does.

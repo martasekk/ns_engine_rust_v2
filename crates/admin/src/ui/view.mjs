@@ -276,12 +276,15 @@ export function overrideText(ids) {
 }
 
 // The key picker's lists for one bot's key field (3e). `row` is the bot's `/api/state` row, whose
-// `keys[path]` is `{ own, shared }`, each `{ name, set }` or null; `vault` is `/api/vault`'s
-// entries. The answer:
-//   current: { kind: "own" | "shared" | "none", name, set }  what the field resolves to now
-//   shared:  { name, set } or null                           Shared's default (none for Telegram)
-//   saved:   [{ name, set }]                                 the variables it may pick instead
-// `saved` is the vault in its order without the page's own token and Shared's default (offered
+// `keys[path]` is `{ own, shared }`, each `{ name, set }` or null, with `resolved` beside them
+// when the bot names no key (review S2): the variable its provider resolves to; `vault` is
+// `/api/vault`'s entries. The answer:
+//   current:  { kind: "own" | "shared" | "provider" | "none", name, set }  what the field resolves to now
+//   shared:   { name, set } or null                           Shared's key (none for Telegram)
+//   fallback: { kind: "shared" | "provider", name, set } or null  what naming no key of its own
+//             gives: its provider's key where that is not Shared's, else Shared's
+//   saved:    [{ name, set }]                                 the variables it may pick instead
+// `saved` is the vault in its order without the page's own token and the fallback (offered
 // apart), for Telegram without a token another bot names, and with the bot's own variable first
 // when the vault does not list it.
 export function keyChoices(path, bot, row, vault) {
@@ -290,8 +293,11 @@ export function keyChoices(path, bot, row, vault) {
     ? { name: v.name, set: !!v.set } : null);
   const own = pair(key.own);
   const shared = path === "telegram_token_env" ? null : pair(key.shared);
+  const resolved = path === "telegram_token_env" ? null : pair(key.resolved);
+  const fallback = resolved && (!shared || resolved.name !== shared.name)
+    ? { kind: "provider", ...resolved } : shared ? { kind: "shared", ...shared } : null;
   const current = own ? { kind: "own", ...own }
-    : shared ? { kind: "shared", ...shared } : { kind: "none", name: null, set: false };
+    : fallback || { kind: "none", name: null, set: false };
   const otherBots = (entry) => (Array.isArray(entry.referenced_by) ? entry.referenced_by : [])
     .some((r) => {
       const m = /^bots\.(.+)\.telegram_token_env$/.exec(String((r && r.path) || ""));
@@ -299,11 +305,19 @@ export function keyChoices(path, bot, row, vault) {
     });
   const saved = (Array.isArray(vault) ? vault : [])
     .filter((s) => s && typeof s.name === "string" && s.name)
-    .filter((s) => s.name !== PAGE_TOKEN && !(shared && s.name === shared.name))
+    .filter((s) => s.name !== PAGE_TOKEN && !(fallback && s.name === fallback.name))
     .filter((s) => path !== "telegram_token_env" || !otherBots(s))
     .map((s) => ({ name: s.name, set: !!s.set }));
   if (own && !saved.some((s) => s.name === own.name)) saved.unshift(own);
-  return { current, shared, saved };
+  return { current, shared, fallback, saved };
+}
+
+// A key choice as words (review S2): "this bot's: X · set", "Shared's: X · not set", or
+// "its provider's: X · set" for a provider of the bot's own whose key is not Shared's.
+export function keyText(choice) {
+  const whose = choice.kind === "own" ? "this bot's" : choice.kind === "provider"
+    ? "its provider's" : "Shared's";
+  return whose + ": " + choice.name + " · " + (choice.set ? "set" : "not set");
 }
 
 // ---- Conversations (page plan P7, 3g, 3k): the list, its filters and pages, a transcript ----
