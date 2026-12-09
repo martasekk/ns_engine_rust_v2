@@ -457,31 +457,14 @@ pub(crate) enum Reload<W = Wanted> {
 ///
 /// A config that does not load is not applied. One exception (N9): a file refused only because
 /// `[whatsapp]` has no number left closes the webhook, since the owner took the number away.
+#[cfg(test)] // serve reads both platforms at once, through `platforms_on_reload`
 pub(crate) fn whatsapp_on_reload(
     config_text: &str,
     root: &std::path::Path,
     running: &[String],
     lookup: &dyn Fn(&str) -> Option<String>,
 ) -> Reload {
-    let set = match crate::bots::load_bots(config_text, root) {
-        Ok(set) => set,
-        Err(crate::bots::BotError::WhatsAppWithoutNumber) => {
-            return Reload::Apply(Wanted::Closed {
-                why: WhyClosed::NoNumber,
-            })
-        }
-        Err(e) => return Reload::Keep { why: e.to_string() },
-    };
-    let Some(first) = set.first() else {
-        // `load_bots` always yields at least the bot `local`.
-        return Reload::Keep {
-            why: "config.toml configures no bot".to_string(),
-        };
-    };
-    match whatsapp_wanted(&set, &first.app.http, running, lookup) {
-        Ok(wanted) => Reload::Apply(wanted),
-        Err(e) => Reload::Keep { why: e.to_string() },
-    }
+    platforms_on_reload(config_text, root, running, lookup).whatsapp
 }
 
 /// The account (or why it is not ready) and the numbers, each with the bot that lists it.
@@ -547,14 +530,12 @@ fn whatsapp_account(
 
 /// What `config.toml` and the keys want of the Telegram webhook (Telegram plan T3): the start
 /// and a reload both ask [`telegram_wanted`]. Deliberately not `Debug`: it holds the tokens.
-#[cfg_attr(not(test), expect(dead_code))] // read by serve from T4 (Telegram plan)
 pub(crate) enum TelegramWanted {
     Open(TelegramOpen),
     Closed { why: TelegramClosed },
 }
 
 /// The Telegram bots ready to answer, and where Telegram is to deliver.
-#[cfg_attr(not(test), expect(dead_code))] // read by serve from T4 (Telegram plan)
 pub(crate) struct TelegramOpen {
     /// Every running bot whose token is set.
     pub(crate) bots: Vec<nschannel_http::telegram::TelegramBot>,
@@ -571,7 +552,6 @@ pub(crate) struct TelegramOpen {
 
 impl TelegramOpen {
     /// The adapter for these bots.
-    #[cfg_attr(not(test), expect(dead_code))] // read by serve from T4 (Telegram plan)
     pub(crate) fn adapter(&self) -> nschannel_http::telegram::Telegram {
         nschannel_http::telegram::Telegram::new(self.bots.clone())
             .with_api_base(self.api_base.clone())
@@ -655,7 +635,6 @@ fn telegram_webhook_url(public_url: &str) -> Result<String, TelegramClosed> {
 ///
 /// An `Err` is two variables holding one token, so one Telegram bot would answer as two: the
 /// start refuses it and a reload keeps what it has. Unset tokens close only their bots.
-#[cfg_attr(not(test), expect(dead_code))] // called by serve from T4 (Telegram plan)
 pub(crate) fn telegram_wanted(
     set: &[BotConfig],
     http: &crate::config::HttpSection,
@@ -733,26 +712,78 @@ pub(crate) fn telegram_wanted(
 /// The Telegram webhook as `config_text` and the keys want it, for a process that runs the bots
 /// in `running` (Telegram plan T3; the watch calls it on a file change). A config that does not
 /// load is kept, `[whatsapp]` with no number included: the file is refused as a whole.
-#[cfg_attr(not(test), expect(dead_code))] // called by serve from T4 (Telegram plan)
+#[cfg(test)] // serve reads both platforms at once, through `platforms_on_reload`
 pub(crate) fn telegram_on_reload(
     config_text: &str,
     root: &std::path::Path,
     running: &[String],
     lookup: &dyn Fn(&str) -> Option<String>,
 ) -> Reload<TelegramWanted> {
+    platforms_on_reload(config_text, root, running, lookup).telegram
+}
+
+/// What a reload does with each platform's webhook.
+pub(crate) struct Reloads {
+    pub(crate) whatsapp: Reload,
+    pub(crate) telegram: Reload<TelegramWanted>,
+}
+
+/// Both webhooks as `config_text` (`config.toml` as it is now) and the keys want them, for a
+/// process that runs the bots in `running`, from one load of the bots (Telegram plan 3e; the
+/// watch calls it on a file change).
+///
+/// A config that does not load keeps both as they are, said by each. One exception, WhatsApp
+/// plan W3: `[whatsapp]` left with no number closes WhatsApp, and Telegram is kept, because the
+/// file as a whole did not load.
+pub(crate) fn platforms_on_reload(
+    config_text: &str,
+    root: &std::path::Path,
+    running: &[String],
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Reloads {
+    let keep = |why: String| Reloads {
+        whatsapp: Reload::Keep { why: why.clone() },
+        telegram: Reload::Keep { why },
+    };
     let set = match crate::bots::load_bots(config_text, root) {
         Ok(set) => set,
-        Err(e) => return Reload::Keep { why: e.to_string() },
+        Err(e @ crate::bots::BotError::WhatsAppWithoutNumber) => {
+            return Reloads {
+                whatsapp: Reload::Apply(Wanted::Closed {
+                    why: WhyClosed::NoNumber,
+                }),
+                telegram: Reload::Keep { why: e.to_string() },
+            }
+        }
+        Err(e) => return keep(e.to_string()),
     };
     let Some(first) = set.first() else {
-        return Reload::Keep {
-            why: "config.toml configures no bot".to_string(),
-        };
+        // `load_bots` always yields at least the bot `local`.
+        return keep("config.toml configures no bot".to_string());
     };
-    match telegram_wanted(&set, &first.app.http, running, lookup) {
-        Ok(wanted) => Reload::Apply(wanted),
-        Err(e) => Reload::Keep { why: e.to_string() },
+    let http = &first.app.http;
+    Reloads {
+        whatsapp: match whatsapp_wanted(&set, http, running, lookup) {
+            Ok(wanted) => Reload::Apply(wanted),
+            Err(e) => Reload::Keep { why: e.to_string() },
+        },
+        telegram: match telegram_wanted(&set, http, running, lookup) {
+            Ok(wanted) => Reload::Apply(wanted),
+            Err(e) => Reload::Keep { why: e.to_string() },
+        },
     }
+}
+
+/// The process's one Telegram endpoint, closed and with no adapter, answering through the Bot
+/// API (Telegram plan T4). As WhatsApp's: opening, closing and replacing change what is inside it.
+pub(crate) fn telegram_endpoint(
+    inbox: Arc<dyn nscore::Inbox>,
+) -> Arc<nschannel_http::PlatformEndpoint> {
+    nschannel_http::PlatformEndpoint::new(
+        nschannel_http::telegram::CHANNEL,
+        Arc::new(nschannel_http::platform::ReqwestReplyTransport::new()),
+        inbox,
+    )
 }
 
 /// The variables WhatsApp's keys are read from: `[whatsapp]`'s access token and app secret, and

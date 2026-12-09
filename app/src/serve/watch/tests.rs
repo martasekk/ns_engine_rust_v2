@@ -100,6 +100,7 @@ impl Served {
             },
             endpoint,
             State::Closed(WhyClosed::NoNumber),
+            None,
         )
         .expect("the watch starts");
         Served {
@@ -456,3 +457,6 @@ fn a_file_that_does_not_load_is_said_once() {
         "no change, nothing said"
     );
 }
+
+/// Telegram plan T4: the same watch, applying Telegram.
+mod telegram;
