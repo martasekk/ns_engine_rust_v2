@@ -645,3 +645,5 @@ Still not verified, each with the step that checks it:
 | Revised to the review | done 9 Dec | `8507a77` | Every must-fix and should-fix taken in (section 0). `wire.rs:698` no longer changes. B4, C2 and A5 split; A0 and C1b added. |
 | Owner's answers, the revision | done 9 Dec | | Q14-Q22: every recommendation taken |
 | Open points checked | done 9 Dec | | Section 7: the diff needs no file list (flows are resolved by `load_bots`), no history reload, the pointer agent takes a second connection, the 16 exits classified, S2 narrowed to `[http] listen`, `flowlib.rs` moves whole, `getrandom` 0.4.3. Next: S0 |
+| S0 | done 9 Dec | `640dfa0` | The admin dispatch is above the config parse. 2 tests in `app/tests/admin_dispatch.rs`. verify green, 1854 tests |
+| A0 | done 9 Dec | `c8619cb` | Every `[llm]` field is a plain `#[serde(default)]`, so `Default` is derived; `LlmConfig` and `RoleSection` gain `PartialEq`; 1 test pins it to the empty table. verify green, 1855 tests |
