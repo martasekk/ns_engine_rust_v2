@@ -36,7 +36,7 @@ const MAX_AGE_MS: u64 = 24 * 60 * 60 * 1000;
 
 /// Where a row is. Stored as the word `as_str` gives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum State {
+pub(crate) enum State {
     /// Stored, not yet handed to its bot.
     Waiting,
     /// Handed to its bot (`Claim::Run`), or its saved reply is being sent
@@ -49,7 +49,7 @@ enum State {
 }
 
 impl State {
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             State::Waiting => "waiting",
             State::Queued => "queued",

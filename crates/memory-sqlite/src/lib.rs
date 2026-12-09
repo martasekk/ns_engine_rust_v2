@@ -7,6 +7,7 @@ use rusqlite::{Connection, OptionalExtension};
 use std::path::Path;
 use tokio::sync::Mutex;
 
+mod activity;
 mod conversations;
 mod inbox;
 
@@ -374,7 +375,7 @@ fn row_to_digest(r: &rusqlite::Row<'_>) -> rusqlite::Result<nscore::SessionDiges
 
 impl SqliteStore {
     pub fn open(path: &Path) -> Result<Self, StoreError> {
-        let conn = Connection::open(path).map_err(io_err)?;
+        let mut conn = Connection::open(path).map_err(io_err)?;
         conn.pragma_update(None, "journal_mode", "WAL")
             .map_err(io_err)?;
         // WhatsApp plan D1: pinned, not left to SQLite's default. With WAL, `FULL` syncs the log
@@ -404,6 +405,7 @@ impl SqliteStore {
         Self::ensure_embeddings(&conn)?;
         Self::ensure_inbox(&conn)?;
         Self::ensure_conversations(&conn)?;
+        Self::ensure_activity(&mut conn)?;
         Ok(Self {
             activation: nscore::Activation::default(),
             encoder: None,
@@ -1176,6 +1178,9 @@ impl MemoryStore for SqliteStore {
         // all; a crash or a failed insert never leaves half a turn. Dropped without a commit, it
         // rolls back.
         let tx = conn.transaction().map_err(io_err)?;
+        // Page plan P2: the activity tables are kept in this transaction, so
+        // a turn and its activity are saved together or not at all.
+        activity::before_append(&tx)?;
         let max_id: Option<u64> = tx
             .query_row(
                 "SELECT MAX(id) FROM events WHERE session_id = ?1",
@@ -1184,7 +1189,8 @@ impl MemoryStore for SqliteStore {
             )
             .map_err(io_err)?;
         let floor = max_id.unwrap_or(0);
-        for e in events.iter().filter(|e| e.id.0 > floor) {
+        let new: Vec<&Event> = events.iter().filter(|e| e.id.0 > floor).collect();
+        for e in new.iter().copied() {
             tx.execute(
                 "INSERT INTO events (session_id, id, parent, prev_hash, turn, at, kind_json)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -1200,6 +1206,7 @@ impl MemoryStore for SqliteStore {
             )
             .map_err(io_err)?;
         }
+        activity::after_append(&tx, session, &new, floor)?;
         tx.commit().map_err(io_err)
     }
 
