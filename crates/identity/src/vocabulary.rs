@@ -108,13 +108,13 @@ pub struct Hello {
     pub session: Option<String>,
 }
 
-/// The one place that knows how a verified session id is shaped.
+/// A verified session id, shaped by [`SessionId::web`] in `ns-core`.
 ///
 /// `/` is the namespace separator, which is exactly why [`valid_claim`] refuses
 /// a claim containing one: a `sub` of `"b/web/c"` would otherwise let a token
 /// for bot `a` name the session of any subject it liked.
 pub fn session_id(bot: &str, sub: &str) -> SessionId {
-    SessionId(format!("{bot}/web/{sub}"))
+    SessionId::web(bot, sub)
 }
 
 /// `[A-Za-z0-9_.:-]{1,64}`, the charset a claim may use to become part of a

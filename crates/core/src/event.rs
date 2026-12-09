@@ -11,8 +11,13 @@ impl SessionId {
     /// segment of 8 or more digits, a customer's phone number, shows as `…`
     /// and its last 4 digits; a WhatsApp business-scoped id (`CZ.1349…`)
     /// shows its country, `.…` and its last 4. Any other id prints whole.
+    /// A web conversation's id masks its customer's segment the same way and
+    /// keeps the conversation: `sales/web/…3456/c2` (conversations plan, S3).
     /// The full id stays in the store.
     pub fn masked(&self) -> String {
+        if let (Some(owner), Some(conversation)) = (self.web_owner(), self.web_conversation()) {
+            return format!("{}/{conversation}", owner.masked());
+        }
         let (head, last) = match self.0.rsplit_once('/') {
             Some((head, last)) => (Some(head), last),
             None => (None, self.0.as_str()),
@@ -602,6 +607,12 @@ mod tests {
         let sid = SessionId("sales/whatsapp/420777123456".into());
         assert_eq!(sid.masked(), "sales/whatsapp/…3456");
         assert_eq!(SessionId("12345678".into()).masked(), "…5678");
+    }
+
+    #[test]
+    fn a_web_conversation_masks_its_number_and_keeps_the_conversation() {
+        let sid = SessionId("sales/web/420777123456/c2".into());
+        assert_eq!(sid.masked(), "sales/web/…3456/c2");
     }
 
     #[test]

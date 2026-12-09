@@ -2,6 +2,9 @@ use crate::action::{
     ActionSpec, ClassifiedProposal, Fact, Incoming, LegalActionSet, Proposal, StagedEffect,
     ToolOutput, Verdict,
 };
+use crate::conversation::{
+    ConversationCaps, ConversationId, ConversationRecord, ConversationState, Opened,
+};
 use crate::event::{Event, SessionId, Timestamp};
 use crate::value::ArtifactId;
 use async_trait::async_trait;
@@ -845,6 +848,45 @@ pub trait Inbox: Send + Sync {
         bot: &str,
         customer: &str,
     ) -> Result<usize, StoreError>;
+}
+
+/// The registry of a verified web customer's conversations with one bot
+/// (conversations plan, 3c). `owner` is always the customer's default
+/// session, [`SessionId::web_owner`]: it holds the bot, so every lookup is per
+/// bot. Only the `/v1/conversations` routes write it; the resolver reads
+/// `state`.
+///
+/// Times are passed in: the store reads no clock.
+#[async_trait]
+pub trait Conversations: Send + Sync {
+    /// Starts a conversation for `owner` with the next id never used by it,
+    /// closed ones counted, unless `caps` refuses; both checked and stored
+    /// under one lock. `title` is already checked by the caller.
+    async fn open(
+        &self,
+        owner: &SessionId,
+        title: Option<&str>,
+        now: Timestamp,
+        caps: ConversationCaps,
+    ) -> Result<Opened, StoreError>;
+    /// The default conversation first, then the open ones, newest activity
+    /// first.
+    async fn list(&self, owner: &SessionId) -> Result<Vec<ConversationRecord>, StoreError>;
+    /// The state of one of `owner`'s conversations, `None` when it has none
+    /// by that id.
+    async fn state(
+        &self,
+        owner: &SessionId,
+        conversation: &ConversationId,
+    ) -> Result<Option<ConversationState>, StoreError>;
+    /// Closes an open conversation of `owner`. `false` when it has no open
+    /// one by that id.
+    async fn close(
+        &self,
+        owner: &SessionId,
+        conversation: &ConversationId,
+        now: Timestamp,
+    ) -> Result<bool, StoreError>;
 }
 
 #[cfg(test)]
