@@ -148,6 +148,8 @@ Which facts belong where:
   the key is under `customer.` or `user.`. In the sample flows: `order.number`, `pickup.date`, `return.reason`,
   `return.resolution`. That is "the order we are talking about" and the inputs of a flow in progress.
 
+**As built (K6a, K8; the text below is the plan as drafted):** a conversation's own scope is `web/{sub}/{bot}/{c}`, not the session id, and the engine learns which customer scope it belongs to from the session it serves (`conversation_facts::Routes`). `customer_scope` was never used and was deleted on 9 Dec (review fix F7). The idle learning pass consolidates over the store itself, not over this view (F6).
+
 Mechanism, recommended, the smallest that makes a new conversation not reuse an old order number:
 - `fact_scope` gives a 4-part `web` id its whole session id as scope (`sales/web/u1/c3`, unique: conversation ids are
   per bot, so `web/u1/c3` would merge `sales`'s c3 with `returns`'s). Every other id keeps today's scope, the default
@@ -442,7 +444,7 @@ None answered yet. Q4, Q7, Q10, Q12 and Q13 are updated by the review; Q14-Q19 a
 | K5b | done 9 Dec | `e478b35` | `/v1/conversations` (list, start, close); a closed conversation releases its session |
 | K6b | done 9 Dec | `f2be479` | Serve wraps its resolver with the registry and binds `[http]` with the store |
 | K7 | done 9 Dec | `8f18013` | `docs/connecting-clients.md` and both example clients describe conversations. Not run against a live serve; its manual check is below |
-| Known | 9 Dec | | `nscore::customer_scope` no longer matches the scope shape and nothing calls it: remove it. The retry path of `POST /v1/messages` does not check that the stored row belongs to the caller's session (the id encoding makes a collision impossible; the check needs a port change). Telegram private-chat topics are not handled (Q8) |
+| Known | 9 Dec | | `nscore::customer_scope` no longer matches the scope shape and nothing calls it: removed 9 Dec (F7 of `2026-12-09-day-review.md`). The retry path of `POST /v1/messages` does not check that the stored row belongs to the caller's session (the id encoding makes a collision impossible; the check needs a port change). Telegram private-chat topics are not handled (Q8) |
 
 **The manual check K7 left** (from its step report, not in git; not run yet):
 
