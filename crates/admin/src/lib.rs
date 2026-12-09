@@ -39,12 +39,14 @@
 //! | [`document`] | changing one key in a TOML file, comments and all   |
 //! | [`schema`]   | which keys the page may set, and what each means    |
 //! | [`secrets`]  | the values the config only names                    |
+//! | `control`    | what a save does to the bots behind the page ([`ControlHooks`]) |
 //! | this file    | the socket, the routes, and who may call them       |
 //!
 //! Moved out of `ns-app` into this crate (one-process plan, C1). What only the binary can do
 //! is handed in: the test chat's engines ([`TryChatEngines`]) and whether a variable is in the
 //! process environment (`is_set`), since this crate does not read the environment.
 
+mod control;
 mod flows;
 mod library;
 // The schema and the TOML editing moved to ns-settings (one-process plan, A3); the paths here stay.
@@ -52,6 +54,9 @@ pub(crate) use nssettings::{document, schema};
 pub mod secrets;
 mod try_chat;
 // The config model, the bot set and the flow library, under the paths this code had in `ns-app`.
+pub use control::{
+    Applied, BotApplied, BotState, ControlHooks, LiveState, Saved, SecretsMode, Standalone,
+};
 use nssettings::save::{a_usable_name, to_bot_setting, to_setting};
 use nssettings::{bots, config, flowlib, DEFAULT_BOT};
 pub use try_chat::{Model, TryChat, TryChatEngines, TryEngine, TryError};
@@ -109,6 +114,8 @@ pub(crate) struct Admin {
     /// Whether a variable is in the process environment, whatever its value: the binary's
     /// answer, since this crate does not read the environment (one-process plan, C1).
     is_set: IsSet,
+    /// What the process behind the page does with a save, and what it runs now (C2b).
+    hooks: Arc<dyn ControlHooks>,
 }
 
 /// The binary's presence check on the process environment.
@@ -168,16 +175,24 @@ impl Bound {
         self.addr
     }
 
+    /// The run's token, as the printed link carries it: for a caller that calls the page itself
+    /// (serve's tests).
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+
     /// Serves until the process is stopped. Prints the one URL that works first.
     ///
-    /// `engines` builds the test chat's engines; `is_set` says whether a variable is in the
-    /// process environment at all (blank or not unicode still counts). Returns only when the
-    /// listener stops accepting.
+    /// `engines` builds the test chat's engines; `is_set` says whether a variable counts as
+    /// exported, in force whatever the file says (blank or not unicode still counts); `hooks` is
+    /// what the process behind the page does with a save ([`Standalone`] for `ns-app admin`).
+    /// Returns only when the listener stops accepting.
     pub async fn serve(
         self,
         root: PathBuf,
         engines: Arc<dyn TryChatEngines>,
         is_set: Arc<dyn Fn(&str) -> bool + Send + Sync>,
+        hooks: Arc<dyn ControlHooks>,
     ) -> Result<(), std::io::Error> {
         let Bound {
             listener,
@@ -196,6 +211,7 @@ impl Bound {
             saving: Default::default(),
             chats: try_chat::Chats::new(engines),
             is_set,
+            hooks,
         });
         loop {
             let Ok((stream, peer)) = listener.accept().await else {
@@ -290,6 +306,10 @@ async fn route(admin: &Arc<Admin>, request: &Request) -> Response {
     if !authorised(admin, request) {
         return Response::refused(401);
     }
+    // C2b: what runs behind the page now, read from what the process holds.
+    if request.method == "GET" && request.path() == "/api/live" {
+        return Response::json(200, &admin.hooks.live().json());
+    }
     // The test chat is async and answers only `POST /api/try/...`, which no route below takes, so
     // asking it first changes no answer.
     if let Some(response) = try_chat::route(admin, request).await {
@@ -298,12 +318,42 @@ async fn route(admin: &Arc<Admin>, request: &Request) -> Response {
     // C1b (S8): everything below reads and writes files with `std::fs`, and the saves take the
     // save lock, so it runs on tokio's blocking pool. The lock is taken inside this closure and
     // released when it returns: no guard is ever held across an `.await`.
-    let (admin, request) = (Arc::clone(admin), copy_of(request));
-    tokio::task::spawn_blocking(move || {
-        flows::route(&admin, &request).unwrap_or_else(|| admin.answer(&request))
+    let saved = saved_by(request);
+    let (blocking, request) = (Arc::clone(admin), copy_of(request));
+    let mut response = tokio::task::spawn_blocking(move || {
+        flows::route(&blocking, &request).unwrap_or_else(|| blocking.answer(&request))
     })
     .await
-    .unwrap_or_else(|e| unfinished(&e))
+    .unwrap_or_else(|e| unfinished(&e));
+    // C2b (3d, S8): a save that landed is applied now, after the closure above has let go of the
+    // save lock, and its answer says what came of it under `"applied"`, a field no earlier page
+    // read. Two saves can reach this in either order: each applies the files as they are now.
+    if let (Some(saved), 200) = (saved, response.status) {
+        let applied = admin.hooks.after_save(saved).await;
+        if let Ok(serde_json::Value::Object(mut body)) =
+            serde_json::from_slice::<serde_json::Value>(&response.body)
+        {
+            body.insert("applied".to_string(), applied.json());
+            if let Ok(bytes) = serde_json::to_vec(&body) {
+                response.body = bytes;
+            }
+        }
+    }
+    response
+}
+
+/// Which save `request` is, when it is one: every route that writes a file the bots are built
+/// from, or `.env`.
+fn saved_by(request: &Request) -> Option<Saved> {
+    let path = request.path();
+    match (request.method.as_str(), path) {
+        ("POST", "/api/settings") => Some(Saved::Settings),
+        ("POST", "/api/bot" | "/api/bot/remove") => Some(Saved::Bot),
+        ("POST", "/api/library") => Some(Saved::Library),
+        ("POST", "/api/secret" | "/api/secret/remove") => Some(Saved::Secret),
+        ("POST" | "DELETE", _) if path.starts_with("/api/flows/") => Some(Saved::Flow),
+        _ => None,
+    }
 }
 
 /// The request as an owned value, for a closure that must own what it reads. `Request` is not
@@ -916,7 +966,12 @@ impl Admin {
         if request.value.is_empty() {
             return bad_request("a value was not given".to_string());
         }
-        match secrets::set(&self.root, &request.name, &request.value) {
+        // S1: under serve the file only, so the process reads the key from it as it is now.
+        let set = match self.hooks.secrets() {
+            SecretsMode::FileOnly => secrets::set_in_file,
+            SecretsMode::FileAndProcess => secrets::set,
+        };
+        match set(&self.root, &request.name, &request.value) {
             // Deliberately nothing about the value, not even its length.
             Ok(()) => Response::json(200, &serde_json::json!({ "set": request.name })),
             Err(e) => bad_request(e),
@@ -1196,6 +1251,7 @@ mod tests {
             saving: Default::default(),
             is_set: crate::process_is_set(),
             chats: Default::default(),
+            hooks: Arc::new(Standalone),
         })
     }
 
@@ -3199,6 +3255,31 @@ page_url = "https://www.shop.example"
             1,
             "added once, not once per run"
         );
+    }
+
+    /// C2b (S1): the standalone page keeps today's behaviour: a key saved through it is set in
+    /// its own process too, and the save says that serve applies it when it runs.
+    #[tokio::test]
+    async fn the_standalone_page_sets_a_saved_key_in_its_own_process() {
+        let name = "NS_TEST_C2B_STANDALONE_KEY";
+        std::env::remove_var(name);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let admin = admin(dir.path());
+        let body = format!(r#"{{"name":"{name}","value":"the-value"}}"#);
+        let set = route(
+            &admin,
+            &request("POST", "/api/secret", Some("the-token"), &body),
+        )
+        .await;
+        assert_eq!(set.status, 200, "{}", String::from_utf8_lossy(&set.body));
+        let in_process = crate::process_is_set()(name);
+        std::env::remove_var(name);
+        assert!(
+            in_process,
+            "the standalone page sets the variable in its process"
+        );
+        let answer: serde_json::Value = serde_json::from_slice(&set.body).expect("JSON");
+        assert_eq!(answer["applied"]["kind"], "saved", "{answer}");
     }
 
     #[test]

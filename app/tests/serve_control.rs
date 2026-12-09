@@ -265,3 +265,70 @@ fn a_missing_serve_token_keeps_the_page_up() {
     let config = good_config("127.0.0.1:0").replace(TOKEN_ENV, "NS_TEST_C2A_UNSET_TOKEN");
     assert_page_kept_up(&config, "NS_TEST_C2A_UNSET_TOKEN is not set");
 }
+
+/// A call to the page with the token its link carries: the status line and the body.
+fn post_page(address: &str, token: &str, path: &str, body: &str) -> (String, String) {
+    let mut stream = TcpStream::connect(address).expect("the page's port answers");
+    stream
+        .set_read_timeout(Some(DEADLINE))
+        .expect("a read deadline");
+    let request = format!(
+        "POST {path} HTTP/1.1\r\nHost: page\r\nAuthorization: Bearer {token}\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream
+        .write_all(request.as_bytes())
+        .expect("send the request");
+    let mut answer = String::new();
+    let _ = stream.read_to_string(&mut answer);
+    let (head, body) = answer.split_once("\r\n\r\n").unwrap_or((&answer, ""));
+    (
+        head.lines().next().unwrap_or_default().to_string(),
+        body.to_string(),
+    )
+}
+
+/// One-process plan C2b (3d): serving the page alone after a start a save can fix, a save through
+/// the page that fixes it starts the bots, without a restart.
+#[test]
+fn a_fixing_save_with_the_page_alone_starts_the_bots() {
+    let config = good_config("127.0.0.1:0").replace(
+        "listen = \"127.0.0.1:0\"\ntoken_env",
+        "listen = \"0.0.0.0:0\"\ntoken_env",
+    );
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut serve = Serve::start(dir.path(), &config, &["--keep-up"]);
+    let link = serve.wait_for("Settings: http://", PAGE_ONLY);
+    let address = serve.page_address();
+    let token = link
+        .split("#token=")
+        .nth(1)
+        .expect("the link carries the token")
+        .trim()
+        .to_string();
+    assert!(
+        !serve.out.iter().any(|l| l.starts_with("serving ")),
+        "a bot was started before the fix: {:?}",
+        serve.out
+    );
+
+    let (status, body) = post_page(
+        &address,
+        &token,
+        "/api/settings",
+        r#"{"values":{"serve.listen":"127.0.0.1:0"}}"#,
+    );
+    assert_eq!(status, "HTTP/1.1 200 OK", "{body}\n{}", serve.stderr());
+    assert!(
+        body.contains(r#""applied":{"bots":[{"bot":"local","outcome":"applied"}]"#)
+            || body.contains(r#""kind":"starting""#),
+        "the start is the answer, or still under way: {body}"
+    );
+    serve.wait_for("serving ", "");
+    assert!(
+        serve.child.try_wait().expect("poll").is_none(),
+        "serve is up: {}",
+        serve.stderr()
+    );
+}

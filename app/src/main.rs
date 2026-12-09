@@ -73,13 +73,17 @@ async fn main() {
             Err(_) => serve::OnRefusal::Exit,
         }
     });
-    let mut control = match on_refusal {
-        Some(on_refusal) => Some(serve::ControlPlane::bind(&cfg_text, on_refusal).await),
-        None => None,
-    };
+    if let Some(on_refusal) = on_refusal {
+        // The decision taken here, before the config parse, from the same flags: one decision
+        // for the page and for a bot that does not build. From here serve reads the config
+        // itself, again after each save through the page that may fix a failed start (C2b).
+        let control = serve::ControlPlane::bind(&cfg_text, on_refusal, from_env_file).await;
+        serve::run(&args, on_refusal, control).await;
+        return;
+    }
     let mut cfg = match AppConfig::parse(&cfg_text) {
         Ok(c) => c,
-        Err(e) => match refused(&mut control, format!("config.toml: {e}")).await {},
+        Err(e) => match refused(format!("config.toml: {e}")) {},
     };
     // A swap without editing config: NS_PROVIDER=ollama ns-app.
     cfg.llm
@@ -89,12 +93,12 @@ async fn main() {
     // sends a tool array has to price or send the same one.
     let schema_profile = match cfg.llm.schema_profile() {
         Ok(p) => p,
-        Err(e) => match refused(&mut control, e).await {},
+        Err(e) => match refused(e) {},
     };
     // M10 T2.3, resolved here for the same reason: an unreadable depth is a
     // startup error, not a turn that silently runs at the default.
     if let Err(e) = cfg.router.depth() {
-        match refused(&mut control, e).await {}
+        match refused(e) {}
     }
     // Every subcommand that answers out of a local log or a local config
     // and then stops. The live session below is what is left when none of
@@ -113,7 +117,7 @@ async fn main() {
     // arguments before the set had been looked at.
     let set = match bots::load_bots(&cfg_text, std::path::Path::new(".")) {
         Ok(set) => set,
-        Err(e) => match refused(&mut control, e).await {},
+        Err(e) => match refused(e) {},
     };
 
     // `ns-app evolve [--bot ID] [--dry-run] [--spend]`: the idle pass by hand, for one bot (S3):
@@ -150,31 +154,12 @@ async fn main() {
         return;
     }
 
-    // M12 T6.1: the metered-session flags. `serve` takes its session ids
-    // from its clients, so only the ceiling means anything there.
-    let flags_from = if serve { 2 } else { 1 };
-    // S3: `--bot <id>` picks the terminal's bot; `serve` runs every bot.
-    let (bot, flags) =
-        cli::take_bot_flag(&args[flags_from.min(args.len())..]).unwrap_or_else(|e| {
-            eprintln!("{e}");
-            std::process::exit(2);
-        });
-    if serve && bot.is_some() {
-        eprintln!("`ns-app serve` runs every bot in config.toml; --bot is for the terminal");
+    // M12 T6.1: the metered-session flags (serve reads its own, in `serve::run`).
+    // S3: `--bot <id>` picks the terminal's bot.
+    let (bot, flags) = cli::take_bot_flag(&args[1.min(args.len())..]).unwrap_or_else(|e| {
+        eprintln!("{e}");
         std::process::exit(2);
-    }
-    // One-process plan Q17: what serve does with a bot that does not build at start.
-    // Taken out of the flags here; what they decide was read before the config parse (C2a).
-    let flags = if serve {
-        serve::take_start_flag(flags)
-            .map(|(_, rest)| rest)
-            .unwrap_or_else(|e| {
-                eprintln!("{e}");
-                std::process::exit(2);
-            })
-    } else {
-        flags
-    };
+    });
     let (max_requests, cli_session) = match cli::parse_repl_args(
         &flags,
         env_override("NS_MAX_REQUESTS"),
@@ -187,15 +172,7 @@ async fn main() {
         }
     };
 
-    // `serve` is the whole set: one socket, and every bot's engine built
-    // at startup (S1). The terminal below runs one bot, one
-    // dispatcher: the one `--bot` names, or the first (S3).
-    if let (Some(control), Some(on_refusal)) = (control, on_refusal) {
-        // The decision taken above, before the config parse, from the same flags: one decision
-        // for the page and for a bot that does not build.
-        serve::serve_shard(set, max_requests, from_env_file, on_refusal, control).await;
-        return;
-    }
+    // The terminal runs one bot, one dispatcher: the one `--bot` names, or the first (S3).
     let mut bot = serve::pick_bot(set, bot.as_deref()).unwrap_or_else(|e| {
         eprintln!("{e}");
         std::process::exit(1);
@@ -231,18 +208,9 @@ async fn main() {
     }
 }
 
-/// A start that cannot go on in a way a save can fix: under `serve`, the settings page decides
-/// (alone, or the exit; one-process plan C2a); for every other command, the message and exit 1,
-/// as it always was.
-async fn refused(
-    control: &mut Option<serve::ControlPlane>,
-    error: impl std::fmt::Display,
-) -> std::convert::Infallible {
-    match control.take() {
-        Some(control) => control.refuse(error).await,
-        None => {
-            eprintln!("{error}");
-            std::process::exit(1)
-        }
-    }
+/// A command other than `serve` that cannot start: the message and exit 1, as it always was.
+/// (`serve` hands such a failure to its settings page: `serve::run`, one-process plan C2a.)
+fn refused(error: impl std::fmt::Display) -> std::convert::Infallible {
+    eprintln!("{error}");
+    std::process::exit(1)
 }

@@ -25,13 +25,14 @@
 use super::auth::ServeAuth;
 use crate::bots::BotConfig;
 use crate::factory::{self, StartupError};
+use nsadmin::BotState;
 use nschannel_http::PlatformEndpoint;
 use nschannel_hub::Hub;
 use nscore::Channel;
 use nsengine::dispatch::{Dispatcher, ShardSlots, TurnFailure};
 use nsengine::turn::EngineError;
 use nsmemory_sqlite::SqliteStore;
-use nssettings::diff::{bot_diff, BotId};
+use nssettings::diff::{bot_diff, BotId, SharedPart};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::net::SocketAddr;
@@ -215,6 +216,21 @@ pub(super) enum ReconcileError {
 #[derive(Clone)]
 pub(super) struct Reconciler {
     requests: mpsc::Sender<Request>,
+    /// What each bot is doing now, for the settings page (C2b).
+    board: Arc<Mutex<Board>>,
+}
+
+/// What each bot is doing now, and the shared sections the watch last found changed: what the
+/// settings page's live view reads (one-process plan C2b). Each bot's task writes its own entry.
+/// A std lock, held only to read or replace an entry, never across `.await`.
+#[derive(Default)]
+struct Board {
+    bots: BTreeMap<BotId, BotState>,
+    needs_restart: Vec<SharedPart>,
+}
+
+fn board(board: &Mutex<Board>) -> MutexGuard<'_, Board> {
+    board.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 /// How many reconciles may wait for the reconcile task at once before a sender waits too.
@@ -249,6 +265,23 @@ impl Reconciler {
         }
         Ok(report)
     }
+
+    /// What each bot is doing now, by id, and the shared sections waiting for a restart.
+    pub(super) fn live(&self) -> (Vec<(BotId, BotState)>, Vec<SharedPart>) {
+        let board = board(&self.board);
+        let bots = board
+            .bots
+            .iter()
+            .map(|(bot, state)| (bot.clone(), state.clone()))
+            .collect();
+        (bots, board.needs_restart.clone())
+    }
+
+    /// The shared sections that differ from what serve started with, as the watch last found
+    /// them: what the live view says waits for a restart.
+    pub(super) fn waiting_for_restart(&self, parts: Vec<SharedPart>) {
+        board(&self.board).needs_restart = parts;
+    }
 }
 
 /// One reconcile, as the reconcile task receives it.
@@ -278,6 +311,8 @@ struct Inner {
     /// start set not added yet (their queues are open). A std lock: never held across `.await`,
     /// and a swap of the resolver is made under it, so two bots' swaps cannot cross.
     served: Mutex<BTreeMap<BotId, BotConfig>>,
+    /// What each bot is doing now, shared with every [`Reconciler`].
+    board: Arc<Mutex<Board>>,
 }
 
 /// The bots serve runs, by id, and what building one needs.
@@ -310,6 +345,7 @@ impl Runtimes {
                 shared,
                 build,
                 served: Mutex::new(BTreeMap::new()),
+                board: Arc::default(),
             }),
             bots: HashMap::new(),
             tasks: JoinSet::new(),
@@ -323,6 +359,7 @@ impl Runtimes {
     pub(super) fn reconciler(&self) -> Reconciler {
         Reconciler {
             requests: self.requests_tx.clone(),
+            board: self.inner.board.clone(),
         }
     }
 
@@ -353,9 +390,11 @@ impl Runtimes {
             match add(&self.inner, bot, channel).await {
                 Ok((runtime, requeued)) => {
                     started.requeued += requeued;
+                    self.inner.mark(&id, BotState::Running);
                     self.spawn_bot(id, Some(runtime));
                 }
                 Err(e) if e.refuses_one_bot() && on_refusal == OnRefusal::KeepUp => {
+                    self.inner.mark(&id, refused(&e, false));
                     started.refused.push((id, e));
                 }
                 Err(e) => return Err(e),
@@ -526,6 +565,16 @@ impl Runtimes {
 impl Inner {
     fn served(&self) -> MutexGuard<'_, BTreeMap<BotId, BotConfig>> {
         self.served.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Says what `bot` is doing now.
+    fn mark(&self, bot: &BotId, state: BotState) {
+        board(&self.board).bots.insert(bot.clone(), state);
+    }
+
+    /// `bot` runs nothing and is asked nothing: it leaves the live view.
+    fn unmark(&self, bot: &BotId) {
+        board(&self.board).bots.remove(bot);
     }
 
     /// The bots the resolver takes now, by id.
@@ -751,33 +800,61 @@ async fn apply(
     want: Option<BotConfig>,
 ) -> Result<BotOutcome, EngineError> {
     match (live.take(), want) {
-        (None, None) => Ok(BotOutcome::Unchanged),
-        (None, Some(config)) => match add(inner, config, None).await {
-            Ok((runtime, requeued)) => {
-                if requeued > 0 {
-                    eprintln!(
-                        "ns-app serve: bot {bot}: {requeued} messages taken but not finished \
-                         before wait again"
-                    );
+        (None, None) => {
+            inner.unmark(bot);
+            Ok(BotOutcome::Unchanged)
+        }
+        (None, Some(config)) => {
+            inner.mark(bot, BotState::Restarting);
+            match add(inner, config, None).await {
+                Ok((runtime, requeued)) => {
+                    if requeued > 0 {
+                        eprintln!(
+                            "ns-app serve: bot {bot}: {requeued} messages taken but not finished \
+                             before wait again"
+                        );
+                    }
+                    *live = Some(runtime);
+                    inner.mark(bot, BotState::Running);
+                    Ok(BotOutcome::Applied)
                 }
-                *live = Some(runtime);
-                Ok(BotOutcome::Applied)
+                Err(e) => {
+                    inner.mark(bot, refused(&e, false));
+                    Ok(BotOutcome::Refused(Arc::new(e)))
+                }
             }
-            Err(e) => Ok(BotOutcome::Refused(Arc::new(e))),
-        },
+        }
         (Some(runtime), Some(config)) if unchanged(&runtime.config, &config) => {
             *live = Some(runtime);
+            // It runs as wanted: a refusal of a change since taken back is over.
+            inner.mark(bot, BotState::Running);
             Ok(BotOutcome::Unchanged)
         }
         (Some(mut runtime), Some(config)) => {
+            inner.mark(bot, BotState::Restarting);
             let outcome = change(inner, &mut runtime, config).await;
             *live = Some(runtime);
+            match &outcome {
+                Ok(BotOutcome::Refused(e)) => inner.mark(bot, refused(e, true)),
+                Ok(_) => inner.mark(bot, BotState::Running),
+                Err(_) => {}
+            }
             outcome
         }
         (Some(runtime), None) => {
+            inner.mark(bot, BotState::Restarting);
             remove(inner, bot, runtime).await?;
+            inner.unmark(bot);
             Ok(BotOutcome::Applied)
         }
+    }
+}
+
+/// A refused bot as the live view shows it: `serving` when it runs as it was.
+fn refused(e: &AddError, serving: bool) -> BotState {
+    BotState::Refused {
+        error: e.to_string(),
+        serving,
     }
 }
 

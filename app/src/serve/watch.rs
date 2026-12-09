@@ -20,14 +20,21 @@
 //! a pass never rebuilds its own bot (hazard 2). The folders are watched again at every read, so
 //! one that appears or is replaced is watched from the next change on.
 //!
-//! shortcut: two platforms are two fields and two `apply`s, not a trait; a third platform, or the
-//! settings page applying a save itself, is when to make "a part the watch applies" one trait.
+//! One-process plan C2b (3d): a save through the settings page is applied by this same task, not
+//! by a second path. The page asks for a pass ([`Passes`]) once its save is written; the task runs
+//! one at once (a change already settling is read with it) and answers with what came of it
+//! ([`PassReport`]). The watcher then sees the save's own write: the pass it wakes finds the same
+//! bots and leaves them alone, so a save is applied once.
+//!
+//! shortcut: two platforms are two fields and two `apply`s, not a trait; a third platform is when
+//! to make "a part the watch applies" one trait.
 
 use super::runtimes::{BotOutcome, Reconciler};
 use super::webhooks::{self, Webhooks};
 use crate::admin::secrets::{self, SECRETS_FILE};
 use crate::bots::BotConfig;
 use crate::config::AppConfig;
+use crate::env::SharedKeys;
 use crate::factory::{self, Reload, Reloads, TelegramClosed, TelegramWanted, Wanted, WhyClosed};
 use notify::Watcher as _;
 use nschannel_http::whatsapp::Number;
@@ -40,6 +47,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
+use tokio::sync::{mpsc, oneshot};
 
 /// The file the bots and the WhatsApp numbers are read from, in the watched folder.
 const CONFIG_FILE: &str = "config.toml";
@@ -54,7 +62,7 @@ const BOT_FOLDERS: [&str; 4] = [BOT_DIR, PERSONA_DIR, MODULE_DIR, FLOW_DIR];
 
 /// How long a pass waits for the bots' changes before it says a bot still under way is
 /// restarting; the change goes on in that bot's own task.
-const PATIENCE: Duration = Duration::from_secs(5);
+pub(super) const PATIENCE: Duration = Duration::from_secs(5);
 
 /// The start of the name the evolution pass's atomic writer gives its temporary file, next to the
 /// file it replaces (`tempfile`'s default prefix, `nsevolution::files::write_atomic`).
@@ -485,6 +493,50 @@ pub(super) struct BotsWatch {
     /// How many times the watch has read the files and applied them: each pass adds one once
     /// it has said its lines.
     pub(super) passes: Arc<AtomicUsize>,
+    /// The shared keys' values at serve's start: one that `.env` now gives differently is said
+    /// as its section needing a restart (3d, C2b).
+    pub(super) shared_keys: Arc<SharedKeys>,
+}
+
+/// Asks the watch for a pass now, from the settings page's `after_save` (C2b). Cheap to clone.
+#[derive(Clone)]
+pub(super) struct Passes {
+    requests: mpsc::Sender<oneshot::Sender<PassReport>>,
+}
+
+/// How many asks may wait for the watch at once before an asker waits too.
+const WAITING_PASSES: usize = 8;
+
+impl Passes {
+    /// Runs one pass over the files as they are now, after any pass already under way, and
+    /// returns what it did. `None` once the watch has ended.
+    pub(super) async fn pass(&self) -> Option<PassReport> {
+        let (answer, report) = oneshot::channel();
+        self.requests.send(answer).await.ok()?;
+        report.await.ok()
+    }
+}
+
+/// What one pass did, for the page's save to say (C2b).
+#[derive(Clone)]
+pub(super) struct PassReport {
+    /// What came of the bots.
+    pub(super) bots: BotsPass,
+    /// The shared sections that differ from serve's start, in `config.toml` or in a shared key.
+    pub(super) needs_restart: Vec<SharedPart>,
+}
+
+/// What one pass did to the bots.
+#[derive(Clone)]
+pub(super) enum BotsPass {
+    /// The reconciler's report: per bot, what came of the files as they are now.
+    Applied(Vec<(BotId, BotOutcome)>),
+    /// The files did not load, or could not be read, so every bot runs as it was: why.
+    Kept(String),
+    /// Serve is stopping: nothing was applied. What it says.
+    Stopping(String),
+    /// This watch does not apply the bots.
+    NotWatched,
 }
 
 /// The parts the watch applies to besides the bots: WhatsApp's endpoint with what serve set it
@@ -611,19 +663,21 @@ pub(super) fn start(
         None,
         Arc::new(|line| eprintln!("{line}")),
     )
+    .map(|_passes| ())
 }
 
 /// Starts watching `files.dir`, and with `bots` the folders a bot is built from, and a task that
 /// applies every change to the bots and to the platforms, saying each line through `say`.
 ///
 /// The files are read once at once too: a change made between serve's own read and the watch's
-/// start is not missed. An `Err` is a watch that cannot start; serve says so and runs on.
+/// start is not missed. An `Err` is a watch that cannot start; serve says so and runs on. The
+/// `Ok` is where the settings page asks for a pass after a save (C2b).
 pub(super) fn watch(
     files: Files,
     platforms: Option<Platforms>,
     bots: Option<BotsWatch>,
     say: Say,
-) -> notify::Result<()> {
+) -> notify::Result<Passes> {
     let filter = Arc::new(Mutex::new(Filter::default()));
     if let Some(bots) = &bots {
         let mut filter = lock(&filter);
@@ -655,8 +709,56 @@ pub(super) fn watch(
         filter,
         say,
     };
-    tokio::spawn(task.run(woken, platforms, bots));
-    Ok(())
+    let (requests, asks) = mpsc::channel(WAITING_PASSES);
+    tokio::spawn(task.run(Triggers { woken, asks }, platforms, bots));
+    Ok(Passes { requests })
+}
+
+/// What starts a pass: a change the watcher saw, or a save asking for one.
+struct Triggers {
+    woken: mpsc::Receiver<()>,
+    asks: mpsc::Receiver<oneshot::Sender<PassReport>>,
+}
+
+impl Triggers {
+    /// Waits for the next pass to be due. A change is read once the files have been quiet for
+    /// [`SETTLE`]; an ask is read at once, with any change still settling. The asks this pass
+    /// answers; `None` once the watcher is gone (serve is stopping).
+    async fn next(&mut self) -> Option<Vec<oneshot::Sender<PassReport>>> {
+        let mut asked = Vec::new();
+        // A closed `asks` (no page) disables its branch; `woken` stays open while the task holds
+        // the watcher.
+        tokio::select! {
+            woke = self.woken.recv() => woke?,
+            Some(ask) = self.asks.recv() => {
+                asked.push(ask);
+                self.more_asks(&mut asked);
+                return Some(asked);
+            }
+        }
+        loop {
+            tokio::select! {
+                quiet = tokio::time::timeout(SETTLE, self.woken.recv()) => match quiet {
+                    Ok(Some(())) => {}
+                    Ok(None) => return None,
+                    Err(_quiet) => break,
+                },
+                Some(ask) = self.asks.recv() => {
+                    asked.push(ask);
+                    break;
+                }
+            }
+        }
+        self.more_asks(&mut asked);
+        Some(asked)
+    }
+
+    /// Every ask already waiting: one pass answers them all.
+    fn more_asks(&mut self, asked: &mut Vec<oneshot::Sender<PassReport>>) {
+        while let Ok(ask) = self.asks.try_recv() {
+            asked.push(ask);
+        }
+    }
 }
 
 /// What the watch task holds.
@@ -667,6 +769,24 @@ struct Task {
     files: Arc<Files>,
     filter: Arc<Mutex<Filter>>,
     say: Say,
+}
+
+/// What one read of the files found.
+struct Read {
+    /// The bots' folders that could not be watched, each with why.
+    failed: Vec<String>,
+    text: Reload<String>,
+    /// The bots the files want, when the watch applies the bots.
+    wanted: Option<Reload<Vec<BotConfig>>>,
+    /// The shared sections whose keys `.env` now gives differently from serve's start.
+    keys_changed: Vec<SharedPart>,
+}
+
+/// What a pass knows besides the files' bots.
+struct Pass {
+    keys_changed: Vec<SharedPart>,
+    /// Whether a save asked for this pass.
+    asked: bool,
 }
 
 /// The platforms as last applied.
@@ -687,13 +807,19 @@ struct BotsLast {
     refused: BTreeMap<BotId, String>,
     /// Whether serve stopping was said.
     stopping: bool,
+    /// The shared sections said to need a restart for a key `.env` now gives differently.
+    key_restarts: BTreeSet<SharedPart>,
+    /// The set the last pass a save asked for sent to the reconciler, until the next pass: the
+    /// pass the save's own write wakes finds it again and sends nothing (C2b).
+    asked: Option<Vec<BotConfig>>,
 }
 
 impl Task {
-    /// Read, apply, log, then wait for the next change to settle.
+    /// Read, apply, log, answer the saves that asked for this pass, then wait for the next change
+    /// to settle or the next ask.
     async fn run(
         self,
-        mut woken: tokio::sync::mpsc::Receiver<()>,
+        mut triggers: Triggers,
         platforms: Option<Platforms>,
         bots: Option<BotsWatch>,
     ) {
@@ -717,13 +843,27 @@ impl Task {
             kept: None,
             restarts: BTreeSet::new(),
             stopping: false,
+            key_restarts: BTreeSet::new(),
+            asked: None,
         });
         // The bots this process runs, as the platforms route to them.
         let mut running = self.files.running.clone();
         let mut unwatched: Vec<String> = Vec::new();
+        // The first pass is serve's own: no save asked for it.
+        let mut asked: Vec<oneshot::Sender<PassReport>> = Vec::new();
         loop {
+            let mut report = PassReport {
+                bots: BotsPass::NotWatched,
+                needs_restart: Vec::new(),
+            };
             let read = self.read(bots.as_ref()).await;
-            if let Some((failed, text, wanted)) = read {
+            if let Some(Read {
+                failed,
+                text,
+                wanted,
+                keys_changed,
+            }) = read
+            {
                 if failed != unwatched {
                     if !failed.is_empty() {
                         (self.say)(&format!(
@@ -735,39 +875,45 @@ impl Task {
                     unwatched = failed;
                 }
                 if let (Some(bots), Some(wanted)) = (bots.as_mut(), wanted) {
-                    self.apply_bots(bots, wanted, &mut running).await;
+                    let pass = Pass {
+                        keys_changed,
+                        asked: !asked.is_empty(),
+                    };
+                    report.bots = self.apply_bots(bots, wanted, pass, &mut running).await;
+                    report.needs_restart =
+                        bots.restarts.union(&bots.key_restarts).copied().collect();
+                    bots.watch
+                        .reconciler
+                        .waiting_for_restart(report.needs_restart.clone());
                 }
                 if let Some(platforms) = platforms.as_mut() {
                     self.apply_platforms(platforms, text, &running).await;
                 }
+            } else {
+                report.bots = BotsPass::Kept(format!("{CONFIG_FILE} could not be read"));
             }
             if let Some(bots) = &bots {
                 bots.watch.passes.fetch_add(1, Ordering::SeqCst);
             }
-            if woken.recv().await.is_none() {
-                return;
+            for ask in asked.drain(..) {
+                // A save that stopped waiting needs no answer.
+                let _ = ask.send(report.clone());
             }
-            // Read once the files have been quiet for `SETTLE`.
-            loop {
-                match tokio::time::timeout(SETTLE, woken.recv()).await {
-                    Ok(Some(())) => {}
-                    Ok(None) => return,
-                    Err(_quiet) => break,
-                }
+            match triggers.next().await {
+                Some(next) => asked = next,
+                None => return,
             }
         }
     }
 
     /// Off the async threads: the bots' folders watched again (only when the bots are applied),
-    /// `config.toml` read, and the bots loaded from it. The folders that could not be watched,
-    /// the text, and the bots; `None` when the read itself failed, said here.
-    async fn read(
-        &self,
-        bots: Option<&BotsLast>,
-    ) -> Option<(Vec<String>, Reload<String>, Option<Reload<Vec<BotConfig>>>)> {
+    /// `config.toml` read, the bots loaded from it, and the shared keys read from `.env`. `None`
+    /// when the read itself failed, said here.
+    async fn read(&self, bots: Option<&BotsLast>) -> Option<Read> {
         let files = self.files.clone();
         let watcher = self.watcher.clone();
         let overrides = bots.map(|b| (b.watch.provider.clone(), b.watch.model.clone()));
+        let keys = bots.map(|b| b.watch.shared_keys.clone());
         let reading = tokio::task::spawn_blocking(move || {
             let failed = match overrides {
                 Some(_) => arm(&watcher, &files.dir),
@@ -775,7 +921,14 @@ impl Task {
             };
             let text = files.config_text();
             let wanted = overrides.map(|(provider, model)| files.bots(&text, provider, model));
-            (failed, text, wanted)
+            let now = |name: &str| secrets::current(&files.dir, &files.from_env_file, name);
+            let keys_changed = keys.map(|keys| keys.changed(&now)).unwrap_or_default();
+            Read {
+                failed,
+                text,
+                wanted,
+                keys_changed,
+            }
         });
         match reading.await {
             Ok(read) => Some(read),
@@ -790,12 +943,17 @@ impl Task {
 
     /// Sends what the files want of the bots to the reconciler and says what came of it, and of
     /// the shared sections. A set that does not load changes nothing and is said once.
+    ///
+    /// A pass the watcher woke that finds exactly the set the last pass a save asked for sent
+    /// sends nothing: it is that save's own write, already applied (C2b).
     async fn apply_bots(
         &self,
         bots: &mut BotsLast,
         wanted: Reload<Vec<BotConfig>>,
+        pass: Pass,
         running: &mut Vec<String>,
-    ) {
+    ) -> BotsPass {
+        let asked_before = bots.asked.take();
         let wanted = match wanted {
             Reload::Keep { why } => {
                 if bots.kept.as_deref() != Some(why.as_str()) {
@@ -803,9 +961,9 @@ impl Task {
                         "ns-app serve: the bots' files do not load as they are now, so every \
                          bot runs as it was: {why}"
                     ));
-                    bots.kept = Some(why);
+                    bots.kept = Some(why.clone());
                 }
-                return;
+                return BotsPass::Kept(why);
             }
             Reload::Apply(wanted) => wanted,
         };
@@ -821,6 +979,15 @@ impl Task {
                 (self.say)(&line);
             }
         }
+        for line in key_restart_lines(&mut bots.key_restarts, pass.keys_changed) {
+            (self.say)(&line);
+        }
+        if !pass.asked && asked_before.as_ref() == Some(&wanted) {
+            return BotsPass::Applied(Vec::new());
+        }
+        if pass.asked {
+            bots.asked = Some(wanted.clone());
+        }
         let ids: Vec<String> = wanted.iter().map(|bot| bot.id.clone()).collect();
         match bots.watch.reconciler.reconcile(wanted, PATIENCE).await {
             Ok(report) => {
@@ -828,12 +995,14 @@ impl Task {
                     (self.say)(&line);
                 }
                 *running = still_running(&report, &ids, running);
+                BotsPass::Applied(report)
             }
             Err(e) => {
                 if !bots.stopping {
                     (self.say)(&format!("ns-app serve: {e}"));
                     bots.stopping = true;
                 }
+                BotsPass::Stopping(e.to_string())
             }
         }
     }
@@ -878,6 +1047,23 @@ fn restart_lines(
             format!(
                 "ns-app serve: {part} changed in {CONFIG_FILE} and needs a restart; until then \
                  serve keeps what it started with"
+            )
+        })
+        .collect();
+    *said = now;
+    lines
+}
+
+/// One line per shared section with a key `.env` now gives differently from serve's start, and
+/// not said yet; one whose keys read as at the start again is forgotten.
+fn key_restart_lines(said: &mut BTreeSet<SharedPart>, changed: Vec<SharedPart>) -> Vec<String> {
+    let now: BTreeSet<SharedPart> = changed.into_iter().collect();
+    let lines = now
+        .difference(said)
+        .map(|part| {
+            format!(
+                "ns-app serve: a key {part} uses changed in {SECRETS_FILE} and needs a restart; \
+                 until then serve keeps the value it started with"
             )
         })
         .collect();

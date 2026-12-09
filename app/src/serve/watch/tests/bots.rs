@@ -147,6 +147,7 @@ impl Watched {
             model: None,
             refused_at_start: Vec::new(),
             passes: passes.clone(),
+            shared_keys: Arc::default(),
         };
         watch(
             Files {
@@ -401,3 +402,6 @@ async fn a_changed_serve_listen_needs_a_restart_and_rebuilds_no_bot() {
     assert_eq!(w.builds("acme").len(), 1, "acme is not rebuilt");
     assert_eq!(w.builds("globex").len(), 1, "globex is not rebuilt");
 }
+
+/// One-process plan C2b: saves through the settings page, applied by this same watch.
+mod saves;

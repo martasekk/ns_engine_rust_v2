@@ -40,6 +40,91 @@ pub(crate) fn pick_bot(
     })
 }
 
+/// A start that failed in a way a save can fix: the settings page, handed back for the next try,
+/// and why.
+pub(crate) struct Refusal {
+    /// Boxed: the page is large, and the `Ok` path is the common one.
+    control: Box<ControlPlane>,
+    error: String,
+}
+
+impl Refusal {
+    fn new(control: ControlPlane, error: impl std::fmt::Display) -> Self {
+        Self {
+            control: Box::new(control),
+            error: error.to_string(),
+        }
+    }
+}
+
+/// `ns-app serve`, from the reading of `config.toml` on (`args` as the process got them): the
+/// start, and again after each save through the page that may fix a start that failed in a way
+/// a save can fix (one-process plan C2a, C2b). [`ControlPlane::refuse`] decides whether such a
+/// failure stops serve or waits for that save. Returns when serve has ended.
+pub(crate) async fn run(args: &[String], on_refusal: OnRefusal, mut control: ControlPlane) {
+    loop {
+        match start(args, on_refusal, control).await {
+            Ok(()) => return,
+            Err(Refusal {
+                control: page,
+                error,
+            }) => control = (*page).refuse(error).await,
+        }
+    }
+}
+
+/// One try at serve's start, as `main` made it before C2b: `config.toml` read and parsed, its
+/// `[llm]` and router checked, the bots loaded, serve's flags read (a flag error exits 2, as
+/// always), then [`serve_shard`]. A failure a save can fix is the `Err`, with the page.
+async fn start(
+    args: &[String],
+    on_refusal: OnRefusal,
+    control: ControlPlane,
+) -> Result<(), Refusal> {
+    let cfg_text = std::fs::read_to_string("config.toml").unwrap_or_default();
+    let mut cfg = match crate::config::AppConfig::parse(&cfg_text) {
+        Ok(c) => c,
+        Err(e) => return Err(Refusal::new(control, format!("config.toml: {e}"))),
+    };
+    // A swap without editing config: NS_PROVIDER=ollama ns-app.
+    cfg.llm
+        .apply_overrides(env_override("NS_PROVIDER"), env_override("NS_MODEL"));
+    // M10 T1.3 and T2.3: an unreadable schema profile or router depth is a startup error.
+    if let Err(e) = cfg.llm.schema_profile() {
+        return Err(Refusal::new(control, e));
+    }
+    if let Err(e) = cfg.router.depth() {
+        return Err(Refusal::new(control, e));
+    }
+    let set = match bots::load_bots(&cfg_text, std::path::Path::new(".")) {
+        Ok(set) => set,
+        Err(e) => return Err(Refusal::new(control, e)),
+    };
+    // M12 T6.1: the metered-session flags; `serve` takes its session ids from its clients, so
+    // only the ceiling means anything here. S3: `--bot` is for the terminal. Q17: `--keep-up`
+    // and `--strict` were read before the config (C2a), and are taken out here.
+    let exit_2 = |e: &dyn std::fmt::Display| -> ! {
+        eprintln!("{e}");
+        std::process::exit(2)
+    };
+    let (bot, flags) =
+        crate::cli::take_bot_flag(&args[2.min(args.len())..]).unwrap_or_else(|e| exit_2(&e));
+    if bot.is_some() {
+        exit_2(&"`ns-app serve` runs every bot in config.toml; --bot is for the terminal");
+    }
+    let flags = take_start_flag(flags)
+        .map(|(_, rest)| rest)
+        .unwrap_or_else(|e| exit_2(&e));
+    let (max_requests, _) = crate::cli::parse_repl_args(
+        &flags,
+        env_override("NS_MAX_REQUESTS"),
+        env_override("NS_SESSION"),
+    )
+    .unwrap_or_else(|e| exit_2(&e));
+    let from_env_file = control.env_file_names();
+    serve_shard(set, max_requests, from_env_file, on_refusal, control).await
+}
+
 /// `ns-app serve`: one listener, and every configured engine built before the
 /// first message (step S1).
 ///
@@ -56,20 +141,22 @@ pub(crate) fn pick_bot(
 /// (`secrets::load_into_environment`).
 ///
 /// `control` is the settings page, bound before the config was loaded (one-process plan C2a): a
-/// failure below that a save can fix goes to [`ControlPlane::refuse`] (the page alone, or the exit
-/// serve always made); once they are all passed the page serves beside the bots. A failure of
-/// the shared runtime (the trace directory, the store, the hub, a listener) exits as before.
-pub(crate) async fn serve_shard(
+/// failure below that a save can fix is the `Err`, with the page, for [`run`] to hand to
+/// [`ControlPlane::refuse`] (the page alone, or the exit serve always made); once they are all
+/// passed the page serves beside the bots, and once the bots run it applies its saves through the
+/// watch (C2b). A failure of the shared runtime (the trace directory, the store, the hub, a
+/// listener) exits as before. `Ok` once serve has ended.
+async fn serve_shard(
     mut set: Vec<bots::BotConfig>,
     max_requests: Option<u32>,
     from_env_file: std::collections::BTreeSet<String>,
     on_refusal: OnRefusal,
-    control: ControlPlane,
-) {
+    mut control: ControlPlane,
+) -> Result<(), Refusal> {
     if set.is_empty() {
         // `bots::load_bots` always yields at least the bot `local`; refused
         // rather than indexed into.
-        match control.refuse("no bot is configured").await {}
+        return Err(Refusal::new(control, "no bot is configured"));
     }
     for bot in &set {
         // Serving is the many-bot shape even at one bot, so the wire
@@ -86,6 +173,9 @@ pub(crate) async fn serve_shard(
     // Read once: the watch normalises every set it loads with the same values (B5).
     let (provider, model) = (env_override("NS_PROVIDER"), env_override("NS_MODEL"));
     nssettings::diff::normalise(&mut set, provider.clone(), model.clone());
+    // The shared keys keep these values until a restart; one `.env` later gives differently is
+    // said as needing one (3d, C2b).
+    let shared_keys = Arc::new(crate::env::SharedKeys::at_start(&set));
     // `[serve]` and the shard ceiling are read from the one `config.toml`
     // every bot parses, and a `[[bots]]` entry cannot set them, so any
     // member's copy is the process's.
@@ -95,14 +185,14 @@ pub(crate) async fn serve_shard(
     // a typo is refused while the port is still free.
     let shard = match process.app.engine.shard_worker_slots() {
         Ok(slots) => nsengine::dispatch::ShardSlots::new(slots),
-        Err(e) => match control.refuse(factory::StartupError::Config(e)).await {},
+        Err(e) => return Err(Refusal::new(control, factory::StartupError::Config(e))),
     };
     let serve_cfg = &process.app.serve;
     // Shared auth off loopback is refused here rather than at the bind
     // (plan A6): the port is still free, and the message names the config
     // key instead of the socket.
     if let Err(e) = factory::check_serve_address(serve_cfg).await {
-        match control.refuse(e).await {}
+        return Err(Refusal::new(control, e));
     }
     // Which resolver the listener decides identity with is the whole of
     // `[serve] auth`, over every web bot: one key set, and a token's `bot`
@@ -113,7 +203,7 @@ pub(crate) async fn serve_shard(
     // here, whatever web bots it is later swapped to (one-process plan B3).
     let auth = match auth::ServeAuth::new(&set, &crate::env_value) {
         Ok(auth) => Arc::new(auth),
-        Err(e) => match control.refuse(e).await {},
+        Err(e) => return Err(Refusal::new(control, e)),
     };
     let resolver: Arc<dyn nsidentity::IdentityResolver<nsidentity::Hello>> = auth.clone();
     // One store for the whole process (S3): `[store]` is shared, so it is
@@ -186,7 +276,7 @@ pub(crate) async fn serve_shard(
                 let closed = platforms.whatsapp_closed.is_some();
                 (platforms.endpoints, closed)
             }
-            Err(e) => match control.refuse(e).await {},
+            Err(e) => return Err(Refusal::new(control, e)),
         };
     // One WhatsApp endpoint for the process even while it is closed, so the watch below can
     // open it without a restart (WhatsApp plan W4, hazard 4c.1). Without `[http] listen` there is
@@ -207,7 +297,7 @@ pub(crate) async fn serve_shard(
         // `shard_platforms` made, over the same files.
         let at_start = match factory::whatsapp_wanted(&set, &process.app.http, &bots, &lookup) {
             Ok(wanted) => watch::State::of(&wanted),
-            Err(e) => match control.refuse(factory::StartupError::from(e)).await {},
+            Err(e) => return Err(Refusal::new(control, factory::StartupError::from(e))),
         };
         Some((endpoint, at_start))
     } else {
@@ -219,7 +309,7 @@ pub(crate) async fn serve_shard(
     let telegram = if process.app.http.enabled() {
         let wanted = match factory::telegram_wanted(&set, &process.app.http, &bots, &lookup) {
             Ok(wanted) => wanted,
-            Err(e) => match control.refuse(factory::StartupError::from(e)).await {},
+            Err(e) => return Err(Refusal::new(control, factory::StartupError::from(e))),
         };
         let endpoint = factory::telegram_endpoint(inbox);
         if let factory::TelegramWanted::Open(open) = &wanted {
@@ -243,10 +333,11 @@ pub(crate) async fn serve_shard(
     if let Err(e) = factory::datastore_secrets()
         .and_then(|secrets| factory::check_datastore_keys(&process.app, &secrets))
     {
-        match control.refuse(e).await {}
+        return Err(Refusal::new(control, e));
     }
     // Every failure a save could fix is behind us: the page serves beside the bots from here,
-    // or one line says why it cannot (one-process plan C2a).
+    // or one line says why it cannot (one-process plan C2a). A save before the bots run is
+    // answered "starting" (C2b).
     control.serve_beside();
     // Every bot's queue before either way in serves: an ingress refuses
     // a message for a bot with no queue, so a queue opened after the
@@ -362,6 +453,9 @@ pub(crate) async fn serve_shard(
         at_start,
         telegram,
     });
+    // What a save that fixed the start is told (C2b), and what the page reads from here on.
+    let started_applied = control::started_applied(&set, &started);
+    let live = reconciler.clone();
     let bots_watch = watch::BotsWatch {
         reconciler,
         refused_at_start: started
@@ -373,8 +467,10 @@ pub(crate) async fn serve_shard(
         provider,
         model,
         passes: Arc::default(),
+        shared_keys,
     };
-    watch_files(platforms, bots_watch, from_env_file, running);
+    let passes = watch_files(platforms, bots_watch, from_env_file, running);
+    control.serving(live, passes, started_applied);
     println!(
         "serving {ids} on {addr} — one session per connection, facts kept per customer and shared by the bots  ·  \
          `ns-app providers` lists the backends",
@@ -391,6 +487,7 @@ pub(crate) async fn serve_shard(
         eprintln!("engine stopped: {stop}");
         std::process::exit(stop.code());
     }
+    Ok(())
 }
 
 /// This bot's queue in the hub, made at startup, and the channel its
@@ -405,13 +502,14 @@ fn open_channel(hub: &nschannel_hub::Hub, bot: &str) -> Option<Arc<dyn nscore::C
 /// and the library folders in it, and applies what they want of the bots (one-process plan B5)
 /// and of the WhatsApp and Telegram webhooks (WhatsApp plan W4, Telegram plan T4) while serve
 /// runs. A watch that cannot start is one line, and then a change needs a restart; Telegram is
-/// still told at start.
+/// still told at start. Where the settings page asks for a pass after a save (C2b), when the
+/// watch runs.
 fn watch_files(
     platforms: Option<watch::Platforms>,
     bots: watch::BotsWatch,
     from_env_file: std::collections::BTreeSet<String>,
     running: Vec<String>,
-) {
+) -> Option<watch::Passes> {
     let dir = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
     let shown = dir.display().to_string();
     let files = watch::Files {
@@ -421,15 +519,21 @@ fn watch_files(
     };
     let say: watch::Say = Arc::new(|line| eprintln!("{line}"));
     match watch::watch(files, platforms, Some(bots), say) {
-        Ok(()) => eprintln!(
-            "ns-app serve: watching {shown}: a change to config.toml, .env, bots/ or the \
-             library is applied without a restart, one bot at a time; a changed shared section \
-             is named as needing one"
-        ),
-        Err(e) => eprintln!(
-            "ns-app serve: cannot watch {shown} ({e}): a change to config.toml, .env, bots/ or \
-             the library needs a restart"
-        ),
+        Ok(passes) => {
+            eprintln!(
+                "ns-app serve: watching {shown}: a change to config.toml, .env, bots/ or the \
+                 library is applied without a restart, one bot at a time; a changed shared \
+                 section is named as needing one"
+            );
+            Some(passes)
+        }
+        Err(e) => {
+            eprintln!(
+                "ns-app serve: cannot watch {shown} ({e}): a change to config.toml, .env, bots/ \
+                 or the library needs a restart"
+            );
+            None
+        }
     }
 }
 

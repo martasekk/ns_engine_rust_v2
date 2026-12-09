@@ -17,10 +17,21 @@ use std::path::Path;
 pub(crate) use nssettings::secrets::{read, write, Reference, SecretStatus, Source, SECRETS_FILE};
 
 /// Sets one variable in the file, and in this process, so a page that just
-/// added a provider key does not need a restart to report it as set.
+/// added a provider key does not need a restart to report it as set
+/// ([`crate::SecretsMode::FileAndProcess`], the standalone page).
 // shortcut: String errors as in `app/src/admin` before the move (the page sends them on as text);
 // typed with the rest of the page's errors.
 pub fn set(dir: &Path, name: &str, value: &str) -> Result<(), String> {
+    set_in_file(dir, name, value)?;
+    std::env::set_var(name.trim(), value);
+    Ok(())
+}
+
+/// Sets one variable in the file only ([`crate::SecretsMode::FileOnly`], the page under serve,
+/// review S1): the process reads it from the file as it is now, so a later edit of the file by
+/// hand is what it reads, and the variable never counts as exported.
+// shortcut: String errors, as `set`.
+pub fn set_in_file(dir: &Path, name: &str, value: &str) -> Result<(), String> {
     let name = name.trim();
     if name.is_empty() {
         return Err("a variable needs a name".into());
@@ -42,9 +53,7 @@ pub fn set(dir: &Path, name: &str, value: &str) -> Result<(), String> {
     let path = dir.join(SECRETS_FILE);
     let mut values = read(&path);
     values.insert(name.to_string(), value.to_string());
-    write(&path, &values)?;
-    std::env::set_var(name, value);
-    Ok(())
+    write(&path, &values)
 }
 
 /// Removes one variable from the file. It stays in *this* process, which

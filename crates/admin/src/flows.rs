@@ -667,6 +667,7 @@ mod tests {
             token: "the-token".into(),
             saving: Default::default(),
             is_set: crate::process_is_set(),
+            hooks: Arc::new(crate::Standalone),
             chats: Default::default(),
         })
     }

@@ -39,6 +39,29 @@ pub(crate) fn load_into_environment(dir: &Path) -> BTreeSet<String> {
     set
 }
 
+/// Loads the file into the process environment again, for a start that follows a save that
+/// fixed the files while serve's page served alone (one-process plan C2b): no bot runs yet, so
+/// the values the start takes are the file's as it is now. A name the file gave the process
+/// takes its new value, or leaves the environment when it left the file; a name nobody set is
+/// set; a name exported before the process started is left alone. `from_file` is what
+/// [`load_into_environment`] returned, and is kept up to date.
+pub(crate) fn reload_into_environment(dir: &Path, from_file: &mut BTreeSet<String>) {
+    let values = read(&dir.join(SECRETS_FILE));
+    from_file.retain(|name| {
+        let kept = values.contains_key(name);
+        if !kept {
+            std::env::remove_var(name);
+        }
+        kept
+    });
+    for (name, value) in values {
+        if from_file.contains(&name) || !crate::env::is_set(&name) {
+            std::env::set_var(&name, value);
+            from_file.insert(name);
+        }
+    }
+}
+
 /// The value of `name` now, for a value read again while the process runs
 /// (WhatsApp plan W2). `from_file` is what [`load_into_environment`]
 /// returned.
