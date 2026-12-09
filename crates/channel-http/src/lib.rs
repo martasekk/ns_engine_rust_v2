@@ -10,7 +10,7 @@
 //! |---|---|---|
 //! | `GET /chat` (upgraded) | a web chat window, a desktop app | over the same WebSocket, as it happens |
 //! | `POST /v1/messages` | a script, a back end, anything with `curl` | in the response to that request |
-//! | `POST /hooks/<platform>` | WhatsApp, and platforms shaped like it | a call to the platform's API |
+//! | `POST /hooks/<platform>` | WhatsApp, Telegram, and platforms shaped like them | a call to the platform's API |
 //! | `GET /healthz` | whatever watches the process | — |
 //!
 //! Every one of them ends in the same place: [`nschannel_hub`], one queue per
@@ -66,6 +66,7 @@
 //! | [`hooks`]     | a platform's delivery, and the way back to it      |
 //! | [`platform`]  | what a platform adapter is, and the way out        |
 //! | [`whatsapp`]  | one such adapter, and the shape of the next        |
+//! | [`telegram`]  | the next: a bot told apart by its webhook secret   |
 //! | [`pump`]      | one task per bot, from the inbox to its queue      |
 //! | [`seen`]      | the file of answered ids the inbox replaced        |
 //! | [`wire`]      | the JSON shapes, shared with the socket            |
@@ -79,6 +80,7 @@ pub mod platform;
 mod pump;
 mod seen;
 mod server;
+pub mod telegram;
 pub mod whatsapp;
 mod wire;
 mod ws;
