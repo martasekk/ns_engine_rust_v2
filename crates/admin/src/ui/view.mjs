@@ -304,6 +304,8 @@ export function keyChoices(path, bot, row, vault) {
     .map((s) => ({ name: s.name, set: !!s.set }));
   if (own && !saved.some((s) => s.name === own.name)) saved.unshift(own);
   return { current, shared, saved };
+}
+
 // ---- Conversations (page plan P7, 3g, 3k): the list, its filters and pages, a transcript ----
 
 // The channels the list's filter offers, besides "any": the customers' three, the shared web

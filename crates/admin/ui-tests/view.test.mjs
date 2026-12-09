@@ -234,6 +234,8 @@ test("isAccountPath knows the provider account keys and nothing else", () => {
   for (const path of ["llm.emitter.model", "memory.window_turns", "chat.elements"]) {
     assert.equal(isAccountPath(path), false, path);
   }
+});
+
 // ---- Conversations (page plan P7) ----
 import {
   listFilters, conversationsUrl, transcriptUrl, mergeRefresh, mergeTranscript, rowBadges, botLabel,
