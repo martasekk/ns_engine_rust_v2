@@ -67,6 +67,14 @@
   .conv-msg.note { max-width: none; background: none; border: 1px dashed #d95b5b; }
   .conv-who { font-size: 12px; color: #8a90a0; }
   .conv-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+  /* One customer's facts (customers.js, page plan P8). */
+  #activity-app h3 { margin: 22px 0 8px; font-size: 16px; }
+  #activity-app input[type=search] { font: inherit; color: #d7dae0; background: #1c1f26;
+    border: 1px solid #2a2e38; border-radius: 6px; padding: 3px 8px; width: 12em; }
+  .cust-facts { width: 100%; border-collapse: collapse; font-size: 14px; }
+  .cust-facts th { text-align: left; color: #8a90a0; font-weight: 500; }
+  .cust-facts th, .cust-facts td { padding: 5px 8px 5px 0; border-bottom: 1px solid #2a2e38;
+    vertical-align: top; }
   #shell-notice { margin: 0; padding: calc(var(--top) + 24px) 24px 0;
     font: 15px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif; }
   /* What runs behind the page (GET /api/live): a short line at the bar's right end, and the whole of
@@ -364,6 +372,11 @@ import {
     activity.type = "module";
     activity.src = "/ui/conversations.js";
     document.body.append(activity);
+    // The customers (page plan P8): a module too.
+    const customers = document.createElement("script");
+    customers.type = "module";
+    customers.src = "/ui/customers.js";
+    document.body.append(customers);
   }
 
   // ---- what runs behind the page (one-process plan C4) ----

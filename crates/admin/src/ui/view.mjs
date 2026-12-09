@@ -435,3 +435,59 @@ export function conversationName(row) {
 export function whoLabel(who) {
   return who === "customer" ? "Customer" : who === "bot" ? "Bot" : "Note";
 }
+
+// ---- Customers (page plan 3k; step P8) ----
+
+// The channels a customer can be on: the index keeps contacts for these only (3i).
+export const CUSTOMER_CHANNELS = ["web", "whatsapp", "telegram"];
+
+// The filters the customers' address holds, each "" for none: `{ channel, q, active }`. `q` is the
+// start of a subject, as typed; `active` as listFilters reads it.
+export function customerFilters(route) {
+  const query = (route && route.query) || {};
+  const text = (key) => (typeof query[key] === "string" ? query[key] : "");
+  const active = /^[1-9][0-9]*$/.test(text("active")) ? text("active") : "";
+  return { channel: text("channel"), q: text("q").trim(), active };
+}
+
+// The read of one page of customers: `/api/customers?…` with the filters that are set, the page's
+// size, and `before` (the last answer's `next`: { before_at, before_channel, before_subject }, which
+// go together or not at all) for an older page.
+export function customersUrl(filters, before, limit) {
+  const params = new URLSearchParams();
+  for (const key of ["channel", "q", "active"]) {
+    const value = filters && filters[key];
+    if (value !== undefined && value !== null && value !== "") params.set(key, String(value));
+  }
+  if (before && before.before_at !== undefined && typeof before.before_channel === "string"
+    && typeof before.before_subject === "string") {
+    params.set("before_at", String(before.before_at));
+    params.set("before_channel", before.before_channel);
+    params.set("before_subject", before.before_subject);
+  }
+  params.set("limit", String(limit || LIST_PAGE));
+  return "/api/customers?" + params.toString();
+}
+
+// The read of one customer, with their facts: `/api/customer?customer=<channel>/<subject>`.
+export function customerUrl(channel, subject) {
+  const params = new URLSearchParams();
+  params.set("customer", String(channel) + "/" + String(subject));
+  return "/api/customer?" + params.toString();
+}
+
+// The place of a customer the server names `<channel>/<subject>` (`web/u1`; a subject may hold `/`),
+// or null for a name of another shape.
+export function customerPlace(key) {
+  const text = typeof key === "string" ? key : "";
+  const slash = text.indexOf("/");
+  if (slash <= 0 || slash === text.length - 1) return null;
+  return { place: "customer", channel: text.slice(0, slash), subject: text.slice(slash + 1) };
+}
+
+// A fact's value as text: a string as it is, anything else (a number, a list, an object) as JSON.
+export function factText(value) {
+  if (typeof value === "string") return value;
+  if (value === undefined) return "";
+  return JSON.stringify(value);
+}

@@ -93,7 +93,7 @@ const SHELL: &str = include_str!("ui/index.html");
 const SETTINGS_JS: &str = include_str!("ui/settings.js");
 /// What the shell loads from `/ui/<name>`: these names exactly, nothing
 /// else under `/ui/`. (name, content type, body).
-const ASSETS: [(&str, &str, &str); 5] = [
+const ASSETS: [(&str, &str, &str); 6] = [
     (
         "app.css",
         "text/css; charset=utf-8",
@@ -118,9 +118,17 @@ const ASSETS: [(&str, &str, &str); 5] = [
         "text/javascript; charset=utf-8",
         CONVERSATIONS_JS,
     ),
+    // The customers' list and one customer (page plan P8), a module importing view.mjs.
+    (
+        "customers.js",
+        "text/javascript; charset=utf-8",
+        CUSTOMERS_JS,
+    ),
 ];
 /// The conversations' script (page plan P7), kept apart so its test can read it.
 const CONVERSATIONS_JS: &str = include_str!("ui/conversations.js");
+/// The customers' script (page plan P8), kept apart so its test can read it.
+const CUSTOMERS_JS: &str = include_str!("ui/customers.js");
 
 /// The most a save may be. A persona is prose; nothing here is a file
 /// upload.
@@ -2887,6 +2895,22 @@ mod tests {
             );
         }
         assert!(CONVERSATIONS_JS.contains("textContent"), "it sets text");
+    }
+
+    /// Page plan P8 (3k). The customers' script sets what a customer said and the facts kept
+    /// about them as text only: it writes no markup, by any of the ways a script can.
+    #[test]
+    fn the_customers_script_uses_no_inner_html() {
+        for markup in [
+            "innerHTML",
+            "outerHTML",
+            "insertAdjacentHTML",
+            "document.write",
+            "createContextualFragment",
+        ] {
+            assert!(!CUSTOMERS_JS.contains(markup), "customers.js uses {markup}");
+        }
+        assert!(CUSTOMERS_JS.contains("textContent"), "it sets text");
     }
 
     /// S5i. The settings page writes config.toml only: it reads no bot from the address or

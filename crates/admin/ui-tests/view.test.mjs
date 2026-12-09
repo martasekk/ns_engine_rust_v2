@@ -329,3 +329,50 @@ test("whoLabel names the customer, the bot, and a failed reply's note", () => {
   assert.equal(whoLabel("bot"), "Bot");
   assert.equal(whoLabel("note"), "Note");
 });
+
+// ---- Customers (page plan P8) ----
+
+import {
+  customerFilters, customersUrl, customerUrl, customerPlace, factText, CUSTOMER_CHANNELS,
+} from "../src/ui/view.mjs";
+
+test("customerFilters reads channel, the typed start of a subject, and a positive active", () => {
+  assert.deepEqual(customerFilters(parseRoute("#/customers?channel=web&q=%2042%20&active=30")),
+    { channel: "web", q: "42", active: "30" });
+  assert.deepEqual(customerFilters(parseRoute("#/customers?active=0")), { channel: "", q: "", active: "" });
+  assert.deepEqual(customerFilters(null), { channel: "", q: "", active: "" });
+});
+
+test("customersUrl sends the filters that are set, the page size, and all three keys of an older page", () => {
+  assert.equal(customersUrl({ channel: "", q: "", active: "" }, null), "/api/customers?limit=50");
+  assert.equal(customersUrl({ channel: "whatsapp", q: "420", active: "5" }, null, 10),
+    "/api/customers?channel=whatsapp&q=420&active=5&limit=10");
+  assert.equal(
+    customersUrl({ channel: "web" }, { before_at: 7, before_channel: "web", before_subject: "a/b" }),
+    "/api/customers?channel=web&before_at=7&before_channel=web&before_subject=a%2Fb&limit=50");
+  // A key with a part missing is not sent at all: the server refuses a partial one.
+  assert.equal(customersUrl({}, { before_at: 7, before_channel: "web" }), "/api/customers?limit=50");
+});
+
+test("customerUrl names the customer whole, a subject with / and & included", () => {
+  assert.equal(customerUrl("web", "u1"), "/api/customer?customer=web%2Fu1");
+  assert.equal(customerUrl("web", "a/b&c"), "/api/customer?customer=web%2Fa%2Fb%26c");
+});
+
+test("customerPlace splits a customer at the first / and refuses another shape", () => {
+  assert.deepEqual(customerPlace("web/u1"), { place: "customer", channel: "web", subject: "u1" });
+  assert.deepEqual(customerPlace("web/a/b"), { place: "customer", channel: "web", subject: "a/b" });
+  for (const bad of ["", "web", "/u1", "web/", null, 7]) assert.equal(customerPlace(bad), null, String(bad));
+  assert.equal(routeHash(customerPlace("web/a/b")), "#/customer/web/a%2Fb");
+  assert.deepEqual(parseRoute(routeHash(customerPlace("web/a/b"))), customerPlace("web/a/b"));
+});
+
+test("factText shows a string as it is and anything else as JSON", () => {
+  assert.equal(factText("Plzeň"), "Plzeň");
+  assert.equal(factText(3), "3");
+  assert.equal(factText(["a", 1]), '["a",1]');
+  assert.equal(factText({ city: "Brno" }), '{"city":"Brno"}');
+  assert.equal(factText(null), "null");
+  assert.equal(factText(undefined), "");
+  assert.deepEqual(CUSTOMER_CHANNELS, ["web", "whatsapp", "telegram"]);
+});
