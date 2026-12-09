@@ -239,6 +239,20 @@ impl SinkHandle {
         }
         settled
     }
+
+    /// A retry of the message stored as `message_id` was answered with its
+    /// saved reply: a reply nobody saw until now is settled delivered, as
+    /// [`replayed`](Self::replayed) does, so no window replays it again. Any
+    /// other row is left as it is. Nothing on a hub with no inbox.
+    pub async fn retry_answered(&self, message_id: &str) -> Result<(), StoreError> {
+        let Some(inbox) = self.hub.inbox.clone() else {
+            return Ok(());
+        };
+        match inbox.unseen_row(SESSION_PLATFORM, message_id).await? {
+            Some(row) => self.replayed(row, Sent::Delivered).await,
+            None => Ok(()),
+        }
+    }
 }
 
 #[cfg(test)]

@@ -40,7 +40,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use nschannel_hub::{Outgoing, TakeInError, TakenIn};
+use nschannel_hub::{Outgoing, SinkHandle, TakeInError, TakenIn};
 use nscore::{Incoming, Outcome, SessionId, Via};
 use nsidentity::{Denied, Hello};
 use tokio::sync::mpsc;
@@ -98,7 +98,7 @@ pub(crate) async fn one_message(
     // quickly must not answer into a session nobody is holding yet, and a
     // retry must be holding the session before it reads that the turn is
     // still running.
-    let (_held, replies) = serve.hub.attach(&session);
+    let (held, replies) = serve.hub.attach(&session);
     let client_id = match body.message_id.map(checked_client_id).transpose() {
         Ok(id) => id,
         Err(bad) => {
@@ -125,7 +125,10 @@ pub(crate) async fn one_message(
             outcome,
             message_id,
         }) => match outcome {
-            Outcome::Answered { text } => return saved(&session, &text, peer),
+            Outcome::Answered { text } => {
+                retry_answered(&held, &message_id, peer).await;
+                return saved(&session, &text, peer);
+            }
             Outcome::GaveUp(why) => return given_up(&session, why, peer),
             // Waits with the first request, for the one reply.
             Outcome::Waiting | Outcome::Running => {
@@ -184,7 +187,12 @@ pub(crate) async fn one_message(
 
     match wait_for_reply(serve, replies, recheck).await {
         Waited::Reply(out) => reply(&session, &out.reply, peer),
-        Waited::Saved(text) => saved(&session, &text, peer),
+        Waited::Saved(text) => {
+            if let Some(message_id) = &stored_as {
+                retry_answered(&held, message_id, peer).await;
+            }
+            saved(&session, &text, peer)
+        }
         Waited::GaveUp(why) => given_up(&session, why, peer),
         // The sink was released without a reply: the conversation was
         // closed after the message was stored (conversations plan 3e, Q19).
@@ -353,6 +361,16 @@ fn reply(session: &SessionId, reply: &nscore::chat::Reply, peer: SocketAddr) -> 
 /// because the log's `Replied` holds no elements.
 fn saved(session: &SessionId, text: &str, peer: SocketAddr) -> Response {
     reply(session, &nscore::chat::Reply::text(text.to_string()), peer)
+}
+
+/// A retry is about to be answered with its saved reply: a reply nobody saw
+/// is settled delivered, so the next window on the session does not get it
+/// again (S8). A settle that fails (a window settled it first, the inbox
+/// failed) is logged, and the retry is answered anyway.
+async fn retry_answered(held: &SinkHandle, message_id: &str, peer: SocketAddr) {
+    if let Err(e) = held.retry_answered(message_id).await {
+        eprintln!("http: {peer}: a retry's saved reply was not marked delivered ({e})");
+    }
 }
 
 /// A retry whose message was given up with no reply on record: `409`, with

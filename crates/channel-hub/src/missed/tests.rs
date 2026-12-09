@@ -107,6 +107,9 @@ impl Inbox for Missed {
     async fn outcome(&self, _: &str, _: &str) -> Result<Option<Outcome>, StoreError> {
         Ok(None)
     }
+    async fn unseen_row(&self, _: &str, _: &str) -> Result<Option<InboxRowId>, StoreError> {
+        Ok(None)
+    }
     async fn undelivered(
         &self,
         _: &str,

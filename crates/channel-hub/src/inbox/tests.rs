@@ -261,6 +261,25 @@ impl Inbox for MemInbox {
             }))
     }
 
+    async fn unseen_row(
+        &self,
+        platform: &str,
+        message_id: &str,
+    ) -> Result<Option<InboxRowId>, StoreError> {
+        Ok(self
+            .rows
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|k| {
+                conversation(&k.row.message).0 == platform
+                    && k.row.message.message_id == message_id
+                    && k.state == St::GaveUp(GaveUp::ReplyNotDelivered)
+                    && k.reply.is_some()
+            })
+            .map(|k| k.row.id))
+    }
+
     async fn undelivered(
         &self,
         platform: &str,

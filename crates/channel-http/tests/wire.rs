@@ -742,6 +742,11 @@ impl Inbox for MemoryInbox {
             }))
     }
 
+    /// This double gives no row up, so no reply is unseen.
+    async fn unseen_row(&self, _: &str, _: &str) -> Result<Option<InboxRowId>, StoreError> {
+        Ok(None)
+    }
+
     /// This double gives no row up, so no reply is undelivered.
     async fn undelivered(
         &self,
@@ -1993,6 +1998,25 @@ impl Inbox for SessionInbox {
             }))
     }
 
+    async fn unseen_row(
+        &self,
+        platform: &str,
+        message_id: &str,
+    ) -> Result<Option<InboxRowId>, StoreError> {
+        Ok(self
+            .rows
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(r, state, reply)| {
+                conversation_of(&r.message).0 == platform
+                    && r.message.message_id == message_id
+                    && *state == Row::GaveUp(nscore::GaveUp::ReplyNotDelivered)
+                    && reply.is_some()
+            })
+            .map(|(r, _, _)| r.id))
+    }
+
     async fn undelivered(
         &self,
         platform: &str,
@@ -2387,6 +2411,135 @@ async fn a_waiting_retry_learns_from_the_inbox_that_its_turn_ended() {
     assert_eq!(status, 200, "{body}");
     let answered: serde_json::Value = serde_json::from_str(&body).expect("a JSON body");
     assert_eq!(answered["text"], "saved meanwhile");
+}
+
+/// The replies nobody saw on acme/web/u1, as a window attaching would read
+/// them.
+async fn undelivered_on_u1(inbox: &SessionInbox) -> Vec<(InboxRowId, String)> {
+    inbox
+        .undelivered(nscore::SESSION_PLATFORM, "acme", &acme_u1().0)
+        .await
+        .expect("read")
+}
+
+/// S8: the first request gives up with a 504, its reply finds no window and
+/// is saved as not delivered; the retry gets it (200) and settles it, so no
+/// later window or socket on the session gets it again.
+#[tokio::test]
+async fn a_retry_answered_with_a_reply_nobody_saw_settles_it() {
+    let cfg = HttpConfig {
+        reply_timeout: Duration::from_millis(300),
+        ..config()
+    };
+    let inbox = SessionInbox::new();
+    let (http, _tcp, hub, acme) = bound_with_inbox(cfg, inbox.clone()).await;
+    assert!(hub.start_session_pump("acme"));
+    let auth = format!("authorization: Bearer {}\r\n", token(ACME, "acme", "u1"));
+    let body = r#"{"text":"one order","message_id":"r1"}"#;
+    let first = tokio::spawn({
+        let addr = http.local_addr();
+        let auth = auth.clone();
+        async move { request(addr, &post("/v1/messages", &auth, body)).await }
+    });
+    let incoming = bot_recv(&acme).await;
+    let (status, timed_out) = timeout(T, first).await.expect("in time").expect("joined");
+    assert_eq!(status, 504, "{timed_out}");
+
+    answer_turn(&acme, &incoming.session, "nobody saw this").await;
+    until("the reply saved as not delivered", || {
+        inbox.rows()
+            == [(
+                nscore::Via::Http,
+                Row::GaveUp(nscore::GaveUp::ReplyNotDelivered),
+            )]
+    })
+    .await;
+    assert_eq!(undelivered_on_u1(&inbox).await.len(), 1);
+
+    let (status, again) = request(http.local_addr(), &post("/v1/messages", &auth, body)).await;
+    assert_eq!(status, 200, "{again}");
+    let answered: serde_json::Value = serde_json::from_str(&again).expect("a JSON body");
+    assert_eq!(answered["text"], "nobody saw this");
+    assert_eq!(undelivered_on_u1(&inbox).await, []);
+    assert_eq!(inbox.rows(), [(nscore::Via::Http, Row::Done)]);
+}
+
+/// S8: a retry of a message whose reply was delivered gets the saved text
+/// and changes nothing in the inbox.
+#[tokio::test]
+async fn a_retry_answered_with_a_delivered_reply_changes_nothing() {
+    let inbox = SessionInbox::new();
+    let (http, _tcp, hub, _acme) = bound_with_inbox(config(), inbox.clone()).await;
+    hub.take_in(
+        "acme",
+        nscore::Via::Http,
+        Incoming::text(acme_u1(), "one order".into()),
+        Some("r1"),
+    )
+    .await
+    .expect("stored");
+    {
+        let mut rows = inbox.rows.lock().unwrap();
+        rows[0].1 = Row::Done;
+        rows[0].2 = Some("seen already".into());
+    }
+    let auth = format!("authorization: Bearer {}\r\n", token(ACME, "acme", "u1"));
+    let body = r#"{"text":"one order","message_id":"r1"}"#;
+    let (status, again) = request(http.local_addr(), &post("/v1/messages", &auth, body)).await;
+    assert_eq!(status, 200, "{again}");
+    let answered: serde_json::Value = serde_json::from_str(&again).expect("a JSON body");
+    assert_eq!(answered["text"], "seen already");
+    assert_eq!(inbox.rows(), [(nscore::Via::Http, Row::Done)]);
+    assert_eq!(
+        inbox.rows.lock().unwrap()[0].2.as_deref(),
+        Some("seen already")
+    );
+    assert_eq!(undelivered_on_u1(&inbox).await, []);
+}
+
+/// S8: a retry waiting with its turn that learns on a recheck that the
+/// reply went to nobody gets it (200) and settles it.
+#[tokio::test]
+async fn a_waiting_retry_that_learns_its_reply_went_to_nobody_settles_it() {
+    let cfg = HttpConfig {
+        reply_timeout: Duration::from_secs(60),
+        ..config()
+    };
+    let inbox = SessionInbox::new();
+    let (http, _tcp, hub, _acme) = bound_with_inbox(cfg, inbox.clone()).await;
+    hub.take_in(
+        "acme",
+        nscore::Via::Http,
+        Incoming::text(acme_u1(), "one order".into()),
+        Some("r1"),
+    )
+    .await
+    .expect("stored");
+    // Handed over: its turn is running.
+    inbox.rows.lock().unwrap()[0].1 = Row::Queued;
+    let auth = format!("authorization: Bearer {}\r\n", token(ACME, "acme", "u1"));
+    let addr = http.local_addr();
+    let retry = tokio::spawn(async move {
+        let body = r#"{"text":"one order","message_id":"r1"}"#;
+        request(addr, &post("/v1/messages", &auth, body)).await
+    });
+    until("the retry's lookup", || {
+        inbox.outcomes.load(Ordering::SeqCst) >= 2
+    })
+    .await;
+
+    // The turn's reply reached no window and was saved as not delivered.
+    {
+        let mut rows = inbox.rows.lock().unwrap();
+        rows[0].1 = Row::GaveUp(nscore::GaveUp::ReplyNotDelivered);
+        rows[0].2 = Some("nobody saw this".into());
+    }
+    let (status, body) = timeout(T, retry).await.expect("in time").expect("joined");
+    assert_eq!(status, 200, "{body}");
+    let answered: serde_json::Value = serde_json::from_str(&body).expect("a JSON body");
+    assert_eq!(answered["text"], "nobody saw this");
+    assert_eq!(undelivered_on_u1(&inbox).await, []);
+    assert_eq!(inbox.rows(), [(nscore::Via::Http, Row::Done)]);
 }
 
 /// S11: the 33rd unfinished message of a session over `POST` is `429`, and

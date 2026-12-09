@@ -861,6 +861,15 @@ pub trait Inbox: Send + Sync {
         platform: &str,
         message_id: &str,
     ) -> Result<Option<Outcome>, StoreError>;
+    /// The row of the message stored as `(platform, message_id)` when its
+    /// reply is one nobody saw (a row `undelivered` would list), so a retry
+    /// answered with that reply can `settle` it; `None` for any other row or
+    /// none.
+    async fn unseen_row(
+        &self,
+        platform: &str,
+        message_id: &str,
+    ) -> Result<Option<InboxRowId>, StoreError>;
     /// The replies of a conversation that nobody saw (its rows given up as
     /// `ReplyNotDelivered`), oldest first, each with its row, so the caller
     /// can `settle` it once sent. Text only. Only a session's rows name the
