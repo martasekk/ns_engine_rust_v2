@@ -281,14 +281,14 @@ fn is_number(n: &str) -> bool {
     (1..=20).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit())
 }
 
-fn hex(bytes: &[u8; 32]) -> String {
+pub(crate) fn hex(bytes: &[u8; 32]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Constant time over two byte strings. Length is not a secret here — both
 /// sides are fixed-width digests or a configured token — but the comparison
 /// still must not stop at the first difference.
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }

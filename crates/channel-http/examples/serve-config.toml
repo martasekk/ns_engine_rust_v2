@@ -28,6 +28,10 @@ reply_timeout_ms = 120000            # how long POST /v1/messages waits for a tu
 max_body_bytes = 262144              # a webhook batch is the large case
 origins = ["https://shop.example"]   # browsers allowed to open a window; ["*"] for a widget on customer sites
 whatsapp_verify_token_env = "NS_WA_VERIFY_TOKEN"
+# Where Telegram reaches this process, behind the TLS proxy: https:// and port
+# 443, 80, 88 or 8443. Serve tells Telegram to deliver to
+# <public_url>/hooks/telegram. Empty: Telegram stays closed.
+public_url = "https://bot.example.com"
 
 # The company's signing keys, one set for every web bot; a token's `bot`
 # claim names the bot it reaches. Two names mean a rotation is in progress.
@@ -47,3 +51,12 @@ phone_number_id = "123456789012345"
 access_token_env = "NS_WA_TOKEN_ACME"
 app_secret_env = "NS_WA_SECRET_ACME"
 graph_version = "v27.0"
+
+# Telegram: each bot is its own Telegram bot, its token named under the bot
+# (`[[bots]] telegram_token_env = "NS_TG_SALES"`), or here as `token_env` with
+# no [[bots]]. Serve calls setWebhook with each bot's own secret, and
+# deleteWebhook when a token is removed; a running serve applies a change to
+# the tokens, `public_url` or this section without a restart.
+[telegram]
+token_env = "NS_TG_TOKEN_ACME"
+# api_base = "https://api.telegram.org"   # only for a local Bot API server

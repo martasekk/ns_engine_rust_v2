@@ -2106,7 +2106,8 @@ mod tests {
         assert_eq!(sales["model"], serde_json::Value::Null);
         assert_eq!(state["bots"][1]["values"]["modules"], serde_json::json!([]));
         let keys: Vec<&String> = sales.as_object().expect("an object").keys().collect();
-        assert_eq!(keys.len(), 9, "{keys:?}");
+        // Owner, 9 Dec: 10 with the Telegram plan's telegram_token_env.
+        assert_eq!(keys.len(), 10, "{keys:?}");
     }
 
     /// S5n: posting a row's values back as they came leaves config.toml byte for byte.

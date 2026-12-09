@@ -143,8 +143,10 @@ pub(crate) async fn serve_shard(
     let lookup = |name: &str| {
         crate::admin::secrets::current(std::path::Path::new("."), &from_env_file, name)
     };
+    let telegram_names = set.iter().filter_map(|b| b.telegram_token_env.clone());
     let fixed: Vec<String> = factory::whatsapp_key_names(&set, &process.app.http)
         .into_iter()
+        .chain(telegram_names)
         .filter(|name| crate::admin::secrets::is_fixed(&from_env_file, name))
         .collect();
     if !fixed.is_empty() {
@@ -153,7 +155,7 @@ pub(crate) async fn serve_shard(
             _ => ("were", "them"),
         };
         eprintln!(
-            "ns-app serve: WhatsApp key {} {verb} exported before serve started and wins over \
+            "ns-app serve: platform key {} {verb} exported before serve started and wins over \
              .env: a change to {them} in .env is not read by this process",
             fixed.join(", "),
         );
@@ -183,7 +185,7 @@ pub(crate) async fn serve_shard(
         {
             Some(open) => open.clone(),
             None => {
-                let closed = factory::whatsapp_endpoint(inbox);
+                let closed = factory::whatsapp_endpoint(inbox.clone());
                 platforms.push(closed.clone());
                 closed
             }
@@ -196,6 +198,30 @@ pub(crate) async fn serve_shard(
         };
         Some((endpoint, at_start))
     } else {
+        None
+    };
+    // One Telegram endpoint too, open when its bots are ready and closed otherwise, so the watch
+    // can open it without a restart (Telegram plan T4). One token in two variables stops the
+    // start; anything else not ready only keeps it closed, said here.
+    let telegram = if process.app.http.enabled() {
+        let wanted = match factory::telegram_wanted(&set, &process.app.http, &bots, &lookup) {
+            Ok(wanted) => wanted,
+            Err(e) => e.exit(),
+        };
+        let endpoint = factory::telegram_endpoint(inbox);
+        if let factory::TelegramWanted::Open(open) = &wanted {
+            endpoint.open_with(Arc::new(open.adapter()));
+        }
+        platforms.push(endpoint.clone());
+        let at_start = watch::TelegramState::of(&wanted);
+        for line in at_start.at_start() {
+            eprintln!("{line}");
+        }
+        Some((endpoint, at_start, wanted))
+    } else {
+        if set.iter().any(|b| b.telegram_token_env.is_some()) {
+            eprintln!("telegram: {}", factory::TelegramClosed::NoListen);
+        }
         None
     };
     // The catalogue's keys, also while the ports are free, so a missing key
@@ -297,8 +323,19 @@ pub(crate) async fn serve_shard(
     if whatsapp_closed {
         log_waiting(sqlite.as_ref(), &set).await;
     }
+    // Telegram is told where to deliver only now, with the endpoint open and its pumps running,
+    // so its first delivery is taken (Telegram plan T4).
+    let telegram = telegram.map(|(endpoint, at_start, wanted)| watch::TelegramWatch {
+        endpoint,
+        at_start,
+        webhooks: webhooks::Webhooks::start(
+            Arc::new(nschannel_http::platform::ReqwestReplyTransport::new()),
+            webhooks::RETRIES.to_vec(),
+            webhooks::Wanted::of(&wanted),
+        ),
+    });
     if let Some((endpoint, at_start)) = whatsapp {
-        watch_files(endpoint, at_start, from_env_file, bots);
+        watch_files(endpoint, at_start, telegram, from_env_file, bots);
     }
     let ids: Vec<&str> = set.iter().map(|b| b.id.as_str()).collect();
     println!(
@@ -326,11 +363,13 @@ fn open_channel(hub: &nschannel_hub::Hub, bot: &str) -> Option<Arc<dyn nscore::C
 }
 
 /// Watches the working directory, where `main` read `config.toml` and `.env` from, and applies
-/// what they want of the WhatsApp webhook while serve runs (WhatsApp plan W4). A watch that
-/// cannot start is one line, and then a WhatsApp change needs a restart.
+/// what they want of the WhatsApp and Telegram webhooks while serve runs (WhatsApp plan W4,
+/// Telegram plan T4). A watch that cannot start is one line, and then a platform change needs a
+/// restart; Telegram is still told at start.
 fn watch_files(
     endpoint: Arc<nschannel_http::PlatformEndpoint>,
     at_start: watch::State,
+    telegram: Option<watch::TelegramWatch>,
     from_env_file: std::collections::BTreeSet<String>,
     running: Vec<String>,
 ) {
@@ -341,14 +380,14 @@ fn watch_files(
         from_env_file,
         running,
     };
-    match watch::start(files, endpoint, at_start) {
+    match watch::start(files, endpoint, at_start, telegram) {
         Ok(()) => eprintln!(
-            "ns-app serve: watching {shown}: a WhatsApp change to config.toml or .env is applied \
-             without a restart"
+            "ns-app serve: watching {shown}: a WhatsApp or Telegram change to config.toml or \
+             .env is applied without a restart"
         ),
         Err(e) => eprintln!(
-            "ns-app serve: cannot watch {shown} ({e}): a WhatsApp change to config.toml or .env \
-             needs a restart"
+            "ns-app serve: cannot watch {shown} ({e}): a WhatsApp or Telegram change to \
+             config.toml or .env needs a restart"
         ),
     }
 }
@@ -497,6 +536,7 @@ fn http_config(cfg: &crate::config::HttpSection) -> nschannel_http::HttpConfig {
 mod restart;
 
 mod watch;
+mod webhooks;
 
 #[cfg(test)]
 mod tests {

@@ -304,8 +304,8 @@ pub(crate) const SECTIONS: &[Section] = &[
         tab: Tab::Bot,
         shown: Shown::Bots,
         title: "How this bot is reached",
-        note: "Its WhatsApp numbers, with config.toml's one WhatsApp account, and whether a \
-               web or socket token may name it.",
+        note: "Its WhatsApp numbers, with config.toml's one WhatsApp account, its Telegram bot, \
+               and whether a web or socket token may name it.",
         fields: &[
             bot_field(
                 "whatsapp_numbers",
@@ -313,6 +313,14 @@ pub(crate) const SECTIONS: &[Section] = &[
                 Kind::List,
                 "Meta phone_number_ids, one per line. A number belongs to one bot.",
                 "none",
+            ),
+            bot_field(
+                "telegram_token_env",
+                "Telegram token variable",
+                Kind::EnvName,
+                "The variable holding the token BotFather gave this bot's Telegram bot. One \
+                 Telegram bot per bot, and a variable named by one bot only.",
+                "not on Telegram",
             ),
             bot_field(
                 "web",
@@ -561,6 +569,43 @@ pub(crate) const SECTIONS: &[Section] = &[
                 "The variable holding the token Meta echoes during its one-off \
                  verification. One per process, because the endpoint is.",
                 "unset",
+            ),
+        ],
+    },
+    // Telegram plan T5: the address both platforms reach this process at, and the Bot API.
+    // Each listed bot names its own token under the bot; `token_env` is `local`'s.
+    Section {
+        tab: Tab::Connectors,
+        shown: Shown::Always,
+        title: "Telegram",
+        note: "Fill this in only when a bot is reachable on Telegram. Each bot's token is \
+               named under the bot; serve tells Telegram to deliver to the public address \
+               below, and to stop when a token is removed. A running serve picks up a change \
+               here, and to the tokens, at once.",
+        fields: &[
+            field(
+                "http.public_url",
+                "Public address",
+                Kind::Text,
+                "Where Telegram reaches this process, behind whatever terminates TLS in front \
+                 of it: https:// and port 443, 80, 88 or 8443 (https://bot.example.com). \
+                 Telegram delivers to <address>/hooks/telegram.",
+                "unset: Telegram stays closed",
+            ),
+            field(
+                "telegram.token_env",
+                "Token variable (one bot)",
+                Kind::EnvName,
+                "With no bots listed: the variable holding the bot local's token. With bots \
+                 listed, leave it empty and name each bot's token under the bot.",
+                "unset",
+            ),
+            field(
+                "telegram.api_base",
+                "Bot API address",
+                Kind::Text,
+                "Telegram's own unless a local Bot API server is run.",
+                "https://api.telegram.org",
             ),
         ],
     },
@@ -1107,6 +1152,21 @@ pub(crate) fn variables_named(base: &AppConfig) -> Vec<Reference> {
             note(Some(name), what, path);
         }
     }
+    // Telegram plan T5: the bot local's token, and each listed bot's.
+    if let Some(telegram) = &base.telegram {
+        note(
+            Some(&telegram.token_env),
+            "the Telegram bot token",
+            "telegram.token_env",
+        );
+    }
+    for bot in &base.bots {
+        note(
+            bot.telegram_token_env.as_deref(),
+            &format!("{}'s Telegram bot token", bot.id),
+            &format!("bots.{}.telegram_token_env", bot.id),
+        );
+    }
     if let Some(pointer) = &base.pointer {
         note(
             Some(&pointer.token_env),
@@ -1258,8 +1318,9 @@ mod tests {
             seen += 1;
         }
         assert_eq!(
-            seen, 9,
-            "name, model, persona, persona_text, modules, flow, rest_flow, whatsapp_numbers, web"
+            seen, 10,
+            "name, model, persona, persona_text, modules, flow, rest_flow, whatsapp_numbers, \
+             telegram_token_env, web"
         );
     }
 
@@ -1299,6 +1360,36 @@ mod tests {
                 .find(|r| r.name == name)
                 .unwrap_or_else(|| panic!("{name} is named: {named:?}"));
             assert_eq!(found.path, path);
+        }
+    }
+
+    /// Telegram plan T5: each bot's Telegram token is named on the Keys tab under the bot, and
+    /// `local`'s under `[telegram]`; the page's Telegram fields are config.toml's.
+    #[test]
+    fn each_bot_s_telegram_token_is_named() {
+        let base = AppConfig::parse(
+            "[llm]\nprovider = \"ollama\"\n\
+             [[bots]]\nid = \"sales\"\ntelegram_token_env = \"TG_SALES\"\n\
+             [[bots]]\nid = \"returns\"\n",
+        )
+        .expect("parses");
+        let named = variables_named(&base);
+        let found: Vec<(&str, &str)> = named
+            .iter()
+            .filter(|r| r.name.starts_with("TG_"))
+            .map(|r| (r.name.as_str(), r.path.as_str()))
+            .collect();
+        assert_eq!(found, [("TG_SALES", "bots.sales.telegram_token_env")]);
+
+        let local = AppConfig::parse(
+            "[llm]\nprovider = \"ollama\"\n[telegram]\ntoken_env = \"TG_LOCAL\"\n",
+        )
+        .expect("parses");
+        assert!(variables_named(&local)
+            .iter()
+            .any(|r| r.name == "TG_LOCAL" && r.path == "telegram.token_env"));
+        for path in ["http.public_url", "telegram.token_env", "telegram.api_base"] {
+            assert!(field_of(Owner::Config, path).is_some(), "{path}");
         }
     }
 

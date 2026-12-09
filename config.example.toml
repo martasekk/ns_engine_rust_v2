@@ -185,12 +185,16 @@ path = "ns.sqlite"
 # true) leaves a bot out of serve's web list, so no web or TCP token can
 # name it. One [auth] key set serves every web bot; a token's `bot` claim is the
 # bot id (an `iss` claim is ignored). With no [[bots]], phone_number_id is the number of `local`.
+# `telegram_token_env` names the variable holding the bot's own Telegram bot
+# token (one Telegram bot per bot; serve needs `[http] public_url` to tell
+# Telegram where to deliver). With no [[bots]], `[telegram] token_env` is `local`'s.
 # [[bots]]
 # id = "sales"
 # persona = "sales-voice"
 # modules = ["orders", "checkout"]
 # flow = "checkout"
 # whatsapp_numbers = ["1111"]
+# telegram_token_env = "NS_TG_SALES"
 #
 # [[bots]]
 # id = "returns"
@@ -413,8 +417,9 @@ recall_sessions = 3
 # `ns-app serve` — who may connect, and how: `[serve]` (the socket),
 # `[http]` (chat windows, one-shot requests, platform webhooks) and
 # `[whatsapp]` (the account's secrets, shared by every bot; each bot lists its
-# own `whatsapp_numbers`; a running serve applies a WhatsApp change without a
-# restart). None of it is read by
+# own `whatsapp_numbers`) and `[telegram]` (each bot names its own token); a
+# running serve applies a WhatsApp or Telegram change without a restart. None
+# of it is read by
 # the CLI, so it lives beside a worked client of each kind rather than here:
 # crates/channel-http/examples/serve-config.toml, explained in
 # docs/connecting-clients.md.

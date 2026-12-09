@@ -228,14 +228,23 @@ function fieldShown(field) {
   if (field.path === "serve.token_env") return shared();
   // With bots, a number is listed under the bot that answers it (S5p).
   if (field.path === "whatsapp.phone_number_id") return !(state.bots || []).length;
+  // And a Telegram token under the bot it is (Telegram plan T5).
+  if (field.path === "telegram.token_env") return !(state.bots || []).length;
   return true;
 }
 
-// What a running `ns-app serve` reads again by itself when config.toml changes (WhatsApp plan W4):
-// the WhatsApp account, the verification variable and a bot's numbers. Everything else waits for
-// a restart. The same paths name the three WhatsApp keys in the vault's references.
+// What a running `ns-app serve` reads again by itself when config.toml changes (WhatsApp plan W4,
+// Telegram plan T4): the WhatsApp account, the verification variable and a bot's numbers; the
+// Telegram tokens, the public address and the Bot API. Everything else waits for a restart. The
+// same paths name the platform keys in the vault's references, a bot's token as
+// `bots.<id>.telegram_token_env`.
 const LIVE = new Set(["whatsapp.phone_number_id", "whatsapp.access_token_env",
-  "whatsapp.app_secret_env", "http.whatsapp_verify_token_env", "whatsapp_numbers"]);
+  "whatsapp.app_secret_env", "http.whatsapp_verify_token_env", "whatsapp_numbers",
+  "telegram_token_env", "telegram.token_env", "telegram.api_base", "http.public_url"]);
+
+function isLive(path) {
+  return LIVE.has(path) || /^bots\.[^.]+\.telegram_token_env$/.test(path);
+}
 const PICKED_UP = "a running ns-app serve picks this up at once";
 
 // A value as the form draws it, so a saved value and a collected one compare: a list as its
@@ -254,24 +263,25 @@ function takesEffect(section, values) {
   const changed = section.fields
     .filter((f) => f.path in values && asDrawn(f, values[f.path]) !== asDrawn(f, saved[f.path]))
     .map((f) => f.path);
-  const live = changed.filter((path) => LIVE.has(path));
+  const live = changed.filter(isLive);
   if (live.length && live.length === changed.length) return PICKED_UP + ".";
   if (live.length) {
-    return "a running ns-app serve picks up the WhatsApp change at once; restart ns-app for the rest.";
+    return "a running ns-app serve picks up the WhatsApp or Telegram change at once; restart " +
+      "ns-app for the rest.";
   }
   return "restart ns-app for it to take effect.";
 }
 
-// True for a variable config.toml names as one of the three WhatsApp keys.
-function isWhatsAppKey(name) {
+// True for a variable config.toml names as a WhatsApp key or a Telegram token.
+function isPlatformKey(name) {
   const known = vaultEntry(name);
-  return !!known && (known.referenced_by || []).some((r) => LIVE.has(r.path));
+  return !!known && (known.referenced_by || []).some((r) => isLive(r.path));
 }
 
-// What a saved key says: a WhatsApp key is read again by a running serve, unless it was exported
+// What a saved key says: a platform key is read again by a running serve, unless it was exported
 // before serve started (serve names those when it starts).
 function keySaved(name) {
-  return isWhatsAppKey(name)
+  return isPlatformKey(name)
     ? "Saved to the vault — " + PICKED_UP + ", unless it was exported before serve started."
     : "Saved to the vault.";
 }
