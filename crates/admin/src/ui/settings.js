@@ -1,5 +1,6 @@
-// The settings tabs of the shell (index.html): Bot, Connectors, Keys and Advanced, drawn from the
-// schema's sections (admin/schema.rs), each with its tab and its owner. In a scope of its own, because flows.js shares the page and has a TOKEN, an api and an el of its own.
+// The settings places of the shell (index.html): the bot list (#/bots), a bot's settings
+// (#/bots/<id>/settings), and Shared's settings, keys and library (#/shared/...), drawn from the
+// schema's sections (admin/schema.rs), each placed by view.mjs's placeOf. In a scope of its own, because flows.js shares the page and has a TOKEN, an api and an el of its own.
 (() => {
 // The token came in the link's fragment, which is never sent with a request; the shell has moved
 // it into sessionStorage and out of the address bar.
@@ -7,11 +8,23 @@ const TOKEN = sessionStorage.getItem("ns_admin_token") || "";
 
 const main = document.getElementById("settings-main");
 let state = null;
-// The bot the Bot tab's bot sections edit: the shell's ?bot=, the same the Flows tab reads. A
-// row's click switches it with a reload, through the shell, as its picker does.
-const chosenBot = new URLSearchParams(location.search).get("bot");
-// The shell's tab: flows, bot, connectors, keys or advanced. It says when it changes.
-let tab = document.body.dataset.tab || "flows";
+// The place the shell shows (view.mjs, parseRoute); it says when it changes, and nothing reloads.
+let route = null;
+// The bot whose page is open: its sections edit that bot's [[bots]] entry. Null on every other
+// place.
+let chosenBot = null;
+function setRoute(next) {
+  route = next || null;
+  chosenBot = route && route.place === "bot" ? route.bot : null;
+}
+setRoute(window.nsShell && window.nsShell.route ? window.nsShell.route() : null);
+// The shell's pure helpers (view.mjs): where a section is drawn, and a place's address.
+const view = (window.nsShell && window.nsShell.view) || {};
+function placeOf(section) {
+  return view.placeOf ? view.placeOf(section, (state.bots || []).length > 0) : null;
+}
+function hrefOf(to) { return view.routeHash ? view.routeHash(to) : "#/bots"; }
+function go(to) { if (window.nsShell && window.nsShell.go) window.nsShell.go(to); }
 
 async function api(path, body) {
   const res = await fetch(path, {
@@ -146,7 +159,7 @@ function control(field, value) {
       own.addEventListener("change", show);
       show();
       input.prepend(el("label", { class: "row check" }, own,
-        el("span", {}, "its own list (off: config.toml's, under Advanced)")));
+        el("span", {}, "its own list (off: Shared's, under Shared › Settings)")));
     }
   } else if (field.kind === "paragraph") {
     input = el("textarea", { id });
@@ -207,12 +220,12 @@ function collect(scope) {
   return values;
 }
 
-// The sections the schema draws on this tab: always, and those for a config with bots or with
-// none (S5p).
-function sectionsOn(name) {
+// The sections the schema draws at `place` ("bot" or "shared", view.mjs's placeOf) among those of
+// the schema's tab `name`: always, and those for a config with bots or with none (S5p).
+function sectionsOn(name, place) {
   const which = (state.bots || []).length ? "bots" : "nobots";
   return (state.sections || []).filter((s) => s.tab === name &&
-    (s.shown === "always" || s.shown === which));
+    (s.shown === "always" || s.shown === which) && placeOf(s) === place);
 }
 
 // A section of one bot's keys (S5p), or of config.toml's own.
@@ -346,12 +359,13 @@ function botsSection() {
   const bots = state.bots || [];
   const said = el("p", { class: "help" });
   const fail = (e) => { said.className = "msg bad"; said.textContent = e.message; };
-  const rows = bots.map((b) => el("tr", { class: b.id === chosenBot ? "chosen" : null,
-      onclick: () => { if (b.id !== chosenBot) window.nsShell.switchBot(b.id); } },
-    el("td", {}, el("div", {}, b.name || b.id),
+  const page = (id) => ({ place: "bot", bot: id, part: "settings" });
+  const rows = bots.map((b) => el("tr", { onclick: () => go(page(b.id)) },
+    el("td", {}, el("div", {}, el("a", { href: hrefOf(page(b.id)) }, b.name || b.id)),
       b.name ? el("div", { class: "help mono" }, b.id) : null,
       b.problem ? el("div", { class: "msg bad" }, b.problem) : null,
       b.flow_warning ? el("div", { class: "help sharing" }, b.flow_warning) : null),
+    liveCell(b.id),
     el("td", {}, b.model || "—"),
     el("td", {}, b.reach.length ? b.reach.join(", ")
       : el("span", { class: "pill missing" }, "nothing reaches it")),
@@ -381,7 +395,7 @@ function botsSection() {
             out.left_on_disk.join("; ") +
             ((out.settings_gone || []).length ? ". Gone with its entry: " + out.settings_gone.join(", ") : "") +
             (words.text ? ". " + words.text : "") };
-          if (b.id === chosenBot) window.nsShell.switchBot(""); else await load();
+          await load();
         } catch (err) { fail(err); }
       } }, "Remove")))));
   const newId = el("input", { type: "text", placeholder: bots.length ? "new bot id, e.g. returns" : "local" });
@@ -389,14 +403,13 @@ function botsSection() {
   return el("section", {},
     el("h2", {}, "Bots"),
     el("p", { class: "note" },
-      "The bots config.toml runs, one [[bots]] entry each. Click a row to edit that bot below " +
-      "and its flows on the Flows tab."),
+      "The bots config.toml runs, one [[bots]] entry each. Click a row to open that bot: its " +
+      "settings, its flows, its conversations. Every bot starts from Shared's settings."),
     state.botsWarning ? el("p", { class: "help sharing" }, state.botsWarning) : null,
-    rows.length
-      ? el("table", { class: "pick" }, el("thead", {}, el("tr", {},
-          el("th", {}, "Bot"), el("th", {}, "Model"), el("th", {}, "Reached by"), el("th", {}, ""))),
-          el("tbody", {}, ...rows))
-      : el("p", { class: "help" }, "None listed: config.toml runs one bot, local."),
+    el("table", { class: "pick" }, el("thead", {}, el("tr", {},
+        el("th", {}, "Bot"), el("th", {}, "Now"), el("th", {}, "Model"), el("th", {}, "Reached by"),
+        el("th", {}, ""))),
+      el("tbody", {}, ...(rows.length ? rows : [localRow()]))),
     el("div", { class: "row", style: "margin-top:14px" }, newId,
       el("button", { class: "quiet", onclick: async () => {
         const id = newId.value.trim() || (bots.length ? "" : "local");
@@ -411,7 +424,8 @@ function botsSection() {
         try {
           const out = await api("/api/bot", { id });
           if (out.leaves_behind) savedLines["bots"] = "Added " + id + "; left behind: " + out.leaves_behind.join("; ");
-          window.nsShell.switchBot(id);
+          await load();
+          go(page(id));
         } catch (e) { fail(e); }
       } }, "Add a bot")),
     msg, said,
@@ -419,21 +433,95 @@ function botsSection() {
       "Rename changes the name this page shows."));
 }
 
-function botTab() {
+// With no [[bots]], the list's one row: local, which config.toml's own settings make.
+function localRow() {
+  const page = { place: "bot", bot: "local", part: "settings" };
+  return el("tr", { onclick: () => go(page) },
+    el("td", {}, el("div", {}, el("a", { href: hrefOf(page) }, "local")),
+      el("div", { class: "help" }, "config.toml lists no bot, so it runs this one")),
+    liveCell("local"),
+    el("td", {}, "—"),
+    el("td", {}, "config.toml's connectors"),
+    el("td", {}));
+}
+
+// A bot's state now, from the live state the shell reads (/api/live), kept up to date in place
+// (liveCells) so a read every few seconds does not redraw what is being typed.
+function liveText(id) {
+  const live = window.nsShell && window.nsShell.live ? window.nsShell.live() : null;
+  if (!live) return ["", ""];
+  if (live.kind === "standalone") return ["not run by this page", ""];
+  if (live.kind === "page_only") return ["not started", "bad"];
+  if (live.kind === "starting") return ["starting", "warn"];
+  const row = (Array.isArray(live.bots) ? live.bots : []).find((b) => b.bot === id);
+  if (!row) return ["not running", ""];
+  if (row.state === "running") return ["running", "ok"];
+  if (row.state === "restarting") return ["restarting", "warn"];
+  return [row.serving ? "refused; the old version serves" : "refused", "bad"];
+}
+function liveCell(id, tag) {
+  const cell = el(tag || "td", { "data-live": id });
+  fillLive(cell);
+  return cell;
+}
+function fillLive(cell) {
+  const [text, tone] = liveText(cell.dataset.live);
+  cell.textContent = text || "—";
+  cell.className = tone ? "msg " + tone : "";
+}
+function liveCells() {
+  for (const cell of main.querySelectorAll("[data-live]")) fillLive(cell);
+}
+
+// #/bots: the page's home.
+function botsHome() {
+  return el("div", {}, botsSection());
+}
+
+// #/bots/<id>/settings: the sections of the bot's own keys (with no [[bots]], local's: the old Bot
+// tab's, written into config.toml).
+function botPage() {
   const hasBots = (state.bots || []).length > 0;
-  const forBot = (s) => !isBotSection(s) || !!botRow(chosenBot);
+  const row = botRow(chosenBot);
+  if (hasBots ? !row : chosenBot !== "local") {
+    return el("section", {},
+      el("h2", {}, "No bot " + chosenBot),
+      el("p", { class: "note" }, "config.toml lists no bot with this id."),
+      el("a", { href: hrefOf({ place: "bots" }) }, "All bots"));
+  }
+  const head = row
+    ? el("section", {},
+        el("h2", {}, row.name || row.id, " ", row.name ? el("span", { class: "pill" }, row.id) : null),
+        el("p", { class: "note" }, "Now: ", liveCell(row.id, "span"), " · model " + (row.model || "—") +
+          " · reached by " + (row.reach.length ? row.reach.join(", ") : "nothing")),
+        row.problem ? el("p", { class: "msg bad" }, row.problem) : null,
+        row.flow_warning ? el("p", { class: "help sharing" }, row.flow_warning) : null,
+        el("p", { class: "help" }, "Every setting not here is Shared's, the same for every bot."))
+    : el("div", { class: "banner" }, "config.toml lists no bot, so it runs one, local, made " +
+        "from config.toml's own settings: these are written there.");
+  return el("div", {}, head,
+    ...sectionsOn("bot", "bot").map((s) =>
+      s.fields.some((f) => f.path === "library.persona") ? personaSection(s) : sectionForm(s)));
+}
+
+// #/shared/settings: the defaults every bot starts from, how messages reach the bots, and the
+// process's own settings.
+function sharedSettings() {
+  const defaults = sectionsOn("bot", "shared");
   return el("div", {},
     el("div", { class: "banner" },
-      hasBots
-        ? "config.toml's settings, and below the bot chosen above. Every bot takes config.toml's " +
-          "unless its [[bots]] entry says otherwise."
-        : "config.toml's settings: it runs one bot, local."),
-    botsSection(),
-    hasBots && !botRow(chosenBot)
-      ? el("p", { class: "help" }, "Choose a bot above to edit its own settings.")
-      : null,
-    ...sectionsOn("bot").filter(forBot).map((s) =>
-      s.fields.some((f) => f.path === "library.persona") ? personaSection(s) : sectionForm(s)),
+      (state.bots || []).length
+        ? "Shared: the defaults every bot starts from, in config.toml's own tables. A bot takes " +
+          "these unless its [[bots]] entry sets its own."
+        : "Shared: config.toml's own settings, which make its one bot, local."),
+    ...defaults.map((s) => sectionForm(s)),
+    connectorsTab(),
+    advancedTab());
+}
+
+// #/shared/library: the personas and modules the bots name.
+function libraryPage() {
+  return el("div", {},
     el("h2", { class: "chosen-name" }, "Shared personas and modules"),
     libraryEditor());
 }
@@ -543,7 +631,7 @@ function keysOf(section) {
 }
 
 function connectorsTab() {
-  const sections = sectionsOn("connectors");
+  const sections = sectionsOn("connectors", "shared");
   const used = new Set();
   const sectionWith = (path) => {
     const found = sections.find((s) => s.fields.some((f) => f.path === path)) || null;
@@ -559,7 +647,7 @@ function connectorsTab() {
     cards.push(card("Socket", statusOf(true, keys),
       "One JSON object per line, for a desktop app or a script. Always open: its address " +
       "has a default." + (shared() ? "" :
-        " Under jwt each client signs a token with the keys under Advanced, not a shared token."),
+        " Under jwt each client signs a token with the signing keys under Credentials below, not a shared token."),
       keys, sectionForm(socket, null, true)));
   }
 
@@ -623,7 +711,7 @@ function connectorsTab() {
     el("div", { class: "banner" },
       "How messages reach the bots. The socket, the web chat endpoint and the WhatsApp account " +
       "are config.toml's, shared by every bot. A key field names a variable; its value is set in " +
-      "the card or on the Keys tab, never shown."),
+      "the card or under Shared › Keys, never shown."),
     ...cards,
     // Anything the schema adds to this tab that no card draws yet, as a plain section.
     ...sections.filter((s) => !used.has(s)).map((s) => sectionForm(s)));
@@ -631,7 +719,7 @@ function connectorsTab() {
 
 
 function advancedTab() {
-  const drawn = sectionsOn("advanced").filter((s) => {
+  const drawn = sectionsOn("advanced", "shared").filter((s) => {
     // The signing keys are read only under jwt.
     if (s.fields.some((f) => f.path.startsWith("auth."))) return !shared();
     return true;
@@ -813,13 +901,24 @@ function libraryEditor() {
         } }, "Create"))));
 }
 
+// The screen of the place shown; nothing for a place another part of the page draws (the editor,
+// conversations, customers).
+function screen() {
+  const place = route && route.place;
+  const part = route && route.part;
+  if (place === "bots") return botsHome();
+  if (place === "bot" && part === "settings") return botPage();
+  if (place === "shared" && part === "settings") return sharedSettings();
+  if (place === "shared" && part === "keys") return keysTab();
+  if (place === "shared" && part === "library") return libraryPage();
+  return null;
+}
+
+// Draws the place shown; true when it is one of these.
 function render() {
-  if (tab === "flows") return;
-  main.replaceChildren(
-    tab === "bot" ? botTab()
-      : tab === "connectors" ? connectorsTab()
-      : tab === "advanced" ? advancedTab()
-      : keysTab());
+  const drawn = screen();
+  if (drawn) main.replaceChildren(drawn);
+  return !!drawn;
 }
 
 async function load() {
@@ -832,10 +931,12 @@ async function load() {
   render();
 }
 
-window.addEventListener("ns:tab", (e) => {
-  tab = e.detail;
-  if (state) render();
+window.addEventListener("ns:route", (e) => {
+  setRoute(e.detail);
+  // A new place opens at its top; a redraw after a save (load) stays where it was.
+  if (state && render()) window.scrollTo(0, 0);
 });
+window.addEventListener("ns:live", () => { if (state) liveCells(); });
 
 load().catch((e) => {
   main.replaceChildren(el("section", {},

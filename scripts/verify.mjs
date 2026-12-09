@@ -109,9 +109,14 @@ run("check-deps", process.execPath, [join(root, "scripts", "check-deps.mjs")]);
 lintDebt();
 // The admin page's scripts (served by crates/admin/src/lib.rs at /ui/<name>): syntax only, nothing runs them here.
 const uiDir = join(root, "crates", "admin", "src", "ui");
-for (const file of readdirSync(uiDir).filter((n) => n.endsWith(".js")).sort()) {
+for (const file of readdirSync(uiDir).filter((n) => n.endsWith(".js") || n.endsWith(".mjs")).sort()) {
   run(`node --check ${file}`, process.execPath, ["--check", join(uiDir, file)]);
 }
+// The page's pure functions (ui/view.mjs), run as served (page plan Q6). The files are listed here because
+// `node --test` takes files and globs, not a directory.
+const uiTests = join(root, "crates", "admin", "ui-tests");
+const uiTestFiles = readdirSync(uiTests).filter((n) => n.endsWith(".test.mjs")).sort().map((n) => join(uiTests, n));
+run("node --test crates/admin/ui-tests/", process.execPath, ["--test", ...uiTestFiles]);
 run("clippy", "cargo", ["clippy", "--workspace", "--all-targets", ...CARGO_BUILD, "--", "-D", "warnings"]);
 run("test", "cargo", ["test", "--workspace", ...CARGO_BUILD]);
 if (hasCargoDeny()) run("cargo-deny", "cargo", ["deny", "check", "advisories", "bans", "sources"]);

@@ -93,7 +93,7 @@ const SHELL: &str = include_str!("ui/index.html");
 const SETTINGS_JS: &str = include_str!("ui/settings.js");
 /// What the shell loads from `/ui/<name>`: these names exactly, nothing
 /// else under `/ui/`. (name, content type, body).
-const ASSETS: [(&str, &str, &str); 3] = [
+const ASSETS: [(&str, &str, &str); 4] = [
     (
         "app.css",
         "text/css; charset=utf-8",
@@ -104,6 +104,13 @@ const ASSETS: [(&str, &str, &str); 3] = [
         "flows.js",
         "text/javascript; charset=utf-8",
         include_str!("ui/flows.js"),
+    ),
+    // The places and their addresses (page plan P5): pure functions the shell imports, and
+    // crates/admin/ui-tests/ runs under `node --test`.
+    (
+        "view.mjs",
+        "text/javascript; charset=utf-8",
+        include_str!("ui/view.mjs"),
     ),
 ];
 
@@ -2057,21 +2064,31 @@ mod tests {
         assert!(!dir.path().join("bots").join("beta").exists());
     }
 
-    /// S5e, UI-1. A bot's flow editor is the shell's Flows tab, and the
-    /// bar's bot picker is what scopes it to a bot (a reload with
-    /// `?bot=<id>`).
+    /// S5e, UI-1, page plan P5 (Q7). The shell's bar holds the places (Bots, Conversations,
+    /// Customers, Shared) instead of the tabs and the bot picker; a bot's flow editor is the
+    /// shell's own container, reached from the bot's address, which view.mjs reads.
     #[tokio::test]
     async fn the_shell_carries_the_flows_tab_and_the_bot_picker() {
         let dir = tempfile::tempdir().expect("tempdir");
         let admin = admin(dir.path());
         let page = route(&admin, &request("GET", "/", None, "")).await;
         let html = String::from_utf8(page.body).expect("the page is UTF-8");
-        assert!(html.contains(r#"data-tab="flows""#), "the Flows tab");
+        for place in [
+            "#/bots",
+            "#/conversations",
+            "#/customers",
+            "#/shared/settings",
+        ] {
+            assert!(
+                html.contains(&format!(r#"href="{place}""#)),
+                "the bar's place {place}"
+            );
+        }
         assert!(html.contains(r#"id="flows-app""#), "the editor's container");
-        assert!(html.contains(r#"id="shell-bot""#), "the bot picker");
+        assert!(!html.contains(r#"id="shell-bot""#), "no bot picker");
         assert!(
-            html.contains(r#"query.set("bot", id)"#),
-            "a bot is chosen by ?bot="
+            html.contains("/ui/view.mjs") && html.contains("editorAddress(next, location.search)"),
+            "the editor's bot follows the address"
         );
         assert!(!html.contains("<iframe"), "no editor in a frame");
     }
