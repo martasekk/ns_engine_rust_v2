@@ -48,13 +48,34 @@ ns-app admin          # the page alone, with no bots behind it
 The link carries a token kept in `.env` as `NS_ADMIN_TOKEN`, the same for serve's page and
 `ns-app admin` and across restarts. Serve prints the link with its token only to a terminal; in a
 log it prints the address, and `ns-app admin-link` prints the link. To change the token, remove
-`NS_ADMIN_TOKEN` from `.env` and restart.
+`NS_ADMIN_TOKEN` from `.env` and restart (an exported `NS_ADMIN_TOKEN` wins over the file).
 
-Five tabs. **Flows** edits the flows, the shared library's or one bot's, with a test chat.
-**Bot** lists the bots (add, rename, remove) and edits config.toml's model and persona and each
-bot's own. **Connectors** is the socket, the web chat endpoint, WhatsApp, product data and the
-pointer. **Keys** is every variable your configuration names, whether each has a value, and a box
-to give it one. **Advanced** is serving, credentials, recall and the local model service.
+**Treat the link as a password.** The page shows what customers wrote and what the bots keep
+about them (their phone numbers in full, their facts), so the token guards personal data, not only
+settings. It binds loopback only; nothing it reads is logged, and every answer it gives is marked
+not to be cached. Rotate the token if the link was shared or pasted somewhere it should not be.
+
+The places, each with its own address, so a reload or a pasted link stays put:
+
+- **Bots** (`#/bots`, the home): each bot's state now, its conversations active in the last 30
+  minutes and messages waiting, its model and what reaches it; add, rename or remove a bot. A bot
+  (`#/bots/<id>/settings`, `/flows`, `/conversations`) has its **Settings** (every setting it may
+  set for itself, over Shared's: `docs/settings.md`), its **Flows** with the test chat (a shared
+  flow it runs is read-only there, with Copy into this bot), and its **Conversations**.
+- **Conversations** (`#/conversations?bot=&channel=&active=`): across bots and channels, newest
+  first, filtered by bot, channel and "active" (a message in the last 5, 30 or 120 minutes), read
+  again every 10 seconds; a conversation (`#/conversation/<session>`) is its read-only transcript:
+  what the customer and the bot said, and a note where a reply failed, never a tool's arguments.
+- **Customers** (`#/customers?channel=&q=&active=`): who wrote, on which channel, to which bots,
+  and when, newest first; `q` is the start of their id (a phone number, a Telegram id, a web
+  user). A customer (`#/customer/<channel>/<subject>`) shows the facts the bots keep about them
+  and their conversations. A customer is a channel and an id: one person on two channels is two
+  customers, and there is no name, consent, import, export or erase yet.
+- **Shared** (the bar's right end): the defaults every bot starts from, the process's own
+  settings, the keys, the shared library and the shared flows (`docs/settings.md`).
+
+Conversations and customers are read from the bots' store. `ns-app admin` opens it only when the
+file is already there (it never makes one); without it those places say why.
 
 Two rules it keeps, and they are the reason it is worth having rather than a
 generic TOML editor:

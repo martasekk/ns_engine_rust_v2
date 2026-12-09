@@ -166,9 +166,12 @@ Provider and models, the listen addresses, and the credentials the process
 needs. It edits `config.toml` in place with its comments intact, and refuses
 any save that would not load — so a mistake is a message on screen rather
 than a process that will not start. The bots it runs are `[[bots]]` entries
-in `config.toml`: the Bot tab adds them, renames them (a display name; the id
-never changes), removes them, and edits each one's model, persona, modules,
-flows and WhatsApp numbers (`config.example.toml`, `docs/connecting-clients.md`).
+in `config.toml`: the page opens on **Bots**, which adds them, renames them (a
+display name; the id never changes) and removes them; each bot has its own
+settings over **Shared**'s (`docs/settings.md`), its flows and its
+conversations. **Conversations** and **Customers** show, read-only, what
+customers wrote and what the bots keep about them, so the page's link is a
+password (`docs/connecting-clients.md`, section 0).
 
 The page links to a second one, **Flows**: an editor for the flows kept in
 `flows/<id>/<version>.json` beside the config, or a bot's own in

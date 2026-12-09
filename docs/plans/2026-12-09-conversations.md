@@ -429,8 +429,28 @@ None answered yet. Q4, Q7, Q10, Q12 and Q13 are updated by the review; Q14-Q19 a
 | Plan | drafted 9 Dec | `8090206` | |
 | Independent review | done 9 Dec | `071aa71` | Approve with changes: M1-M3, S1-S9, notes (`2026-12-09-conversations-review.md`) |
 | Revised to the review | done 9 Dec | | Every finding taken in (section 0); M1 answered by fact key, not `write_scope`; K8, K9 added. Waits for Q1-Q19 |
+| Go-ahead | 9 Dec | `ab7ab6b` | The owner said "continue" without answering Q1-Q19: every step is built on the recommendations. Q14 as (b): facts whose key starts `customer.` or `user.` carry over between a customer's conversations; what a flow collects stays in its conversation |
+| K1 | done 9 Dec | `09a9c2c` | `ConversationId`, the `Conversations` port, the web session id helpers in `ns-core` |
+| K2 | done 9 Dec | `b662a8b` | The `conversations` table and its registry |
+| K8 | done 9 Dec | `c8d4c4a` | Facts about the customer carry over; a flow's details stay in their conversation |
+| K3a | done 9 Dec | `cd676bb` | `Inbox::receive_capped`: both caps counted and the row stored in one transaction |
+| K9 | done 9 Dec | `ef492ba` | One running turn per web customer per bot |
+| K6a | done 9 Dec | `203cf9f` | A conversation's own fact scope is `web/{sub}/{bot}/{c}` (not the plan's text); every existing scope unchanged |
+| K3b | done 9 Dec | `9300e15` | `take_in` stores through `receive_capped`; a customer's 65th unanswered message is refused |
+| K4 | done 9 Dec | `a09b0c8` | `Hello.conversation` and the `ConversationResolver` checking it against the registry |
+| K5a | done 9 Dec | `9a5224f` | The window, the socket and `POST /v1/messages` name a conversation; an unknown one is answered apart |
+| K5b | done 9 Dec | `e478b35` | `/v1/conversations` (list, start, close); a closed conversation releases its session |
+| K6b | done 9 Dec | `f2be479` | Serve wraps its resolver with the registry and binds `[http]` with the store |
+| K7 | done 9 Dec | `8f18013` | `docs/connecting-clients.md` and both example clients describe conversations. Not run against a live serve; its manual check is below |
+| Known | 9 Dec | | `nscore::customer_scope` no longer matches the scope shape and nothing calls it: remove it. The retry path of `POST /v1/messages` does not check that the stored row belongs to the caller's session (the id encoding makes a collision impossible; the check needs a port change). Telegram private-chat topics are not handled (Q8) |
 
-**Progress**
+**The manual check K7 left** (from its step report, not in git; not run yet):
 
-| Step | State | Commit | Notes |
-|---|---|---|---|
+1. Connect: the bar shows "First conversation".
+2. Type a title and press "new": it is listed as `title (c1)` and the state reads "connected to c1".
+3. Send a message: the reply arrives. Switch to the first conversation: c1's reply is not shown.
+4. Start a 21st open conversation: the `409` text appears as a note.
+5. A title with a newline cannot be typed in the box; send one with curl and check for `400`.
+6. Close c1 from a second tab while the first tab is on it: the first tab reconnects, gets 4004, and goes back to the first conversation.
+7. Paste the shared token: the bar stays hidden with the 403 note.
+8. A title like `<b>x</b>` shows literally.
