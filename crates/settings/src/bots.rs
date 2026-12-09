@@ -515,10 +515,12 @@ const ROLE_PROVIDER_KEYS: &[&str] = &[
 ///
 /// **The account rule** (page plan 3c). A bot that sets an account key (`llm.provider`,
 /// `llm.base_url`, `llm.api_key_env`, a role's `base_url` or `api_key_env`) has its own account:
-/// Shared's role-level account keys are dropped, and when its provider or endpoint differs from
-/// Shared's resolved emitter, so are Shared's provider, `[llm]` endpoint and key, and its role
-/// models and shapes, as `NS_PROVIDER` does: the bot then needs its `model` or the preset's
-/// default. A bot that sets only its key keeps Shared's provider, model and shape. A `provider:`
+/// when its provider or endpoint differs from Shared's resolved emitter, Shared's provider,
+/// `[llm]` endpoint and key, and its roles' endpoints, keys, models and shapes are dropped, as
+/// `NS_PROVIDER` does: the bot then needs its `model` or the preset's default. A bot that sets
+/// only its key keeps Shared's provider, model, shape and role endpoints: a role on the emitter's
+/// endpoint takes the bot's key, a role on an endpoint of its own keeps the key Shared resolves
+/// for it (review M3). A `provider:`
 /// prefix on the bot's `model` naming another provider than its emitter's drops what Shared's
 /// emitter (and a summarizer that follows it) keeps for the old one; the bot's own keys stay.
 ///
@@ -527,7 +529,8 @@ const ROLE_PROVIDER_KEYS: &[&str] = &[
 ///
 /// Refused, as [`BotError::Bot`] naming the bot and the key: a key outside [`BOT_OVERRIDES`]; a
 /// value of the wrong type; settings that do not resolve where Shared's do; a named
-/// `llm.api_key_env` that another variable would beat.
+/// `llm.api_key_env` that another variable would beat (a role Shared puts on an endpoint of its
+/// own, kept with its key, is exempt).
 pub fn bot_app(
     base: &toml::Table,
     entry: &crate::config::BotSection,
@@ -686,9 +689,36 @@ fn account_rule(table: &mut toml::Table, shared: &crate::config::LlmConfig, own:
             llm.remove(key);
         }
     }
-    for role in ["emitter", "summarizer"] {
-        if let Some(toml::Value::Table(section)) = llm.get_mut(role) {
-            section.remove("base_url");
+    for role in [
+        crate::config::Role::Emitter,
+        crate::config::Role::Summarizer,
+    ] {
+        // On the same account, a role Shared puts on an endpoint of its own keeps that endpoint
+        // and the key Shared resolves for it: the bot's key was pasted for the emitter's provider.
+        let own_endpoint = if differs {
+            None
+        } else {
+            shared
+                .role(role)
+                .ok()
+                .filter(|t| Some(endpoint(t.base_url_or_default())) != shared_url)
+        };
+        if let Some(target) = own_endpoint {
+            let section = llm
+                .entry(role.as_str())
+                .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+            if let toml::Value::Table(section) = section {
+                let url = target.base_url_or_default().to_string();
+                section.insert("base_url".to_string(), toml::Value::String(url));
+                section.insert(
+                    "api_key_env".to_string(),
+                    toml::Value::String(target.api_key_env),
+                );
+            }
+        } else if let Some(toml::Value::Table(section)) = llm.get_mut(role.as_str()) {
+            if differs {
+                section.remove("base_url");
+            }
             section.remove("api_key_env");
             if differs {
                 for key in ROLE_PROVIDER_KEYS.iter().chain(&["model"]) {
@@ -842,16 +872,32 @@ fn check_bot_resolves(
     let Some(own) = own_llm else {
         return Ok(());
     };
+    let shared_emitter = shared
+        .llm
+        .role(crate::config::Role::Emitter)
+        .ok()
+        .map(|t| endpoint(t.base_url_or_default()));
     for target in app.llm.roles()? {
         let role = target.role.as_str();
         let role_path = format!("{role}.api_key_env");
-        let named = [role_path.as_str(), "api_key_env"]
-            .into_iter()
-            .find_map(|path| {
-                at_path(own, path)
-                    .and_then(toml::Value::as_str)
-                    .map(|name| (path, name))
-            });
+        // A role Shared puts on an endpoint of its own, kept with its key by the account rule:
+        // `llm.api_key_env` is not for it.
+        let kept = shared.llm.role(target.role).ok().is_some_and(|s| {
+            let url = endpoint(s.base_url_or_default());
+            Some(&url) != shared_emitter.as_ref()
+                && url == endpoint(target.base_url_or_default())
+                && s.api_key_env == target.api_key_env
+        });
+        let paths: &[&str] = if kept {
+            &[role_path.as_str()]
+        } else {
+            &[role_path.as_str(), "api_key_env"]
+        };
+        let named = paths.iter().find_map(|path| {
+            at_path(own, path)
+                .and_then(toml::Value::as_str)
+                .map(|name| (path, name))
+        });
         if let Some((path, name)) = named {
             if name != target.api_key_env {
                 return Err(format!(
@@ -2619,6 +2665,74 @@ mod tests {
         assert_eq!(sales.app.llm.emitter.max_tokens, Some(900));
     }
 
+    /// `OVERLAY_BASE` with this `[llm.summarizer]` table, these bots loaded.
+    fn summarizer_bots(summarizer: &str, bots: &[(&str, &str)]) -> Vec<BotConfig> {
+        let base = format!("{OVERLAY_BASE}[llm.summarizer]\n{summarizer}\n");
+        let dir = tempfile::tempdir().expect("tempdir");
+        load_bots(&with_bots(&base, bots), dir.path()).expect("loads")
+    }
+
+    const KEY_ONLY: &[(&str, &str)] = &[("sales", "llm.api_key_env = \"NS_BOT_SALES_LLM_KEY\"")];
+
+    /// F2 (review M3, Q9): a key-only bot keeps a summarizer Shared points at an endpoint of its
+    /// own, with that role's own key; the emitter takes the bot's key.
+    #[test]
+    fn a_key_only_bot_keeps_shared_s_local_summarizer_endpoint_and_its_key() {
+        let bots = summarizer_bots(
+            "model = \"llama3\"\nbase_url = \"http://localhost:11434/v1\"\n\
+             api_key_env = \"LOCAL_KEY\"",
+            KEY_ONLY,
+        );
+        let summarizer = role_of(&bots[0], crate::config::Role::Summarizer);
+        assert_eq!(
+            summarizer.base_url_or_default(),
+            "http://localhost:11434/v1"
+        );
+        assert_eq!(summarizer.model, "llama3");
+        assert_eq!(summarizer.api_key_env, "LOCAL_KEY", "not the bot's key");
+        let emitter = role_of(&bots[0], crate::config::Role::Emitter);
+        assert_eq!(emitter.base_url_or_default(), "https://openrouter.ai/api");
+        assert_eq!(emitter.api_key_env, "NS_BOT_SALES_LLM_KEY");
+    }
+
+    /// F2: a summarizer on an endpoint of its own with no key of its own keeps the key Shared
+    /// resolves for it, never the bot's key pasted for the emitter's provider.
+    #[test]
+    fn a_key_only_bot_s_key_stays_off_a_summarizer_endpoint_of_its_own() {
+        let shared = summarizer_bots(
+            "model = \"llama3\"\nbase_url = \"http://localhost:11434/v1\"",
+            &[("returns", "")],
+        );
+        let resolved = role_of(&shared[0], crate::config::Role::Summarizer).api_key_env;
+        let bots = summarizer_bots(
+            "model = \"llama3\"\nbase_url = \"http://localhost:11434/v1\"",
+            KEY_ONLY,
+        );
+        let summarizer = role_of(&bots[0], crate::config::Role::Summarizer);
+        assert_eq!(
+            summarizer.base_url_or_default(),
+            "http://localhost:11434/v1"
+        );
+        assert_eq!(summarizer.api_key_env, resolved);
+        assert_ne!(summarizer.api_key_env, "NS_BOT_SALES_LLM_KEY");
+    }
+
+    /// F2: a summarizer Shared sets on the emitter's endpoint with a key of its own takes the
+    /// key-only bot's key, as a summarizer that follows the emitter does.
+    #[test]
+    fn a_key_only_bot_s_key_reaches_a_summarizer_on_the_emitter_s_endpoint() {
+        let bots = summarizer_bots(
+            "base_url = \"https://openrouter.ai/api/\"\napi_key_env = \"SUMMARY_KEY\"",
+            KEY_ONLY,
+        );
+        let summarizer = role_of(&bots[0], crate::config::Role::Summarizer);
+        assert_eq!(
+            summarizer.base_url_or_default(),
+            "https://openrouter.ai/api/"
+        );
+        assert_eq!(summarizer.api_key_env, "NS_BOT_SALES_LLM_KEY");
+    }
+
     /// O1 (3c): a bot on another provider leaves Shared's model and shape behind, and with no
     /// model of its own and a provider with no default it is refused.
     #[test]
@@ -2651,6 +2765,21 @@ mod tests {
         assert!(err.contains("llm.api_key_env"), "{err}");
         assert!(err.contains("MISTRAL_API_KEY"), "{err}");
         assert!(err.contains("`model`"), "{err}");
+    }
+
+    /// F2: the exemption for a role Shared keeps on an endpoint of its own does not reach a
+    /// summarizer the bot itself moves with a `provider:` prefix: its `llm.api_key_env` is
+    /// still refused there.
+    #[test]
+    fn a_bot_key_beaten_by_the_bot_s_own_summarizer_prefix_is_refused() {
+        let err = refused(&[(
+            "sales",
+            "llm.api_key_env = \"NS_MINE\"
+             llm.summarizer.model = \"mistral:mistral-small-latest\"",
+        )]);
+        assert!(err.contains("\"sales\""), "{err}");
+        assert!(err.contains("llm.api_key_env"), "{err}");
+        assert!(err.contains("MISTRAL_API_KEY"), "{err}");
     }
 
     /// O1 (hazard 3): a bot pacing Shared's endpoint and key at another interval is refused;
