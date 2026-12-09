@@ -154,7 +154,70 @@ impl<'a> WebParts<'a> {
     }
 }
 
+/// The parts of a session id `{bot}/{channel}/{subject}` (page plan 3i),
+/// read from its shape: what the page lists a session by. A web customer's
+/// conversation other than the default one, `{bot}/web/{sub}/{conversation}`,
+/// keeps its conversation apart, so its subject is the customer's.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct SessionParts {
+    /// The first segment: the bot the session belongs to.
+    pub bot: String,
+    /// The second segment, the way in: `web`, `shared`, `cli`, `try`,
+    /// `whatsapp`, `telegram`.
+    pub channel: String,
+    /// Who the session is with on that channel: the rest of the id, a web
+    /// conversation's id left out. A `shared` client's id may hold `/`.
+    pub subject: String,
+    /// The conversation of a web session other than the customer's default
+    /// one; `None` for every other session.
+    pub conversation: Option<ConversationId>,
+}
+
+/// The channels whose subject is a customer the page lists (page plan 3i,
+/// 3k): the others are a shared-token client, the terminal and the test chat.
+const CONTACT_CHANNELS: [&str; 3] = ["web", "whatsapp", "telegram"];
+
 impl SessionId {
+    /// The parts of this id, or `None` for an odd shape: fewer than three
+    /// segments, an empty bot, channel or subject, or a `web` id that is not
+    /// `{bot}/web/{sub}` or `{bot}/web/{sub}/{conversation}`.
+    pub fn parts(&self) -> Option<SessionParts> {
+        let (bot, channel, subject, conversation) = self.split()?;
+        Some(SessionParts {
+            bot: bot.to_owned(),
+            channel: channel.to_owned(),
+            subject: subject.to_owned(),
+            conversation: conversation.and_then(ConversationId::parse),
+        })
+    }
+
+    /// The customer this session is with, as `(channel, subject)`: the same
+    /// for every bot and every conversation of one customer on one channel,
+    /// and the key of their facts (`web/u1`). `None` for a channel that is
+    /// not a customer's (`shared`, `cli`, `try`, any other) and for an odd
+    /// shape.
+    pub fn contact(&self) -> Option<(&str, &str)> {
+        let (_bot, channel, subject, _conversation) = self.split()?;
+        CONTACT_CHANNELS
+            .contains(&channel)
+            .then_some((channel, subject))
+    }
+
+    /// Bot, channel, subject and a web conversation's id, borrowed; see
+    /// [`SessionId::parts`].
+    fn split(&self) -> Option<(&str, &str, &str, Option<&str>)> {
+        let (bot, rest) = self.0.split_once('/')?;
+        let (channel, subject) = rest.split_once('/')?;
+        if bot.is_empty() || channel.is_empty() || subject.is_empty() {
+            return None;
+        }
+        if channel != "web" {
+            return Some((bot, channel, subject, None));
+        }
+        let web = WebParts::of(&self.0)?;
+        Some((web.bot, channel, web.sub, web.conversation))
+    }
+
     /// A verified web customer's default session: `{bot}/web/{sub}`. The
     /// caller has checked that neither holds `/`.
     pub fn web(bot: &str, sub: &str) -> SessionId {
@@ -235,6 +298,97 @@ mod tests {
             "sales",
         ] {
             assert_eq!(SessionId(id.into()).web_owner(), None, "{id}");
+        }
+    }
+
+    fn parts(bot: &str, channel: &str, subject: &str, conversation: Option<&str>) -> SessionParts {
+        SessionParts {
+            bot: bot.into(),
+            channel: channel.into(),
+            subject: subject.into(),
+            conversation: conversation.map(c),
+        }
+    }
+
+    #[test]
+    fn each_session_shape_splits_into_bot_channel_subject_and_conversation() {
+        for (id, want) in [
+            ("sales/web/u1", parts("sales", "web", "u1", None)),
+            ("sales/web/u1/c2", parts("sales", "web", "u1", Some("c2"))),
+            ("local/shared/a", parts("local", "shared", "a", None)),
+            (
+                "shared/shared/web/u1/c1",
+                parts("shared", "shared", "web/u1/c1", None),
+            ),
+            ("local/cli/cli", parts("local", "cli", "cli", None)),
+            ("sales/try/chat-1", parts("sales", "try", "chat-1", None)),
+            (
+                "sales/whatsapp/420777123456",
+                parts("sales", "whatsapp", "420777123456", None),
+            ),
+            (
+                "sales/whatsapp/CZ.13491208655302741918",
+                parts("sales", "whatsapp", "CZ.13491208655302741918", None),
+            ),
+            (
+                "sales/telegram/123456",
+                parts("sales", "telegram", "123456", None),
+            ),
+        ] {
+            assert_eq!(SessionId(id.into()).parts(), Some(want), "{id}");
+        }
+    }
+
+    #[test]
+    fn an_odd_session_id_has_no_parts_and_no_contact() {
+        for id in [
+            "",
+            "sales",
+            "sales/web",
+            "sales/whatsapp/",
+            "/web/u1",
+            "sales//u1",
+            "sales/web/u1/x",
+            "sales/web/u1/c2/c3",
+            "sales/web//c2",
+            "fx-seed-a",
+        ] {
+            let sid = SessionId(id.into());
+            assert_eq!(sid.parts(), None, "{id}");
+            assert_eq!(sid.contact(), None, "{id}");
+        }
+    }
+
+    #[test]
+    fn a_contact_drops_the_bot_and_the_conversation() {
+        let default = SessionId::web("sales", "u1");
+        let c2 = default.in_conversation(&c("c2")).unwrap();
+        let other_bot = SessionId::web("returns", "u1");
+        assert_eq!(default.contact(), Some(("web", "u1")));
+        assert_eq!(c2.contact(), Some(("web", "u1")));
+        assert_eq!(other_bot.contact(), Some(("web", "u1")));
+        assert_eq!(
+            SessionId("sales/whatsapp/420777123456".into()).contact(),
+            Some(("whatsapp", "420777123456"))
+        );
+        assert_eq!(
+            SessionId("sales/telegram/123456".into()).contact(),
+            Some(("telegram", "123456"))
+        );
+    }
+
+    #[test]
+    fn a_shared_terminal_or_test_chat_session_has_no_contact() {
+        for id in [
+            "local/shared/a",
+            "shared/shared/web/u1/c1",
+            "local/cli/cli",
+            "sales/try/chat-1",
+            "sales/sms/123456",
+        ] {
+            let sid = SessionId(id.into());
+            assert!(sid.parts().is_some(), "{id}");
+            assert_eq!(sid.contact(), None, "{id}");
         }
     }
 

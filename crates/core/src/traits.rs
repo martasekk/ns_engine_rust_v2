@@ -5,7 +5,7 @@ use crate::action::{
 use crate::conversation::{
     ConversationCaps, ConversationId, ConversationRecord, ConversationState, Opened,
 };
-use crate::event::{Event, SessionId, Timestamp};
+use crate::event::{Event, EventId, SessionId, Timestamp};
 use crate::value::ArtifactId;
 use async_trait::async_trait;
 
@@ -937,6 +937,146 @@ pub trait Conversations: Send + Sync {
     ) -> Result<bool, StoreError>;
 }
 
+/// One session as the page lists it (page plan 3i): when it began and last
+/// moved, and what was said last. Its bot, channel and subject are
+/// [`SessionId::parts`] of `session`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionActivity {
+    pub session: SessionId,
+    /// The time of its first logged event.
+    pub first_at: Timestamp,
+    /// The time of its last logged event.
+    pub last_at: Timestamp,
+    /// How many turns its log holds.
+    pub turns: u32,
+    /// The last thing the customer or the bot said, at most 200 characters.
+    pub last_text: String,
+    /// The title a web conversation was started with; `None` without one,
+    /// and for every session the conversations registry has no row for.
+    pub title: Option<String>,
+    /// The registry's state of a web conversation; `None` for every session
+    /// the registry has no row for (a customer's default conversation
+    /// included).
+    pub state: Option<ConversationState>,
+}
+
+/// Which sessions [`SessionIndex::recent`] lists. Every field left `None`
+/// matches every session.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionFilter {
+    /// Only this bot's sessions ([`crate::SessionParts::bot`]).
+    pub bot: Option<String>,
+    /// Only sessions on this channel ([`crate::SessionParts::channel`]).
+    pub channel: Option<String>,
+    /// Only this customer's sessions, as [`SessionId::contact`] gives it:
+    /// `(channel, subject)`.
+    pub contact: Option<(String, String)>,
+    /// Only sessions whose last event is at or after this time: "active".
+    pub since: Option<Timestamp>,
+}
+
+/// One customer as the page lists it (page plan 3k): a contact
+/// `(channel, subject)`, [`SessionId::contact`] of their sessions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContactActivity {
+    pub channel: String,
+    pub subject: String,
+    /// The time of the first event of any of their sessions.
+    pub first_at: Timestamp,
+    /// The time of the last event of any of their sessions.
+    pub last_at: Timestamp,
+    /// The bots they wrote to, sorted, each once.
+    pub bots: Vec<String>,
+    /// How many sessions they have, over every bot and conversation.
+    pub sessions: usize,
+}
+
+/// Which customers [`SessionIndex::contacts`] lists. Every field left `None`
+/// matches every customer.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ContactFilter {
+    /// Only customers on this channel.
+    pub channel: Option<String>,
+    /// Only customers whose subject starts with this text.
+    pub subject_prefix: Option<String>,
+    /// Only customers whose last event is at or after this time.
+    pub since: Option<Timestamp>,
+}
+
+/// A session's messages the inbox still holds unanswered (page plan 3k's
+/// badges), counted as [`Outcome`] names them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenMessages {
+    pub session: SessionId,
+    /// Stored, not yet handed to its bot ([`Outcome::Waiting`]).
+    pub waiting: usize,
+    /// Handed to its bot and not answered yet ([`Outcome::Running`]).
+    pub answering: usize,
+    /// Given up with no reply on record ([`Outcome::GaveUp`]).
+    pub not_answered: usize,
+}
+
+/// One bot's line on the page's home (page plan 1, 3k).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotOverview {
+    pub bot: String,
+    /// Its sessions whose last event is at or after the `since` asked.
+    pub active: usize,
+    /// Its messages stored and not yet handed to it.
+    pub waiting: usize,
+}
+
+/// What the page reads about sessions and customers (page plan 3i), kept by
+/// the store beside its log. Read-only.
+///
+/// Lists page by key: `before` is the key of the last row of the previous
+/// page, and a list is newest first, at most `limit` rows. Every read is an
+/// index range of at most `limit + 1` rows.
+#[async_trait]
+pub trait SessionIndex: Send + Sync {
+    /// Sessions matching `filter`, newest `last_at` first, then by session id
+    /// descending; after `before`, the `(last_at, session)` of the last row
+    /// already shown.
+    async fn recent(
+        &self,
+        filter: &SessionFilter,
+        before: Option<(Timestamp, SessionId)>,
+        limit: usize,
+    ) -> Result<Vec<SessionActivity>, StoreError>;
+    /// One session's line, `None` when it has logged nothing.
+    async fn activity(&self, session: &SessionId) -> Result<Option<SessionActivity>, StoreError>;
+    /// A session's log as a person reads it, at most `limit` events before
+    /// `before` (the newest when `None`), oldest first. Only what the
+    /// customer wrote (`UserSaid`), what the bot said (`Said`, `Replied`)
+    /// and that a reply failed (`ReplyFailed`): never a tool's arguments, a
+    /// model call or a check.
+    async fn transcript(
+        &self,
+        session: &SessionId,
+        before: Option<EventId>,
+        limit: usize,
+    ) -> Result<Vec<Event>, StoreError>;
+    /// Customers matching `filter`, newest `last_at` first, then by
+    /// `(channel, subject)` descending; after `before`, the `(last_at,
+    /// channel, subject)` of the last row already shown.
+    async fn contacts(
+        &self,
+        filter: &ContactFilter,
+        before: Option<(Timestamp, String, String)>,
+        limit: usize,
+    ) -> Result<Vec<ContactActivity>, StoreError>;
+    /// The inbox's unanswered messages of each of `sessions` that has any;
+    /// a session with none is left out.
+    async fn open_messages(&self, sessions: &[SessionId]) -> Result<Vec<OpenMessages>, StoreError>;
+    /// One line per bot of `bots`, in that order, counts 0 included;
+    /// `active` counts sessions whose last event is at or after `since`.
+    async fn overview(
+        &self,
+        bots: &[String],
+        since: Timestamp,
+    ) -> Result<Vec<BotOverview>, StoreError>;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -980,6 +1120,15 @@ mod tests {
             Claim::Resend { text: "a".into() },
             Claim::Resend { text: "b".into() }
         );
+    }
+
+    /// The page reads the index as `Arc<dyn SessionIndex>` (page plan 3j).
+    #[test]
+    fn the_session_index_is_object_safe() {
+        fn takes(_: Option<std::sync::Arc<dyn SessionIndex>>) {}
+        takes(None);
+        assert_eq!(SessionFilter::default().bot, None);
+        assert_eq!(ContactFilter::default().subject_prefix, None);
     }
 
     struct Dummy(ActionSpec);
