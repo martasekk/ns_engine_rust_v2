@@ -7,6 +7,7 @@ use rusqlite::{Connection, OptionalExtension};
 use std::path::Path;
 use tokio::sync::Mutex;
 
+mod conversations;
 mod inbox;
 
 pub struct SqliteStore {
@@ -402,6 +403,7 @@ impl SqliteStore {
         Self::ensure_session_digests(&conn)?;
         Self::ensure_embeddings(&conn)?;
         Self::ensure_inbox(&conn)?;
+        Self::ensure_conversations(&conn)?;
         Ok(Self {
             activation: nscore::Activation::default(),
             encoder: None,
