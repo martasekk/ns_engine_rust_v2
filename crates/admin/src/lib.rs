@@ -62,7 +62,7 @@ mod try_chat;
 pub use control::{
     Applied, BotApplied, BotState, ControlHooks, LiveState, Saved, SecretsMode, Standalone,
 };
-use nssettings::save::{a_usable_name, to_bot_setting, to_setting};
+use nssettings::save::{a_usable_name, pasted_key_name, to_bot_setting, to_setting};
 use nssettings::{bots, config, flowlib, DEFAULT_BOT};
 pub use token::{admin_link, admin_token, TokenError, ADMIN_TOKEN_VAR};
 pub use try_chat::{Model, TryChat, TryChatEngines, TryEngine, TryError};
@@ -372,7 +372,8 @@ async fn route(admin: &Arc<Admin>, request: &Request) -> Response {
 fn saved_by(request: &Request) -> Option<Saved> {
     let path = request.path();
     match (request.method.as_str(), path) {
-        ("POST", "/api/settings") => Some(Saved::Settings),
+        // A pasted key writes `.env` and the bot's entry: a settings save of that entry.
+        ("POST", "/api/settings" | "/api/bot/key") => Some(Saved::Settings),
         ("POST", "/api/bot" | "/api/bot/remove") => Some(Saved::Bot),
         ("POST", "/api/library") => Some(Saved::Library),
         ("POST", "/api/secret" | "/api/secret/remove") => Some(Saved::Secret),
@@ -415,6 +416,7 @@ impl Admin {
             ("POST", "/api/bot") => self.add_bot(&request.body),
             ("POST", "/api/bot/remove") => self.remove_bot(&request.body),
             ("POST", "/api/bot/rename") => refuse_rename(),
+            ("POST", "/api/bot/key") => self.paste_key(&request.body),
             ("POST", "/api/secret") => self.save_secret(&request.body),
             ("POST", "/api/secret/remove") => self.remove_secret(&request.body),
             _ => Response::refused(404),
@@ -488,6 +490,16 @@ struct BotRequest {
     id: String,
 }
 
+/// A key pasted into one bot's key field (page plan 3e): `path` is `llm.api_key_env` or
+/// `telegram_token_env`, `value` the key itself, which goes into `.env` and never back.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BotKeyRequest {
+    bot: String,
+    path: String,
+    value: String,
+}
+
 #[derive(serde::Deserialize)]
 struct LibraryRequest {
     /// "persona" or "module".
@@ -512,6 +524,10 @@ struct Survey {
     bots: Vec<serde_json::Value>,
     /// S5n: what `ns-app serve` would refuse about the bots as a set, said before it does.
     bots_warning: Option<String>,
+    /// Page plan 3e: the ids of the listed bots, in order.
+    bot_ids: Vec<String>,
+    /// Page plan 3e: per Shared path a bot may set for itself, the bots whose entry sets it.
+    overrides: serde_json::Value,
 }
 
 #[derive(serde::Deserialize)]
@@ -552,6 +568,8 @@ impl Admin {
                 // bot list.
                 "bots": survey.bots,
                 "botsWarning": survey.bots_warning,
+                // Page plan 3e: per Shared path, the bots that set their own value.
+                "overrides": survey.overrides,
                 "secrets": secrets::status(&self.root, &survey.named, &*self.is_set),
                 "secretsFile": secrets::SECRETS_FILE,
             }),
@@ -569,10 +587,21 @@ impl Admin {
         // The config's variables, and the one the test chat reads though no config names it (U-D4).
         let mut wanted = survey.named;
         wanted.extend(schema::test_chat_variables());
+        // Page plan 3e: each entry also says which bots name it and whether Shared does.
+        let entries: Vec<serde_json::Value> = secrets::vault(&self.root, &wanted, &*self.is_set)
+            .into_iter()
+            .map(|entry| {
+                let owners = Owners::of(&entry.referenced_by, &survey.bot_ids);
+                let mut json = serde_json::json!(entry);
+                json["bots"] = serde_json::json!(owners.bots);
+                json["shared"] = serde_json::json!(owners.shared);
+                json
+            })
+            .collect();
         Response::json(
             200,
             &serde_json::json!({
-                "entries": secrets::vault(&self.root, &wanted, &*self.is_set),
+                "entries": entries,
                 "secretsFile": secrets::SECRETS_FILE,
             }),
         )
@@ -633,6 +662,8 @@ impl Admin {
         let (bots, bots_warning) = self.bot_rows(&base_text, &base, &doc);
         Ok(Survey {
             process_values: values_of(&doc),
+            bot_ids: base.bots.iter().map(|b| b.id.clone()).collect(),
+            overrides: overrides_of(&doc, &base),
             base,
             named,
             bots,
@@ -650,6 +681,22 @@ impl Admin {
         doc: &toml_edit::DocumentMut,
     ) -> (Vec<serde_json::Value>, Option<String>) {
         let loaded = crate::bots::load_bots(base_text, &self.root);
+        // Page plan 3e: a key field's variable, with whether it is set (in `.env` or exported).
+        let in_file = secrets::read(&self.root.join(secrets::SECRETS_FILE));
+        let variable = |name: Option<String>| match name {
+            Some(name) => serde_json::json!({
+                "set": in_file.contains_key(&name) || (self.is_set)(&name),
+                "name": name,
+            }),
+            None => serde_json::Value::Null,
+        };
+        // Shared's provider key: the variable Shared's emitter resolves to; none on a local server.
+        let shared_key = base
+            .llm
+            .role(crate::config::Role::Emitter)
+            .ok()
+            .filter(|target| !target.local)
+            .map(|target| target.api_key_env);
         let rows = base
             .bots
             .iter()
@@ -706,6 +753,39 @@ impl Admin {
                     "flows_without_default": flows_without_default(&self.root, base, id),
                     "flow_warning": flow_warning(&self.root, base, id),
                 });
+                // Page plan 3e, 3f: the bot's own value of every Shared field it may set for
+                // itself, null where it takes Shared's (apart from `values`, so posting a row's
+                // values back still changes nothing), and its key fields, each with Shared's.
+                let own: serde_json::Map<String, serde_json::Value> = schema::fields()
+                    .filter(|f| f.per_bot == schema::PerBot::Override)
+                    .map(|f| {
+                        let value = setting_json(document::bot_get_path(doc, id, f.path));
+                        (f.path.to_string(), value)
+                    })
+                    .collect();
+                row["own"] = serde_json::Value::Object(own);
+                let keys: serde_json::Map<String, serde_json::Value> = KEY_FIELDS
+                    .iter()
+                    .map(|path| {
+                        let written = match document::bot_get_path(doc, id, path) {
+                            Some(Setting::Text(name)) if !name.trim().is_empty() => {
+                                Some(name.trim().to_string())
+                            }
+                            _ => None,
+                        };
+                        // Telegram has no Shared token beside `[[bots]]`.
+                        let shared = match *path {
+                            "llm.api_key_env" => shared_key.clone(),
+                            _ => None,
+                        };
+                        let key = serde_json::json!({
+                            "own": variable(written),
+                            "shared": variable(shared),
+                        });
+                        (path.to_string(), key)
+                    })
+                    .collect();
+                row["keys"] = serde_json::Value::Object(keys);
                 // The display name (S5l), only when the entry has one.
                 if let Some(name) = entry.name.as_deref().filter(|n| !n.trim().is_empty()) {
                     row["name"] = serde_json::json!(name);
@@ -759,27 +839,47 @@ impl Admin {
         let Ok(save) = serde_json::from_slice::<SaveRequest>(body) else {
             return Response::refused(400);
         };
-        // config.toml's own tables, or with `bot` one `[[bots]]` entry's keys (S5l): a bot path such
-        // as `model` never lands as a top-level key, nor a config path inside an entry.
-        let owner = match save.bot {
-            Some(_) => schema::Owner::Bot,
-            None => schema::Owner::Config,
-        };
         let path = self.config_path();
         let mut doc = match document::read(&path) {
             Ok(doc) => doc,
             Err(e) => return bad_request(e.to_string()),
         };
+        let mut writes: Vec<(&str, &'static schema::Field, Setting)> = Vec::new();
         for (field_path, value) in &save.values {
             // The schema is the allowlist, not a hint: a path nobody drew a
             // control for is a caller writing keys of its own choosing.
-            let Some(field) = schema::field_of(owner, field_path) else {
-                return bad_request(match &save.bot {
-                    Some(id) => format!("{field_path} is not a key of a bot's entry ({id})"),
-                    None => format!("{field_path} is not a setting this page owns in config.toml"),
-                });
+            // config.toml's own tables, or with `bot` one `[[bots]]` entry (S5l): a bot path such
+            // as `model` never lands as a top-level key. In an entry, a Shared field a bot may set
+            // for itself (`PerBot::Override`, page plan 3f) is written at its own path as a dotted
+            // key; any other Shared field is the process's and is refused there.
+            let field = match &save.bot {
+                Some(id) => match schema::field_of(schema::Owner::Bot, field_path) {
+                    Some(field) => field,
+                    None => match schema::field_of(schema::Owner::Config, field_path) {
+                        Some(field) if field.per_bot == schema::PerBot::Override => field,
+                        Some(_) => {
+                            return bad_request(format!(
+                                "{field_path} is the process's, one for every bot: set it under \
+                                 Shared, not for {id}"
+                            ))
+                        }
+                        None => {
+                            return bad_request(format!(
+                                "{field_path} is not a key of a bot's entry ({id})"
+                            ))
+                        }
+                    },
+                },
+                None => match schema::field_of(schema::Owner::Config, field_path) {
+                    Some(field) => field,
+                    None => {
+                        return bad_request(format!(
+                            "{field_path} is not a setting this page owns in config.toml"
+                        ))
+                    }
+                },
             };
-            let setting = match owner {
+            let setting = match field.owner {
                 schema::Owner::Bot => to_bot_setting(field, value),
                 schema::Owner::Config => to_setting(field, value),
             };
@@ -797,9 +897,35 @@ impl Admin {
             if let Err(e) = library_names_are_usable(field, &setting) {
                 return bad_request(e);
             }
-            let set = match &save.bot {
-                Some(id) => document::set_bot(&mut doc, id, field_path, setting),
-                None => document::set(&mut doc, field_path, setting),
+            writes.push((field_path.as_str(), field, setting));
+        }
+        // Removals first (a stable sort), so a save that resets a bot's account and sets one of
+        // its keys again keeps the key it set, whatever order the page sent them in.
+        writes.sort_by_key(|(_, _, setting)| *setting != Setting::Unset);
+        // Page plan 3f: the account keys a reset took out of the bot's entry.
+        let mut reset: Vec<&str> = Vec::new();
+        for (field_path, field, setting) in writes {
+            let set = match (&save.bot, field.owner) {
+                (Some(id), schema::Owner::Bot) => {
+                    document::set_bot(&mut doc, id, field_path, setting)
+                }
+                // Resetting one account key resets the bot's whole account: a bot left with half
+                // an account would run Shared's provider on its own endpoint, or the reverse.
+                (Some(id), schema::Owner::Config)
+                    if setting == Setting::Unset && ACCOUNT_PATHS.contains(&field_path) =>
+                {
+                    ACCOUNT_PATHS.iter().try_for_each(|account| {
+                        if document::bot_get_path(&doc, id, account).is_none() {
+                            return Ok(());
+                        }
+                        reset.push(*account);
+                        document::set_bot_path(&mut doc, id, account, Setting::Unset)
+                    })
+                }
+                (Some(id), schema::Owner::Config) => {
+                    document::set_bot_path(&mut doc, id, field_path, setting)
+                }
+                (None, _) => document::set(&mut doc, field_path, setting),
             };
             if let Err(e) = set {
                 return bad_request(e.to_string());
@@ -813,10 +939,11 @@ impl Admin {
         if let Err(e) = document::write(&path, &doc) {
             return bad_request(e.to_string());
         }
-        Response::json(
-            200,
-            &serde_json::json!({ "saved": path.display().to_string() }),
-        )
+        let mut answer = serde_json::json!({ "saved": path.display().to_string() });
+        if save.bot.is_some() {
+            answer["reset"] = serde_json::json!(reset);
+        }
+        Response::json(200, &answer)
     }
 
     /// S5l: a new `[[bots]]` entry, holding its id alone. The first one turns the process from
@@ -1016,9 +1143,10 @@ impl Admin {
             return refused;
         }
         // S5j: under jwt `ns-app serve` does not start without every key `[auth]` names
-        // (`factory::signing_keys`), so removing one is refused, naming why. Any other key goes:
-        // a key a setting names shows as missing on its card. A config that does not read is a
-        // refusal, not a licence: this cannot tell what it names.
+        // (`factory::signing_keys`), so removing one is refused first, naming why. Page plan 3e
+        // (Q12): any other key the configuration still names, Shared's or a bot's, is refused
+        // too, naming who; a key nothing names goes. A config that does not read is a refusal,
+        // not a licence: this cannot tell what it names.
         let survey = match self.survey() {
             Ok(survey) => survey,
             Err(e) => {
@@ -1043,11 +1171,234 @@ impl Admin {
                 request.name
             ));
         }
+        let named: Vec<secrets::Reference> = survey
+            .named
+            .iter()
+            .filter(|r| r.name == request.name.trim())
+            .cloned()
+            .collect();
+        if !named.is_empty() {
+            return bad_request(still_named(request.name.trim(), &named, &survey.bot_ids));
+        }
         match secrets::remove(&self.root, &request.name) {
             Ok(()) => Response::json(200, &serde_json::json!({ "removed": request.name })),
             Err(e) => bad_request(e),
         }
     }
+}
+
+impl Admin {
+    /// `POST /api/bot/key` (page plan 3e): a key pasted into one bot's key field. The variable is
+    /// the field's own when the page made it for this bot and nothing else names it (the paste
+    /// replaces its value, Q11); else a new `NS_BOT_{ID}_{PURPOSE}`, numbered past every name in
+    /// `.env`, exported, or named by the config. The field is set to it and the document must
+    /// load; then `.env` (the file only under serve), then `config.toml`. The answer names the
+    /// variable, never the value.
+    fn paste_key(&self, body: &[u8]) -> Response {
+        let _saving = self.save_lock();
+        let Ok(request) = serde_json::from_slice::<BotKeyRequest>(body) else {
+            return Response::refused(400);
+        };
+        let (id, field) = (request.bot.trim(), request.path.trim());
+        if !KEY_FIELDS.contains(&field) {
+            return bad_request(format!(
+                "{field} is not a key field of a bot: a key is pasted into {}",
+                KEY_FIELDS.join(" or ")
+            ));
+        }
+        // A pasted key often carries the line break or space it was copied with; a key never
+        // does, and the provider would refuse one with it.
+        let value = request.value.trim();
+        if value.is_empty() {
+            return bad_request("a value was not given".to_string());
+        }
+        let path = self.config_path();
+        let mut doc = match document::read(&path) {
+            Ok(doc) => doc,
+            Err(e) => return bad_request(e.to_string()),
+        };
+        if !document::bot_ids(&doc).iter().any(|known| known == id) {
+            return bad_request(format!(
+                "no bot {id}: config.toml has no [[bots]] entry with that id"
+            ));
+        }
+        let survey = match self.survey() {
+            Ok(survey) => survey,
+            Err(e) => {
+                return bad_request(format!(
+                    "cannot tell which variables are taken while the configuration does not \
+                     read ({e}), so no key is saved"
+                ))
+            }
+        };
+        let Some(first) = pasted_key_name(id, field, &|_: &str| false) else {
+            return bad_request(format!("{field} is not a key field of a bot"));
+        };
+        let page_made = |name: &str| {
+            name == first
+                || name
+                    .strip_prefix(first.as_str())
+                    .and_then(|rest| rest.strip_prefix('_'))
+                    .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        };
+        let this_bot = format!("bots.{id}.");
+        let current = match document::bot_get_path(&doc, id, field) {
+            Some(Setting::Text(name)) => Some(name.trim().to_string()),
+            _ => None,
+        };
+        let reused = current.filter(|name| {
+            page_made(name)
+                && survey
+                    .named
+                    .iter()
+                    .filter(|r| r.name == *name)
+                    .all(|r| r.path.starts_with(&this_bot))
+        });
+        let name = match reused {
+            Some(name) => name,
+            None => {
+                let in_file = secrets::read(&self.root.join(secrets::SECRETS_FILE));
+                let taken = |name: &str| {
+                    in_file.contains_key(name)
+                        || (self.is_set)(name)
+                        || survey.named.iter().any(|r| r.name == name)
+                };
+                match pasted_key_name(id, field, &taken) {
+                    Some(name) => name,
+                    None => return bad_request(format!("{field} is not a key field of a bot")),
+                }
+            }
+        };
+        if let Err(e) = document::set_bot_path(&mut doc, id, field, Setting::Text(name.clone())) {
+            return bad_request(e.to_string());
+        }
+        if let Err(e) = self.would_start(&doc) {
+            return bad_request(e);
+        }
+        let set = match self.hooks.secrets() {
+            SecretsMode::FileOnly => secrets::set_in_file,
+            SecretsMode::FileAndProcess => secrets::set,
+        };
+        if let Err(e) = set(&self.root, &name, value) {
+            return bad_request(e);
+        }
+        if let Err(e) = document::write(&path, &doc) {
+            return bad_request(format!(
+                "the key is saved in {} as {name}, but config.toml could not be written ({e}): \
+                 {name} stays in the vault, named by nothing, and {id} keeps the key it had",
+                secrets::SECRETS_FILE
+            ));
+        }
+        // Deliberately nothing about the value, not even its length.
+        Response::json(
+            200,
+            &serde_json::json!({ "bot": id, "path": field, "name": name }),
+        )
+    }
+}
+
+/// Who names a variable (page plan 3e): the bots whose entry names it, by the `bots.<id>.` its
+/// path starts with, in their order; and whether Shared does (any other path but the test
+/// chat's own, which owns nothing).
+struct Owners {
+    bots: Vec<String>,
+    shared: bool,
+}
+
+impl Owners {
+    fn of(references: &[secrets::Reference], ids: &[String]) -> Self {
+        let of_bot = |path: &str| {
+            ids.iter().find(|id| {
+                path.strip_prefix("bots.")
+                    .and_then(|rest| rest.strip_prefix(id.as_str()))
+                    .is_some_and(|rest| rest.starts_with('.'))
+            })
+        };
+        let mut owners = Owners {
+            bots: Vec::new(),
+            shared: false,
+        };
+        for id in ids {
+            if references
+                .iter()
+                .any(|r| of_bot(&r.path).is_some_and(|bot| bot == id))
+            {
+                owners.bots.push(id.clone());
+            }
+        }
+        owners.shared = references
+            .iter()
+            .any(|r| r.path != nssettings::secrets::TEST_CHAT_PATH && of_bot(&r.path).is_none());
+        owners
+    }
+}
+
+/// Why a variable the configuration still names is not removed (page plan 3e, Q12): who names
+/// it, and where.
+fn still_named(name: &str, references: &[secrets::Reference], ids: &[String]) -> String {
+    let owners = Owners::of(references, ids);
+    let mut who: Vec<String> = Vec::new();
+    if !owners.bots.is_empty() {
+        who.push(and_list(&owners.bots));
+    }
+    if owners.shared {
+        who.push("Shared, so of every bot not on its own key".to_string());
+    }
+    let mut paths: Vec<&str> = Vec::new();
+    for r in references {
+        if !paths.contains(&r.path.as_str()) {
+            paths.push(&r.path);
+        }
+    }
+    let them = if owners.bots.len() + usize::from(owners.shared) > 1 {
+        "them"
+    } else {
+        "it"
+    };
+    format!(
+        "{name} is the key of {} ({}); give {them} another first",
+        who.join(", and of "),
+        paths.join(", ")
+    )
+}
+
+/// `a`, `a and b`, `a, b and c`.
+fn and_list(items: &[String]) -> String {
+    match items {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+/// Per Shared path a bot may set for itself, the bots whose entry sets it (page plan 3e, 3f): every
+/// `PerBot::Override` path, and the Shared path each stand-in bot field stands for (`model` for
+/// `llm.emitter.model`).
+fn overrides_of(doc: &toml_edit::DocumentMut, base: &AppConfig) -> serde_json::Value {
+    let mut overrides = serde_json::Map::new();
+    for field in schema::fields() {
+        let (shared, set_by): (&str, Vec<&str>) = match (field.per_bot, field.shared) {
+            (schema::PerBot::Override, _) => (
+                field.path,
+                base.bots
+                    .iter()
+                    .map(|b| b.id.as_str())
+                    .filter(|id| document::bot_get_path(doc, id, field.path).is_some())
+                    .collect(),
+            ),
+            (schema::PerBot::Shared, Some(shared)) => (
+                shared,
+                base.bots
+                    .iter()
+                    .map(|b| b.id.as_str())
+                    .filter(|id| document::bot_get(doc, id, field.path).is_some())
+                    .collect(),
+            ),
+            (schema::PerBot::Shared, None) => continue,
+        };
+        overrides.insert(shared.to_string(), serde_json::json!(set_by));
+    }
+    serde_json::Value::Object(overrides)
 }
 
 /// The page's own token is not a value the page sets or removes (C3): a page that could replace
@@ -1178,6 +1529,21 @@ fn left_by_bot(root: &Path, base: &AppConfig, id: &str) -> Vec<String> {
     ));
     left
 }
+
+/// A bot's provider account (page plan 3c), as the Shared paths a bot writes in its entry: the keys
+/// `nssettings::bots` reads as "this bot has its own account". A reset of one resets them all.
+const ACCOUNT_PATHS: [&str; 7] = [
+    "llm.provider",
+    "llm.base_url",
+    "llm.api_key_env",
+    "llm.emitter.base_url",
+    "llm.emitter.api_key_env",
+    "llm.summarizer.base_url",
+    "llm.summarizer.api_key_env",
+];
+
+/// The bot fields a key can be pasted into (page plan 3e), the variable each names.
+const KEY_FIELDS: [&str; 2] = ["llm.api_key_env", "telegram_token_env"];
 
 /// The flow-naming fields: their value names a directory under `flows/` or `bots/<id>/flows/`,
 /// joined onto a path like a persona's name is.
@@ -3481,5 +3847,374 @@ page_url = "https://www.shop.example"
             "{lines:?}"
         );
         assert!(lines[1].contains("ns-app admin-link"), "{lines:?}");
+    }
+
+    /// Page plan O5: hooks that keep secrets in the file only, as serve's do, and record each
+    /// save they are told of. With `is_set` always false, no test touches the environment.
+    #[derive(Default)]
+    struct FileOnlyHooks {
+        saved: std::sync::Mutex<Vec<Saved>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ControlHooks for FileOnlyHooks {
+        async fn after_save(&self, what: Saved) -> Applied {
+            self.saved
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(what);
+            Applied::Saved
+        }
+
+        fn live(&self) -> LiveState {
+            LiveState::Standalone
+        }
+
+        fn secrets(&self) -> SecretsMode {
+            SecretsMode::FileOnly
+        }
+    }
+
+    fn file_only_admin(root: &Path, hooks: Arc<FileOnlyHooks>) -> Arc<Admin> {
+        Arc::new(Admin {
+            root: root.to_path_buf(),
+            token: "the-token".into(),
+            saving: Default::default(),
+            is_set: Arc::new(|_: &str| false),
+            chats: Default::default(),
+            hooks,
+        })
+    }
+
+    /// Page plan O5: two listed bots on a provider with a key, Shared's `OPENROUTER_API_KEY`;
+    /// `sales` adds `extra` to its entry.
+    fn keyed_bots(dir: &Path, extra: &str) {
+        std::fs::write(
+            dir.join("config.toml"),
+            format!(
+                "[llm]\nprovider = \"openrouter\"\n\n[[bots]]\nid = \"sales\"\n{extra}\n\
+                 [[bots]]\nid = \"returns\"\n"
+            ),
+        )
+        .expect("the config");
+    }
+
+    async fn paste(admin: &Arc<Admin>, bot: &str, path: &str, value: &str) -> Response {
+        let body = serde_json::json!({ "bot": bot, "path": path, "value": value }).to_string();
+        post(admin, "/api/bot/key", &body).await
+    }
+
+    fn env_of(dir: &Path) -> std::collections::BTreeMap<String, String> {
+        secrets::read(&dir.join(secrets::SECRETS_FILE))
+    }
+
+    /// Page plan O5 (3f): a bot's own values of Shared fields are written into its entry, and
+    /// read as that bot's only; resetting them with null, one account key standing for the whole
+    /// account, leaves config.toml byte for byte as before and says which account keys went.
+    #[tokio::test]
+    async fn a_bot_s_override_then_reset_leaves_the_entry_as_before() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        bots_config(dir.path());
+        let admin = admin(dir.path());
+        let before = config_of(dir.path());
+        let saved = post(
+            &admin,
+            "/api/settings",
+            r#"{"bot":"sales","values":{"memory.window_turns":10,"chat.elements":true,
+                "llm.api_key_env":"NS_TEST_O5_SALES"}}"#,
+        )
+        .await;
+        assert_eq!(saved.status, 200, "{}", body_text(&saved));
+        let text = config_of(dir.path());
+        let bots = crate::bots::load_bots(&text, dir.path()).expect("loads");
+        assert_eq!(bots[0].app.memory.window_turns, 10, "{text}");
+        assert!(bots[0].app.chat.elements, "{text}");
+        assert_ne!(
+            bots[1].app.memory.window_turns, 10,
+            "returns keeps Shared's"
+        );
+        assert!(!bots[1].app.chat.elements, "returns keeps Shared's");
+
+        let reset = post(
+            &admin,
+            "/api/settings",
+            r#"{"bot":"sales","values":{"memory.window_turns":null,"chat.elements":null,
+                "llm.provider":null}}"#,
+        )
+        .await;
+        assert_eq!(reset.status, 200, "{}", body_text(&reset));
+        let answer: serde_json::Value = serde_json::from_slice(&reset.body).expect("json");
+        assert_eq!(
+            answer["reset"],
+            serde_json::json!(["llm.api_key_env"]),
+            "{answer}"
+        );
+        assert_eq!(config_of(dir.path()), before);
+    }
+
+    /// Page plan O5 (3b): a Shared field no bot may set for itself is refused with a bot, saying
+    /// it is the process's, and nothing is written.
+    #[tokio::test]
+    async fn a_shared_only_path_with_a_bot_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        bots_config(dir.path());
+        let admin = admin(dir.path());
+        let before = config_of(dir.path());
+        for body in [
+            r#"{"bot":"sales","values":{"store.path":"other.sqlite"}}"#,
+            r#"{"bot":"sales","values":{"llm.emitter.model":"m"}}"#,
+        ] {
+            let refused = post(&admin, "/api/settings", body).await;
+            assert_eq!(refused.status, 400, "{body}");
+            assert!(
+                body_text(&refused).contains("set it under Shared"),
+                "{}",
+                body_text(&refused)
+            );
+        }
+        assert_eq!(config_of(dir.path()), before);
+    }
+
+    /// Page plan O5 (3e): a key pasted into a bot's key field is saved in `.env` as
+    /// `NS_BOT_SALES_LLM_KEY`, which the bot's entry then names; the other bot keeps Shared's key.
+    #[tokio::test]
+    async fn a_pasted_key_becomes_the_bot_s_own_variable() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        keyed_bots(dir.path(), "");
+        let admin = file_only_admin(dir.path(), Arc::default());
+        let pasted = paste(&admin, "sales", "llm.api_key_env", "sk-o5-first\n").await;
+        assert_eq!(pasted.status, 200, "{}", body_text(&pasted));
+        let answer: serde_json::Value = serde_json::from_slice(&pasted.body).expect("json");
+        assert_eq!(answer["bot"], "sales");
+        assert_eq!(answer["path"], "llm.api_key_env");
+        assert_eq!(answer["name"], "NS_BOT_SALES_LLM_KEY");
+        assert_eq!(
+            env_of(dir.path())
+                .get("NS_BOT_SALES_LLM_KEY")
+                .map(String::as_str),
+            Some("sk-o5-first")
+        );
+        let text = config_of(dir.path());
+        let bots = crate::bots::load_bots(&text, dir.path()).expect("loads");
+        let key = |i: usize| {
+            bots[i]
+                .app
+                .llm
+                .role(crate::config::Role::Emitter)
+                .expect("resolves")
+                .api_key_env
+        };
+        assert_eq!(key(0), "NS_BOT_SALES_LLM_KEY", "{text}");
+        assert_eq!(key(1), "OPENROUTER_API_KEY", "{text}");
+    }
+
+    /// Page plan O5 (Q11): pasting again into a field that holds the variable the page made for
+    /// that bot replaces its value; no second variable is made.
+    #[tokio::test]
+    async fn a_second_paste_replaces_the_value_of_the_page_made_variable() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        keyed_bots(dir.path(), "");
+        let admin = file_only_admin(dir.path(), Arc::default());
+        for value in ["sk-o5-first", "sk-o5-second"] {
+            let pasted = paste(&admin, "sales", "llm.api_key_env", value).await;
+            assert_eq!(pasted.status, 200, "{}", body_text(&pasted));
+            let answer: serde_json::Value = serde_json::from_slice(&pasted.body).expect("json");
+            assert_eq!(answer["name"], "NS_BOT_SALES_LLM_KEY", "{answer}");
+        }
+        let env = env_of(dir.path());
+        assert_eq!(
+            env.get("NS_BOT_SALES_LLM_KEY").map(String::as_str),
+            Some("sk-o5-second")
+        );
+        assert_eq!(env.len(), 1, "{:?}", env.keys().collect::<Vec<_>>());
+    }
+
+    /// Page plan O5 (3e): a name already in `.env` is taken, so the paste gets `_2` and the
+    /// variable that was there keeps its value.
+    #[tokio::test]
+    async fn a_pasted_key_whose_name_is_taken_gets_the_next_number() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        keyed_bots(dir.path(), "");
+        let mut env = std::collections::BTreeMap::new();
+        env.insert("NS_BOT_SALES_LLM_KEY".to_string(), "kept".to_string());
+        secrets::write(&dir.path().join(secrets::SECRETS_FILE), &env).expect(".env");
+        let admin = file_only_admin(dir.path(), Arc::default());
+        let pasted = paste(&admin, "sales", "llm.api_key_env", "sk-o5-new").await;
+        assert_eq!(pasted.status, 200, "{}", body_text(&pasted));
+        let answer: serde_json::Value = serde_json::from_slice(&pasted.body).expect("json");
+        assert_eq!(answer["name"], "NS_BOT_SALES_LLM_KEY_2", "{answer}");
+        let env = env_of(dir.path());
+        assert_eq!(
+            env.get("NS_BOT_SALES_LLM_KEY").map(String::as_str),
+            Some("kept")
+        );
+        assert_eq!(
+            env.get("NS_BOT_SALES_LLM_KEY_2").map(String::as_str),
+            Some("sk-o5-new")
+        );
+    }
+
+    /// Page plan O5 (3e): a pasted key's value is in no answer: not the paste's, not the state's,
+    /// not the vault's.
+    #[tokio::test]
+    async fn no_answer_carries_a_pasted_key_s_value() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        keyed_bots(dir.path(), "");
+        let admin = file_only_admin(dir.path(), Arc::default());
+        let value = "sk-o5-never-shown";
+        let pasted = paste(&admin, "sales", "llm.api_key_env", value).await;
+        assert_eq!(pasted.status, 200, "{}", body_text(&pasted));
+        assert!(!body_text(&pasted).contains(value));
+        for path in ["/api/state", "/api/vault"] {
+            let read = route(&admin, &request("GET", path, Some("the-token"), "")).await;
+            assert_eq!(read.status, 200, "{path}");
+            assert!(body_text(&read).contains("NS_BOT_SALES_LLM_KEY"), "{path}");
+            assert!(!body_text(&read).contains(value), "{path}");
+        }
+    }
+
+    /// Page plan O5: a paste is a save the process behind the page is told of, as a settings save.
+    #[tokio::test]
+    async fn a_pasted_key_is_applied_as_a_settings_save() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        keyed_bots(dir.path(), "");
+        let hooks = Arc::new(FileOnlyHooks::default());
+        let admin = file_only_admin(dir.path(), Arc::clone(&hooks));
+        let pasted = paste(&admin, "returns", "llm.api_key_env", "sk-o5").await;
+        assert_eq!(pasted.status, 200, "{}", body_text(&pasted));
+        let answer: serde_json::Value = serde_json::from_slice(&pasted.body).expect("json");
+        assert_eq!(answer["applied"]["kind"], "saved", "{answer}");
+        let saved = hooks
+            .saved
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert_eq!(saved, [Saved::Settings]);
+    }
+
+    /// Page plan O5 (3e): a bot's row carries its own value of each Shared field it may set (null
+    /// where it takes Shared's) and its key fields beside Shared's; the state says which bots set
+    /// their own value of each Shared field.
+    #[tokio::test]
+    async fn the_state_shows_own_values_key_fields_and_overrides() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        keyed_bots(
+            dir.path(),
+            "model = \"m\"\nmemory.window_turns = 10\nllm.api_key_env = \"NS_TEST_O5_OWN\"\n",
+        );
+        let mut env = std::collections::BTreeMap::new();
+        env.insert("NS_TEST_O5_OWN".to_string(), "v".to_string());
+        secrets::write(&dir.path().join(secrets::SECRETS_FILE), &env).expect(".env");
+        let admin = file_only_admin(dir.path(), Arc::default());
+        let state = rows(&admin).await;
+        let (sales, returns) = (&state["bots"][0], &state["bots"][1]);
+        assert_eq!(sales["own"]["memory.window_turns"], 10, "{sales}");
+        assert!(sales["own"]["chat.elements"].is_null(), "{sales}");
+        assert!(returns["own"]["memory.window_turns"].is_null(), "{returns}");
+        assert_eq!(
+            sales["keys"]["llm.api_key_env"],
+            serde_json::json!({
+                "own": { "name": "NS_TEST_O5_OWN", "set": true },
+                "shared": { "name": "OPENROUTER_API_KEY", "set": false },
+            })
+        );
+        assert!(
+            returns["keys"]["llm.api_key_env"]["own"].is_null(),
+            "{returns}"
+        );
+        assert_eq!(
+            sales["keys"]["telegram_token_env"],
+            serde_json::json!({ "own": null, "shared": null })
+        );
+        let overrides = &state["overrides"];
+        assert_eq!(
+            overrides["memory.window_turns"],
+            serde_json::json!(["sales"])
+        );
+        assert_eq!(overrides["llm.api_key_env"], serde_json::json!(["sales"]));
+        assert_eq!(overrides["llm.emitter.model"], serde_json::json!(["sales"]));
+        assert_eq!(overrides["chat.elements"], serde_json::json!([]));
+    }
+
+    /// Page plan O5 (3e): each vault entry says which bots name it and whether Shared does.
+    #[tokio::test]
+    async fn the_vault_says_which_bots_and_whether_shared_name_a_variable() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[llm]\nprovider = \"openrouter\"\n\n[[bots]]\nid = \"sales\"\n\
+             llm.api_key_env = \"NS_TEST_O5_OWN\"\n\n[[bots]]\nid = \"returns\"\n\
+             telegram_token_env = \"NS_TEST_O5_OWN\"\n",
+        )
+        .expect("the config");
+        let mut env = std::collections::BTreeMap::new();
+        env.insert("NS_TEST_O5_SPARE".to_string(), "v".to_string());
+        secrets::write(&dir.path().join(secrets::SECRETS_FILE), &env).expect(".env");
+        let admin = file_only_admin(dir.path(), Arc::default());
+        let vault = route(&admin, &request("GET", "/api/vault", Some("the-token"), "")).await;
+        let answered: serde_json::Value = serde_json::from_slice(&vault.body).expect("json");
+        let own = vault_entry(&answered, "NS_TEST_O5_OWN");
+        assert_eq!(
+            own["bots"],
+            serde_json::json!(["sales", "returns"]),
+            "{own}"
+        );
+        assert_eq!(own["shared"], false, "{own}");
+        let shared = vault_entry(&answered, "OPENROUTER_API_KEY");
+        assert_eq!(shared["bots"], serde_json::json!([]), "{shared}");
+        assert_eq!(shared["shared"], true, "{shared}");
+        let spare = vault_entry(&answered, "NS_TEST_O5_SPARE");
+        assert_eq!(spare["bots"], serde_json::json!([]), "{spare}");
+        assert_eq!(spare["shared"], false, "{spare}");
+    }
+
+    /// Page plan O5 (Q12): a variable bots still name is not removed; the refusal names the bots
+    /// and where, and `.env` keeps it.
+    #[tokio::test]
+    async fn removing_a_variable_bots_name_is_refused_naming_them() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[llm]\nprovider = \"openrouter\"\n\n[[bots]]\nid = \"sales\"\n\
+             llm.api_key_env = \"NS_TEST_O5_OWN\"\n\n[[bots]]\nid = \"returns\"\n\
+             llm.api_key_env = \"NS_TEST_O5_OWN\"\n",
+        )
+        .expect("the config");
+        let mut env = std::collections::BTreeMap::new();
+        env.insert("NS_TEST_O5_OWN".to_string(), "v".to_string());
+        secrets::write(&dir.path().join(secrets::SECRETS_FILE), &env).expect(".env");
+        let admin = file_only_admin(dir.path(), Arc::default());
+        let refused = post(&admin, "/api/secret/remove", r#"{"name":"NS_TEST_O5_OWN"}"#).await;
+        assert_eq!(refused.status, 400);
+        let said = body_text(&refused);
+        assert!(said.contains("of sales and returns"), "{said}");
+        assert!(said.contains("bots.sales.llm.api_key_env"), "{said}");
+        assert!(said.contains("bots.returns.llm.api_key_env"), "{said}");
+        assert!(env_of(dir.path()).contains_key("NS_TEST_O5_OWN"));
+    }
+
+    /// Page plan O5 (Q12): a variable Shared names is not removed either; the refusal says it is
+    /// Shared's, so every bot's not on its own key.
+    #[tokio::test]
+    async fn removing_a_variable_shared_names_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        keyed_bots(dir.path(), "");
+        let mut env = std::collections::BTreeMap::new();
+        env.insert("OPENROUTER_API_KEY".to_string(), "v".to_string());
+        secrets::write(&dir.path().join(secrets::SECRETS_FILE), &env).expect(".env");
+        let admin = file_only_admin(dir.path(), Arc::default());
+        let refused = post(
+            &admin,
+            "/api/secret/remove",
+            r#"{"name":"OPENROUTER_API_KEY"}"#,
+        )
+        .await;
+        assert_eq!(refused.status, 400);
+        let said = body_text(&refused);
+        assert!(
+            said.contains("of Shared, so of every bot not on its own key"),
+            "{said}"
+        );
+        assert!(env_of(dir.path()).contains_key("OPENROUTER_API_KEY"));
     }
 }
