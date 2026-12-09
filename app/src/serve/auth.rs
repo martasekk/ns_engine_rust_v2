@@ -50,9 +50,6 @@ impl ServeAuth {
     /// `[serve] auth` still the mode this was made for. Otherwise nothing is
     /// swapped, the resolver in place keeps answering, and the refusal comes
     /// back for the caller to show.
-    // shortcut: nothing calls this outside the tests until `Runtimes` (B4)
-    // reconciles; drop the `expect` then.
-    #[cfg_attr(not(test), expect(dead_code, reason = "B4's reconcile calls swap"))]
     pub(crate) fn swap(
         &self,
         set: &[BotConfig],
@@ -69,6 +66,15 @@ impl ServeAuth {
         let resolver = factory::serve_resolver_with(set, lookup)?;
         self.current.store(Arc::new(resolver));
         Ok(())
+    }
+
+    /// Replaces the resolver with one that refuses every token: no bot runs,
+    /// so none may be reached (one-process plan B4a). `loopback_only()` and
+    /// `describe()` stay the mode's.
+    pub(crate) fn refuse_all(&self) {
+        let none: Arc<dyn IdentityResolver<Hello>> =
+            Arc::new(nsidentity::Hs256Verifier::refusing_all());
+        self.current.store(Arc::new(none));
     }
 }
 

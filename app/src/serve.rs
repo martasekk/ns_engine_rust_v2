@@ -6,6 +6,8 @@
 
 use crate::clients::check_trace_dir;
 use crate::{bots, env_override, factory};
+// The restart harness builds its dispatcher the way serve's runtimes do.
+#[cfg(test)]
 use nsengine::dispatch::{Dispatcher, TurnFailure};
 use nsengine::turn::EngineError;
 use std::sync::Arc;
@@ -43,7 +45,9 @@ pub(crate) fn pick_bot(
 ///
 /// Every engine this process runs is named in its config, so each is built
 /// at startup: a config mistake stops the start instead of a customer's first
-/// turn. Each engine gets its own dispatcher on its own hub queue, and one
+/// turn. Since one-process plan B4a a bot that does not build stops it only when
+/// `on_refusal` says so (Q17); otherwise that bot is refused by name and the
+/// others serve. Each engine gets its own dispatcher on its own hub queue, and one
 /// `ShardSlots` caps the turns running at once across all of them. Startup
 /// also owns everything a mistake should be loud about while the port is
 /// still free - the trace directory, the ceiling, the listen address, the key
@@ -54,6 +58,7 @@ pub(crate) async fn serve_shard(
     mut set: Vec<bots::BotConfig>,
     max_requests: Option<u32>,
     from_env_file: std::collections::BTreeSet<String>,
+    on_refusal: OnRefusal,
 ) {
     if set.is_empty() {
         // `bots::load_bots` always yields at least the bot `local`; refused
@@ -106,11 +111,11 @@ pub(crate) async fn serve_shard(
     // several web bots is refused before the socket. Both listeners hold it
     // for the life of the process; its loopback rule is `[serve] auth`'s, fixed
     // here, whatever web bots it is later swapped to (one-process plan B3).
-    let auth: Arc<dyn nsidentity::IdentityResolver<nsidentity::Hello>> =
-        match auth::ServeAuth::new(&set, &crate::env_value) {
-            Ok(auth) => Arc::new(auth),
-            Err(e) => e.exit(),
-        };
+    let auth = match auth::ServeAuth::new(&set, &crate::env_value) {
+        Ok(auth) => Arc::new(auth),
+        Err(e) => e.exit(),
+    };
+    let resolver: Arc<dyn nsidentity::IdentityResolver<nsidentity::Hello>> = auth.clone();
     // Every way in meets at one hub: a bot's queue is filled by its
     // sockets, its browser windows and its platform webhooks alike, and its
     // engine drains that one queue rather than one per transport. It is also
@@ -138,7 +143,6 @@ pub(crate) async fn serve_shard(
         ))
         .exit(),
     }
-    let store: Arc<dyn nscore::MemoryStore> = sqlite.clone();
     let inbox: Arc<dyn nscore::Inbox> = sqlite.clone();
     let bots: Vec<String> = set.iter().map(|b| b.id.clone()).collect();
     // The platforms this shard answers webhooks for, read while the ports are still free. A
@@ -242,13 +246,14 @@ pub(crate) async fn serve_shard(
     // Every bot's queue before either way in serves: an ingress refuses
     // a message for a bot with no queue, so a queue opened after the
     // bind would turn away whoever spoke first.
-    let mut channels = Vec::with_capacity(set.len());
+    // Each is handed to its bot's start below (one-process plan B4a).
+    let mut opened = std::collections::HashMap::with_capacity(set.len());
     for bot in &set {
         let Some(channel) = open_channel(&hub, &bot.id) else {
             factory::StartupError::Serve(format!("the hub closed before {} could start", bot.id))
                 .exit()
         };
-        channels.push(channel);
+        opened.insert(bot.id.clone(), channel);
     }
     // One socket serves the whole process, so the bind is the caller's and
     // not the factory's (plan A1): a shard building one engine per bot
@@ -256,7 +261,7 @@ pub(crate) async fn serve_shard(
     let listener = match nschannel_tcp::TcpChannel::bind_on(
         hub.clone(),
         &serve_cfg.listen,
-        auth.clone(),
+        resolver.clone(),
         serve_cfg.max_connections,
         serve_cfg.allow_remote,
         std::time::Duration::from_millis(serve_cfg.hello_timeout_ms),
@@ -271,7 +276,8 @@ pub(crate) async fn serve_shard(
     // before `[http]` existed opens the socket alone, exactly as it did.
     let http = if process.app.http.enabled() {
         let cfg = http_config(&process.app.http);
-        match nschannel_http::HttpChannel::bind_on(hub.clone(), cfg, auth, platforms.clone()).await
+        match nschannel_http::HttpChannel::bind_on(hub.clone(), cfg, resolver, platforms.clone())
+            .await
         {
             Ok(http) => {
                 eprintln!(
@@ -285,47 +291,40 @@ pub(crate) async fn serve_shard(
     } else {
         None
     };
-    // Every engine now, while a mistake can still stop the start: a build that
-    // fails here is a config error, refused by name. The listeners are already
-    // up, so a message sent meanwhile waits in its bot's queue.
-    let mut runs = tokio::task::JoinSet::new();
-    for (bot, channel) in set.iter().zip(channels) {
-        let built = match factory::build_engine(
-            bot,
-            factory::Mode::Serve {
-                channel,
-                addr,
-                store: store.clone(),
-            },
-            max_requests,
-        )
-        .await
-        {
-            Ok(built) => built,
-            Err(e) => e.exit(),
-        };
-        // Serve's policy: one session's failure ends that session, and what
-        // ends a dispatcher is decided in `run_all`.
-        let run = Dispatcher::with_failure_policy(
-            built.engine,
-            built.channel,
-            built.worker_slots,
-            TurnFailure::Isolate,
-        )
-        .with_shard_slots(shard.clone())
-        .run();
-        let id = bot.id.clone();
-        runs.spawn(async move { (id, run.await) });
+    // Every bot now, as a reconcile from no bot to the loaded set (one-process plan B4a): each
+    // through the path a later change takes, in 3b's order - its engine, its dispatcher, its
+    // inbox rows put back to waiting, its pumps, the resolver. The listeners are already up, so
+    // a message sent meanwhile waits in its bot's queue. A bot that does not build is refused
+    // by name and the others serve when started from a terminal or with --keep-up; unattended
+    // or with --strict it stops the start, as it always did (Q17).
+    let mut runtimes = runtimes::Runtimes::new(runtimes::Shared {
+        hub: hub.clone(),
+        sqlite: sqlite.clone(),
+        shard,
+        addr,
+        platforms: platforms.clone(),
+        auth,
+        keys: Arc::new(crate::env_value),
+        max_requests,
+    });
+    let started = match runtimes.start(&set, opened, on_refusal).await {
+        Ok(started) => started,
+        Err(e) => e.into_startup().exit(),
+    };
+    for (bot, e) in &started.refused {
+        eprintln!(
+            "ns-app serve: bot {bot} is refused and not served; every other bot serves \
+             (started from a terminal, or --keep-up; --strict stops serve instead): {e}"
+        );
     }
-    // The webhook's pumps, once every engine runs: one per bot, from the inbox to its queue. A
-    // message stored meanwhile waits in the inbox (WhatsApp plan D5).
-    match start_pumps(&sqlite, &platforms, &hub, &bots).await {
-        Ok(0) => {}
-        Ok(taken) => eprintln!(
-            "whatsapp: {taken} messages were taken but not finished before the last stop; they \
-             wait again"
-        ),
-        Err(e) => factory::StartupError::Serve(format!("cannot requeue the inbox: {e}")).exit(),
+    // The webhook's pumps run once their bot's engine does: one per bot, from the inbox to its
+    // queue. A message stored meanwhile waits in the inbox (WhatsApp plan D5).
+    if started.requeued > 0 {
+        eprintln!(
+            "whatsapp: {} messages were taken but not finished before the last stop; they \
+             wait again",
+            started.requeued
+        );
     }
     if whatsapp_closed {
         log_waiting(sqlite.as_ref(), &set).await;
@@ -341,15 +340,26 @@ pub(crate) async fn serve_shard(
             webhooks::Wanted::of(&wanted),
         ),
     });
+    // The bots that run, in the order they were loaded: a refused one is not among them.
+    let running: Vec<String> = bots
+        .into_iter()
+        .filter(|id| !started.refused.iter().any(|(bot, _)| bot.as_str() == id))
+        .collect();
+    let ids = if running.is_empty() {
+        "no bot".to_string()
+    } else {
+        running.join(", ")
+    };
     if let Some((endpoint, at_start)) = whatsapp {
-        watch_files(endpoint, at_start, telegram, from_env_file, bots);
+        watch_files(endpoint, at_start, telegram, from_env_file, running);
     }
-    let ids: Vec<&str> = set.iter().map(|b| b.id.as_str()).collect();
     println!(
-        "serving {} on {addr} — one session per connection, facts kept per customer and shared by the bots  ·  \
+        "serving {ids} on {addr} — one session per connection, facts kept per customer and shared by the bots  ·  \
          `ns-app providers` lists the backends",
-        ids.join(", ")
     );
+    // The one task in the set (M1): it owns every dispatcher.
+    let mut runs = tokio::task::JoinSet::new();
+    runs.spawn(runtimes.run());
     let outcome = run_all(runs).await;
     // Held until every dispatcher is done: each is a way in, and dropping the
     // last of them is what shuts the hub down.
@@ -420,16 +430,20 @@ async fn seed_from_seen_file(
         .await
 }
 
-/// Starts the webhook's pumps, once every engine runs. First the messages the last run took but
-/// did not finish wait again (the inbox's `queued` rows: their pump stopped with the process),
-/// so the pumps pick them up; then one pump per bot per platform. How many waited again.
+/// Starts these bots' webhook pumps, once their engines run. First the messages the last run took
+/// but did not finish wait again (the inbox's `queued` rows: their pump stopped with the
+/// process), so the pumps pick them up; then one pump per bot per platform. Only these bots'
+/// rows: another bot's row in flight is left alone (one-process plan M2). How many waited again.
 async fn start_pumps(
     sqlite: &nsmemory_sqlite::SqliteStore,
     platforms: &[Arc<nschannel_http::PlatformEndpoint>],
     hub: &Arc<nschannel_hub::Hub>,
     bots: &[String],
 ) -> Result<usize, nscore::StoreError> {
-    let taken = sqlite.requeue_inbox().await?;
+    let mut taken = 0;
+    for bot in bots {
+        taken += sqlite.requeue_inbox_for(bot).await?;
+    }
     for endpoint in platforms {
         endpoint.start(hub.clone(), bots.to_vec());
     }
@@ -542,6 +556,8 @@ fn http_config(cfg: &crate::config::HttpSection) -> nschannel_http::HttpConfig {
 mod auth;
 #[cfg(test)]
 mod restart;
+mod runtimes;
+pub(crate) use runtimes::{on_refusal, take_start_flag, OnRefusal};
 
 mod watch;
 mod webhooks;

@@ -154,6 +154,15 @@ async fn main() {
         eprintln!("`ns-app serve` runs every bot in config.toml; --bot is for the terminal");
         std::process::exit(2);
     }
+    // One-process plan Q17: what serve does with a bot that does not build at start.
+    let (start_flag, flags) = if serve {
+        serve::take_start_flag(flags).unwrap_or_else(|e| {
+            eprintln!("{e}");
+            std::process::exit(2);
+        })
+    } else {
+        (None, flags)
+    };
     let (max_requests, cli_session) = match cli::parse_repl_args(
         &flags,
         env_override("NS_MAX_REQUESTS"),
@@ -170,7 +179,9 @@ async fn main() {
     // at startup (S1). The terminal below runs one bot, one
     // dispatcher: the one `--bot` names, or the first (S3).
     if serve {
-        serve::serve_shard(set, max_requests, from_env_file).await;
+        use std::io::IsTerminal as _;
+        let on_refusal = serve::on_refusal(std::io::stdin().is_terminal(), start_flag);
+        serve::serve_shard(set, max_requests, from_env_file, on_refusal).await;
         return;
     }
     let mut bot = serve::pick_bot(set, bot.as_deref()).unwrap_or_else(|e| {
