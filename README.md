@@ -151,8 +151,8 @@ restarting, refused and why, or which shared sections need a restart) and shows 
 When the config does not load at start, or a bot does not build:
 
 - started from a terminal, or with `--keep-up`: serve keeps the page up. With a config that does
-  not load, no bot starts, and a save on the page that fixes it starts them; a fix made in the
-  files by hand needs a restart. A bot that does not build is refused by name and the other bots
+  not load, no bot starts, and a save on the page that fixes it starts them, as does a fix made
+  in `config.toml` or `.env` by hand. A bot that does not build is refused by name and the other bots
   serve.
 - started without a terminal (a service), or with `--strict`: serve prints the error and exits 1,
   as it always has, so the supervisor sees it.

@@ -478,6 +478,48 @@ fn touches(event: &notify::Result<notify::Event>) -> bool {
     })
 }
 
+/// While the settings page serves alone (review S11): a watch of `config.toml` and `.env` in one
+/// folder, not of its subfolders, so a fix made in either by hand is a new try at serve's start,
+/// as a save through the page is. The changes [`touches`] counts, settled as the file watch's
+/// are ([`SETTLE`]). Dropping it ends the watch.
+pub(super) struct HandEdits {
+    /// Held for as long as the watch should run.
+    _watcher: notify::RecommendedWatcher,
+    woken: mpsc::Receiver<()>,
+}
+
+impl HandEdits {
+    /// Starts watching `dir`. An `Err` is a watch that cannot start.
+    pub(super) fn watch(dir: &Path) -> notify::Result<Self> {
+        // One wake is enough: a wake already waiting is a try after this change too.
+        let (wake, woken) = mpsc::channel::<()>(1);
+        let mut watcher = notify::RecommendedWatcher::new(
+            move |event: notify::Result<notify::Event>| {
+                if touches(&event) {
+                    // Full means a try is already due; closed means the watch is being dropped.
+                    let _ = wake.try_send(());
+                }
+            },
+            // Changes only: the start's own reads of the files must not wake it again.
+            notify::Config::default().with_event_kinds(notify::EventKindMask::CORE),
+        )?;
+        watcher.watch(dir, notify::RecursiveMode::NonRecursive)?;
+        Ok(Self {
+            _watcher: watcher,
+            woken,
+        })
+    }
+
+    /// Waits for a change to either file, then until the files have been quiet for [`SETTLE`].
+    /// Never returns otherwise: this holds the watcher, and with it the sender.
+    pub(super) async fn changed(&mut self) {
+        if self.woken.recv().await.is_none() {
+            return std::future::pending().await;
+        }
+        while let Ok(Some(())) = tokio::time::timeout(SETTLE, self.woken.recv()).await {}
+    }
+}
+
 /// What the watch applies to the bots (one-process plan B5): the runtimes' reconciler, and what
 /// serve started with, so a pass compares the same things serve's start did.
 pub(super) struct BotsWatch {

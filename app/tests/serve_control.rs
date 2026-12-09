@@ -350,3 +350,26 @@ fn a_fixing_save_with_the_page_alone_starts_the_bots() {
         serve.stderr()
     );
 }
+
+/// Review S11: serving the page alone after a config that does not load, the same fix made in
+/// `config.toml` by hand starts the bots, with no save through the page and no restart.
+#[test]
+fn a_hand_fix_with_the_page_alone_starts_the_bots() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut serve = Serve::start(dir.path(), BROKEN, &["--keep-up"]);
+    serve.page_address();
+    assert!(
+        !serve.out.iter().any(|l| l.starts_with("serving ")),
+        "a bot was started before the fix: {:?}",
+        serve.out
+    );
+
+    std::fs::write(dir.path().join("config.toml"), good_config("127.0.0.1:0"))
+        .expect("fix config.toml by hand");
+    serve.wait_for("serving ", "");
+    assert!(
+        serve.child.try_wait().expect("poll").is_none(),
+        "serve is up: {}",
+        serve.stderr()
+    );
+}

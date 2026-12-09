@@ -17,7 +17,8 @@
 //!   waited for up to the watch's patience, and its answer says per bot what came of it.
 //! - **The page alone**: a save is a new try at serve's start ([`ControlPlane::refuse`] returns
 //!   to [`super::run`]), with `.env` read again first; one that fixes the files starts the bots
-//!   without a restart, one that does not says why, and the page serves on.
+//!   without a restart, one that does not says why, and the page serves on. A change to
+//!   `config.toml` or `.env` made by hand is a new try too (review S11).
 //! - **Secrets**: the page writes `.env` only ([`SecretsMode::FileOnly`]); serve reads a bot's own
 //!   keys from the file as it is now, and only a variable exported before the start counts as
 //!   exported on the page.
@@ -27,7 +28,7 @@
 //! that, and while the page serves alone, each view is a `503` saying why.
 
 use super::runtimes::{BotOutcome, OnRefusal, Reconciler, Started};
-use super::watch::{BotsPass, PassReport, Passes, PATIENCE};
+use super::watch::{BotsPass, HandEdits, PassReport, Passes, PATIENCE};
 use crate::admin::secrets;
 use crate::bots::BotConfig;
 use nsadmin::{Applied, BotApplied, ControlHooks, LiveState, Saved, SecretsMode, StoreViews};
@@ -62,6 +63,10 @@ pub(crate) struct ControlPlane {
     fixes: mpsc::Receiver<Fix>,
     /// The saves the start under way answers.
     waiting: Vec<Fix>,
+    /// While the page serves alone, the watch of `config.toml` and `.env` that makes a fix made
+    /// by hand a new try at the start too (review S11); `None` before, or when it cannot start.
+    /// Dropped with the plane once the bots run, when serve's own file watch takes over.
+    hand_edits: Option<HandEdits>,
     /// The names `.env` gave the process (`secrets::load_into_environment`), kept up to date when
     /// a fixing save reads it again. Shared with the page, for which a variable counts as
     /// exported. A std lock, held only to read or replace it, never across `.await`.
@@ -101,6 +106,7 @@ impl ControlPlane {
             hooks,
             fixes,
             waiting: Vec::new(),
+            hand_edits: None,
             from_env_file: Arc::new(Mutex::new(from_env_file)),
         }
     }
@@ -113,8 +119,9 @@ impl ControlPlane {
     /// A start that failed in a way a save can fix (3d, "page kept up"). Unattended, or kept up
     /// with no page: the error and exit 1, as serve has always stopped. Kept up with a page: the
     /// error, a line saying no bot is started, and the page alone, until a save through it may
-    /// have fixed the files: then `.env` is read again and this returns, for the next try at the
-    /// start (C2b). A save that waited for this start is told why it failed.
+    /// have fixed the files, or a change to `config.toml` or `.env` is made by hand (review S11):
+    /// then `.env` is read again and this returns, for the next try at the start (C2b). A save
+    /// that waited for this start is told why it failed.
     pub(super) async fn refuse(mut self, error: impl std::fmt::Display) -> Self {
         let error = error.to_string();
         eprintln!("{error}");
@@ -136,18 +143,21 @@ impl ControlPlane {
                 std::process::exit(1)
             }
             Page::Bound(bound) => {
+                // Armed before the line below, so an edit made once it is printed is seen.
+                self.hand_edits = watch_hand_edits();
                 eprintln!(
                     "ns-app serve: no bot is started. The settings page below serves alone \
                      (started from a terminal, or --keep-up; --strict stops serve instead): a \
-                     save there that fixes the error above starts the bots; a fix made in the \
-                     files by hand needs a restart"
+                     save there, or an edit of config.toml or .env, that fixes the error above \
+                     starts the bots"
                 );
                 self.page = Page::Serving(Some(self.spawn_page(bound)));
             }
             Page::Serving(handle) => {
                 eprintln!(
                     "ns-app serve: still no bot is started; the settings page serves on, and a \
-                     save there that fixes the error above starts the bots"
+                     save there, or an edit of config.toml or .env, that fixes the error above \
+                     starts the bots"
                 );
                 self.page = Page::Serving(handle);
             }
@@ -156,6 +166,7 @@ impl ControlPlane {
         let fix = match &mut self.page {
             Page::Serving(Some(handle)) => tokio::select! {
                 fix = self.fixes.recv() => fix,
+                () = hand_edit(self.hand_edits.as_mut()) => None,
                 stopped = handle => {
                     match stopped {
                         Ok(e) => eprintln!("ns-app serve: the settings page stopped: {e}"),
@@ -166,7 +177,8 @@ impl ControlPlane {
             },
             _ => self.fixes.recv().await,
         };
-        // `None` cannot come: the hooks hold the sender.
+        // `None` is a hand edit, with no save waiting for its answer; the channel cannot close:
+        // the hooks hold the sender.
         self.waiting.extend(fix);
         while let Ok(fix) = self.fixes.try_recv() {
             self.waiting.push(fix);
@@ -243,6 +255,32 @@ impl ControlPlane {
                 Err(e) => e,
             }
         })
+    }
+}
+
+/// Starts the watch of the working directory's `config.toml` and `.env`, where `main` read them
+/// from, for while the page serves alone (review S11). One that cannot start is one line, and
+/// then a fix made by hand needs a restart.
+fn watch_hand_edits() -> Option<HandEdits> {
+    let dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    match HandEdits::watch(&dir) {
+        Ok(edits) => Some(edits),
+        Err(e) => {
+            eprintln!(
+                "ns-app serve: cannot watch {} ({e}), so a fix made in config.toml or .env by \
+                 hand needs a restart; a save on the page still starts the bots",
+                dir.display()
+            );
+            None
+        }
+    }
+}
+
+/// The next hand edit `edits` sees; never, without a watch.
+async fn hand_edit(edits: Option<&mut HandEdits>) {
+    match edits {
+        Some(edits) => edits.changed().await,
+        None => std::future::pending().await,
     }
 }
 
