@@ -2019,7 +2019,9 @@ impl AppConfig {
     }
 }
 
+// Tests read the environment directly; clippy has no in-tests switch for disallowed_methods.
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
 

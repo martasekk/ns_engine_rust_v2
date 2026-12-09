@@ -557,6 +557,9 @@ impl Secrets {
     }
 
     /// Over the process's own environment.
+    // shortcut: ns-datastore reads the process environment itself here (clippy.toml disallows it elsewhere);
+    // upgrade by having its caller pass a lookup to `load`, outside the one-process plan's reach.
+    #[allow(clippy::disallowed_methods)]
     pub fn from_process(env_file: &Path) -> Result<Self, DatastoreError> {
         Self::load(env_file, |name| std::env::var(name).ok())
     }

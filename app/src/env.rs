@@ -19,6 +19,9 @@ use std::ffi::OsString;
 /// each rebuild (plan 3d, "What a rebuild reads from the environment").
 /// Nothing is held here yet: the runtime state that needs it arrives with
 /// steps B4 and C2b, and the snapshot belongs here when it does.
+// shortcut: the one sanctioned read in `app` (clippy.toml disallows `std::env::var`/`var_os` elsewhere);
+// the allow stays as long as ns-app takes its settings from the environment at all.
+#[allow(clippy::disallowed_methods)]
 fn read(name: &str) -> Option<OsString> {
     std::env::var_os(name)
 }

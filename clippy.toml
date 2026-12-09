@@ -5,3 +5,12 @@
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 allow-panic-in-tests = true
+
+# Reading the process environment is done in one place per binary: app/src/env.rs (`read`) for ns-app, and a
+# small `env` function in each of crates/pointer/src/bin/*.rs. Libraries take values as arguments instead
+# (one-process plan, A5); ns-datastore's one read (src/config.rs) is a marked shortcut. clippy offers no in-tests switch for this lint, so #[cfg(test)] modules and files
+# under tests/ that read the environment allow it at module or file level.
+disallowed-methods = [
+    { path = "std::env::var", reason = "read the environment through app/src/env.rs (fn read), or take the value as an argument" },
+    { path = "std::env::var_os", reason = "read the environment through app/src/env.rs (fn read), or take the value as an argument" },
+]

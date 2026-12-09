@@ -807,7 +807,9 @@ fn classify(response: &Response, index: Option<&IndexUid>) -> DatastoreError {
     }
 }
 
+// Tests read the environment directly; clippy has no in-tests switch for disallowed_methods.
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
     use crate::contract::{Availability, Product, Quantity, UnixSeconds};

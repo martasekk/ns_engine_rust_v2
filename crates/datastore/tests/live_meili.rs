@@ -11,6 +11,8 @@
 //! `NS_MEILI_URL` names another address. It creates and deletes two indexes
 //! called `nsdatastore_livetest` and `nsdatastore_livetest_next`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+// Live tests take their service address and key from the environment.
+#![allow(clippy::disallowed_methods)]
 
 use nsdatastore::{
     ApiKey, Availability, DatastoreError, Excerpt, Filter, IndexSettings, IndexUid, MeiliClient,
