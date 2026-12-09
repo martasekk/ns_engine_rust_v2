@@ -94,6 +94,9 @@ pub enum TakeInError {
     /// The session's web customer already has [`OWNER_UNFINISHED_CAP`]
     /// unfinished messages over all their conversations with the bot.
     CustomerBusy,
+    /// The session was [released](Hub::release_session): its conversation
+    /// was closed. A way in tells it as it tells an unknown conversation.
+    Released,
     /// The inbox failed to read or store.
     Store(StoreError),
 }
@@ -111,6 +114,7 @@ impl std::fmt::Display for TakeInError {
                 "the customer has {OWNER_UNFINISHED_CAP} unanswered messages over their \
                  conversations already"
             ),
+            TakeInError::Released => write!(f, "the session's conversation was closed"),
             TakeInError::Store(e) => write!(f, "the inbox failed: {e}"),
         }
     }
@@ -187,6 +191,9 @@ impl Hub {
     /// The one way in for a message whose session its hello resolved: a
     /// window, `POST /v1/messages` or a socket, by `via`.
     ///
+    /// A session [released](Self::release_session) is refused first
+    /// (`Released`), with an inbox or without: its conversation was closed.
+    ///
     /// With an inbox: refuses a bot with no queue, then answers a retried
     /// `client_id` from what became of the first try, then stores the message
     /// unless its session is at [`UNFINISHED_CAP`] (`Busy`) or its web
@@ -210,6 +217,11 @@ impl Hub {
         incoming: Incoming,
         client_id: Option<&str>,
     ) -> Result<TakenIn, TakeInError> {
+        // Checked once, here: a message stored before a release is the
+        // conversation's, and is run and answered into its log.
+        if self.is_released(&incoming.session) {
+            return Err(TakeInError::Released);
+        }
         let Some(inbox) = self.inbox.clone() else {
             let tx = self.sender_for(bot).ok_or(TakeInError::NoQueue)?;
             return match self.hand_over(&tx, incoming).await {

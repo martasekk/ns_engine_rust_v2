@@ -30,6 +30,11 @@
 //! one. A conversation that is not an open one of that customer is a `404`,
 //! told only once the token was verified. A retried `message_id` is a retry
 //! only within its own conversation.
+//!
+//! A conversation closed before its message was taken in is a `404`, as an
+//! unknown one. One closed after its message was stored ends the wait with
+//! `409` and the stored `message_id`: the message is answered into the
+//! conversation's log, so it must not be sent again (Q19).
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -107,17 +112,30 @@ pub(crate) async fn one_message(
         .hub
         .take_in(&bot, Via::Http, incoming, client_id.as_deref())
         .await;
+    // The id the message is stored under, for a `409` should its
+    // conversation be closed while this waits.
+    let mut stored_as = None;
     let recheck = match taken {
-        Ok(TakenIn::Stored { .. } | TakenIn::HandedOver) => None,
-        Ok(TakenIn::Retry { outcome, .. }) => match outcome {
+        Ok(TakenIn::HandedOver) => None,
+        Ok(TakenIn::Stored { message_id }) => {
+            stored_as = Some(message_id);
+            None
+        }
+        Ok(TakenIn::Retry {
+            outcome,
+            message_id,
+        }) => match outcome {
             Outcome::Answered { text } => return saved(&session, &text, peer),
             Outcome::GaveUp(why) => return given_up(&session, why, peer),
             // Waits with the first request, for the one reply.
-            Outcome::Waiting | Outcome::Running => again.map(|(incoming, id)| Recheck {
-                bot: &bot,
-                incoming,
-                client_id: id,
-            }),
+            Outcome::Waiting | Outcome::Running => {
+                stored_as = Some(message_id);
+                again.map(|(incoming, id)| Recheck {
+                    bot: &bot,
+                    incoming,
+                    client_id: id,
+                })
+            }
         },
         // The shard is shutting down, or this company has no queue (the
         // resolver only yields companies opened at startup, so in production
@@ -146,6 +164,18 @@ pub(crate) async fn one_message(
                 }),
             );
         }
+        // Its conversation was closed after the hello resolved: told as an
+        // unknown one, and nothing was stored.
+        Err(TakeInError::Released) => {
+            eprintln!(
+                "http: {peer}: refused a message on session {} (closed)",
+                session.masked()
+            );
+            return Response::json(
+                404,
+                &serde_json::json!({ "error": crate::wire::NO_SUCH_CONVERSATION }),
+            );
+        }
         Err(TakeInError::Store(e)) => {
             eprintln!("http: {peer}: could not take a message in ({e})");
             return Response::refused(500);
@@ -156,9 +186,26 @@ pub(crate) async fn one_message(
         Waited::Reply(out) => reply(&session, &out.reply, peer),
         Waited::Saved(text) => saved(&session, &text, peer),
         Waited::GaveUp(why) => given_up(&session, why, peer),
-        // The sink was released without a reply, which can only be the hub
-        // going down under us.
-        Waited::Closed => Response::refused(503),
+        // The sink was released without a reply: the conversation was
+        // closed after the message was stored (conversations plan 3e, Q19).
+        // It is answered into the log, so it must not be sent again.
+        Waited::Closed => match stored_as {
+            Some(message_id) => {
+                eprintln!(
+                    "http: {peer}: session {} was closed while its message waited",
+                    session.masked()
+                );
+                Response::json(
+                    409,
+                    &serde_json::json!({
+                        "message_id": message_id,
+                        "error": crate::wire::CLOSED_WHILE_WAITING,
+                    }),
+                )
+            }
+            // Nothing was stored: retryable, as the hub going down is.
+            None => Response::refused(503),
+        },
         Waited::TimedOut => {
             eprintln!(
                 "http: {peer}: session {} did not answer within {:?}; the turn is still running",
@@ -331,7 +378,7 @@ fn given_up(session: &SessionId, why: nscore::GaveUp, peer: SocketAddr) -> Respo
 /// The bearer token, or nothing. The scheme is matched case-insensitively
 /// because clients disagree about its capitalisation and none of them is
 /// wrong.
-fn bearer(request: &Request) -> Option<String> {
+pub(crate) fn bearer(request: &Request) -> Option<String> {
     let value = request.header("authorization")?;
     let (scheme, token) = value.split_once(' ')?;
     scheme

@@ -861,3 +861,73 @@ async fn an_old_shape_row_is_never_read_as_another_sessions_retry() {
     stored_as(&hub, &SessionId("acme/shared/a:b".into()), "x", "new").await;
     assert_eq!(inbox.states().len(), 4);
 }
+
+/// K5b, hazard 5: a message taken in after its conversation was released is
+/// refused as `Released`, and nothing of it is stored.
+#[tokio::test]
+async fn a_message_taken_in_after_the_release_is_refused_and_nothing_is_stored() {
+    let inbox = MemInbox::new();
+    let (hub, _ingress, _acme) = hub_with(&inbox);
+    let c1 = in_conversation(&u1(), "c1");
+    hub.release_session(&c1);
+    let refused = hub
+        .take_in("acme", Via::Http, hi(&c1, "after the close"), Some("m1"))
+        .await;
+    assert!(matches!(refused, Err(TakeInError::Released)), "{refused:?}");
+    assert_eq!(inbox.states(), []);
+    stored(&hub, Via::Web, &u1(), "the default is not closed").await;
+}
+
+/// K5b, hazard 5: a message waiting when its conversation is closed still
+/// runs; its reply goes to the log and to no window, the closed one's
+/// included.
+#[tokio::test]
+async fn a_waiting_row_of_a_released_session_runs_and_nothing_is_sent() {
+    let inbox = MemInbox::new();
+    let (hub, _ingress, acme) = hub_with(&inbox);
+    let c1 = in_conversation(&u1(), "c1");
+    let (_window, mut replies) = hub.attach(&c1);
+    stored(&hub, Via::Web, &c1, "before the close").await;
+    assert_eq!(hub.release_session(&c1), 1);
+
+    assert!(hub.start_session_pump("acme"));
+    let ran = next(&acme).await;
+    assert_eq!(
+        (ran.session, ran.text.as_str()),
+        (c1.clone(), "before the close")
+    );
+    answer(&inbox, &acme, &c1, "into the log").await;
+    assert!(
+        matches!(
+            replies.try_recv(),
+            Err(mpsc::error::TryRecvError::Disconnected)
+        ),
+        "the closed window was sent nothing"
+    );
+    assert_eq!(inbox.states(), [St::GaveUp(GaveUp::ReplyNotDelivered)]);
+}
+
+/// K5b (one-process D6): a closed conversation's missed replies are never
+/// given to a window, though the inbox still lists them.
+#[tokio::test]
+async fn a_released_session_lists_no_missed_replies() {
+    let inbox = MemInbox::new();
+    let (hub, _ingress, acme) = hub_with(&inbox);
+    let c1 = in_conversation(&u1(), "c1");
+    stored(&hub, Via::Http, &c1, "hello").await;
+    assert!(hub.start_session_pump("acme"));
+    next(&acme).await;
+    answer(&inbox, &acme, &c1, "nobody saw this").await;
+    assert_eq!(
+        inbox
+            .undelivered(SESSION_PLATFORM, "acme", &c1.0)
+            .await
+            .expect("read")
+            .len(),
+        1
+    );
+
+    hub.release_session(&c1);
+    let (late, _rx) = hub.attach(&c1);
+    assert_eq!(late.missed_replies("acme").await.expect("read"), []);
+}

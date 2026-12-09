@@ -8,18 +8,23 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use nschannel_hub::{Hub, Ingress};
+use nscore::Conversations;
 use nsidentity::{Hello, IdentityResolver};
 use tokio::io::BufReader;
 use tokio::net::{TcpListener, TcpStream};
 
 use crate::http::{read_request, Response};
 
-use crate::{chat, hooks, messages};
+use crate::{chat, conversations, hooks, messages};
 
 /// `GET`, upgraded: a window that holds a session for as long as it is open.
 pub const CHAT_PATH: &str = "/chat";
 /// `POST`: one message, one reply, for a caller that holds nothing open.
 pub const MESSAGES_PATH: &str = "/v1/messages";
+/// `GET` lists a verified web customer's conversations with the bot, `POST`
+/// starts one, and `POST {this}/{id}/close` closes one (conversations plan
+/// 3e). Served only when [`HttpChannel::bind_with`] was given a registry.
+pub const CONVERSATIONS_PATH: &str = "/v1/conversations";
 /// `POST` (and the platforms' `GET` verification): everything under here is
 /// a platform's webhook, named by the segment after it.
 pub const HOOKS_PREFIX: &str = "/hooks/";
@@ -104,6 +109,9 @@ pub(crate) struct Serve {
     /// vouches for its own users, and its adapter is the resolver there.
     pub(crate) resolver: Arc<dyn IdentityResolver<Hello>>,
     pub(crate) platforms: HashMap<String, Arc<crate::PlatformEndpoint>>,
+    /// The conversation registry the [`CONVERSATIONS_PATH`] routes list,
+    /// start and close in; `None`, and those routes answer `404`.
+    pub(crate) conversations: Option<Arc<dyn Conversations>>,
     pub(crate) cfg: HttpConfig,
     live: AtomicUsize,
 }
@@ -131,6 +139,20 @@ impl HttpChannel {
         resolver: Arc<dyn IdentityResolver<Hello>>,
         platforms: Vec<Arc<crate::PlatformEndpoint>>,
     ) -> Result<Arc<HttpChannel>, BindError> {
+        Self::bind_with(hub, cfg, resolver, platforms, None).await
+    }
+
+    /// [`bind_on`](Self::bind_on), with the conversation registry the
+    /// [`CONVERSATIONS_PATH`] routes use. `None` is `bind_on`: those routes
+    /// answer `404`. The resolver should check a named conversation against
+    /// the same registry (`nsidentity::ConversationResolver`).
+    pub async fn bind_with(
+        hub: Arc<Hub>,
+        cfg: HttpConfig,
+        resolver: Arc<dyn IdentityResolver<Hello>>,
+        platforms: Vec<Arc<crate::PlatformEndpoint>>,
+        conversations: Option<Arc<dyn Conversations>>,
+    ) -> Result<Arc<HttpChannel>, BindError> {
         for addr in tokio::net::lookup_host(&cfg.listen).await? {
             check_address(addr, resolver.as_ref(), cfg.allow_remote)?;
         }
@@ -145,6 +167,7 @@ impl HttpChannel {
                 .into_iter()
                 .map(|p| (p.name().to_string(), p))
                 .collect(),
+            conversations,
             cfg,
             live: AtomicUsize::new(0),
         });
@@ -302,6 +325,11 @@ async fn route(serve: &Arc<Serve>, request: &crate::http::Request, peer: SocketA
             )
             .with_header("access-control-max-age", "600"),
         ("POST", MESSAGES_PATH) => messages::one_message(serve, request, peer).await,
+        ("GET", CONVERSATIONS_PATH) => conversations::list(serve, request, peer).await,
+        ("POST", CONVERSATIONS_PATH) => conversations::start(serve, request, peer).await,
+        ("POST", path) if conversations::close_target(path).is_some() => {
+            conversations::close(serve, request, peer).await
+        }
         ("GET", path) if path.starts_with(HOOKS_PREFIX) => {
             hooks::verification(serve, request, peer)
         }
@@ -310,6 +338,7 @@ async fn route(serve: &Arc<Serve>, request: &crate::http::Request, peer: SocketA
         }
         ("GET", CHAT_PATH) => Response::refused(400),
         (_, MESSAGES_PATH) => Response::refused(405),
+        (_, CONVERSATIONS_PATH) => Response::refused(405),
         _ => Response::refused(404),
     }
 }

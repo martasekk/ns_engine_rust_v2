@@ -6,7 +6,7 @@
 //! counted — because with two ingresses on one hub, "the listener was
 //! dropped" is no longer a sentence about one socket.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
@@ -27,6 +27,16 @@ pub struct Hub {
     /// Which sinks hold each session, and the way to write to each. A
     /// session with no holder has no entry at all.
     pub(crate) sinks: StdMutex<HashMap<SessionId, Vec<Sink>>>,
+    /// The sessions [`Hub::release_session`] released: closed
+    /// conversations, which no window attaches to and no message is taken
+    /// in for again. Changed and read for `attach` only while the sinks lock
+    /// is held (sinks, then this), so an attach is either before a release
+    /// (and its sink is dropped by it) or after (and gets none).
+    ///
+    /// shortcut: the set lives as long as the process (a few bytes per
+    /// close); after a restart the registry refuses at the hello. Upgrade if
+    /// closes ever number in millions.
+    pub(crate) released: StdMutex<HashSet<SessionId>>,
     /// One queue per company, made by [`Hub::open`] at startup and cleared
     /// by the shutdown.
     pub(crate) queues: StdMutex<HashMap<String, Queue>>,
@@ -87,6 +97,7 @@ impl Hub {
         Arc::new_cyclic(|me| Hub {
             me: me.clone(),
             sinks: StdMutex::new(HashMap::new()),
+            released: StdMutex::new(HashSet::new()),
             queues: StdMutex::new(HashMap::new()),
             next_sink: AtomicU64::new(0),
             ingresses: AtomicUsize::new(0),
@@ -159,6 +170,18 @@ impl Hub {
     /// what a panic can leave is a value, never half of one.
     pub(crate) fn sinks(&self) -> std::sync::MutexGuard<'_, HashMap<SessionId, Vec<Sink>>> {
         self.sinks.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The released sessions, recovered from a poison as the other maps
+    /// are: every update through it is one insert. Take it after the sinks
+    /// lock when both are needed, never before.
+    pub(crate) fn released(&self) -> std::sync::MutexGuard<'_, HashSet<SessionId>> {
+        self.released.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// True once `session` was [released](Self::release_session).
+    pub(crate) fn is_released(&self, session: &SessionId) -> bool {
+        self.released().contains(session)
     }
 
     /// The queues, recovered from a poison for the same reason as

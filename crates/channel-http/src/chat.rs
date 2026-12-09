@@ -221,6 +221,16 @@ pub(crate) async fn serve(
                 );
                 crate::wire::Refusal::customer_busy(&session.0).line()
             }
+            // Its conversation was closed (conversations plan 3e): the
+            // window ends as one naming an unknown conversation does.
+            Err(TakeInError::Released) => {
+                eprintln!(
+                    "http: {peer}: refused a message on session {} (closed)",
+                    session.masked()
+                );
+                let _ = control.try_send(Out::Close(close::UNKNOWN_CONVERSATION));
+                break;
+            }
             Err(TakeInError::Store(e)) => {
                 eprintln!("http: {peer}: could not take a message in ({e})");
                 crate::wire::Refusal::not_stored(&session.0).line()

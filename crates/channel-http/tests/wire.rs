@@ -2918,3 +2918,426 @@ async fn a_retried_message_id_is_per_conversation() {
     assert!(nothing_received(&acme).await, "the retry ran nothing");
     assert_eq!(inbox.len(), 2);
 }
+
+// ------------------------------------------------- K5b: list, start, close
+
+use nschannel_http::CONVERSATIONS_PATH;
+
+/// One started conversation: `(owner, seq, title, created, state)`.
+type Started = (SessionId, u64, Option<String>, Timestamp, ConversationState);
+
+/// The registry kept in memory the way the store keeps it: per owner, ids
+/// `c{seq}` never reused, closed rows kept, the open and total caps checked
+/// inside `open`. While `stale` is set, `state` reports every row open, as a
+/// hello resolved just before a close read it.
+#[derive(Default)]
+struct MemRegistry {
+    /// `(owner, seq, title, created, state)`, in the order started.
+    rows: std::sync::Mutex<Vec<Started>>,
+    stale: AtomicBool,
+}
+
+impl MemRegistry {
+    fn new() -> Arc<MemRegistry> {
+        Arc::new(MemRegistry::default())
+    }
+
+    fn len(&self) -> usize {
+        self.rows.lock().unwrap().len()
+    }
+}
+
+#[async_trait]
+impl Conversations for MemRegistry {
+    async fn open(
+        &self,
+        owner: &SessionId,
+        title: Option<&str>,
+        now: Timestamp,
+        caps: ConversationCaps,
+    ) -> Result<nscore::Opened, StoreError> {
+        let mut rows = self.rows.lock().unwrap();
+        let mine: Vec<_> = rows.iter().filter(|r| r.0 == *owner).collect();
+        if mine.len() >= caps.total {
+            return Ok(nscore::Opened::TooMany { cap: caps.total });
+        }
+        let open = mine
+            .iter()
+            .filter(|r| r.4 == ConversationState::Open)
+            .count();
+        if open >= caps.open {
+            return Ok(nscore::Opened::TooManyOpen { cap: caps.open });
+        }
+        let seq = mine.iter().map(|r| r.1).max().unwrap_or(0) + 1;
+        let id = ConversationId::parse(&format!("c{seq}")).unwrap();
+        rows.push((
+            owner.clone(),
+            seq,
+            title.map(str::to_owned),
+            now,
+            ConversationState::Open,
+        ));
+        Ok(nscore::Opened::New(ConversationRecord {
+            session: owner.in_conversation(&id).unwrap(),
+            conversation: Some(id),
+            title: title.map(str::to_owned),
+            created: Some(now),
+            last_activity: Some(now),
+            state: ConversationState::Open,
+        }))
+    }
+
+    async fn list(&self, owner: &SessionId) -> Result<Vec<ConversationRecord>, StoreError> {
+        let rows = self.rows.lock().unwrap();
+        let default = ConversationRecord {
+            session: owner.clone(),
+            conversation: None,
+            title: None,
+            created: None,
+            last_activity: None,
+            state: ConversationState::Open,
+        };
+        let open = rows
+            .iter()
+            .rev()
+            .filter(|r| r.0 == *owner && r.4 == ConversationState::Open)
+            .map(|r| {
+                let id = ConversationId::parse(&format!("c{}", r.1)).unwrap();
+                ConversationRecord {
+                    session: owner.in_conversation(&id).unwrap(),
+                    conversation: Some(id),
+                    title: r.2.clone(),
+                    created: Some(r.3),
+                    last_activity: Some(r.3),
+                    state: r.4,
+                }
+            });
+        Ok(std::iter::once(default).chain(open).collect())
+    }
+
+    async fn state(
+        &self,
+        owner: &SessionId,
+        conversation: &ConversationId,
+    ) -> Result<Option<ConversationState>, StoreError> {
+        let stale = self.stale.load(Ordering::SeqCst);
+        Ok(self
+            .rows
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|r| r.0 == *owner && format!("c{}", r.1) == conversation.as_str())
+            .map(|r| if stale { ConversationState::Open } else { r.4 }))
+    }
+
+    async fn close(
+        &self,
+        owner: &SessionId,
+        conversation: &ConversationId,
+        _: Timestamp,
+    ) -> Result<bool, StoreError> {
+        let mut rows = self.rows.lock().unwrap();
+        let row = rows.iter_mut().find(|r| {
+            r.0 == *owner
+                && format!("c{}", r.1) == conversation.as_str()
+                && r.4 == ConversationState::Open
+        });
+        Ok(match row {
+            Some(row) => {
+                row.4 = ConversationState::Closed;
+                true
+            }
+            None => false,
+        })
+    }
+}
+
+/// The HTTP way in on `hub` with `registry` behind the conversation routes,
+/// and hellos checked against it, as serve binds it.
+async fn bound_registry(
+    hub: Arc<Hub>,
+    inner: Arc<dyn IdentityResolver<Hello>>,
+    registry: Arc<MemRegistry>,
+) -> Arc<HttpChannel> {
+    let resolver = ConversationResolver::new(inner, registry.clone());
+    HttpChannel::bind_with(
+        hub,
+        config(),
+        Arc::new(resolver),
+        Vec::new(),
+        Some(registry),
+    )
+    .await
+    .expect("bind http")
+}
+
+/// acme/web/u1's bearer header.
+fn u1_auth() -> String {
+    format!("authorization: Bearer {}\r\n", token(ACME, "acme", "u1"))
+}
+
+fn get_request(path: &str, headers: &str) -> String {
+    format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nconnection: close\r\n{headers}\r\n")
+}
+
+/// `GET /v1/conversations` as JSON.
+async fn listed(addr: SocketAddr, auth: &str) -> Vec<serde_json::Value> {
+    let (status, body) = request(addr, &get_request(CONVERSATIONS_PATH, auth)).await;
+    assert_eq!(status, 200, "{body}");
+    let body: serde_json::Value = serde_json::from_str(&body).expect("a JSON body");
+    body["conversations"].as_array().expect("a list").clone()
+}
+
+/// `POST /v1/conversations` with `body`: the status and the JSON answer.
+async fn started(addr: SocketAddr, auth: &str, body: &str) -> (u16, serde_json::Value) {
+    let (status, answer) = request(addr, &post(CONVERSATIONS_PATH, auth, body)).await;
+    (
+        status,
+        serde_json::from_str(&answer).expect("a JSON answer"),
+    )
+}
+
+/// `POST /v1/conversations/{id}/close`: the status.
+async fn closed(addr: SocketAddr, auth: &str, id: &str) -> u16 {
+    let path = format!("{CONVERSATIONS_PATH}/{id}/close");
+    request(addr, &post(&path, auth, "")).await.0
+}
+
+/// K5b: list, start, close, list: the default first and always there, the
+/// started one listed with its title until it is closed.
+#[tokio::test]
+async fn conversations_are_listed_started_and_closed_over_http() {
+    let hub = Hub::new();
+    let _acme = open(&hub, "acme");
+    let http = bound_registry(hub, verifier(ACME, &["acme"]), MemRegistry::new()).await;
+    let addr = http.local_addr();
+
+    let before = listed(addr, &u1_auth()).await;
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0]["conversation"], serde_json::Value::Null);
+    assert_eq!(before[0]["session"], "acme/web/u1");
+    assert_eq!(before[0]["state"], "open");
+
+    let (status, c1) = started(addr, &u1_auth(), r#"{"title":"Order 1001"}"#).await;
+    assert_eq!(status, 201, "{c1}");
+    assert_eq!(c1["conversation"], "c1");
+    assert_eq!(c1["session"], "acme/web/u1/c1");
+    assert_eq!(c1["title"], "Order 1001");
+    assert_eq!(c1["state"], "open");
+
+    let during = listed(addr, &u1_auth()).await;
+    assert_eq!(during.len(), 2);
+    assert_eq!(during[0]["conversation"], serde_json::Value::Null);
+    assert_eq!(during[1]["conversation"], "c1");
+
+    assert_eq!(closed(addr, &u1_auth(), "c1").await, 204);
+    let after = listed(addr, &u1_auth()).await;
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0]["conversation"], serde_json::Value::Null);
+}
+
+/// K5b: a closed, an unknown and a malformed id, and the default
+/// conversation (which has none), are each `404` to close.
+#[tokio::test]
+async fn closing_a_closed_unknown_or_default_conversation_is_404() {
+    let hub = Hub::new();
+    let _acme = open(&hub, "acme");
+    let http = bound_registry(hub, verifier(ACME, &["acme"]), MemRegistry::new()).await;
+    let addr = http.local_addr();
+    assert_eq!(started(addr, &u1_auth(), "").await.0, 201);
+    assert_eq!(closed(addr, &u1_auth(), "c1").await, 204);
+    for id in ["c1", "c9", "C1", ""] {
+        assert_eq!(closed(addr, &u1_auth(), id).await, 404, "{id:?}");
+    }
+}
+
+/// K5b: no token, or a token that does not verify, is the flat `401`, and
+/// nothing is started.
+#[tokio::test]
+async fn a_conversations_request_with_no_or_a_bad_token_is_401() {
+    let hub = Hub::new();
+    let _acme = open(&hub, "acme");
+    let registry = MemRegistry::new();
+    let http = bound_registry(hub, verifier(ACME, &["acme"]), registry.clone()).await;
+    let addr = http.local_addr();
+    let bad = format!(
+        "authorization: Bearer {}\r\n",
+        token(b"not-the-key", "acme", "u1")
+    );
+    for auth in ["", bad.as_str()] {
+        assert_eq!(
+            request(addr, &get_request(CONVERSATIONS_PATH, auth))
+                .await
+                .0,
+            401
+        );
+        assert_eq!(started(addr, auth, "").await.0, 401);
+        assert_eq!(closed(addr, auth, "c1").await, 401);
+    }
+    assert_eq!(registry.len(), 0);
+}
+
+/// K5b (Q12): the shared token is right but proves nobody, so it has no
+/// conversations: `403`, and nothing is started.
+#[tokio::test]
+async fn a_conversations_request_under_the_shared_token_is_403() {
+    let hub = Hub::new();
+    let _acme = open(&hub, "acme");
+    let registry = MemRegistry::new();
+    let shared = Arc::new(nsidentity::SharedTokenResolver::new("dev-token", "acme"));
+    let http = bound_registry(hub, shared, registry.clone()).await;
+    let addr = http.local_addr();
+    let auth = "authorization: Bearer dev-token\r\n";
+    assert_eq!(
+        request(addr, &get_request(CONVERSATIONS_PATH, auth))
+            .await
+            .0,
+        403
+    );
+    assert_eq!(started(addr, auth, "").await.0, 403);
+    assert_eq!(registry.len(), 0);
+}
+
+/// K5b: a way in bound with no registry serves no conversation routes.
+#[tokio::test]
+async fn the_conversations_routes_are_404_without_a_registry() {
+    let (http, _hub, _opened) = bound(Vec::new()).await;
+    let addr = http.local_addr();
+    assert_eq!(
+        request(addr, &get_request(CONVERSATIONS_PATH, &u1_auth()))
+            .await
+            .0,
+        404
+    );
+    assert_eq!(started(addr, &u1_auth(), "").await.0, 404);
+    assert_eq!(closed(addr, &u1_auth(), "c1").await, 404);
+}
+
+/// K5b: a bot with no queue (a removed bot whose token still verifies) gets
+/// `503` and no new rows.
+#[tokio::test]
+async fn a_conversations_request_for_a_bot_with_no_queue_is_503() {
+    let hub = Hub::new();
+    let _acme = open(&hub, "acme");
+    let registry = MemRegistry::new();
+    let http = bound_registry(hub, verifier(ACME, &["acme", "beta"]), registry.clone()).await;
+    let addr = http.local_addr();
+    let beta = format!("authorization: Bearer {}\r\n", token(ACME, "beta", "u1"));
+    assert_eq!(
+        request(addr, &get_request(CONVERSATIONS_PATH, &beta))
+            .await
+            .0,
+        503
+    );
+    assert_eq!(started(addr, &beta, "").await.0, 503);
+    assert_eq!(registry.len(), 0);
+}
+
+/// K5b (Q4): the 21st open conversation is `409` with the cap, and is not
+/// started.
+#[tokio::test]
+async fn starting_a_conversation_past_the_open_cap_is_409_with_the_cap() {
+    let hub = Hub::new();
+    let _acme = open(&hub, "acme");
+    let registry = MemRegistry::new();
+    let http = bound_registry(hub, verifier(ACME, &["acme"]), registry.clone()).await;
+    let addr = http.local_addr();
+    for n in 1..=20 {
+        let (status, answer) = started(addr, &u1_auth(), "").await;
+        assert_eq!(status, 201, "{n}: {answer}");
+    }
+    let (status, refused) = started(addr, &u1_auth(), "").await;
+    assert_eq!(status, 409, "{refused}");
+    assert_eq!(refused["cap"], 20);
+    assert_eq!(registry.len(), 20);
+}
+
+/// K5b (Q7): a title holding a newline is `400`, and nothing is started.
+#[tokio::test]
+async fn a_title_with_a_newline_is_400_and_nothing_is_started() {
+    let hub = Hub::new();
+    let _acme = open(&hub, "acme");
+    let registry = MemRegistry::new();
+    let http = bound_registry(hub, verifier(ACME, &["acme"]), registry.clone()).await;
+    let (status, refused) =
+        started(http.local_addr(), &u1_auth(), r#"{"title":"Order\n1001"}"#).await;
+    assert_eq!(status, 400, "{refused}");
+    assert_eq!(registry.len(), 0);
+}
+
+/// K5b (Q13): closing a conversation ends the window on it, and the
+/// window's reconnect is closed with 4004.
+#[tokio::test]
+async fn a_window_on_a_closed_conversation_is_closed_and_its_reconnect_gets_4004() {
+    let hub = Hub::new();
+    let acme = open(&hub, "acme");
+    let http = bound_registry(hub, verifier(ACME, &["acme"]), MemRegistry::new()).await;
+    let addr = http.local_addr();
+    assert_eq!(started(addr, &u1_auth(), "").await.0, 201);
+    let mut window = WebClient::open(addr, None).await;
+    window.hello_in(&token(ACME, "acme", "u1"), "c1").await;
+    // Attached once its message has reached the bot.
+    window.say("in c1").await;
+    assert_eq!(bot_recv(&acme).await.session.0, "acme/web/u1/c1");
+
+    assert_eq!(closed(addr, &u1_auth(), "c1").await, 204);
+    assert_eq!(window.reply().await, None, "the window was closed");
+
+    let mut again = WebClient::open(addr, None).await;
+    again.hello_in(&token(ACME, "acme", "u1"), "c1").await;
+    assert_eq!(again.close_code().await, Some(4004));
+}
+
+/// K5b, hazard 5: a request whose hello resolved before the close (the
+/// registry still said open) and whose message is taken in after it is
+/// `404`, and nothing is stored or run.
+#[tokio::test]
+async fn a_post_resolved_before_the_close_and_taken_in_after_is_404() {
+    let inbox = SessionInbox::new();
+    let hub = Hub::with_inbox(inbox.clone());
+    let acme = open(&hub, "acme");
+    let registry = MemRegistry::new();
+    let http = bound_registry(hub.clone(), verifier(ACME, &["acme"]), registry.clone()).await;
+    assert!(hub.start_session_pump("acme"));
+    let addr = http.local_addr();
+    assert_eq!(started(addr, &u1_auth(), "").await.0, 201);
+    assert_eq!(closed(addr, &u1_auth(), "c1").await, 204);
+    registry.stale.store(true, Ordering::SeqCst);
+
+    let body = r#"{"text":"after the close","conversation":"c1"}"#;
+    let (status, refused) = request(addr, &post("/v1/messages", &u1_auth(), body)).await;
+    assert_eq!(status, 404, "{refused}");
+    let refused: serde_json::Value = serde_json::from_str(&refused).expect("a JSON body");
+    assert_eq!(refused["error"], "no such conversation");
+    assert_eq!(inbox.len(), 0);
+    assert!(nothing_received(&acme).await, "nothing ran");
+}
+
+/// K5b, hazard 5 (Q19): a request whose message was stored before its
+/// conversation was closed is `409` with the stored message id, not `503`:
+/// it is answered into the log and must not be sent again.
+#[tokio::test]
+async fn a_stored_post_whose_conversation_is_closed_is_409_with_its_message_id() {
+    let inbox = SessionInbox::new();
+    let hub = Hub::with_inbox(inbox.clone());
+    let _acme = open(&hub, "acme");
+    let http = bound_registry(hub, verifier(ACME, &["acme"]), MemRegistry::new()).await;
+    let addr = http.local_addr();
+    assert_eq!(started(addr, &u1_auth(), "").await.0, 201);
+
+    let body = r#"{"text":"before the close","conversation":"c1","message_id":"m1"}"#;
+    let waiting =
+        tokio::spawn(async move { request(addr, &post("/v1/messages", &u1_auth(), body)).await });
+    until("the message to be stored", || inbox.len() == 1).await;
+    assert_eq!(closed(addr, &u1_auth(), "c1").await, 204);
+
+    let (status, answer) = timeout(T, waiting).await.expect("in time").expect("joined");
+    assert_eq!(status, 409, "{answer}");
+    let answer: serde_json::Value = serde_json::from_str(&answer).expect("a JSON body");
+    assert_eq!(answer["message_id"], "acme/web/u1/c1:c:m1");
+    assert_eq!(
+        answer["error"],
+        "the conversation was closed; the message is stored and answered into its log"
+    );
+    assert_eq!(inbox.len(), 1, "the message stays stored");
+}

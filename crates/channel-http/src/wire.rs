@@ -122,6 +122,10 @@ pub(crate) const NOT_STORED: &str = "the message could not be stored; send it ag
 /// conversation it names is not an open one of that customer with that bot
 /// (conversations plan, Q6). A window is told the same by close 4004.
 pub(crate) const NO_SUCH_CONVERSATION: &str = "no such conversation";
+/// What a request is told, with `409` and its stored `message_id`, when its
+/// conversation was closed while it waited for the reply (Q19).
+pub(crate) const CLOSED_WHILE_WAITING: &str =
+    "the conversation was closed; the message is stored and answered into its log";
 
 impl<'a> Refusal<'a> {
     /// The bot is busy with this session: [`BUSY`], as `429`.

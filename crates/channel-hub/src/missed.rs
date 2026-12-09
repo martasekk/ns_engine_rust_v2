@@ -128,12 +128,17 @@ impl SinkHandle {
     /// each with [`replayed`](Self::replayed). Each is the reply's text:
     /// send it as a plain reply, without elements.
     ///
-    /// Empty on a hub with no inbox. A row listed here is not listed to
+    /// Empty on a hub with no inbox, and for a session
+    /// [released](crate::Hub::release_session): a closed conversation's
+    /// missed replies are never replayed. A row listed here is not listed to
     /// another window until this one reports it not sent or goes.
     pub async fn missed_replies(&self, bot: &str) -> Result<Vec<(InboxRowId, String)>, StoreError> {
         let Some(inbox) = self.hub.inbox.clone() else {
             return Ok(Vec::new());
         };
+        if self.hub.is_released(&self.session) {
+            return Ok(Vec::new());
+        }
         self.hub.no_reply_in_flight(&self.session).await;
         for _ in 0..READ_AGAIN {
             let before = self.hub.claims().reported;

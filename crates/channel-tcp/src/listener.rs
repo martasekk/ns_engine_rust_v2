@@ -389,6 +389,16 @@ async fn connection(listen: &Listen, stream: TcpStream, peer: SocketAddr) {
                 );
                 crate::wire::Refusal::customer_busy(&session.0).line()
             }
+            // Its conversation was closed (conversations plan 3e): told as
+            // an unknown one, then the connection ends.
+            Err(TakeInError::Released) => {
+                eprintln!(
+                    "tcp: {peer}: refused a message on session {} (closed)",
+                    session.masked()
+                );
+                let _ = refused.send(crate::wire::unknown_conversation_line()).await;
+                break;
+            }
             Err(TakeInError::Store(e)) => {
                 eprintln!("tcp: {peer}: could not take a message in ({e})");
                 crate::wire::Refusal::not_stored(&session.0).line()
