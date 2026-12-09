@@ -1,111 +1,180 @@
 # Conversations owned by the customer: several threads with one bot, facts shared
 
-Drafted 9 Dec 2026 on branch `one-process` (at `b4ceb6d`, D5 and D6 still landing in the working tree and in
-`../ns_wt2`), from the owner's two decisions of 9 Dec: "make conversations owned by the customer" and "I want facts
-carried over". Not reviewed, not approved. When adopted it becomes `docs/plans/2026-12-09-conversations.md` with a
-row in `docs/plans/README.md`. Read only; no build or test was run for it.
+Drafted 9 Dec 2026 on branch `one-process` from the owner's two decisions of 9 Dec: "make conversations owned by the
+customer" and "I want facts carried over". **Independent review 9 Dec: approve with changes**
+(`2026-12-09-conversations-review.md`, 3 must-fix, 9 should-fix). **Revised to it the same day; waits for the
+owner's answers** (Q1-Q19, section 7). Line references re-read at `071aa71` (C1 landed; C1b-C4 in progress). Read
+only; no build or test was run for it.
+
+## 0. What the review changed
+
+Every must-fix and should-fix finding was checked against the code at `071aa71`. All hold except M1's proposed
+mechanism, which the code cannot carry (below). Where each one is answered:
+
+| Finding | Where it is answered |
+|---|---|
+| M1 "facts carried over" overrides `write_scope` | 3b rewritten: customer facts and conversation facts, Q14; step K8. The finding's (b) does not work as written, see below |
+| M2 one customer can hold every turn slot of a bot | Hazard 4 rewritten with `[engine] serve_worker_slots`; Q15 (per-customer turn limit); step K9 |
+| M3 nothing tests the wrapper's loopback rule | K4's test list; K6b reruns the bind test with the wrapped resolver |
+| S1 the cap test cannot fail for the right reason | K3b: three sessions, 32 + 32 + 1, asserts `CustomerBusy` |
+| S2 five `impl Inbox` doubles, not four | K3a lists all five, `channel-hub/src/missed/tests.rs` included |
+| S3 `masked` stops masking a phone-number `sub` | 3a; K1 masks the `sub` of a 4-part web id, with a test |
+| S4 "closed" not enforced at take-in | 3e "Closing races": the hub's released set, checked by `attach` and `take_in`; a released `POST` answers 409 with its message id (Q19); hazard 5's test in K5b |
+| S5 the 64 is not a bound under concurrency | 3f: one store call counts both caps and inserts in one transaction (`Inbox::receive_capped`, Q18); D3's shortcut goes with it |
+| S6 the query plan could walk every session row | 3f: one range plus an exact filter; K3a asserts the plan names `customer>? AND customer<?` |
+| S7 the 200-in-all cap is a permanent lockout | Q4: only open conversations are capped; the total is a sanity bound of 10 000 |
+| S8 the e2e fact test tests the test | K6a/K8 carry the fact assertions as unit tests on the real code; K6b's e2e keeps the registry and crash cases only |
+| S9 `"conversation": ""` refused with 404 | 3d: empty is absent, as every other optional field (Q17) |
+| Note: `Denied` doc says never told | K4 updates the doc: `UnknownConversation` comes only after the token was verified |
+| Note: Q12 consequence | Q12 now says conversations cannot be tried under the shared login, the K7 picker included |
+| Note: typed owner, validated `ConversationId` | 3a, 3c: the port's owner is a `SessionId`; `ConversationId::parse` accepts `c[1-9][0-9]{0,18}` only |
+| Note: `MAX(at)` reads every event | 3c: last activity is one key read, `ORDER BY id DESC LIMIT 1` |
+| Note: step shape | `release_session` moved to K5b; K2 names `lib.rs`; section 5 says which steps wait for C4 |
+| Note: removed bot's routes | 3e: the routes answer 503 when `hub.sender_for(bot)` is `None` |
+| Note: K7 titles | 3c: no control characters (newlines included), drawn with `textContent` |
+| Note: K4 "another owner's" test | K4: the token's own owner is given no conversation with that number |
+| Note: retry-id collision (`sub` with `:c:`) | **Fixed outside this plan**: an injective message-id encoding in `Hub::take_in` is being built now. Not planned here; K3b rebases on it |
+| Note: stale references | Refreshed throughout (examples are under `crates/channel-http/examples/`) |
+
+**Where the revision does not follow the review: M1's option (b).** The review proposes keeping facts "written under
+`write_scope = conversation`" per session. No fact is written under an action's `write_scope`:
+- `write_scope` sits on an action (`core/src/flow.rs:26-34`, `:44`) and is "stored as written; v2 does not act on
+  it"; an action's `writes` are not stored either (`flow.rs:1-4`).
+- The facts that fill a flow's details are written by the model's `remember_fact` (`engine/src/turn/builtins.rs:267`)
+  and by a details form (`remember_answer`, `:791`), both under the turn's one scope. Neither knows an action.
+- Every shipped flow marks every action `conversation`, including `triage`'s `look_up_customer`, whose only detail is
+  `customer.email` (`crates/admin/src/sample_flows/*.json`). Read literally, (b) would keep the email per
+  conversation too, and nothing about the customer would carry over.
+
+So the split is made by fact key instead (3b): a key a flow asks for as a detail belongs to the conversation, unless
+it is about the customer. That keeps the review's intent and the owner's "facts carried over".
 
 ## 1. What the owner gets
 
 - A verified web customer can have several conversations with one bot. Each has its own log, order, rolling summary,
-  flow position, inbox rows and missed replies. What the bot knows about the customer (facts) is one set, shared by
-  every conversation of that customer and, as since S4d, by every bot.
+  flow position, inbox rows and missed replies.
+- **Facts (Q14, recommended split):** what the bot knows about the customer (who they are, their email, name,
+  preferences, anything they said about themselves) is one set, shared by every conversation and, as since S4d, by
+  every bot. The details a flow is collecting (the order number, a pickup date, a return reason) stay in the
+  conversation they were given in, so a new conversation asks for them again.
 - The server mints each conversation's id and keeps a list of who owns which. A client proves who it is with its
-  token and names a conversation; it can only ever reach its own. A token for bot A cannot reach bot B's.
-- A client can list its conversations, start one, close one (`/v1/conversations`), and attach to one: the window's
-  hello, the socket's hello and `POST /v1/messages` take an optional `conversation`. Left out, it is the conversation
+  token and names a conversation; it can only reach its own. A token for bot A cannot reach bot B's.
+- A client can list, start and close conversations (`/v1/conversations`) and attach to one: the window's hello, the
+  socket's hello and `POST /v1/messages` take an optional `conversation`. Left out (or empty), it is the conversation
   the customer has today, so existing clients and stored data work unchanged and nothing migrates.
-- Bounds: at most 20 open conversations per customer per bot (Q4), and at most 64 unfinished messages per customer
-  beside the 32 per conversation the one-process plan set (S11, Q22).
+- Bounds: 20 open conversations per customer per bot (Q4); 64 unfinished messages per customer beside 32 per
+  conversation; one running turn per customer per bot (Q15), so one customer cannot take the bot from others.
 - Unchanged: WhatsApp (one conversation per number), Telegram (one per chat; topics are a later plan, Q8), the
   shared-token login `{bot}/shared/{session}`, the terminal, the test chat.
 
-## 2. Where things stand (read 9 Dec at `b4ceb6d`)
+## 2. Where things stand (read 9 Dec at `071aa71`)
 
-**Identity.** `nsidentity::session_id(bot, sub)` builds `{bot}/web/{sub}` (`identity/src/vocabulary.rs:116-118`) and
-is the only builder of a `web` id outside tests; its doc calls it "the one place that knows how a verified session id
-is shaped". `valid_claim` (`:122-127`) allows `[A-Za-z0-9_.:-]{1,64}`, no `/`; the verifier checks `bot` and `sub`
-with it (`jwt.rs:150`) and so does minting (`issue.rs:57`). So no stored `web` id has more than three parts.
-`Hello { token, session }` (`vocabulary.rs:104-109`) does not deny unknown fields. `Hs256Verifier` ignores `session`
-(`resolvers.rs:14-23`, pinned by `the_jwt_resolver_ignores_a_client_chosen_session`, `:125-133`);
-`SharedTokenResolver` makes `{bot}/shared/{whatever the client named}` with no charset check, `/` included
-(`:60-75`). `Identity { bot, session, trust }` (`:11-18`) has no subject field.
+**Identity.** `nsidentity::session_id(bot, sub)` builds `{bot}/web/{sub}` (`identity/src/vocabulary.rs:116-118`), the
+only builder of a `web` id outside tests. `valid_claim` (`:122-127`) allows `[A-Za-z0-9_.:-]{1,64}`, no `/`; the
+verifier (`jwt.rs:150`) and minting (`issue.rs:57`) apply it, so no stored `web` id has more than three parts.
+`Hello { token, session }` (`vocabulary.rs:105-109`) does not deny unknown fields. `Hs256Verifier` ignores `session`
+(`resolvers.rs:14-28`, pinned at `:124-133`); `SharedTokenResolver` makes `{bot}/shared/{client's name}`, `/`
+allowed (`:50-75`), and is loopback-only (`:78`). `IdentityResolver::loopback_only` defaults to `false`
+(`vocabulary.rs:83-85`). `Denied`'s doc says no variant is told to a caller (`:44-50`).
 
 **Ways in.** Window: parse `Hello` (`channel-http/src/chat.rs:97`), resolve (`:108`), attach (`:119`), `take_in`
-(`:193`). Socket: the same at `channel-tcp/src/listener.rs:280`, `292`, `301`, `355`; a refused hello closes with
-nothing sent. `POST /v1/messages`: `Hello` built from the bearer and `body.session` (`messages.rs:57-60`), resolve
-(`:61`), attach (`:78`), `take_in` (`:84`). `PostMessage` is in `wire.rs:212-224`. Routes: `server.rs:292-316`
-(`OPTIONS` already allows `GET`). Window close code 4001 means "hello not accepted" (`ws.rs:190-192`), and the
-example page reacts to it (`examples/web-chat.html:239-243`); its hello is `{token}` only (`:220`). Reply frames carry
-the full session id (`wire.rs:71-85`), so a client already sees which conversation a reply belongs to.
+(`:199`); its writer ends when the sink is released (`:288-291`). Socket: `channel-tcp/src/listener.rs:281`, `293`,
+`302`, `362`. `POST /v1/messages`: `Hello` from the bearer and `body.session` (`messages.rs:57-60`), resolve (`:61`),
+attach (`:78`), `take_in` (`:84`); a released sink answers `503` (`:124`). `PostMessage`: `wire.rs:213-224`. Routes:
+`server.rs:292-316` (`OPTIONS` allows `GET`, `:297-298`). `[http] listen` is checked only at bind, through the
+resolver given (`server.rs:134-139`, `check_address` `:167-184`). Close 4001 is "hello not accepted"
+(`ws.rs:190-192`); the example page reacts to it (`crates/channel-http/examples/web-chat.html:239-243`), sends
+`{token}` only (`:220`) and draws with `textContent` (`:15`). Reply frames carry the session id (`wire.rs:69-85`).
 
-**Hub.** Sinks and per-session holders are keyed by `SessionId` (`channel-hub/src/hub.rs:28`, `outbound.rs:100`);
-nothing parses the id. `take_in` (`inbox.rs:142-212`) mints `{session}:h:…` or `{session}:c:{client}` ids, so a
-retry is per conversation, and caps a session at `UNFINISHED_CAP = 32` (`:43`, `:186`) through
-`Inbox::unfinished(platform, bot, customer)` (`core/src/traits.rs:842-847`). `channel-hub` depends on `ns-core`
-only.
+**Hub.** Sinks keyed by `SessionId` (`channel-hub/src/hub.rs:29`; `attach`, `outbound.rs:103`; a `SinkHandle`
+removes its own entry on drop, `:78`). `take_in` (`inbox.rs:142-212`) mints `{session}:h:…` or `{session}:c:{client}`
+(`:165-173`, being replaced by the separate injective encoding) and caps a session at `UNFINISHED_CAP = 32` (`:43`)
+by a count then a store (`:182-199`, a `shortcut:`). `channel-hub` depends on `ns-core` only.
 
-**Store.** One SQLite file. Events keyed `(session_id, id)` (`memory-sqlite/src/lib.rs:384-393`); `sessions()`
-lists every session id (`:1820-1838`). Facts are keyed by a scope string. The inbox stores session rows under
-platform `session` with `customer` = the whole session id, and chains, caps and lists undelivered replies by
-`(platform, bot, customer)` (`inbox.rs:69-89`, `UNDELIVERED` `:176-180`, `UNFINISHED` `:184-186`); index
-`inbox_conversation (platform, bot, customer, id)`. The connection is one `tokio::sync::Mutex` (`lib.rs:8`, `13`).
+**Store.** One SQLite file behind one `tokio::sync::Mutex` (`memory-sqlite/src/lib.rs:8`). Events keyed
+`(session_id, id)` with `at` outside the key (`lib.rs:384-393`). Facts keyed by a scope string. Inbox session rows use
+platform `session`, `customer` = the whole session id (`inbox.rs:67-90`, index `inbox_conversation (platform, bot,
+customer, id)`; `TRIM_SESSIONS` `:170`, `UNDELIVERED` `:178`, `UNFINISHED` `:184`; `impl Inbox` `:691`; the query-plan
+check rejects lines starting `SCAN`, `:2353`).
 
-**Engine.** Mailboxes, flow state (`active_flow` from the log, `turn/run.rs:1511-1520`), summaries and pending
-confirmations live in the session's log. Facts are read by `scope_for(session)` (`run.rs:43`, `memory.rs:128`), and a
-flow's filled details are the scope's fact keys (`run.rs:1403-1405`). Recall of "an earlier conversation" reads
-digests by scope (`retrieval.rs:66-108`), but serve writes digests under `global` (`settings/src/config.rs:1873-1879`,
-a `shortcut:`), so serve has no cross-conversation recall today.
+**Engine.** Flow state, summaries and pending confirmations live in the session's log. Facts are read and written
+under `scope_for(session)` (`engine/src/turn/run.rs:43`, `memory.rs:128`). A flow's detail is filled when its fact
+key exists in that scope (`core/src/flow.rs:593-597`, `offer` `:889-902`; read at `run.rs:1304-1311`, `1396-1420`,
+`1500-1506`); a handoff's `forget` forgets in the same scope (`run.rs:1236-1257`). The sample flows' details:
+`customer.email`, `order.number`, `pickup.date`, `return.reason`, `return.resolution`. The facts block always shows
+keys under `pinned_prefixes` (default `["user."]`, `config.example.toml:241`). Serve writes digests under `global`
+(`settings/src/config.rs:1873-1879`, a `shortcut:`), so it has no cross-conversation recall. **Turn slots:** a turn
+takes its bot's permit, then the shard's (`engine/src/dispatch.rs:95-136`, `700-724`); a bot has `[engine]
+serve_worker_slots`, 4 by default (`settings/src/config.rs:1621-1622`, `1641-1643`), the process 16
+(`shard_worker_slots`, `:1629-1630`). One session runs one turn at a time (`dispatch.rs:1`).
 
-**The scope cut.** `factory::fact_scope` drops the first segment: `sales/web/u1` → `web/u1`
-(`app/src/factory.rs:1163-1171`, used by `scope_mapping` `:1150-1161` and by the test chat's `scope_of`,
-`admin/try_chat.rs:329-331`, whose sessions are `{bot}/try/{chat}`, `:323-325`). Its test pins
-`local/shared/a/b` → `shared/a/b` (`factory.rs:2160`), so the cut must not touch shared ids.
-`app/tests/e2e.rs:198-204` keeps its own copy of the old cut.
+**The scope cut.** `nssettings::bots::fact_scope` drops the first segment, `sales/web/u1` → `web/u1`
+(`settings/src/bots.rs:32-40`), re-exported by `app/src/factory.rs:1165` and used by `scope_mapping` (`:1155-1161`)
+and by the test chat's `scope_of` (`crates/admin/src/try_chat.rs:418-420`; sessions `{bot}/try/{chat}`, `:412-414`,
+chat ids `[A-Za-z0-9_-]`, `:384`). Its tests (`factory.rs:2148-2172`) pin `local/shared/a/b` → `shared/a/b`.
+`app/tests/e2e.rs:198-204` and `339-345` keep their own copies of the cut.
 
-**Everything else that reads a session id**, each fine with a 4-part `web` id: `SessionId::masked` hides only a last
-segment that is a phone number or a business-scoped id (`core/src/event.rs:15-31`); the evolution pass filters by
-`{bot}/` prefix (`evolution/src/pass.rs:765-770`, `settings/src/bots.rs:232`, `323`); `write_session_digests` walks
-every session (`evolution/src/consolidate.rs:53-84`); WhatsApp and Telegram build `{bot}/whatsapp/{id}` and
-`{bot}/telegram/{chat}` (`whatsapp.rs:209`, `telegram.rs:297-301`); the terminal `{bot}/cli/{session}`
-(`app/src/cli.rs:138-140`). `ns-app token` (`main.rs:131`, `cli.rs:547`) mints `{bot, sub}`; a token names no
-conversation and does not change.
-
-**Telegram topics.** The adapter reads `message.chat.id` only and sends `{chat_id, text}` (`telegram.rs:216`,
-`282-295`); `message_thread_id` is not read.
+**Everything else that reads a session id**, fine with a 4-part `web` id except `masked`: the evolution prefix
+`{bot}/` (`evolution/src/pass.rs:765`, `settings/src/bots.rs:242`, `333`); `write_session_digests`
+(`evolution/src/consolidate.rs:53`); WhatsApp and Telegram builders (`whatsapp.rs:209`, `telegram.rs:299`); the
+terminal (`app/src/cli.rs:139`). Bot ids are `[A-Za-z0-9_-]` (`settings/src/bots.rs:69`). `SessionId::masked`
+looks only at the last segment (`core/src/event.rs:15-31`), so `sales/web/420777123456/c2` would print whole.
 
 ## 3. Design
 
 ### 3a. Three ids, one session id
 
-The customer is `(bot, sub)` from the token. The conversation is a server-minted id. The channel (`Via`) stays a
-column of the inbox row and never splits a conversation (the one-process plan's M5 rule).
+The customer is `(bot, sub)` from the token; the conversation is a server-minted id; the channel (`Via`) stays a
+column of the inbox row and never splits a conversation (the one-process plan's M5).
 
 - Session id of conversation `c3`: `{bot}/web/{sub}/c3`. The default conversation keeps `{bot}/web/{sub}`.
-  Unambiguous: neither `sub` nor a conversation id can hold `/`.
-- The shape moves to `ns-core`, beside `SessionId`, because the hub, `memory-sqlite` and `app` all need to cut it and
-  `ns-core` is the one crate all three already depend on (Q1). New in `core/src/conversation.rs`:
-  `SessionId::web(bot, sub)`; `SessionId::web_owner(&self) -> Option<&str>`, which is `Some("{bot}/web/{sub}")` for a
-  3-part or 4-part `web` id and `None` for any other (shared, cli, try, whatsapp, telegram, 5 parts);
-  `SessionId::in_conversation(&self, &ConversationId) -> Option<SessionId>`, `Some` only on a 3-part `web` id.
+- The shape moves to `ns-core` (Q1), new `core/src/conversation.rs`: `ConversationId` with `parse(&str) ->
+  Option<Self>` accepting `c[1-9][0-9]{0,18}` only; `SessionId::web(bot, sub)`; `SessionId::web_owner(&self) ->
+  Option<SessionId>`, `Some("{bot}/web/{sub}")` for a 3- or 4-part `web` id, `None` for every other kind and for 5
+  parts; `SessionId::in_conversation(&self, &ConversationId) -> Option<SessionId>`, `Some` only on a 3-part `web` id.
   `nsidentity::session_id` keeps its signature and calls `SessionId::web`.
-- **The owner key** is the customer's default session id, `{bot}/web/{sub}`. It holds the bot, so every registry
-  lookup is per bot by construction.
+- **The owner** is the customer's default session id, `{bot}/web/{sub}`, typed `SessionId`. It holds the bot, so
+  every registry lookup is per bot by construction.
+- **`masked` (S3):** for a 4-part `web` id it masks the `sub` and keeps the conversation: `sales/web/…3456/c2`.
 
-### 3b. Facts carried over
+### 3b. Facts: the customer's and the conversation's (M1, Q14)
 
-`fact_scope(sid)` becomes: take `sid.web_owner()` when `Some`, else the whole id; then drop the first segment.
+Which facts belong where:
+- **The customer's, shared by every conversation and every bot:** who they are (`user.*`, `customer.*`: name, email,
+  phone), preferences, and anything else they told the bot about themselves that no flow asks for as a detail.
+- **The conversation's:** the details a flow of this bot asks for (a role's fact key, `FlowDef::roles` values), unless
+  the key is under `customer.` or `user.`. In the sample flows: `order.number`, `pickup.date`, `return.reason`,
+  `return.resolution`. That is "the order we are talking about" and the inputs of a flow in progress.
 
-- `sales/web/u1/c3` → `web/u1`, the scope every fact of that customer is already stored under. **Nothing to migrate:**
-  the default conversation's scope string is unchanged, and so are the shared, cli, try, whatsapp and telegram ones
-  (all `None` from `web_owner`). Every assertion of `fact_scope_drops_the_bot_segment` and
-  `serve_scopes_facts_by_customer_and_the_terminal_by_global` (`factory.rs:2156-2176`) holds as it is.
-- What this means in a flow: a detail filled in one conversation counts as filled in the others (the flow's offer is
-  the scope's fact keys). That is "facts carried over"; which flow is on, and where, stays per conversation.
+Mechanism, recommended, the smallest that makes a new conversation not reuse an old order number:
+- `fact_scope` gives a 4-part `web` id its whole session id as scope (`sales/web/u1/c3`, unique: conversation ids are
+  per bot, so `web/u1/c3` would merge `sales`'s c3 with `returns`'s). Every other id keeps today's scope, the default
+  conversation's `web/u1` included. **Nothing migrates.**
+- New in core: `nscore::conversation::customer_scope(scope) -> Option<&str>`, `Some("web/u1")` for a scope shaped
+  `{bot}/web/{sub}/{c}`, else `None`; and `CUSTOMER_KEY_PREFIXES = ["customer.", "user."]` (Q16).
+- New in the engine, crate-private: `ConversationFacts`, a wrapper of the `MemoryStore` port that `Engine::new`
+  (`engine/src/turn/mod.rs:87`) puts around `parts.memory`, given the conversation keys of its own flows. On a scope
+  with `customer_scope` `None` it passes everything through, so the default conversation, the terminal, the test
+  chat, WhatsApp and Telegram behave exactly as today. On a conversation scope `S` with customer scope `P`:
+  - `facts(S, prefix)`: `S`'s facts, plus `P`'s whose key is not a conversation key. A default conversation's
+    `order.number` (stored in `P`) is therefore not seen by c3.
+  - `put_fact`, `forget_fact`, `fact_history`: a conversation key goes to `S`, any other key to `P`.
+  - `search_facts`, `search_facts_hybrid`: `S`'s hits, then `P`'s non-conversation hits, cut at `k`. `shortcut:` the
+    two lists are appended, not ranked together; upgrade if a recall eval shows customer facts crowded out.
+  - `purge_facts(S)` (`forget_all`, "forget everything about me"): purges `S` and `P`, as a purge in the default
+    conversation purges `P` today.
+  - Every other method (events, digests, fitness, artifacts) delegates unchanged.
+- No engine call site changes, no new public type, no change to the flow format.
+- Known limits, recorded: the conversation keys are this bot's flows' (a key another bot's flow collects, which this
+  bot's flows do not, is the customer's here); a flow edit can move a key between the two kinds, and values already
+  stored stay where they were written; evolution's fitness counts by `(manifest scope, key)`
+  (`evolution/src/fitness.rs:112`, `160`), so a customer fact shown in a conversation earns no exposure there.
+
+**If the owner picks (a) instead** (every fact customer-wide, as drafted): `fact_scope` cuts through `web_owner`, so
+`sales/web/u1/c3` → `web/u1`; no K8. Then section 1 must say plainly: a new conversation reuses the old one's order
+number, email and every other detail without asking, and the details form is not offered for them.
 
 ### 3c. The registry
-
-A table in `ns.sqlite`, created at open like the inbox:
 
 ```sql
 CREATE TABLE IF NOT EXISTS conversations (
@@ -120,212 +189,241 @@ CREATE TABLE IF NOT EXISTS conversations (
 );
 ```
 
-- **Port** in `core/src/traits.rs`, `Conversations`, implemented by `SqliteStore` in a new
-  `memory-sqlite/src/conversations.rs`:
-  `open(owner, title, now, caps) -> Result<Opened, StoreError>`; `list(owner) -> Result<Vec<ConversationRecord>, _>`;
-  `state(owner, id) -> Result<Option<ConversationState>, _>`; `close(owner, id, now) -> Result<bool, _>`.
-  `Opened` is `New(ConversationRecord) | TooManyOpen { cap } | TooMany { cap }`: an outcome, not an error.
-  Times are passed in; the store reads no clock (as `Inbox`).
-- **Who writes it:** only the `/v1/conversations` routes (3e). The resolver reads it (`state`). The engine, the hub and
-  the pumps never touch it.
-- **Ids are minted without randomness (Q2).** `open` counts and inserts under the one connection lock, so it is
-  atomic: next `seq` = `MAX(seq) + 1` for the owner, closed rows included, id `c{seq}`. An id needs no secrecy: the
-  server builds the session from the token's `sub` and requires the owner's row, so knowing `c4` gives nothing.
-  Per-owner numbers also say nothing about other customers. So `getrandom` stays in `ns-admin` only.
-- **Title and last activity.** The title is the client's, optional, at `open`; no rename and no server-made title in
-  this plan (Q7). Last activity is read, not written: `MAX(at)` of the session's events by the events key, else
-  `created`. `list` returns the default conversation first (it always exists, `conversation: null`), then the open
-  ones, newest activity first.
-- **Closing (Q3).** `close` sets `state = 'closed'`; the row stays, so an id is never reused. The log, its digest and
-  facts stay; the conversation can no longer be attached or written to and leaves the list. Its waiting inbox rows
-  still run (answered into the log); a reply nobody saw stays undelivered and is trimmed after 7 days with the other
-  session rows (`TRIM_SESSIONS`). The default conversation cannot be closed. Deleting a conversation with its log is
-  erasure, which belongs to the customers plan (its C-steps must then also read `{bot}/web/{sub}/` sessions and the
-  registry; its key-range read, `customers-draft.md:388`, needs the `/`..`0` bound below to include them).
+- **Port** `Conversations` in `core/src/traits.rs`, implemented by `SqliteStore` in new
+  `memory-sqlite/src/conversations.rs` (table made in `open()`, `lib.rs:375`): `open(&SessionId, title, now, caps) ->
+  Result<Opened, StoreError>`; `list(&SessionId)`; `state(&SessionId, &ConversationId) ->
+  Result<Option<ConversationState>, _>`; `close(&SessionId, &ConversationId, now) -> Result<bool, _>`. `Opened` is
+  `New(ConversationRecord) | TooManyOpen { cap } | TooMany { cap }`, an outcome. Times passed in.
+- **Writers:** only the `/v1/conversations` routes. The resolver reads `state`. Engine, hub and pumps never touch it.
+- **Ids (Q2):** `open` counts and inserts under the one connection lock: `seq = MAX(seq) + 1` for the owner, closed
+  rows included. No secrecy needed: the session is built from the token's `sub` and requires the owner's row.
+- **Title and activity (Q7):** optional, at `open`, trimmed, at most 100 characters, no control characters (newline
+  included: `400`); no rename. Last activity per conversation is one key read: `SELECT at FROM events WHERE
+  session_id = ? ORDER BY id DESC LIMIT 1`, else `created`. `list` gives the default conversation first (always
+  there, `conversation: null`), then the open ones, newest activity first.
+- **Closing (Q3):** `state = 'closed'`; the row, log, digest and facts stay; the id is never reused. Waiting inbox rows
+  still run, answered into the log; a reply nobody saw is trimmed after 7 days (`TRIM_SESSIONS`). The default
+  conversation cannot be closed. Deletion is erasure, in the customers plan (its reads must then include
+  `{bot}/web/{sub}/` sessions, the conversation fact scopes and the registry).
 
 ### 3d. Attaching to a conversation
 
-`Hello` gains `conversation: Option<String>` (`#[serde(default, skip_serializing_if = "Option::is_none")]`), and
-`PostMessage` gains the same field. The check sits in one place, a resolver:
+`Hello` gains `conversation: Option<String>` (`#[serde(default, skip_serializing_if = "Option::is_none")]`), and so
+does `PostMessage`. **Empty counts as absent** (S9, Q17), as an empty client id (`inbox.rs:165`) and an empty shared
+session do. The check is in one resolver:
 
-- New `nsidentity::ConversationResolver { inner: Arc<dyn IdentityResolver<Hello>>, conversations: Arc<dyn
-  Conversations> }`. With no conversation named it is `inner`, unchanged. With one: resolve `inner` with the field
-  cleared; require `Trust::Verified` and `web_owner() == session` (a default web id); require the id to pass
-  `valid_claim`; require `state(owner, id) == Some(Open)`; then return the identity with `session =
-  owner.in_conversation(id)`. `loopback_only()` and `describe()` delegate.
-- `Hs256Verifier` and `SharedTokenResolver` refuse a hello that names a conversation (`Denied::NoConversations`),
-  so a server without the registry never silently puts a client in the default conversation (hazard 2). The shared
-  login stays as it is (Q12).
-- New `Denied::UnknownConversation`. The ingresses answer it apart from the flat refusal, because the token was
-  genuine and the client must learn to drop the id, not refresh the token (Q6): `POST` 404, window close code 4004,
-  socket one line `{"code":404,"error":"no such conversation"}` then close. Every other `Denied` keeps today's flat
-  refusal.
-- In serve, the wrapper goes around `ServeAuth` after the store opens (`serve.rs:112-116` makes the auth before the
-  store, `:120`), so B3's swaps still apply underneath and the bind-time loopback check is unchanged.
+- New `nsidentity::ConversationResolver { inner, conversations }`. No conversation named: exactly `inner`. Named:
+  resolve `inner` with the field cleared; require `Trust::Verified` and a default `web` id; `ConversationId::parse`;
+  `state(owner, id) == Some(Open)`; return the identity with `session = owner.in_conversation(id)`.
+  `loopback_only()` and `describe()` delegate (M3: tested, K4).
+- `Hs256Verifier` and `SharedTokenResolver` refuse a hello naming a conversation (`Denied::NoConversations`), so a
+  server without the registry never silently uses the default (hazard 2). The shared login stays as it is (Q12).
+- New `Denied::UnknownConversation`, told apart from the flat refusal because the token was genuine (Q6): `POST`
+  404, window close 4004, socket one line `{"code":404,"error":"no such conversation"}` then close. Every other
+  `Denied` keeps the flat refusal. `Denied`'s doc (`vocabulary.rs:44-50`) says this variant is the one exception
+  and comes only after the token was verified.
+- In serve the wrapper goes around `ServeAuth` after the store opens (`serve.rs:112-116` makes the auth,
+  `:120-123` the store) and is what both binds get (`:261`, `:279`); B3's swaps still apply underneath.
 
-### 3e. List, start, close: HTTP only
-
-On `[http]`, with the bearer token (Q5):
+### 3e. List, start, close: HTTP only (Q5)
 
 | Request | Answer |
 |---|---|
 | `GET /v1/conversations` | `200 {"conversations":[{"conversation":null,"session":"acme/web/u1","title":null,"created":null,"last_activity":…,"state":"open"}, {"conversation":"c2",…}]}` |
-| `POST /v1/conversations` body `{"title"?: string}` | `201` the new record; `409 {"error":…,"cap":20}` at a cap; `400` title over 100 characters |
+| `POST /v1/conversations` body `{"title"?: string}` | `201` the record; `409 {"error":…,"cap":20}` at a cap; `400` a bad title |
 | `POST /v1/conversations/{id}/close` | `204`; `404` unknown, closed or the default |
 
 - The handler resolves `Hello { token, session: None, conversation: None }`, requires `Trust::Verified` and a default
-  `web` id (else `403`: the shared login has no conversations), and calls the port with that id as owner. A token
-  refused is a flat `401`, as today.
-- The port reaches `channel-http` through a new `HttpChannel::bind_with(hub, cfg, resolver, platforms,
-  conversations: Option<Arc<dyn Conversations>>)`; `bind_on` stays and passes `None`, so none of its callers
-  changes. With `None` the three routes are `404`.
-- A close also ends the windows and sockets holding that session: new `Hub::release_session(&SessionId) -> usize`
-  drops its sinks, so each writer ends and its connection closes (Q13). A reconnect is refused with 4004.
-- A socket-only client (no `[http]`) can attach to a conversation but not start one (Q5).
+  `web` id (else `403`), then `hub.sender_for(bot)` (`channel-hub/src/queues.rs:60`; `None`: `503`, so a removed
+  bot whose resolver swap failed gets no new rows). A refused token is a flat `401`.
+- The port reaches `channel-http` through `HttpChannel::bind_with(hub, cfg, resolver, platforms, conversations:
+  Option<Arc<dyn Conversations>>)`; `bind_on` (`server.rs:128`) passes `None`, so no caller changes. `None`: `404`.
+- **Closing releases the session (Q13).** New `Hub::release_session(&SessionId) -> usize` drops its sinks (each
+  writer ends, its connection closes) and records the session in the hub's released set, under the sinks lock.
+- **Closing races (S4).** A hello resolved just before the close, or a `POST` resolved before it, must not reach the
+  closed conversation. So, under the same lock: `attach` of a released session inserts no sink and returns a
+  receiver already ended (the window closes at once; its reconnect gets 4004); `take_in` of a released session is
+  refused, new `TakeInError::Released`, told as `404` / 4004 / the 404 line. A `POST` whose message was stored and
+  whose sink is then released answers `409 {"message_id":…,"error":"the conversation was closed; the message is
+  stored and answered into its log"}`, not `503` (Q19). `shortcut:` the set lives as long as the process (a few
+  bytes per close); after a restart the registry refuses at the hello. Upgrade if closes ever number in millions.
+- A socket-only client (no `[http]`) can attach to a conversation but not start one.
 
 ### 3f. Limits
 
-- **Conversations:** at most 20 open and 200 in all per owner (Q4), enforced inside `open`'s lock. Constants in
-  `channel-http`, passed in as `ConversationCaps`, so the store holds no policy.
-- **Unfinished messages per customer:** at most 64 across the default and every conversation of one owner, checked in
-  `take_in` after the per-session 32. New port method `Inbox::unfinished_under(platform, bot, owner)`: rows where
-  `customer = owner` or `customer >= owner || '/' AND customer < owner || '0'` (`/` is 0x2F, `0` is 0x30), so the
-  `inbox_conversation` index serves it as a range and `_` in a `sub` is never a wildcard. Applied only when
-  `web_owner()` is `Some`; a shared id is client-named and may hold `/`, so it keeps the per-session cap alone. New
-  `TakeInError::CustomerBusy`, told as 429 with its own sentence. Same count-then-store shortcut as D3's cap.
+- **Conversations (Q4):** at most 20 open per owner, checked inside `open`'s lock; a total of 10 000 as a sanity
+  bound only. Constants in `channel-http`, passed as `ConversationCaps`.
+- **Unfinished messages (S5, Q18):** at most 32 per session and 64 per owner, both counted and the row inserted in
+  one transaction under the connection lock: new `Inbox::receive_capped(message, now, SessionCaps) ->
+  Received::{Stored, Duplicate, SessionFull, OwnerFull}`, called by `take_in` instead of `unfinished` then
+  `receive`. This ends D3's count-then-store shortcut (`inbox.rs:182-185`), so both caps hold under concurrency.
+  The owner count applies only when `web_owner()` is `Some` (a shared id is client-named, may hold `/`, and keeps
+  the session cap alone). New `TakeInError::CustomerBusy`, `429` with its own sentence.
+- **The owner count's SQL (S6):** one index range plus an exact filter: `platform = 'session' AND bot = ?b AND
+  customer >= ?o AND customer < ?o || '0' AND (customer = ?o OR substr(customer, length(?o) + 1, 1) = '/')`. `/` is
+  0x2F, `0` 0x30, so `u1.x`, `u1-x`, `u1x` fall outside; `_` is never a wildcard. K3a asserts the plan line names
+  `customer>? AND customer<?`.
+- **Running turns (M2, Q15):** one per owner per bot. In `Dispatcher`: before the bot permit, a turn of a session
+  with `web_owner()` `Some` takes its owner's permit (one semaphore per owner, made on demand, dropped when idle).
+  Order owner, then bot, then shard: nothing holding a bot permit waits for an owner permit, so no cycle. Other
+  sessions are untouched. Turns of a customer's other conversations wait in their mailboxes; nothing is refused.
 
 ### 3g. The one-process plan's Part D
 
-- **D2 session rows:** `customer` is the whole session id, so each conversation is its own inbox conversation. No
-  change.
-- **D3 `take_in` and the cap:** 32 per conversation unchanged; the per-customer 64 is added (3f).
-- **D4 retry:** a client `message_id` is stored as `{session}:c:{id}`, so a retry must name the same conversation; the
-  same id in two conversations is two messages, as for two customers. No change.
-- **D6 missed replies:** `undelivered(session, bot, session id)` is per conversation; attaching to `c2` replays only
-  `c2`'s. A closed conversation's are never replayed (3c).
+- **D2 rows:** `customer` is the whole session id, so each conversation is its own inbox conversation. No change.
+- **D3 cap:** replaced by `receive_capped` (3f); the per-session 32 and its `Busy` answer are unchanged.
+- **D4 retry:** a retried client `message_id` must name the same conversation; the same id in two conversations is
+  two messages. The id encoding itself is the separate fix (section 0).
+- **D6 missed replies:** read by exact session; attaching to `c2` replays only `c2`'s; a closed one's never.
 - **B-steps:** a removed bot's registry rows stay; re-added, its customers' conversations are there again.
 
 ### 3h. Telegram topics (Q8)
 
-Mapping a private-chat topic onto a conversation would take: reading `message_thread_id` (and the "is a topic"
-flag) in the update; the session `{bot}/telegram/{chat}/{thread}`; the scope cut extended to `telegram` so facts
-stay per chat; the inbox `customer` becoming `{chat}/{thread}`, or rows of two topics chain as one conversation and
-one is given up as `Overtaken` (the M5 failure); `ReplyTo` carrying the thread so `sendMessage` gets
-`message_thread_id`; the general topic as the default conversation. No registry: Telegram mints and owns the topic
-ids. That is the platform adapter, the inbox key and the reply path, none of which this plan touches, and the
-Telegram plan's manual check is still open. **Recommended: a later plan**, after that check.
+A private-chat topic as a conversation needs `message_thread_id` read (`telegram.rs:282` reads `chat.id` only), the
+session `{bot}/telegram/{chat}/{thread}`, the scope cut extended to `telegram`, the inbox `customer` `{chat}/{thread}`
+(else two topics chain as one and one is `Overtaken`, the M5 failure), `ReplyTo` carrying the thread for
+`sendMessage` (`:216`), and the general topic as the default. No registry. That is the adapter, the inbox key and the
+reply path, none of which this plan touches. **Recommended: a later plan**, after the Telegram manual check.
 
 ## 4. Hazards
 
-1. **A wrong scope cut leaks or loses facts.** The cut is only for `web` ids of 3 or 4 parts. Tests: every id kind
-   of `fact_scope_drops_the_bot_segment` unchanged; `sales/web/u1/c2` → `web/u1`; `x/web/u1/c2/d` (5 parts) is its
-   own scope; `local/shared/a/b` unchanged.
-2. **Silently in the default conversation.** A hello naming a conversation where no registry is wired is refused,
-   never treated as the default (3d). Test in `identity`.
-3. **One customer's turns at once.** Several conversations of one customer can run turns in parallel (today only
-   across bots). Two of them writing the same fact key: the later write wins, as across bots since S4d; a flow in one
-   conversation may find a detail changed by another. Recorded, not changed.
-4. **One customer holds more turn slots.** Today one customer is one session per bot, so one running turn. With 20
-   open conversations they can hold up to 20 of the shard's slots (`ShardSlots`, `engine/src/dispatch.rs:118`).
-   Bounded by the open cap; a per-customer running-turn limit is not in this plan (Q4).
-5. **Messages to a conversation being closed.** A message stored before the close runs and is answered into the log;
-   one sent after the release is refused at the next hello. Test: close with a waiting row; it runs, nothing is sent.
+1. **A wrong scope cut leaks or loses facts.** Only 4-part `web` ids change scope. Tests: every id of
+   `fact_scope_drops_the_bot_segment` unchanged; `sales/web/u1/c2` is its own scope (Q14 b) or `web/u1` (a); 5 parts
+   stay apart; `local/shared/a/b` unchanged; `sales/…/c3` and `returns/…/c3` never share conversation facts.
+2. **Silently in the default conversation.** A hello naming a conversation where no registry is wired is refused.
+3. **One customer's turns at once.** With Q15 a customer runs one turn per bot, as today. Across bots, two turns may
+   write one customer key; the later wins, as since S4d. With Q14 (b) conversation keys never collide.
+4. **One customer takes the bot (M2).** Without Q15: four busy conversations hold all 4 of the bot's
+   `serve_worker_slots`, and the 64-message cap keeps them busy for minutes; every other customer of that bot waits.
+   No token can do that today. Q15's limit makes it one slot; lowering the open cap does not help, because the
+   default conversation always exists (3 open plus the default is already 4).
+5. **Closing races (S4).** Tests (K5b): close with a waiting row, it runs and nothing is sent; a hello resolved before
+   the close and attached after gets no sink; a `POST` resolved before and taken in after gets `404`; a stored `POST`
+   whose sink is released gets `409` with its id.
 6. **Id reuse.** Never: closed rows stay and `seq` counts them. Test: open, close, open gives `c2`.
-7. **Release and a window's own drop.** `release_session` removes the session's sinks; a `SinkHandle` dropped later
-   must find nothing and do nothing. Test in `channel-hub`.
-8. **Old clients and stored data.** No hello, body or frame field is required; every existing test of the wire,
-   which never sends `conversation`, must pass unchanged.
+7. **Release and a window's own drop.** A `SinkHandle` dropped after `release_session` finds nothing. Test in hub.
+8. **Old clients and stored data.** No field is required; every existing wire test passes unchanged.
+9. **The loopback rule (M3).** A wrapper that does not delegate `loopback_only` compiles and passes every other test,
+   then lets the shared token bind a public `[http]` address. Tested in K4 and in K6b as serve builds it.
+10. **Stale details under (a).** If the owner picks (a), the bot acts on the old conversation's order. Not a bug then,
+    a choice; section 1 must say it.
 
 ## 5. Steps
 
-After D5 and D6 land (they edit `chat.rs`, `listener.rs` and `serve.rs`). Each step one commit, `node
-scripts/verify.mjs` green, a progress row, the index row the same day.
+Each step one commit, `node scripts/verify.mjs` green, a progress row, the index row the same day.
+**Waiting for the one-process plan's C4:** K6a, K6b and K7 (C1b-C4 edit `crates/admin`, `app/src/serve.rs`, the
+factory and `connecting-clients.md`; these three steps rebase on C4, not the reverse). K4's `app` lines are test
+setup only; if a C-step is open on those files when K4 lands, K4 goes after it. Every other step is library-only.
+K3b rebases on the separate message-id fix in `Hub::take_in`.
 
 | Step | Crates | What, and the tests |
 |---|---|---|
-| K1 | `core`, `identity` | `ConversationId`, `ConversationRecord`, `ConversationState`, `Opened`, `ConversationCaps`, the `Conversations` port (no implementor yet), `SessionId::web`, `web_owner`, `in_conversation`; `nsidentity::session_id` calls `SessionId::web`. Tests: `web` then `in_conversation` round-trips to `web_owner`; `in_conversation` is `None` on a 4-part, shared, cli, try, whatsapp or telegram id; `web_owner` is `None` for 5 parts and for every non-web kind |
-| K2 | `memory-sqlite` | The `conversations` table and `impl Conversations for SqliteStore`. Tests: ids `c1`, `c2` per owner and independent across owners and bots; the open cap and the total cap give `TooManyOpen`/`TooMany` and store nothing; closed is not listed and `state` says `Closed`; no reuse after a close (hazard 6); `list` puts the default first, then by last activity read from events; the table survives a reopen; the statements are `SEARCH`, not `SCAN` (query plan) |
-| K3a | `core`, `memory-sqlite`, `channel-hub` (test), `channel-http` (tests) | `Inbox::unfinished_under`. The four test doubles (`channel-http/tests/wire.rs:629`, `:1828`, `channel-hub/src/inbox/tests.rs:103`, `channel-http/src/pump.rs:398`) gain the method; no assertion changes. Tests: counts the default and its conversations, not `{owner}x` nor `{owner}_` lookalikes, not another bot's; the query is a `SEARCH` |
-| K3b | `channel-hub`, `channel-http`, `channel-tcp` | The per-customer cap in `take_in`, `TakeInError::CustomerBusy` and its three ingress arms and wire sentence; `Hub::release_session`. Tests: the 65th unfinished message over two conversations is refused and nothing is stored, the per-session 32 still applies first; a shared session is not counted by prefix; hazard 7 |
-| K4 | `identity`, setup lines in `channel-http`, `app` | `Hello.conversation`, `ConversationResolver`, `Denied::UnknownConversation`, `Denied::NoConversations`. The 11 `Hello { … }` literals gain `conversation: None` (section 6). Tests (with a fake port): an open conversation resolves to `{bot}/web/{sub}/{c}`; closed, unknown, another owner's, another bot's (`acme` token naming `billing`'s), a `/` or 65 characters each `UnknownConversation`; a shared token naming one is refused; no conversation is `inner` exactly; hazard 2 |
-| K5a | `channel-http`, `channel-tcp` | Attach: window and socket hellos and the `POST` body carry `conversation`; `UnknownConversation` answered apart (404, 4004, one line). Tests, both crates: two conversations of one token are two sessions with their own replies; a reply in one reaches no window of the other; unknown gets its own refusal and a bad token still the flat one; a retried `message_id` is per conversation |
-| K5b | `channel-http` | `bind_with`, the three `/v1/conversations` routes, the caps, the close releasing the session. Tests: list, start, close, list again; `401` with no token, `403` under the shared token, `404` with no registry; `409` at the cap; a window on a closed conversation is closed and its reconnect gets 4004 |
-| K6a | `app` (`factory.rs`) | `fact_scope` through `web_owner`. New test: `sales/web/u1/c2` and `returns/web/u1` read one fact set; 5 parts stay apart. May run any time after K1 |
-| K6b | `app` (`serve.rs`) | The wrapper around `ServeAuth` after the store opens, `bind_with` with the store. Tests (e2e, with the real store): a fact told in `c1` is used in `c2` and in the default; the registry survives a restart; a conversation message stored before a crash is answered after it, in its own conversation |
-| K7 | docs, examples | `connecting-clients.md` (conversations, the routes, the hello field, 4004, the caps, the scope); `web-chat.html` gains a picker (list, new, switch, close); `desktop-client.py --conversation`; the plans index |
+| K1 | `core`, `identity` | `ConversationId` (with `parse`), `ConversationRecord`, `ConversationState`, `Opened`, `ConversationCaps`, port `Conversations` (no implementor), `SessionId::web`, `web_owner`, `in_conversation`, `customer_scope`, `CUSTOMER_KEY_PREFIXES`; `masked` for 4-part web ids (S3); `nsidentity::session_id` calls `SessionId::web`. Tests: round trip `web` → `in_conversation` → `web_owner`; `in_conversation` `None` on 4-part, shared, cli, try, whatsapp, telegram; `web_owner` `None` for 5 parts and non-web; `parse` refuses `c0`, `c01`, `C1`, `c1/x`, `""`, 20 digits; `sales/web/420777123456/c2` masks as `sales/web/…3456/c2` |
+| K2 | `memory-sqlite` (`lib.rs`, new `conversations.rs`) | The table and `impl Conversations`. Tests: `c1`, `c2` per owner, independent across owners and bots; the open cap gives `TooManyOpen` and stores nothing; closed is not listed, `state` says `Closed`; no reuse (hazard 6); `list` order with last activity from one key read; survives a reopen; statements are `SEARCH` |
+| K3a | `core`, `memory-sqlite`, `channel-hub` (tests), `channel-http` (tests) | `Inbox::receive_capped`, `SessionCaps`, `Received` (3f). The five doubles gain it, setup only: `channel-http/tests/wire.rs:629`, `:1833`, `channel-hub/src/inbox/tests.rs:103`, `channel-hub/src/missed/tests.rs:51`, `channel-http/src/pump.rs:398`. Tests: both caps refuse and store nothing; the owner count includes the default and its conversations, not `{owner}x`, `{owner}.x`, `{owner}_` nor another bot's; two tasks racing past either cap store exactly the cap; a duplicate id is `Duplicate`; the plan line names `customer>? AND customer<?` |
+| K3b | `channel-hub`, `channel-http`, `channel-tcp` | `take_in` through `receive_capped`; `TakeInError::CustomerBusy`, its three ingress arms and sentence. Tests (S1): default, c1, c2 at 32 + 32 + 1 asserts `CustomerBusy`; the 33rd in one session is still `Busy`; a shared session is never counted by prefix |
+| K4 | `identity`, setup lines in `channel-http`, `app` | `Hello.conversation`, `ConversationResolver`, `Denied::UnknownConversation`, `Denied::NoConversations`, the `Denied` doc. The 10 `Hello { … }` test literals (section 6) and `messages.rs:57` gain `conversation: None`. Tests (fake port): open resolves to `{bot}/web/{sub}/{c}`; closed, unknown, another bot's (`acme` token naming `billing`'s) and malformed ids are `UnknownConversation`; another owner's `c4` while the token's own owner has no `c4` (so it proves the owner check); `""` is the default (S9); the shared resolver refuses a named one; no conversation is `inner` exactly; **over a loopback-only inner the wrapper is loopback-only with the same `describe()`, and over a verifying one it is not (M3)** |
+| K5a | `channel-http`, `channel-tcp` | Window and socket hellos and the `POST` body carry `conversation`; `UnknownConversation` answered apart. Tests, both crates: two conversations of one token are two sessions with their own replies; a reply in one reaches no window of the other; unknown gets its own refusal, a bad token the flat one; a retried `message_id` is per conversation |
+| K5b | `channel-hub`, `channel-http` | `Hub::release_session` and the released set; `TakeInError::Released`; `bind_with`; the three routes, the caps, title rules, the `sender_for` check, the released-`POST` `409`. Tests: list, start, close, list; `401` no token, `403` shared token, `404` no registry, `503` no queue; `409` at the cap; `400` a title with a newline; a window on a closed conversation is closed and its reconnect gets 4004; hazards 5 and 7 |
+| K8 | `engine` | `ConversationFacts` around the store in `Engine::new` (Q14 b; dropped if a). Tests with a two-flow set and the testkit store: in c2 the flow asks for `order.number` given in c1 and offers its form, but not `customer.email`; c1 keeps its `order.number` after c2 stores another; a default conversation's `order.number` is not in c3; a key no flow names, told in c1, is shown in c2; a handoff `forget` in c2 leaves c1's value; `forget_all` in c2 purges both scopes; the default conversation's reads and writes are byte-for-byte today's |
+| K9 | `engine` (`dispatch.rs`) | The per-owner turn permit (Q15). Tests: two conversations of one customer with 4 slots run one turn at a time; a second customer's turn runs beside them; a shared or WhatsApp session is not limited; the existing dispatch tests pass unchanged |
+| K6a | `settings` (`bots.rs`), `app` (`factory.rs` tests) | `fact_scope` for a 4-part web id (Q14). Tests through `scope_mapping(true)` (S8): `sales/web/u1/c2` maps as 3b says, the default and `returns/web/u1` keep `web/u1`; with the real store, the S4d sharing test's twin for conversations. After C4 |
+| K6b | `app` (`serve.rs`) | The wrapper around `ServeAuth` after the store opens; `bind_with` with the store. Tests: **`shared_auth_on_a_public_http_address_is_refused_at_bind_with_no_web_bot` rerun with the wrapped resolver built as serve builds it (M3)**; e2e: the registry survives a restart; a conversation message stored before a crash is answered after it, in its own conversation. After C4 |
+| K7 | docs, examples | `connecting-clients.md` (routes, hello field, 4004, 409, caps, which facts carry over); `crates/channel-http/examples/web-chat.html` picker (list, new, switch, close; titles via `textContent`); `desktop-client.py --conversation`; the index. After C4 |
 
-Order and parallel work: K1 first. Then K2, K3a, K4 and K6a in parallel (K2 and K3a touch different files of
-`memory-sqlite`; K3a and K4 both add test setup in `channel-http`, so land one before the other's rebase). K3b after
-K3a. K5a after K4 and K3b. K5b after K2 and K5a. K6b after K5b. K7 last. About 45 new tests.
+Order: K1 first. Then K2, K3a, K4, K8 and K9 in parallel (K3a and K4 both add test setup in `channel-http`: land one
+before the other's rebase). K3b after K3a. K5a after K4 and K3b. K5b after K2 and K5a. After C4: K6a (after K1 and
+K8), K6b (after K5b), K7 last. About 60 new tests.
 
 ## 6. New public items, dependencies, test changes
 
-- **New public items** (Q10): in `ns-core`: `ConversationId`, `ConversationRecord`, `ConversationState`, `Opened`,
-  `ConversationCaps`, trait `Conversations`, `SessionId::web`, `SessionId::web_owner`, `SessionId::in_conversation`,
-  `Inbox::unfinished_under`. In `ns-identity`: `Hello.conversation`, `ConversationResolver`,
-  `Denied::UnknownConversation`, `Denied::NoConversations`. In `ns-channel-hub`: `Hub::release_session`,
-  `TakeInError::CustomerBusy`. In `ns-channel-http`: `HttpChannel::bind_with`, the path constant
-  `CONVERSATIONS_PATH`. `ConversationRecord` avoids the name of `nschannel_http::Conversation` (`platform.rs:72`, a
-  platform return address).
-- **New dependencies:** none. No crate gains a workspace or third-party dependency.
-- **Existing test assertions that change: none.** Setup lines that change (owner to confirm they are setup only):
-  the `Hello { … }` literals at `identity/src/resolvers.rs:108`, `127`, `139`, `153`, `168`,
-  `app/src/serve/auth.rs:162`, `176`, `app/src/factory.rs:1492`, `1533`, `app/src/serve/runtimes/tests.rs:47` (and
-  the one production literal, `channel-http/src/messages.rs:57`); the four `impl Inbox` test doubles in K3a.
-  `app/tests/e2e.rs:198-204` keeps its own copy of the old cut, which is right for the ids it uses; the new e2e tests
-  use `SessionId::web_owner`. If any assertion turns out to need a change, the step stops and asks.
+- **New public items** (Q10): `ns-core`: `ConversationId`, `ConversationRecord`, `ConversationState`, `Opened`,
+  `ConversationCaps`, trait `Conversations`, `SessionId::web`, `web_owner`, `in_conversation`,
+  `conversation::customer_scope`, `CUSTOMER_KEY_PREFIXES`, `Inbox::receive_capped`, `SessionCaps`, `Received`.
+  `ns-identity`: `Hello.conversation`, `ConversationResolver`, `Denied::UnknownConversation`,
+  `Denied::NoConversations`. `ns-channel-hub`: `Hub::release_session`, `TakeInError::CustomerBusy`,
+  `TakeInError::Released`. `ns-channel-http`: `HttpChannel::bind_with`, `CONVERSATIONS_PATH`. The engine's
+  `ConversationFacts` and owner permits are crate-private. `ConversationRecord` avoids the name of
+  `nschannel_http::Conversation` (`platform.rs:72`).
+- **New dependencies:** none.
+- **Existing test assertions that change: none.** Setup lines that change (owner to confirm they are setup only): the
+  `Hello { … }` literals at `identity/src/resolvers.rs:108`, `127`, `139`, `153`, `168`, `app/src/serve/auth.rs:162`,
+  `176`, `app/src/factory.rs:1486`, `1527`, `app/src/serve/runtimes/tests.rs:47`; the five `impl Inbox` doubles
+  (K3a). `app/tests/e2e.rs:198-204` and `339-345` keep their copies of the old cut, right for the ids they use. If
+  any assertion turns out to need a change, the step stops and asks.
 
 ## 7. Questions for the owner
 
-- **Q1. Where the session-id shape lives.** **Recommended: `ns-core`, as methods on `SessionId`** (3a), with
-  `nsidentity::session_id` delegating: one place, no new dependency. Alternative: keep it in `ns-identity` and add
-  `ns-identity` as a dependency of `ns-channel-hub` (for the per-customer cap), leaving `memory-sqlite` unaware.
-- **Q2. How ids are minted.** **Recommended: `c1`, `c2`, … per customer and bot, never reused**, no randomness;
-  ownership is checked, not hidden. Alternative: 128 random bits per id, which adds `getrandom` to `memory-sqlite`
-  and makes ids long, for no gain in access control.
-- **Q3. Close, not delete.** **Recommended: close keeps the log, facts and registry row; deletion is erasure, in the
-  customers plan.** Alternative: a `DELETE` that also removes the conversation's events, FTS rows, digest and inbox
-  rows now (the customers plan's erase transaction, built early for one session).
-- **Q4. The numbers.** **Recommended: 20 open and 200 in all per customer per bot; 64 unfinished messages per
-  customer; no per-customer running-turn limit** (hazard 4). Alternative: count closed conversations against no cap
-  (unbounded rows), or add a running-turn limit per customer in the dispatcher (engine change, its own step).
-- **Q5. Where list, start and close are.** **Recommended: HTTP only (`/v1/conversations`); hellos only attach.**
-  Alternative: `"conversation":"new"` in a hello, which needs a first frame telling the client the minted id, a new
-  frame on both wires.
+None answered yet. Q4, Q7, Q10, Q12 and Q13 are updated by the review; Q14-Q19 are new.
+
+- **Q1. Where the session-id shape lives.** **Recommended: `ns-core`, as methods on `SessionId`**, `nsidentity`
+  delegating. Alternative: keep it in `ns-identity` and add it as a dependency of `ns-channel-hub`.
+- **Q2. How ids are minted.** **Recommended: `c1`, `c2`, … per customer and bot, never reused**, ownership checked.
+  Alternative: 128 random bits, adding `getrandom` to `memory-sqlite`, for no gain in access control.
+- **Q3. Close, not delete.** **Recommended: close keeps log, facts and row; deletion is erasure, in the customers
+  plan.** Alternative: a `DELETE` removing the conversation's events, FTS rows, digest, facts and inbox rows now.
+- **Q4. The numbers (S7).** **Recommended: 20 open conversations per customer per bot; closed ones do not count; a
+  total of 10 000 as a sanity bound; 64 unfinished messages per customer.** The draft's "200 in all" would lock out
+  for good a customer who opens one conversation per issue, since closed rows are never deleted. Alternative: cap
+  the total too and allow deleting closed rows past N.
+- **Q5. Where list, start and close are.** **Recommended: HTTP only; hellos only attach.** Alternative:
+  `"conversation":"new"` in a hello, which needs a new frame on both wires to tell the minted id.
 - **Q6. Refusing an unknown or closed conversation.** **Recommended: its own answer (404, close 4004, one socket
-  line)**, since the token was genuine and says nothing an attacker could use. Alternative: the flat refusal every
-  other failure gets, so the client cannot tell a dead conversation from a dead token.
-- **Q7. Titles.** **Recommended: optional, set by the client at start, at most 100 characters, no rename; last
-  activity read from the log.** Alternative: a rename route, or a title the server writes from the first message.
-- **Q8. Telegram topics.** **Recommended: a later plan** (3h). Alternative: add it here as K8, touching the Telegram
-  adapter, the inbox key and the reply path.
-- **Q9. Recall of earlier conversations.** Serve writes digests under `global` and never reads them (2), so a new
-  conversation gets the customer's facts but not "what we talked about in c1". **Recommended: a later plan** that
-  passes `scope_for` to `write_session_digests`; it changes recall for every serve customer and across bots.
-  Alternative: add it here as one step in `evolution`, `settings` and `app`.
-- **Q10. The public items** of section 6. **Recommended: yes.**
-- **Q11. Conversations are per bot.** A customer's list with `sales` does not show their conversations with
-  `returns`; facts are shared anyway. **Recommended: yes**, it follows from every session starting with its bot.
+  line)**, only after the token was verified. Alternative: the flat refusal, so a client cannot tell a dead
+  conversation from a dead token.
+- **Q7. Titles.** **Recommended: optional, set at start, at most 100 characters, no control characters or newlines,
+  no rename; last activity read from the log.** Alternative: a rename route, or a title the server writes.
+- **Q8. Telegram topics.** **Recommended: a later plan** (3h). Alternative: a K10 here.
+- **Q9. Recall of earlier conversations** ("what we talked about in c1"). Serve writes digests under `global`.
+  **Recommended: a later plan** passing `scope_for` to `write_session_digests`. Alternative: one step here.
+- **Q10. The public items** of section 6 (now with `receive_capped`, `customer_scope`, `Released`). **Recommended:
+  yes.**
+- **Q11. Conversations are per bot.** `sales`'s list does not show `returns`'s. **Recommended: yes.**
 - **Q12. The shared-token login and conversations.** **Recommended: a hello naming a conversation is refused** under
-  the shared token. Alternative: ignore the field, as `session` is ignored under a verified token.
-- **Q13. Closing ends the windows on it.** **Recommended: yes**, through `Hub::release_session`. Alternative: open
-  windows keep talking until they disconnect, and the check happens at the next hello only.
+  the shared token. Consequence: conversations cannot be tried on a loopback development setup with the shared
+  login, the K7 picker included; trying them needs a JWT (`ns-app token`). Alternative: ignore the field there.
+- **Q13. Closing ends the windows on it**, and a hello or `POST` racing the close is refused (3e). **Recommended:
+  yes.** Alternative: windows keep talking until they disconnect; the check is at the next hello only.
+- **Q14. Which facts carry over to a new conversation (M1).** **Recommended (b): the customer's facts carry over;
+  the details a flow collects stay in their conversation** (3b), through an engine-private wrapper, no format change.
+  *Example of (b):* Jana asked about order 1001 in conversation 1. A week later she opens conversation 2: "I want to
+  return something." The bot greets her by name, knows her email, and asks "Which order is it?"; back in
+  conversation 1, order 1001 is still the one being discussed. Alternative **(a), as drafted: every fact carries
+  over**, no engine step. *Example of (a):* in conversation 2 the bot already has order 1001 filled and starts the
+  return for it without asking; if she meant order 1002 she has to notice and correct it. (The review's own option,
+  keying on the flows' `write_scope`, cannot work: section 0.)
+- **Q15. One running turn per customer per bot (M2).** **Recommended: yes**, a permit per customer in the dispatcher
+  (K9), so a customer holds at most one of the bot's 4 `serve_worker_slots` as today, and their other conversations
+  wait their turn. Alternative: no limit, accepting that one customer with four busy conversations stalls everyone
+  else on that bot for minutes (a lower open cap does not help: the default conversation always exists).
+- **Q16. What counts as "about the customer" among a flow's details.** **Recommended: keys starting `customer.` or
+  `user.`, as a constant in core** with a `shortcut:` comment (upgrade to a `[memory]` key when a company names
+  them otherwise). Alternative: a `[memory] customer_keys` setting now.
+- **Q17. `"conversation": ""`.** **Recommended: the same as leaving it out** (the default conversation), as every
+  other optional field. Alternative: refuse it as an unknown conversation.
+- **Q18. Both message caps in one store call (S5).** **Recommended: `Inbox::receive_capped`, counting and inserting
+  in one transaction**; it replaces D3's count-then-store shortcut, so 32 and 64 hold under concurrent requests.
+  Alternative: keep count-then-store and state the real bound (up to `max_connections` over the cap).
+- **Q19. A `POST` stored just before its conversation was closed.** **Recommended: `409` with the stored
+  `message_id`** and a sentence that it will be answered into the log. Alternative: today's `503`, which tells the
+  client to retry a message already stored.
 
 ## 8. Not verified
 
-- No build or test was run; sizes and the "about 45 tests" are estimates.
-- Telegram's private-chat topics (`message_thread_id` in private chats, the bot setting `has_topics_enabled`): taken
-  from the owner's note, not checked against the Bot API documentation.
-- That `list`'s `MAX(at)` per conversation stays cheap for a customer with long logs: it reads each session's events
-  by key. K2's query-plan test checks the plan, not the time.
-- That releasing a session's sinks closes a window cleanly (the writer ends on `None`, `chat.rs:243-246`, and the
-  socket drops with no close frame). K5b's test decides whether a 4004 close frame is needed there too.
-- D5's and D6's final code (still in the working tree and in `../ns_wt2`); 3g reads their plan rows and D2-D4's
-  committed code.
-- The customers draft's erase is described from its text only (`2026-12-08-customers-draft.md:155-158`, `388`).
+- No build or test was run; sizes and "about 60 tests" are estimates.
+- Telegram's private-chat topics: from the owner's note, not the Bot API documentation.
+- SQLite's actual plans for the owner count and the registry statements (K2, K3a decide).
+- That a released window's close without a close frame (`chat.rs:288-291`) makes the example page reconnect and
+  show 4004 as intended; K5b's test decides whether a 4004 frame is needed on release.
+- That appending the two search lists in `ConversationFacts` (3b) keeps recall quality; no recall eval was run.
+- Whether any `[[bots]]` entry overrides `serve_worker_slots`; Q15's limit does not depend on it.
+- C1b-C4's final edits to `serve.rs`, the factory and the docs; K6a, K6b and K7 are re-read against them.
+- The customers draft beyond `2026-12-08-customers-draft.md:150-160` and `380-395`.
 
 ## Progress
 
 | Step | State | Commit | Notes |
 |---|---|---|---|
-| Plan | drafted 9 Dec | | Not reviewed. Questions Q1-Q13 open |
+| Plan | drafted 9 Dec | `8090206` | |
+| Independent review | done 9 Dec | `071aa71` | Approve with changes: M1-M3, S1-S9, notes (`2026-12-09-conversations-review.md`) |
+| Revised to the review | done 9 Dec | | Every finding taken in (section 0); M1 answered by fact key, not `write_scope`; K8, K9 added. Waits for Q1-Q19 |
