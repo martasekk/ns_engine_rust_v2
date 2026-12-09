@@ -40,16 +40,32 @@ async fn main() {
     // parsed, before `run_oneshot` and before the bot set, because the whole
     // point of it is the config that does not load yet — a page that refused
     // to open until the config was already right would be no help at all.
+    //
+    // Without an address it listens where serve's page does, `[admin] listen` or its fallback
+    // (one-process plan C3), so the one link `ns-app admin-link` prints works for either.
     if args.get(1).map(String::as_str) == Some("admin") {
-        let listen = args
-            .get(2)
-            .cloned()
-            .unwrap_or_else(|| "127.0.0.1:7777".into());
+        let listen = args.get(2).cloned().unwrap_or_else(|| {
+            let text = std::fs::read_to_string("config.toml").unwrap_or_default();
+            nssettings::config::AdminSection::listen_of(&text)
+        });
         let root = std::path::PathBuf::from(".");
         admin::keep_secrets_out_of_git(&root);
-        if let Err(e) = admin::run(root, &listen).await {
+        if let Err(e) = admin::run(root, &listen, &from_env_file).await {
             eprintln!("{e}");
             std::process::exit(1);
+        }
+        return;
+    }
+
+    // `ns-app admin-link`: the settings page's link, with its token (one-process plan C3, Q3),
+    // minted into `.env` when there is none. Before the config parse for the same reason as
+    // `admin`, and it starts nothing.
+    if args.get(1).map(String::as_str) == Some("admin-link") {
+        let text = std::fs::read_to_string("config.toml").unwrap_or_default();
+        match admin::link(std::path::Path::new("."), &text, &from_env_file) {
+            // Alone on stdout, as `ns-app token` prints its token.
+            Ok(link) => println!("{link}"),
+            Err(e) => match refused(e) {},
         }
         return;
     }

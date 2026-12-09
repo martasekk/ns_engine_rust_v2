@@ -81,7 +81,8 @@ impl ControlPlane {
         from_env_file: BTreeSet<String>,
     ) -> Self {
         let listen = nssettings::config::AdminSection::listen_of(config_text);
-        let page = match crate::admin::bind(&listen).await {
+        // The page's token (C3) is read, or minted into `.env`, only once the port is held.
+        let page = match crate::admin::bind(&listen, Path::new("."), &from_env_file).await {
             Ok(bound) => Page::Bound(bound),
             Err(e) => Page::Unavailable(e),
         };

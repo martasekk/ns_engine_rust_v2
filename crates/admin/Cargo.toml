@@ -12,7 +12,6 @@ ns-engine = { path = "../engine" }
 ns-settings = { path = "../settings" }
 ns-channel-http = { path = "../channel-http" }
 ns-components-std = { path = "../components-std" }
-ns-identity = { path = "../identity" }
 ns-datastore = { path = "../datastore" }
 tokio = { workspace = true }
 serde = { workspace = true }
@@ -20,6 +19,8 @@ serde_json = { workspace = true }
 toml_edit = { workspace = true }
 thiserror = { workspace = true }
 async-trait = { workspace = true }
+# The page's kept token (one-process plan C3, Q16): the operating system's random source.
+getrandom = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

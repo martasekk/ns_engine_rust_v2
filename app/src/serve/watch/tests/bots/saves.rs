@@ -115,7 +115,7 @@ impl Served {
         hooks.serve(reconciler, Some(asks));
         let hooks: Arc<dyn ControlHooks> = hooks;
 
-        let bound = crate::admin::bind("127.0.0.1:0")
+        let bound = crate::admin::bind("127.0.0.1:0", root.path(), &BTreeSet::new())
             .await
             .expect("the page binds");
         let (page, token) = (bound.local_addr(), bound.token().to_string());

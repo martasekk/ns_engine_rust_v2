@@ -24,13 +24,17 @@
 //! Loopback only, with no flag to say otherwise — unlike the channels, which
 //! have `allow_remote` for an operator who meant it. This one edits
 //! credentials and has no TLS, so "meant it" is not a thing it accepts.
-//! Beyond that it is one printed token per run, presented as a bearer
-//! credential on every API call, because "on loopback" is not an
-//! authorisation argument on a machine with more than one user or a browser
-//! that runs other people's javascript.
+//! Beyond that it is one token, presented as a bearer credential on every API
+//! call, because "on loopback" is not an authorisation argument on a machine
+//! with more than one user or a browser that runs other people's javascript.
+//! A bearer header, never a cookie: a cross-site page cannot make the browser
+//! send it, so there is no request forgery to defend against, and a token in a
+//! cookie is refused like none.
 //!
-//! The token is minted per run and never stored, so closing the process ends
-//! every session it had.
+//! The token is kept in `.env` as `NS_ADMIN_TOKEN` (one-process plan C3,
+//! [`token`]): minted from the operating system's random source the first time
+//! it is needed, the same for `ns-app serve`'s page and `ns-app admin`, and
+//! printed again by `ns-app admin-link`. Removing it and restarting rotates it.
 //!
 //! # Map
 //!
@@ -52,6 +56,7 @@ mod library;
 // The schema and the TOML editing moved to ns-settings (one-process plan, A3); the paths here stay.
 pub(crate) use nssettings::{document, schema};
 pub mod secrets;
+pub mod token;
 mod try_chat;
 // The config model, the bot set and the flow library, under the paths this code had in `ns-app`.
 pub use control::{
@@ -59,6 +64,7 @@ pub use control::{
 };
 use nssettings::save::{a_usable_name, to_bot_setting, to_setting};
 use nssettings::{bots, config, flowlib, DEFAULT_BOT};
+pub use token::{admin_link, admin_token, TokenError, ADMIN_TOKEN_VAR};
 pub use try_chat::{Model, TryChat, TryChatEngines, TryEngine, TryError};
 
 use std::io::Write as _;
@@ -109,8 +115,9 @@ pub(crate) struct Admin {
     chats: try_chat::Chats,
     /// Held from a file's read to its write by every save, so two saves at once cannot each
     /// read the old file and have the second write drop the first's change (S5g). Taken only on
-    /// tokio's blocking pool, never across an `.await` (C1b, S8).
-    saving: std::sync::Mutex<()>,
+    /// tokio's blocking pool, never across an `.await` (C1b, S8). Shared with [`bind`], which
+    /// holds it while it mints the page's token into `.env` (C3).
+    saving: Arc<std::sync::Mutex<()>>,
     /// Whether a variable is in the process environment, whatever its value: the binary's
     /// answer, since this crate does not read the environment (one-process plan, C1).
     is_set: IsSet,
@@ -128,15 +135,24 @@ pub struct Bound {
     listener: TcpListener,
     addr: SocketAddr,
     token: String,
+    /// The save lock the page's saves will take, taken already for the token's first write.
+    saving: Arc<std::sync::Mutex<()>>,
 }
 
-/// Binds the page's socket on `listen`, which must be a loopback `host:port`, and mints the
-/// run's token. Nothing is printed and nothing is served until [`Bound::serve`].
+/// Binds the page's socket on `listen`, which must be a loopback `host:port`, and then takes
+/// the page's token for the folder `root` ([`admin_token`]: `exported`, else `root/.env`'s,
+/// else a new one minted into `.env` under the page's save lock). Nothing is printed and nothing
+/// is served until [`Bound::serve`].
 ///
 /// The error's text is what `ns-app admin` prints before it exits 1: a `listen` that is not a
-/// `host:port` (`InvalidInput`), one off loopback (`PermissionDenied`), or the bind's own error
-/// with the address in front.
-pub async fn bind(listen: &str) -> Result<Bound, std::io::Error> {
+/// `host:port` (`InvalidInput`), one off loopback (`PermissionDenied`), the bind's own error
+/// with the address in front, or a token that could not be had (`Other`, carrying the
+/// [`TokenError`]: never a weaker token instead).
+pub async fn bind(
+    listen: &str,
+    root: &Path,
+    exported: Option<String>,
+) -> Result<Bound, std::io::Error> {
     use std::io::{Error, ErrorKind};
     let addr: SocketAddr = listen.parse().map_err(|_| {
         Error::new(
@@ -156,15 +172,27 @@ pub async fn bind(listen: &str) -> Result<Bound, std::io::Error> {
             ),
         ));
     }
-    let token = one_time_token();
     let listener = TcpListener::bind(addr)
         .await
         .map_err(|e| Error::new(e.kind(), format!("{addr}: {e}")))?;
     let addr = listener.local_addr()?;
+    // After the bind, so only the process that holds the page's port mints a token.
+    let saving: Arc<std::sync::Mutex<()>> = Arc::default();
+    let (lock, root) = (Arc::clone(&saving), root.to_path_buf());
+    let token = tokio::task::spawn_blocking(move || {
+        let _saving = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        admin_token(&root, exported.as_deref())
+    })
+    .await
+    .map_err(Error::other)?
+    .map_err(Error::other)?;
     Ok(Bound {
         listener,
         addr,
         token,
+        saving,
     })
 }
 
@@ -175,7 +203,7 @@ impl Bound {
         self.addr
     }
 
-    /// The run's token, as the printed link carries it: for a caller that calls the page itself
+    /// The page's token, as the printed link carries it: for a caller that calls the page itself
     /// (serve's tests).
     pub fn token(&self) -> &str {
         &self.token
@@ -198,17 +226,21 @@ impl Bound {
             listener,
             addr,
             token,
+            saving,
         } = self;
         // The token is in the fragment, which is never sent with a request and
-        // so reaches no log; the page reads it there and presents it as a bearer
-        // credential on each call.
-        println!("Settings: http://{addr}/#token={token}");
-        println!("(loopback only, and this link ends when this process does)");
+        // so reaches no request log; the page reads it there and presents it as a
+        // bearer credential on each call.
+        println!("Settings: {}", admin_link(addr, &token));
+        println!(
+            "(loopback only; the same link works after a restart, and `ns-app admin-link` prints \
+             it again)"
+        );
 
         let admin = Arc::new(Admin {
             root,
             token,
-            saving: Default::default(),
+            saving,
             chats: try_chat::Chats::new(engines),
             is_set,
             hooks,
@@ -225,33 +257,6 @@ impl Bound {
             });
         }
     }
-}
-
-/// 128 bits of the OS's randomness, hex. Per run, never written down.
-fn one_time_token() -> String {
-    // The workspace has no rng dependency and this needs one number. The
-    // OS's own source is what a dependency would have called anyway; on
-    // Windows and Unix alike this file is the interface to it.
-    let mut bytes = [0u8; 16];
-    if std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut bytes))
-        .is_err()
-    {
-        // No /dev/urandom (Windows): the address of a fresh allocation, the
-        // clock and the process id, hashed. Not a key — a token for a
-        // loopback page that lives as long as one process.
-        let seed = format!(
-            "{:p}{}{}",
-            Box::into_raw(Box::new(0u8)),
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0),
-        );
-        bytes.copy_from_slice(&nsidentity::hmac_sha256(seed.as_bytes(), b"admin")[..16]);
-    }
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 async fn connection(admin: &Arc<Admin>, stream: TcpStream, peer: SocketAddr) {
@@ -433,7 +438,8 @@ fn flow_root(admin: &Admin, request: &Request) -> Result<PathBuf, Response> {
 }
 
 /// Constant-time, because a comparison that stops at the first wrong byte
-/// tells a local script how much of the token it has guessed.
+/// tells a local script how much of the token it has guessed. Only the bearer
+/// header is read: a token in a cookie, or anywhere else, is no token (3e).
 fn authorised(admin: &Arc<Admin>, request: &Request) -> bool {
     let Some(value) = request.header("authorization") else {
         return false;
@@ -963,6 +969,9 @@ impl Admin {
         let Ok(request) = serde_json::from_slice::<SecretRequest>(body) else {
             return Response::refused(400);
         };
+        if let Some(refused) = refuse_the_page_token(&request.name) {
+            return refused;
+        }
         if request.value.is_empty() {
             return bad_request("a value was not given".to_string());
         }
@@ -983,6 +992,9 @@ impl Admin {
         let Ok(request) = serde_json::from_slice::<SecretRequest>(body) else {
             return Response::refused(400);
         };
+        if let Some(refused) = refuse_the_page_token(&request.name) {
+            return refused;
+        }
         // S5j: under jwt `ns-app serve` does not start without every key `[auth]` names
         // (`factory::signing_keys`), so removing one is refused, naming why. Any other key goes:
         // a key a setting names shows as missing on its card. A config that does not read is a
@@ -1016,6 +1028,19 @@ impl Admin {
             Err(e) => bad_request(e),
         }
     }
+}
+
+/// The page's own token is not a value the page sets or removes (C3): a page that could replace
+/// the credential it is opened with could lock out every other tab, or be kept open by whoever
+/// set it. It is rotated by removing it from `.env` by hand and restarting (3e).
+fn refuse_the_page_token(name: &str) -> Option<Response> {
+    (name.trim() == ADMIN_TOKEN_VAR).then(|| {
+        bad_request(format!(
+            "{ADMIN_TOKEN_VAR} is this page's own token, so the page neither sets nor removes \
+             it. To rotate it, take it out of {} by hand and restart.",
+            secrets::SECRETS_FILE
+        ))
+    })
 }
 
 /// What the one bot `local` leaves behind when the first `[[bots]]` entry is added (S5l): its
@@ -1255,6 +1280,11 @@ mod tests {
         })
     }
 
+    /// Binds the page on `listen` over the folder `root`, with no exported token.
+    async fn bind_in(root: &Path, listen: String) -> Result<Bound, std::io::Error> {
+        bind(&listen, root, None).await
+    }
+
     fn request(method: &str, path: &str, token: Option<&str>, body: &str) -> Request {
         Request {
             method: method.into(),
@@ -1272,16 +1302,20 @@ mod tests {
     /// port it got.
     #[tokio::test]
     async fn bind_refuses_off_loopback_and_a_taken_port_and_reports_its_address() {
-        let Err(remote) = bind("0.0.0.0:0").await else {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bind = |listen: String| bind_in(dir.path(), listen);
+        let Err(remote) = bind("0.0.0.0:0".into()).await else {
             panic!("a page off loopback was bound");
         };
         assert_eq!(remote.kind(), std::io::ErrorKind::PermissionDenied);
         assert!(remote.to_string().contains("loopback only"), "{remote}");
 
-        let bound = bind("127.0.0.1:0").await.expect("a free loopback port");
+        let bound = bind("127.0.0.1:0".into())
+            .await
+            .expect("a free loopback port");
         let addr = bound.local_addr();
         assert_ne!(addr.port(), 0, "the port the system chose");
-        let Err(taken) = bind(&addr.to_string()).await else {
+        let Err(taken) = bind(addr.to_string()).await else {
             panic!("a taken port was bound twice");
         };
         assert!(taken.to_string().starts_with(&addr.to_string()), "{taken}");
@@ -3287,5 +3321,123 @@ page_url = "https://www.shop.example"
         let dir = tempfile::tempdir().expect("tempdir");
         keep_secrets_out_of_git(dir.path());
         assert!(!dir.path().join(".gitignore").exists());
+    }
+
+    /// C3: a page over `root` whose token is the one kept in `root/.env` (minted there first).
+    fn admin_with_kept_token(root: &Path) -> (Arc<Admin>, String) {
+        let token = admin_token(root, None).expect("the page's token");
+        let admin = Arc::new(Admin {
+            root: root.to_path_buf(),
+            token: token.clone(),
+            saving: Default::default(),
+            is_set: Arc::new(|_: &str| false),
+            chats: Default::default(),
+            hooks: Arc::new(Standalone),
+        });
+        (admin, token)
+    }
+
+    /// C3 (3e): the token is kept in `.env`, so a second start over the same folder has the
+    /// first's, and the link stays the same.
+    #[tokio::test]
+    async fn the_page_s_token_survives_a_restart() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let first = bind_in(dir.path(), "127.0.0.1:0".into())
+            .await
+            .expect("the first start");
+        let token = first.token().to_string();
+        drop(first);
+        let second = bind_in(dir.path(), "127.0.0.1:0".into())
+            .await
+            .expect("the second start");
+        assert_eq!(second.token(), token);
+        let kept = secrets::read(&dir.path().join(secrets::SECRETS_FILE));
+        assert_eq!(kept.get(ADMIN_TOKEN_VAR), Some(&token));
+    }
+
+    /// C3 (3e): an exported token wins over the one `.env` keeps.
+    #[tokio::test]
+    async fn an_exported_page_token_wins_over_the_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let kept = admin_token(dir.path(), None).expect("minted");
+        let bound = bind(
+            "127.0.0.1:0",
+            dir.path(),
+            Some("an-exported-token".to_string()),
+        )
+        .await
+        .expect("binds");
+        assert_eq!(bound.token(), "an-exported-token");
+        assert_ne!(bound.token(), kept);
+    }
+
+    /// C3: the kept token, presented as the page presents it (a bearer header), is accepted.
+    #[tokio::test]
+    async fn the_kept_token_as_a_bearer_header_is_accepted() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (admin, token) = admin_with_kept_token(dir.path());
+        let state = route(&admin, &request("GET", "/api/state", Some(&token), "")).await;
+        assert_eq!(state.status, 200);
+    }
+
+    /// C3: with the kept token, a call with none and one with a wrong token are refused.
+    #[tokio::test]
+    async fn no_token_and_a_wrong_one_are_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (admin, token) = admin_with_kept_token(dir.path());
+        let none = route(&admin, &request("GET", "/api/state", None, "")).await;
+        assert_eq!(none.status, 401);
+        // The kept token with its last digit changed: as long, and wrong.
+        let last = if token.ends_with('0') { "1" } else { "0" };
+        let wrong = format!("{}{last}", &token[..token.len() - 1]);
+        let wrong = route(&admin, &request("GET", "/api/state", Some(&wrong), "")).await;
+        assert_eq!(wrong.status, 401);
+    }
+
+    /// C3 (3e): the right token in a cookie is refused: only the bearer header counts, which a
+    /// cross-site page cannot make the browser send.
+    #[tokio::test]
+    async fn the_right_token_in_a_cookie_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (admin, token) = admin_with_kept_token(dir.path());
+        let mut in_a_cookie = request("GET", "/api/state", None, "");
+        in_a_cookie.headers.push((
+            "cookie".into(),
+            format!("token={token}; ns_admin_token={token}; {ADMIN_TOKEN_VAR}={token}"),
+        ));
+        assert_eq!(route(&admin, &in_a_cookie).await.status, 401);
+    }
+
+    /// C3: the page's token is listed in the vault as set, and its value is in neither the
+    /// state nor the vault.
+    #[tokio::test]
+    async fn the_page_s_token_is_never_in_state_or_vault() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (admin, token) = admin_with_kept_token(dir.path());
+        let state = route(&admin, &request("GET", "/api/state", Some(&token), "")).await;
+        let vault = route(&admin, &request("GET", "/api/vault", Some(&token), "")).await;
+        assert_eq!((state.status, vault.status), (200, 200));
+        for body in [&state.body, &vault.body] {
+            let text = String::from_utf8_lossy(body);
+            assert!(!text.contains(&token), "the token reached the page: {text}");
+        }
+        let vault: serde_json::Value = serde_json::from_slice(&vault.body).expect("JSON");
+        assert_eq!(vault_entry(&vault, ADMIN_TOKEN_VAR)["set"], true, "{vault}");
+    }
+
+    /// C3: the page neither sets nor removes its own token through the secrets routes, and
+    /// `.env` keeps it.
+    #[tokio::test]
+    async fn the_page_neither_sets_nor_removes_its_own_token() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (admin, token) = admin_with_kept_token(dir.path());
+        let body = format!(r#"{{"name":"{ADMIN_TOKEN_VAR}","value":"chosen-by-the-page"}}"#);
+        for path in ["/api/secret", "/api/secret/remove"] {
+            let refused = route(&admin, &request("POST", path, Some(&token), &body)).await;
+            assert_eq!(refused.status, 400, "{path}");
+            assert!(body_text(&refused).contains("own token"), "{path}");
+        }
+        let kept = secrets::read(&dir.path().join(secrets::SECRETS_FILE));
+        assert_eq!(kept.get(ADMIN_TOKEN_VAR), Some(&token));
     }
 }
