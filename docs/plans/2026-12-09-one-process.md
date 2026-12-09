@@ -1,6 +1,7 @@
 # One process: the settings page inside serve, and one bot restarted instead of the server
 
-Drafted 9 Dec 2026 from `docs/architecture.html` sections 10-12. **Not reviewed, not approved.** Branch
+Drafted 9 Dec 2026 from `docs/architecture.html` sections 10-12. **Approved 9 Dec: the owner took every recommended answer, Q1-Q8.** Not yet reviewed
+by a second agent. Branch
 `one-process` (from `main` at `c54a0ee`, Telegram merged). This plan also carries the file-level plan for the
 architecture-cleanup plan's Phase 4 (`ns-settings`) and the `ns-admin` half of its Phase 5; that plan's rows point
 here, so there is one plan for each.
@@ -66,7 +67,8 @@ here, so there is one plan for each.
 
 ### 3a. Decide in `ns-settings`, do in `app`
 
-The new library crate `ns-settings` (`crates/settings`; its layer is Q8) holds everything about what the files say
+The new library crate `ns-settings` (`crates/settings`; a configuration layer beside the binary, Q8)
+holds everything about what the files say
 and want: the config model, the bot set, the page's field schema, TOML editing, the `.env` format, and the pure
 "wanted" functions. It never builds an engine, opens a socket or spawns a task. It does read the files itself, with
 `std::fs`, as `app` does today (Q2); every async caller runs it in `spawn_blocking`.
@@ -183,7 +185,7 @@ commits from changes, so a reviewer can read the move as a move.
 | Step | Crates | What |
 |---|---|---|
 | S0 | `app` (`main.rs`) | `ns-app admin` dispatched before the config parse, so a syntax error no longer locks it out (R2). Test: a temp folder with a broken `config.toml`; the admin dispatch is reached. Small, and useful on its own |
-| A1 | new `ns-settings`, `app` | Move `config.rs` (the config model and sections). `SettingsError` replaces the `Result<_, String>` validators. `app` keeps its paths with `use nssettings::config` re-exports, so callers do not change in this commit. `check-deps` gains the `ns-settings` rule (Q8: recommended, a configuration layer beside the binary that may use the infrastructure crates for their config types, and that only `ns-app` and `ns-admin` may depend on) |
+| A1 | new `ns-settings`, `app` | Move `config.rs` (the config model and sections). `SettingsError` replaces the `Result<_, String>` validators. `app` keeps its paths with `use nssettings::config` re-exports, so callers do not change in this commit. `check-deps` gains the `ns-settings` rule (Q8: a configuration layer beside the binary that may use the infrastructure crates for their config types, and that only `ns-app` and `ns-admin` may depend on) |
 | A2 | `ns-settings`, `app` | Move `bots.rs` (`BotConfig`, `load_bots`, `BotError` into `SettingsError`) and the parts of `flowlib.rs` it needs. `datastore_of` moves with it under Q8 as recommended, and stays in `app` otherwise |
 | A3 | `ns-settings`, `app` | Move `admin/schema.rs`, `admin/document.rs` and the format half of `admin/secrets.rs`. The admin save rules `make_default`, `a_usable_name`, `to_bot_setting` (marked `shortcut:` 7 Dec) get typed errors |
 | A4 | `ns-settings`, `app` | Move the wanted-state decisions out of `factory.rs`: `whatsapp_wanted`, `telegram_wanted`, `platforms_on_reload` and their state types, returning plain data. The adapter is still made in `app`. New `bot_diff`, `needs_restart`, `BotId` |
@@ -207,6 +209,10 @@ are `BotDiff`, `ChangedPart`, `SharedPart`, `BotId`, `bot_diff`, `needs_restart`
 `ControlHooks`, `Saved`, `Applied`, `LiveState`, `ns_admin::serve`, `Dispatcher::run_until`, `Hub::close_queue`.
 
 ## 6. Questions for the owner
+
+Answered 9 Dec: every recommendation taken (order S0, A, B, C; `ns-settings` reads its own files; a persistent
+bearer token and `ns-app admin-link`; the page kept up only when started from a terminal; the single-SQLite ADR; the
+two `ns-admin` ports; the public items; `ns-settings` in a configuration layer beside the binary).
 
 - **Q1. Order.** **Recommended: S0, then A (`ns-settings`), then B (one bot restarted), then C (the page in serve).**
   A first keeps new decision code out of `app`, as the project rules ask; B works with hand edits and with the
@@ -244,4 +250,5 @@ are `BotDiff`, `ChangedPart`, `SharedPart`, `BotId`, `bot_diff`, `needs_restart`
 
 | Step | State | Commit | Notes |
 |---|---|---|---|
-| Plan | drafted 9 Dec | | not reviewed; Q1-Q8 open |
+| Plan | drafted 9 Dec | `2f8e048` | |
+| Owner's answers | done 9 Dec | | Q1-Q8: every recommendation taken |
