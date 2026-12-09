@@ -338,3 +338,4 @@ enum).
 | Owner's answers | done 9 Dec | | Q1-Q8: every recommendation taken |
 | Part D drafted | done 9 Dec | `d40065f` | every way in through the inbox, added at the owner's word |
 | Owner's answers, Part D | done 9 Dec | | Q9-Q13: every recommendation taken |
+| Independent review | done 9 Dec | | Opus (Fable out of credits). Verdict: rework. 7 must-fix (M1 serve ends when the dispatchers do; M2 requeue covers every bot and comes after the pumps; M3 an idle pump never leaves the map; M4 `bot_diff` sees every bot changed; M5 inbox rows keyed by way in, not session; M6 presses and forms never match their turn; M7 client `message_id` collides), 12 should-fix, including S5: D1 and B5 change two existing assertions (`wire.rs:698`, `watch/tests.rs:452`), which needs the owner's yes. Spot-checked M1, M2, M5, M6, S1, S5 against the code: they hold. Full text: `2026-12-09-one-process-review.md`. The plan is not yet revised; no step starts before it is |
