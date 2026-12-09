@@ -270,7 +270,8 @@ pub(crate) struct Platforms {
 /// no verification variable named) is not: the endpoint stays closed, named in
 /// [`Platforms::whatsapp_closed`], and every other way in serves. Before Meta has verified the
 /// webhook it delivers nothing, so nothing is lost meanwhile; an account Meta already delivers
-/// to gets 404s, not logged, until it is finished and serve restarted (WhatsApp plan W1 logs them).
+/// to gets 404s, logged and counted, until it is finished: serve's watch opens it then (WhatsApp
+/// plan W4), and serve makes the closed endpoint itself.
 ///
 /// `lookup` gives a variable's value, or `None` when it is unset: serve reads the three
 /// WhatsApp keys through `secrets::current` (WhatsApp plan W2).
@@ -301,16 +302,25 @@ pub(crate) fn shard_platforms(
     };
     // `[http] seen_path` is not read here: the inbox de-duplicates, and serve seeds it from that
     // file once (`serve::seed_from_seen_file`), so a message the file remembers is not run again.
-    let endpoint = nschannel_http::PlatformEndpoint::new(
-        nschannel_http::whatsapp::CHANNEL,
-        Arc::new(nschannel_http::platform::ReqwestReplyTransport::new()),
-        inbox,
-    );
+    let endpoint = whatsapp_endpoint(inbox);
     endpoint.open_with(Arc::new(open.adapter()));
     Ok(Platforms {
         endpoints: vec![endpoint],
         whatsapp_closed: None,
     })
+}
+
+/// The process's one WhatsApp endpoint, closed and with no adapter, answering through the Graph
+/// API (hazard 4c.1: a second endpoint would send each reply twice). Opening, closing and
+/// replacing change what is inside it.
+pub(crate) fn whatsapp_endpoint(
+    inbox: Arc<dyn nscore::Inbox>,
+) -> Arc<nschannel_http::PlatformEndpoint> {
+    nschannel_http::PlatformEndpoint::new(
+        nschannel_http::whatsapp::CHANNEL,
+        Arc::new(nschannel_http::platform::ReqwestReplyTransport::new()),
+        inbox,
+    )
 }
 
 /// What `config.toml` and the keys want of the WhatsApp webhook (WhatsApp plan W3): the start
@@ -327,8 +337,6 @@ pub(crate) struct WhatsAppOpen {
     /// The numbers routed, each to a bot this process runs.
     pub(crate) numbers: Vec<nschannel_http::whatsapp::Number>,
     /// Numbers whose bot this process does not run (Q4): refused until a restart.
-    // Read by the reload W4 wires (WhatsApp plan); until then only the tests read it.
-    #[cfg_attr(not(test), expect(dead_code))]
     pub(crate) left_out: Vec<nschannel_http::whatsapp::Number>,
     pub(crate) verify_token: String,
     pub(crate) graph_version: String,
@@ -436,8 +444,6 @@ pub(crate) fn whatsapp_wanted(
 }
 
 /// What a reload does with the WhatsApp webhook.
-// Used by the reload W4 wires (WhatsApp plan); until then only the tests use it.
-#[cfg_attr(not(test), expect(dead_code))]
 pub(crate) enum Reload {
     /// Open, replace or close as the files now say.
     Apply(Wanted),
@@ -450,8 +456,6 @@ pub(crate) enum Reload {
 ///
 /// A config that does not load is not applied. One exception (N9): a file refused only because
 /// `[whatsapp]` has no number left closes the webhook, since the owner took the number away.
-// Called by the reload W4 wires (WhatsApp plan); until then only the tests call it.
-#[cfg_attr(not(test), expect(dead_code))]
 pub(crate) fn whatsapp_on_reload(
     config_text: &str,
     root: &std::path::Path,
