@@ -111,20 +111,6 @@ pub enum Opened {
 // its customer keys otherwise.
 pub const CUSTOMER_KEY_PREFIXES: [&str; 2] = ["customer.", "user."];
 
-/// The customer's fact scope inside a conversation's scope: `Some("web/u1")`
-/// for a scope shaped `{bot}/web/{sub}/{conversation}`, else `None`.
-///
-/// It reads the shape only, and a shape is not proof: a shared-login session
-/// named `web/x/c1` has the scope `shared/web/x/c1`, the shape of conversation
-/// `c1` of customer `x` on a bot named `shared`. Never use it to decide that a
-/// scope is a conversation's; decide from the session id
-/// ([`SessionId::web_owner`] naming another session), as the engine does.
-pub fn customer_scope(scope: &str) -> Option<&str> {
-    let parts = WebParts::of(scope)?;
-    let conversation = parts.conversation?;
-    scope.get(parts.bot.len() + 1..scope.len() - conversation.len() - 1)
-}
-
 /// The three or four segments of a web session id.
 struct WebParts<'a> {
     bot: &'a str,
@@ -402,22 +388,6 @@ mod tests {
         }
         for text in ["c0", "c01", "C1", "c1/x", "", "c", "c12345678901234567890"] {
             assert_eq!(ConversationId::parse(text), None, "{text:?}");
-        }
-    }
-
-    #[test]
-    fn only_a_conversation_scope_has_a_customer_scope() {
-        assert_eq!(customer_scope("sales/web/u1/c3"), Some("web/u1"));
-        for scope in [
-            "web/u1",
-            "sales/web/u1",
-            "sales/web/u1/x",
-            "sales/web/u1/c3/c4",
-            "shared/a/b",
-            "whatsapp/420777123456",
-            "global",
-        ] {
-            assert_eq!(customer_scope(scope), None, "{scope}");
         }
     }
 }

@@ -48,7 +48,17 @@ use crate::turn::{Engine, EngineError};
 /// How many messages a session's mailbox holds before the dispatcher — and
 /// with it the channel — waits for that session to catch up. Backpressure,
 /// never a drop: the `WithDesktop` rule.
-const MAILBOX_DEPTH: usize = 16;
+///
+/// While one mailbox is full the dispatcher reads nothing else, so every
+/// session of the bot waits. Keep it at least the inbox's per-session cap,
+/// `UNFINISHED_CAP` in `channel-hub/src/inbox.rs` (32, the message in flight
+/// included), so a session the inbox lets in never fills its mailbox. This
+/// crate cannot see that constant; `tests/dispatch_stop.rs`
+/// (`a_session_at_the_inbox_cap_does_not_stall_another`) names the number.
+// shortcut: platform rows (WhatsApp, Telegram) have no per-session cap, so a
+// chat with more than 32 waiting still stalls its bot until it drains; upgrade
+// when the platform webhook stores through `receive_capped`.
+const MAILBOX_DEPTH: usize = 32;
 
 /// What a dispatcher does with a turn that failed (the archived runtime
 /// plan of 13 Sep 2026, Phase 2, T2.1).

@@ -349,3 +349,41 @@ async fn run_still_ends_when_the_channel_closes() {
         assert_eq!(user_said(&store, s).await, vec![(1, "one".to_string())]);
     }
 }
+
+/// The inbox lets one session hold 32 unfinished messages
+/// (`UNFINISHED_CAP` in `channel-hub/src/inbox.rs`, which this crate cannot
+/// see): one in flight and 31 waiting. Those 31 fit in the session's mailbox,
+/// so the dispatcher still reads the bot's queue and another session's turn
+/// runs beside the parked one.
+#[tokio::test]
+async fn a_session_at_the_inbox_cap_does_not_stall_another() {
+    const INBOX_SESSION_CAP: usize = 32;
+    let store = Arc::new(InMemoryStore::new());
+    let (channel, tx) = QueueChannel::new();
+    let gate = Gate::shut();
+    let (stop, stop_fut) = stop_signal();
+    let run =
+        tokio::spawn(dispatcher(&gate, store.clone(), channel.clone(), 2).run_until(stop_fut));
+
+    for n in 1..=INBOX_SESSION_CAP {
+        tx.send(msg("a", &format!("a {n}"))).await.unwrap();
+    }
+    tx.send(msg("b", "b one")).await.unwrap();
+    // a's first turn and b's turn, both parked at the gate.
+    gate.wait_arrived(2).await;
+    assert_eq!(
+        channel.taken(),
+        INBOX_SESSION_CAP + 1,
+        "every message taken"
+    );
+
+    stop.send(()).unwrap();
+    gate.release();
+    tokio::time::timeout(DEADLINE, run)
+        .await
+        .expect("the dispatcher drains and returns")
+        .expect("no panic")
+        .expect("no error");
+    assert_eq!(user_said(&store, "a").await.len(), INBOX_SESSION_CAP);
+    assert_eq!(user_said(&store, "b").await, vec![(1, "b one".to_string())]);
+}
