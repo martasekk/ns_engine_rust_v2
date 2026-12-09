@@ -114,11 +114,6 @@ pub(crate) async fn serve_shard(
         Err(e) => e.exit(),
     };
     let resolver: Arc<dyn nsidentity::IdentityResolver<nsidentity::Hello>> = auth.clone();
-    // Every way in meets at one hub: a bot's queue is filled by its
-    // sockets, its browser windows and its platform webhooks alike, and its
-    // engine drains that one queue rather than one per transport. It is also
-    // the shutdown — the last way in closed, not the first.
-    let hub = nschannel_hub::Hub::new();
     // One store for the whole process (S3): `[store]` is shared, so it is
     // opened once, before the bind, and every engine gets the same handle. The
     // webhook's inbox is in it too (WhatsApp plan D5), so it opens first.
@@ -142,6 +137,13 @@ pub(crate) async fn serve_shard(
         .exit(),
     }
     let inbox: Arc<dyn nscore::Inbox> = sqlite.clone();
+    // Every way in meets at one hub: a bot's queue is filled by its
+    // sockets, its browser windows and its platform webhooks alike, and its
+    // engine drains that one queue rather than one per transport. It is also
+    // the shutdown — the last way in closed, not the first. It stores every
+    // window, request and socket message in the store's inbox before it runs,
+    // and each bot's session pump hands them over (one-process plan D5, 3f).
+    let hub = nschannel_hub::Hub::with_inbox(inbox.clone());
     let bots: Vec<String> = set.iter().map(|b| b.id.clone()).collect();
     // The platforms this shard answers webhooks for, read while the ports are still free. A
     // number claimed twice stops the start; a WhatsApp account not finished yet only keeps its
@@ -316,11 +318,12 @@ pub(crate) async fn serve_shard(
              (started from a terminal, or --keep-up; --strict stops serve instead): {e}"
         );
     }
-    // The webhook's pumps run once their bot's engine does: one per bot, from the inbox to its
-    // queue. A message stored meanwhile waits in the inbox (WhatsApp plan D5).
+    // The webhook's pumps and the session pumps run once their bot's engine does: one per bot,
+    // from the inbox to its queue. A message stored meanwhile waits in the inbox (WhatsApp plan
+    // D5, one-process plan D5). The requeue covers every way in, so the line names the inbox.
     if started.requeued > 0 {
         eprintln!(
-            "whatsapp: {} messages were taken but not finished before the last stop; they \
+            "inbox: {} messages were taken but not finished before the last stop; they \
              wait again",
             started.requeued
         );
@@ -446,10 +449,12 @@ async fn seed_from_seen_file(
         .await
 }
 
-/// Starts these bots' webhook pumps, once their engines run. First the messages the last run took
-/// but did not finish wait again (the inbox's `queued` rows: their pump stopped with the
-/// process), so the pumps pick them up; then one pump per bot per platform. Only these bots'
-/// rows: another bot's row in flight is left alone (one-process plan M2). How many waited again.
+/// Starts these bots' webhook pumps and session pumps, once their engines run. First the messages
+/// the last run took but did not finish wait again (the inbox's `queued` rows, of every way in:
+/// their pump stopped with the process), so the pumps pick them up; then one pump per bot per
+/// platform, and one session pump per bot on a hub with an inbox (one-process plan D5). Only
+/// these bots' rows: another bot's row in flight is left alone (one-process plan M2). How many
+/// waited again.
 async fn start_pumps(
     sqlite: &nsmemory_sqlite::SqliteStore,
     platforms: &[Arc<nschannel_http::PlatformEndpoint>],
@@ -462,6 +467,10 @@ async fn start_pumps(
     }
     for endpoint in platforms {
         endpoint.start(hub.clone(), bots.to_vec());
+    }
+    for bot in bots {
+        // False on a hub with no inbox (the terminal's, some tests'): nothing to pump.
+        hub.start_session_pump(bot);
     }
     Ok(taken)
 }

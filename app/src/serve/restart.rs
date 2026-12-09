@@ -3,16 +3,17 @@
 //! Each life runs on a runtime of its own, and a crash is that runtime shut down: every task it
 //! ran - the webhook, the pumps, the engines, a reply on its way out - stops where it is, and the
 //! next life opens the store file afresh. The parts are serve's own (`open_channel`,
-//! `seed_from_seen_file`, `start_pumps`, the dispatcher with serve's failure policy); the engine
-//! answers without a model, and the Graph API is a double that records what it was sent.
+//! `seed_from_seen_file`, `start_pumps`, the dispatcher with serve's failure policy, the hub with
+//! the store's inbox, one-process plan D5); the engine answers without a model, and the Graph API
+//! is a double that records what it was sent.
 
 use super::*;
 use nschannel_http::platform::{MockReplyTransport, Platform, ReplyTransport};
 use nschannel_http::whatsapp::{Account, Number, WhatsApp};
 use nschannel_http::{HttpChannel, HttpConfig, PlatformEndpoint};
 use nscore::{
-    Emission, EmitError, Emitter, EmitterContext, EventKind, HarnessBuilder, LegalActionSet,
-    MemoryStore, Proposal, SessionId,
+    Emission, EmitError, Emitter, EmitterContext, EventKind, HarnessBuilder, Inbox, LegalActionSet,
+    MemoryStore, Outcome, Proposal, SessionId, SESSION_PLATFORM,
 };
 use nsmemory_sqlite::SqliteStore;
 use std::net::SocketAddr;
@@ -29,6 +30,11 @@ const CUSTOMER_ID: &str = "US.13491208655302741918";
 const T: Duration = Duration::from_secs(10);
 /// How long a test waits for something that must not happen.
 const QUIET: Duration = Duration::from_millis(500);
+/// The shared token `POST /v1/messages` is sent with.
+const TOKEN: &str = "acme-token";
+/// How long a request waits for its reply: short, so a request to a life with no engine ends
+/// with its 504 (stored, and answered later) in good time.
+const REPLY_TIMEOUT: Duration = Duration::from_millis(300);
 
 /// Answers every message with `re: <its text>`, so a reply names the message it answers.
 struct Answering;
@@ -135,7 +141,9 @@ impl Life {
                     .await
                     .expect("the inbox is seeded");
             }
-            let hub = nschannel_hub::Hub::new();
+            // As serve builds it (one-process plan D5): a window, request or socket message is
+            // stored before it runs.
+            let hub = nschannel_hub::Hub::with_inbox(store.clone());
             let endpoint =
                 PlatformEndpoint::new(nschannel_http::whatsapp::CHANNEL, transport, store.clone());
             endpoint.open_with(Arc::new(adapter()));
@@ -144,9 +152,10 @@ impl Life {
                 hub.clone(),
                 HttpConfig {
                     listen: "127.0.0.1:0".into(),
+                    reply_timeout: REPLY_TIMEOUT,
                     ..HttpConfig::default()
                 },
-                Arc::new(nsidentity::SharedTokenResolver::new("acme-token", "acme")),
+                Arc::new(nsidentity::SharedTokenResolver::new(TOKEN, "acme")),
                 vec![endpoint.clone()],
             )
             .await
@@ -192,10 +201,40 @@ impl Life {
         self.runtime.block_on(post(self.http.local_addr(), &raw))
     }
 
+    /// `POST /v1/messages` with `text` on the shared session `client`, named `message_id`: the
+    /// status and the body.
+    fn ask(&self, client: &str, message_id: &str, text: &str) -> (u16, serde_json::Value) {
+        let body = serde_json::json!({ "text": text, "session": client, "message_id": message_id })
+            .to_string();
+        let raw = format!(
+            "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\ncontent-type: application/json\r\n\
+             authorization: Bearer {TOKEN}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let (status, body) = self
+            .runtime
+            .block_on(post_reading(self.http.local_addr(), &raw));
+        let json =
+            serde_json::from_str(&body).unwrap_or_else(|e| panic!("a JSON body ({e}): {body:?}"));
+        (status, json)
+    }
+
     /// The conversation's log as the store holds it.
     fn log(&self) -> Vec<EventKind> {
+        self.log_of(&session())
+    }
+
+    /// What became of the session message stored as `message_id`.
+    fn outcome(&self, message_id: &str) -> Option<Outcome> {
         self.runtime
-            .block_on(self.store.load(&session()))
+            .block_on(self.store.outcome(SESSION_PLATFORM, message_id))
+            .expect("the inbox reads")
+    }
+
+    /// `session`'s log as the store holds it.
+    fn log_of(&self, session: &SessionId) -> Vec<EventKind> {
+        self.runtime
+            .block_on(self.store.load(session))
             .expect("the log loads")
             .into_iter()
             .map(|e| e.kind)
@@ -246,6 +285,11 @@ fn engine(
 }
 
 async fn post(addr: SocketAddr, raw: &str) -> u16 {
+    post_reading(addr, raw).await.0
+}
+
+/// Sends `raw` and reads the whole response: its status and its body.
+async fn post_reading(addr: SocketAddr, raw: &str) -> (u16, String) {
     let mut stream = tokio::time::timeout(T, tokio::net::TcpStream::connect(addr))
         .await
         .expect("connect in time")
@@ -256,11 +300,15 @@ async fn post(addr: SocketAddr, raw: &str) -> u16 {
         .await
         .expect("a response in time")
         .expect("read");
-    response
+    let status = response
         .split(' ')
         .nth(1)
         .and_then(|s| s.parse().ok())
-        .unwrap_or_else(|| panic!("a status line in {response:?}"))
+        .unwrap_or_else(|| panic!("a status line in {response:?}"));
+    let body = response
+        .split_once("\r\n\r\n")
+        .map_or(String::new(), |(_, body)| body.to_string());
+    (status, body)
 }
 
 fn user_said(log: &[EventKind]) -> Vec<String> {
@@ -367,4 +415,38 @@ fn seen_ids_from_the_file_are_not_run_again() {
     assert_eq!(sent_texts(&transport), vec!["re: and this one"]);
     assert_eq!(user_said(&life.log()), vec!["and this one"]);
     life.crash();
+}
+
+/// One-process plan D5, the session case beside the WhatsApp one: a chat request taken in while
+/// no engine runs is stored before it runs, so its 504 means "stored, answered later". The
+/// process stops; after the restart the bot's session pump hands the message to the engine,
+/// which answers it once, and a retry of the request with its id gets that reply.
+#[test]
+fn a_chat_message_taken_in_before_a_crash_is_answered_after_the_restart() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = dir.path().join("ns.sqlite");
+    let chat = SessionId("acme/shared/c1".into());
+    let stored_as = format!("{}:c:m1", chat.0);
+
+    let first = Life::start(&db, MockReplyTransport::new(vec![]), Engines::None, None);
+    let (status, body) = first.ask("c1", "m1", "hello");
+    assert_eq!(status, 504, "taken in, not answered: {body}");
+    assert_eq!(body["session"], chat.0, "{body}");
+    assert_eq!(first.outcome(&stored_as), Some(Outcome::Waiting));
+    first.crash();
+
+    let second = Life::start(&db, MockReplyTransport::new(vec![]), Engines::Running, None);
+    second.until("the chat message's turn to end", || {
+        matches!(second.outcome(&stored_as), Some(Outcome::Answered { .. }))
+    });
+    let (status, body) = second.ask("c1", "m1", "hello");
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["text"], "re: hello", "{body}");
+    std::thread::sleep(QUIET);
+    assert_eq!(
+        user_said(&second.log_of(&chat)),
+        vec!["hello"],
+        "the turn ran once, after the restart"
+    );
+    second.crash();
 }

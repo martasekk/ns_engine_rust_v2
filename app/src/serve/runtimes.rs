@@ -5,13 +5,16 @@
 //! through the same "added" path a later reconcile takes. After that, a wanted set sent through
 //! a [`Reconciler`] adds, changes and removes bots while serve runs (B4b):
 //!
-//! - **Added**: its queue, its engine, its inbox rows put back to waiting and its pumps, its
-//!   dispatcher, the resolver.
+//! - **Added**: its queue, its engine, its inbox rows put back to waiting and its pumps (one per
+//!   platform, and its session pump, D5), its dispatcher, the resolver.
+//! - The session pump, like the platform pumps, outlives an engine swap: a message taken in
+//!   meanwhile waits in the inbox or the queue for the new engine.
 //! - **Changed**: the new engine is built while the old one serves; a build that fails leaves
 //!   the old one serving. Then the old dispatcher is stopped, and only once it has returned does
 //!   the new one start, on the same hub channel (hazard 1).
-//! - **Removed**: out of the resolver, its pumps stopped, its queue closed, and its dispatcher
-//!   left to drain to `Closed` (S3): everything already in its queue is answered.
+//! - **Removed**: out of the resolver, its pumps (the session pump too) stopped, its queue
+//!   closed, and its dispatcher left to drain to `Closed` (S3): everything already in its queue
+//!   is answered.
 //!
 //! Each bot's changes run in that bot's own task, one after another, so one bot's drain holds
 //! up no other bot (S4). The reconcile task ([`Runtimes::run`]) is the one long-lived task in
@@ -648,6 +651,7 @@ async fn add(
         for endpoint in &shared.platforms {
             endpoint.stop(&bot.id);
         }
+        shared.hub.stop_session_pump(&bot.id);
         return Err(refuse(AddError::Resolver(e)));
     }
     let mut dispatcher = JoinSet::new();
@@ -823,15 +827,16 @@ async fn change(
     Ok(BotOutcome::Applied)
 }
 
-/// 3b "Removed", in its order (S3): out of the resolver; its pumps stopped, so later platform
-/// messages wait in the inbox; its queue closed; and its dispatcher, with no stop, drains to
-/// `Closed`: every message already in the queue, and one a sender is still handing over, is
-/// answered by the old engine.
+/// 3b "Removed", in its order (S3): out of the resolver; its pumps stopped, the session pump with
+/// the platform ones, so later messages wait in the inbox; its queue closed; and its dispatcher,
+/// with no stop, drains to `Closed`: every message already in the queue, and one a sender is
+/// still handing over, is answered by the old engine.
 async fn remove(inner: &Inner, bot: &BotId, mut runtime: BotRuntime) -> Result<(), EngineError> {
     inner.unserve(bot);
     for endpoint in &runtime.pumps {
         endpoint.stop(bot.as_str());
     }
+    inner.shared.hub.stop_session_pump(bot.as_str());
     inner.shared.hub.close_queue(bot.as_str());
     drain(&mut runtime.dispatcher).await
 }

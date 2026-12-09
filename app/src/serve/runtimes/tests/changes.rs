@@ -175,9 +175,19 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::on_a_hub(|_| Hub::new())
+    }
+
+    /// The fixture on a hub that stores session messages in the store's inbox, as serve's does
+    /// (one-process plan D5).
+    fn with_inbox() -> Self {
+        Self::on_a_hub(|sqlite| Hub::with_inbox(sqlite))
+    }
+
+    fn on_a_hub(hub: impl FnOnce(Arc<SqliteStore>) -> Arc<Hub>) -> Self {
         let root = tempfile::tempdir().expect("tempdir");
         let sqlite = Arc::new(SqliteStore::open(&root.path().join("ns.sqlite")).expect("store"));
-        let hub = Hub::new();
+        let hub = hub(sqlite.clone());
         let ingress = hub.ingress();
         let transport = MockReplyTransport::new(vec![]);
         let whatsapp = PlatformEndpoint::new(
@@ -231,29 +241,9 @@ impl Fixture {
         &self,
         set: &[BotConfig],
     ) -> (Reconciler, tokio::task::JoinHandle<Result<(), RunStop>>) {
-        let auth = Arc::new(ServeAuth::new(set, &keys).expect("the resolver"));
-        let opened = set
-            .iter()
-            .map(|bot| {
-                let channel =
-                    super::super::super::open_channel(&self.hub, &bot.id).expect("an open hub");
-                (bot.id.clone(), channel)
-            })
-            .collect();
-        let shared = Shared {
-            hub: self.hub.clone(),
-            sqlite: self.sqlite.clone(),
-            shard: ShardSlots::new(8),
-            addr: "127.0.0.1:9".parse().expect("a literal address"),
-            platforms: vec![self.whatsapp.clone()],
-            auth,
-            keys: Arc::new(keys),
-            max_requests: None,
-        };
-        let build = scripted(self.sqlite.clone(), self.script.clone());
-        let mut runtimes = Runtimes::with_build(shared, build);
+        let mut runtimes = self.runtimes(set, Arc::new(keys), |build| build);
         let started = runtimes
-            .start(set, opened, OnRefusal::Exit)
+            .start(set, self.opened(set), OnRefusal::Exit)
             .await
             .expect("every bot starts");
         assert!(started.refused.is_empty());
@@ -261,6 +251,40 @@ impl Fixture {
         let mut runs = JoinSet::new();
         runs.spawn(runtimes.run());
         (reconciler, tokio::spawn(run_all(runs)))
+    }
+
+    /// `set`'s queues, opened as serve opens them before the bind.
+    fn opened(&self, set: &[BotConfig]) -> HashMap<String, Arc<dyn Channel>> {
+        set.iter()
+            .map(|bot| {
+                let channel =
+                    super::super::super::open_channel(&self.hub, &bot.id).expect("an open hub");
+                (bot.id.clone(), channel)
+            })
+            .collect()
+    }
+
+    /// Runtimes over this fixture, with a resolver made over `set` as serve makes it, reading
+    /// `keys`, and the scripted seam as `wrap` makes it.
+    fn runtimes(
+        &self,
+        set: &[BotConfig],
+        keys: Keys,
+        wrap: impl FnOnce(Build) -> Build,
+    ) -> Runtimes {
+        let auth = Arc::new(ServeAuth::new(set, &*keys).expect("the resolver"));
+        let shared = Shared {
+            hub: self.hub.clone(),
+            sqlite: self.sqlite.clone(),
+            shard: ShardSlots::new(8),
+            addr: "127.0.0.1:9".parse().expect("a literal address"),
+            platforms: vec![self.whatsapp.clone()],
+            auth,
+            keys,
+            max_requests: None,
+        };
+        let build = wrap(scripted(self.sqlite.clone(), self.script.clone()));
+        Runtimes::with_build(shared, build)
     }
 
     /// A window on `bot`'s session for `user`, and what reaches it.
@@ -778,3 +802,5 @@ async fn changes_to_one_bot_wait_for_each_other_and_only_the_newest_waiting_is_a
     f.say(&session, "next").await;
     assert_eq!(reply(&mut replies).await, "sharp: next");
 }
+
+mod inbox;
