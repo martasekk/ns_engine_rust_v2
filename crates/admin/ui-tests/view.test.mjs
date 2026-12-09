@@ -4,6 +4,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   parseRoute, routeHash, redirectOld, screenOf, editorAddress, placeOf, fieldPlace, ago, activeLabel,
+  sharedDefault, usedByText,
 } from "../src/ui/view.mjs";
 
 test("parseRoute reads every place the page has", () => {
@@ -137,6 +138,31 @@ test("ago words a time in minutes, hours and days, and a future time as just now
   assert.equal(ago(now - 30 * 3_600_000, now), "yesterday");
   assert.equal(ago(now - 12 * 86_400_000, now), "12 days ago");
   assert.equal(ago(null, now), "never");
+});
+
+test("sharedDefault finds the shared flow a bot runs as its default, with who runs it", () => {
+  const list = {
+    flows: [{ id: "faq", latest_version: 2 }],
+    default: "order",
+    used_by: { order: ["sales", "returns"] },
+  };
+  assert.deepEqual(sharedDefault(list, "sales"), { id: "order", usedBy: ["sales", "returns"] });
+});
+
+test("sharedDefault is null for a bot's own default, no default, or a default no flow is", () => {
+  const used = { order: ["sales"] };
+  assert.equal(sharedDefault({ flows: [{ id: "order" }], default: "order", used_by: used }, "sales"), null);
+  assert.equal(sharedDefault({ flows: [], used_by: used }, "sales"), null);
+  assert.equal(sharedDefault({ flows: [], default: "gone" }, "sales"), null);
+  assert.equal(sharedDefault({ flows: [], default: "order", used_by: used }, "returns"), null);
+  assert.equal(sharedDefault({ flows: [], default: "order", used_by: used }, null), null);
+});
+
+test("usedByText names the bots that run a shared flow, and says when none does", () => {
+  assert.equal(usedByText(["sales", "returns"]), "used by sales, returns");
+  assert.equal(usedByText(["sales"]), "used by sales");
+  assert.equal(usedByText([]), "used by no bot");
+  assert.equal(usedByText(undefined), "used by no bot");
 });
 
 test("activeLabel words the offered windows, and none as any time", () => {

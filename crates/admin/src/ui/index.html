@@ -121,8 +121,15 @@
   <button id="chatbtn" onclick="toggleChat()"
     title="type as a customer and watch this flow drive the engine, against a made-up shop">Test chat</button>
   <button onclick="runValidate()">Validate</button>
-  <button class="primary" onclick="save()"
+  <button class="primary" id="savebtn" onclick="save()"
     title="saves a new version; a running ns-app serve rebuilds the bots that run this flow">Save</button>
+  <!-- Page plan 3h: a shared flow the bot runs, open in the bot's editor, is read-only there. -->
+  <span id="sharedbar" hidden>
+    <span class="muted" id="sharedsaid"></span>
+    <button class="primary" onclick="copyIntoBot()"
+      title="saves this flow into the bot's own folder; the copy then stands in for the shared one">Copy into this bot</button>
+    <button onclick="editInShared()" title="the shared flows, which every bot without its own may run">Edit in Shared</button>
+  </span>
 </div>
 <div id="report"></div>
 
@@ -183,6 +190,7 @@
 // to the page is window.nsShell.
 import {
   parseRoute, routeHash, redirectOld, screenOf, editorAddress, placeOf, fieldPlace, ago, activeLabel,
+  sharedDefault, usedByText,
 } from "/ui/view.mjs";
 
 (() => {
@@ -500,7 +508,7 @@ import {
     route: () => route,
     live: () => live,
     afterSave,
-    view: { routeHash, placeOf, fieldPlace, ago, activeLabel },
+    view: { routeHash, placeOf, fieldPlace, ago, activeLabel, sharedDefault, usedByText },
   };
   window.addEventListener("hashchange", () => {
     const again = new URLSearchParams(location.hash.slice(1)).get("token");

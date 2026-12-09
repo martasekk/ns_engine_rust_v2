@@ -38,6 +38,9 @@ pub(super) fn route(admin: &super::Admin, request: &Request) -> Option<Response>
             let warning = bot
                 .as_deref()
                 .and_then(|b| super::flow_warning(&admin.root, &config, b));
+            // Page plan 3h: the shared flows bots run, with the bots that run each, in both lists:
+            // a bot's editor shows its default read-only when it is one, Shared's names the users.
+            let used_by = shared_users(&admin.root, &config);
             // Added only when there is one, so the list's shape stays what it was without.
             let extras = |mut body: serde_json::Value| {
                 if let Some(default) = &default {
@@ -45,6 +48,9 @@ pub(super) fn route(admin: &super::Admin, request: &Request) -> Option<Response>
                 }
                 if let Some(warning) = &warning {
                     body["warning"] = serde_json::json!(warning);
+                }
+                if !used_by.is_empty() {
+                    body["used_by"] = serde_json::json!(used_by);
                 }
                 body
             };
@@ -147,6 +153,32 @@ pub(super) fn route(admin: &super::Admin, request: &Request) -> Option<Response>
         }
         _ => Response::refused(404),
     })
+}
+
+/// Page plan 3h: each shared flow a bot runs as its default, with those bots in config.toml's
+/// order. A bot runs the shared one when its default (its `flow`, else `[library] flow`) is in the
+/// library and its own folder keeps no flow of that name, which would stand in for it (S5c).
+fn shared_users(
+    root: &std::path::Path,
+    config: &crate::config::AppConfig,
+) -> std::collections::BTreeMap<String, Vec<String>> {
+    let has =
+        |dir: &std::path::Path, id: &str| flowlib::versions(dir, id).is_ok_and(|v| !v.is_empty());
+    let mut users: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+    for entry in &config.bots {
+        // An id or a flow name written by hand that is no usable name never becomes a path.
+        if !crate::bots::valid_library_name(&entry.id) {
+            continue;
+        }
+        let Some(flow) = super::default_flow(config, Some(&entry.id)) else {
+            continue;
+        };
+        let own = crate::bots::bot_flow_root(root, &entry.id);
+        if has(root, &flow) && !has(&own, &flow) {
+            users.entry(flow).or_default().push(entry.id.clone());
+        }
+    }
+    users
 }
 
 fn server_error(e: String) -> Response {
@@ -1213,6 +1245,78 @@ mod tests {
         .await;
         assert_eq!(r.status, 400);
         assert_eq!(config(dir.path()), before);
+    }
+
+    /// Page plan P6 (3h): both lists name each shared flow bots run as their default, with those
+    /// bots; a bot with its own flow of that name runs its own, and is not named.
+    #[tokio::test]
+    async fn the_flow_lists_name_the_bots_that_run_a_shared_flow() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[library]\nflow = \"order\"\n[[bots]]\nid = \"sales\"\n[[bots]]\nid = \"returns\"\n\
+             flow = \"order\"\n[[bots]]\nid = \"own\"\n",
+        )
+        .expect("config.toml");
+        let a = admin(dir.path());
+        for path in ["/api/flows/order", "/api/flows/order?bot=own"] {
+            let r = call(&a, "POST", path, &with_edges("order", 1, json!([]))).await;
+            assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+        }
+        let named = json!({"order": ["sales", "returns"]});
+        let library = call(&a, "GET", "/api/flows", "").await;
+        assert_eq!(json_of(&library)["used_by"], named, "Shared's list");
+        let sales = call(&a, "GET", "/api/flows?bot=sales&off=1", "").await;
+        assert_eq!(json_of(&sales)["used_by"], named, "a bot's list");
+    }
+
+    /// Page plan P6 (3h): "Copy into this bot" is a read of the shared flow and a save of it into
+    /// the bot's folder; the copy then stands in, so the bot no longer runs the shared one, and its
+    /// default, inherited, stays as it was.
+    #[tokio::test]
+    async fn a_copy_into_a_bot_stands_in_for_the_shared_flow() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[library]\nflow = \"order\"\n[[bots]]\nid = \"sales\"\n",
+        )
+        .expect("config.toml");
+        let a = admin(dir.path());
+        let r = call(
+            &a,
+            "POST",
+            "/api/flows/order",
+            &with_edges("order", 1, json!([])),
+        )
+        .await;
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+        let before = config(dir.path());
+        let shared = call(&a, "GET", "/api/flows/order", "").await;
+        assert_eq!(shared.status, 200);
+        let copied = call(
+            &a,
+            "POST",
+            "/api/flows/order?bot=sales",
+            &String::from_utf8_lossy(&shared.body),
+        )
+        .await;
+        assert_eq!(
+            copied.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&copied.body)
+        );
+        assert!(
+            json_of(&copied)["warnings"]
+                .to_string()
+                .contains("stands in for the shared flow order"),
+            "{}",
+            json_of(&copied)
+        );
+        let listed = json_of(&call(&a, "GET", "/api/flows?bot=sales", "").await);
+        assert_eq!(listed["flows"][0]["id"], "order", "{listed}");
+        assert!(listed["used_by"].is_null(), "{listed}");
+        assert_eq!(config(dir.path()), before, "the default is not moved");
     }
 
     #[tokio::test]

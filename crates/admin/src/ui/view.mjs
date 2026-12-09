@@ -1,8 +1,8 @@
 // The shell's places (docs/plans/2026-12-09-page.md, 3g): what an address means, where an old one
 // goes now, which screen and which part of the page draws it, and the words for a time. Pure
 // functions only: no DOM, no fetch, no storage, so `node --test crates/admin/ui-tests/` runs them
-// as they are served. The shell (index.html) imports them and hands the ones settings.js needs on
-// as window.nsShell.view.
+// as they are served. The shell (index.html) imports them and hands the ones settings.js and
+// flows.js need on as window.nsShell.view.
 
 // A bot's own screens, and Shared's, in the order the page offers them.
 export const BOT_PARTS = ["settings", "flows", "conversations"];
@@ -169,6 +169,25 @@ export function editorAddress(route, search) {
   else params.delete("bot");
   const q = params.toString();
   return "/" + (q ? "?" + q : "") + routeHash(route);
+}
+
+// Flows per bot (3h). `list` is GET /api/flows?bot=<bot>'s answer: the bot's own flows, its
+// `default` and `used_by` (each shared flow bots run as their default, with those bots). The
+// shared flow the bot runs, { id, usedBy }, when its default is one, shown read-only in its
+// editor; null when its default is its own flow, or none, or names no flow there is.
+export function sharedDefault(list, bot) {
+  if (!list || !bot || typeof list.default !== "string") return null;
+  const own = Array.isArray(list.flows) ? list.flows : [];
+  if (own.some((f) => f && f.id === list.default)) return null;
+  const usedBy = list.used_by && Array.isArray(list.used_by[list.default])
+    ? list.used_by[list.default] : [];
+  return usedBy.includes(bot) ? { id: list.default, usedBy: usedBy.slice() } : null;
+}
+
+// Who runs a shared flow, in words: "used by sales, returns"; "used by no bot" for none.
+export function usedByText(bots) {
+  const named = Array.isArray(bots) ? bots.filter((b) => typeof b === "string" && b) : [];
+  return named.length ? "used by " + named.join(", ") : "used by no bot";
 }
 
 // Which page draws a section of the schema (`/api/state`'s `sections`): "bot" (a bot's settings),

@@ -26,16 +26,31 @@ const $ = id => document.getElementById(id);
 const TOKEN = sessionStorage.getItem('ns_admin_token') || '';
 const token = () => TOKEN;
 // The bot whose flows these are (bots/<id>/flows/), or null for the shared library. Read once at
-// load: the shell's bot picker switches bot with a full reload of /?bot=<id>.
+// load: the shell goes to another bot's flows with a full reload of /?bot=<id>#/bots/<id>/flows.
 const BOT = new URLSearchParams(location.search).get('bot');
+// Page plan 3h: the shared flow the bot runs as its default, open read-only in the bot's editor
+// ({ id, usedBy }), or null while the open flow is the editor's own.
+let readOnly = null;
+// The shell's pure helpers (view.mjs), handed on as window.nsShell.view.
+const shellView = () => (window.nsShell && window.nsShell.view) || {};
+const sharedOf = body => BOT && shellView().sharedDefault ? shellView().sharedDefault(body, BOT) : null;
+const usedBy = bots => shellView().usedByText ? shellView().usedByText(bots) : 'used by ' + bots.join(', ');
+// Said instead of an edit while a shared flow is open in a bot: true when it is.
+function refuseReadOnly() {
+  if (!readOnly) return false;
+  report({ errors: [], warnings: [readOnly.id + ' is a shared flow: read-only here. '
+    + 'Copy into this bot to change it for ' + BOT + ', or Edit in Shared to change it for every bot that runs it.'] });
+  return true;
+}
 // The editor is one tab of the shell; its window-level keys and clicks act only while that tab shows.
 function flowsShown() { return document.body.classList.contains('tab-flows'); }
 // The shell calls this when the Flows tab is shown: lanes and the bot map measure their boxes,
 // which measure as nothing while the tab is hidden.
 function flowsTabShown() { if (BOT || flow) drawGraph(); }
 
-async function api(path, opts = {}) {
-  if (BOT) path += (path.includes('?') ? '&' : '?') + 'bot=' + encodeURIComponent(BOT);
+// `shared`: the shared library's, even in a bot's editor (its read-only shared flow).
+async function api(path, opts = {}, shared = false) {
+  if (BOT && !shared) path += (path.includes('?') ? '&' : '?') + 'bot=' + encodeURIComponent(BOT);
   opts.headers = Object.assign(
     { 'authorization': 'Bearer ' + token(), 'content-type': 'application/json' },
     opts.headers || {});
@@ -131,6 +146,10 @@ async function boot() {
     const off = (body.off || []).includes(f.id);
     const isDefault = f.id === body.default;
     const div = row(f.id, 'v' + f.latest_version + (off ? ' · off' : '') + (isDefault ? ' · default' : ''));
+    // Shared's list names the bots that run each flow (page plan 3h).
+    if (!BOT && body.used_by && body.used_by[f.id]) {
+      div.lastChild.textContent += ' · ' + usedBy(body.used_by[f.id]);
+    }
     div.onclick = () => { if (okToDiscard()) open(f.id); };
     if (BOT && !isDefault && !off) {
       const make = document.createElement('button');
@@ -147,6 +166,14 @@ async function boot() {
     warn.style.cssText = 'margin-top:6px; color: var(--err)';
     warn.textContent = body.warning;
     list.appendChild(warn);
+  }
+  // Page plan 3h: the bot's default is a shared flow: listed, marked, and opened read-only.
+  const shared = sharedOf(body);
+  if (shared) {
+    const div = row(shared.id, 'default · shared, ' + usedBy(shared.usedBy));
+    div.className = 'flow' + (readOnly && readOnly.id === shared.id ? ' active' : '');
+    div.title = 'flows/' + shared.id + ' in the shared library: read-only here; Copy into this bot to change it for ' + BOT;
+    div.onclick = () => { if (okToDiscard()) open(shared.id, null, shared); };
   }
   // A new flow is not on disk until its first save, so the server's list cannot show it as the open one.
   if (flow && latest === null && !body.flows.some(f => f.id === selectedId)) row(selectedId, 'not saved');
@@ -167,6 +194,7 @@ async function boot() {
     // The test chat sends the open flow with every turn, so the map opens one when none is.
     const first = body.flows.find(f => !(body.off || []).includes(f.id)) || body.flows[0];
     if (!flow && first) { drawGraph(); open(first.id); return; }
+    if (!flow && shared) { drawGraph(); open(shared.id, null, shared); return; }
     drawGraph();
   }
 }
@@ -221,14 +249,16 @@ async function makeDefault(id) {
   boot();
 }
 
-// Loads without asking: callers that act on a click check okToDiscard() first.
-async function open(id, version) {
+// Loads without asking: callers that act on a click check okToDiscard() first. `shared`: the
+// bot's shared default ({ id, usedBy }, page plan 3h), read from the library and opened read-only.
+async function open(id, version, shared) {
   const q = version ? `?version=${version}` : '';
-  const { status, body } = await api(`/api/flows/${id}${q}`);
+  const { status, body } = await api(`/api/flows/${id}${q}`, {}, !!shared);
   if (status !== 200) { report(failure(status, body, `loading ${id}`)); return; }
-  const vs = await api(`/api/flows/${id}/versions`);
+  const vs = await api(`/api/flows/${id}/versions`, {}, !!shared);
   if (vs.status !== 200) { report(failure(vs.status, vs.body, `loading the versions of ${id}`)); return; }
   const switching = id !== selectedId;
+  readOnly = shared ? { id, usedBy: shared.usedBy } : null;
   selectedId = id;
   sel = null;
   pendingConnect = null;
@@ -249,6 +279,7 @@ function newFlow() {
   const id = (prompt('flow id (letters, digits, - and _):') || '').trim();
   if (!id) return;
   if (!usableName(id)) { report(badName(id)); return; }
+  readOnly = null;
   selectedId = id;
   sel = null;
   latest = null;
@@ -271,8 +302,9 @@ function renderHistory(versions, current) {
     s.className = 'v' + (v === current ? ' current' : '');
     s.textContent = 'v' + v;
     s.title = 'load this version';
-    s.onclick = () => { if (okToDiscard()) open(selectedId, v); };
-    if (versions.length > 1) {
+    s.onclick = () => { if (okToDiscard()) open(selectedId, v, readOnly); };
+    // A shared flow's versions are Shared's to delete.
+    if (versions.length > 1 && !readOnly) {
       const x = document.createElement('b');
       x.className = 'x'; x.textContent = '✕';
       x.title = 'delete this version';
@@ -295,6 +327,11 @@ function renderHistory(versions, current) {
 
 function renderAll() {
   $('topbar').hidden = false;
+  // Page plan 3h: a shared flow open in a bot has no Save; it is copied, or edited in Shared.
+  $('savebtn').hidden = !!readOnly;
+  $('sharedbar').hidden = !readOnly;
+  $('sharedsaid').textContent = readOnly ? 'shared, ' + usedBy(readOnly.usedBy) + ' · read-only here' : '';
+  $('objedit').readOnly = !!readOnly;
   $('zoomhud').hidden = false;
   $('title').textContent = flow.id;
   $('latest').textContent = latest === null ? '—' : latest;
@@ -410,6 +447,13 @@ function refresh() {
 }
 
 function dirty() {
+  // Every edit ends here: on a read-only shared flow it is put back and refused (page plan 3h).
+  if (readOnly && docBaseline !== null) {
+    flow = JSON.parse(docBaseline);
+    refresh();
+    refuseReadOnly();
+    return;
+  }
   const now = JSON.stringify(flow);
   if (docBaseline !== null && now !== docBaseline) {
     undoStack.push(docBaseline);
@@ -1025,7 +1069,7 @@ function buildAboutForm(form) {
 }
 
 function applyObj() {
-  if (!sel) return;
+  if (!sel || refuseReadOnly()) return;
   const raw = $('objedit').value;
   let v;
   const isText = sel.kind === 'template';
@@ -1059,7 +1103,7 @@ function applyObj() {
 }
 
 function deleteObj() {
-  if (!sel) return;
+  if (!sel || refuseReadOnly()) return;
   if (sel.kind === 'action') removeAction(sel.name);
   else if (sel.kind === 'template') {
     delete flow.templates[sel.key];
@@ -1362,6 +1406,11 @@ window.addEventListener('keydown', (e) => {
   if (typing || !flow) return;
 
   const mod = e.ctrlKey || e.metaKey;
+  // A shared flow open in a bot: copy works, every key that would change or save it is refused.
+  if (readOnly && ((mod && ['x', 'v', 'd', 's', 'z', 'y'].includes(e.key.toLowerCase()))
+      || ((e.key === 'Delete' || e.key === 'Backspace') && sel))) {
+    e.preventDefault(); refuseReadOnly(); return;
+  }
   if (mod && e.key.toLowerCase() === 'z' && !e.shiftKey) { e.preventDefault(); undo(); }
   else if (mod && (e.key.toLowerCase() === 'y' || (e.key.toLowerCase() === 'z' && e.shiftKey))) {
     e.preventDefault(); redo();
@@ -1797,6 +1846,7 @@ async function runValidate() {
 }
 
 async function save() {
+  if (refuseReadOnly()) return;
   // The name can be changed in the whole-document JSON, so it is checked here as well as at "+ flow".
   if (!usableName(flow.id)) { report(badName(flow.id)); return; }
   flow.version = latest === null ? flow.version : latest + 1;
@@ -1813,6 +1863,25 @@ async function save() {
   } else {
     report(failure(status, body, 'save'));
   }
+}
+
+// Page plan 3h, "Copy into this bot": the shared flow's latest version, read from the library and
+// saved into the bot's own folder, where it then stands in for the shared one (S5c); the copy opens.
+async function copyIntoBot() {
+  if (!readOnly || !BOT) return;
+  const id = readOnly.id;
+  const got = await api(`/api/flows/${id}`, {}, true);
+  if (got.status !== 200) { report(failure(got.status, got.body, `reading the shared flow ${id}`)); return; }
+  const { status, body } = await api(`/api/flows/${id}`, { method: 'POST', body: JSON.stringify(got.body) });
+  if (status !== 200) { report(failure(status, body, `copying ${id} into ${BOT}`)); return; }
+  reportSaved(await appliedSaid(body), `copied ${id} into ${BOT}: ${BOT} now runs its own copy`, body.warnings);
+  await open(id);
+}
+
+// "Edit in Shared": the shared flows, in the editor without a bot (the shell reloads for it).
+function editInShared() {
+  if (window.nsShell && window.nsShell.go) window.nsShell.go({ place: 'shared', part: 'flows' });
+  else location.assign('/#/shared/flows');
 }
 
 // ================= lane map (the default view) =================
