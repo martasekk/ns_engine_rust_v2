@@ -1268,7 +1268,7 @@ impl RoleTarget {
 
 /// One model role in config. Every field is optional: unset falls back to
 /// `[llm]`, and for the summarizer to the emitter.
-#[derive(Debug, serde::Deserialize, Default, Clone)]
+#[derive(Debug, serde::Deserialize, Default, Clone, PartialEq)]
 pub struct RoleSection {
     /// `"model-id"`, or `"provider:model-id"` to point this role at a
     /// different provider than the rest.
@@ -1302,19 +1302,11 @@ pub struct RoleSection {
     pub thinking: Option<bool>,
 }
 
-/// An absent `[llm]` table must mean exactly what an empty one means, and
-/// since M13 one field's default is no longer `bool::default()`. Deserializing
-/// nothing is the only spelling of that which cannot drift from the
-/// `#[serde(default = ...)]` attributes below: a derived `Default` would
-/// quietly disagree with them, and the disagreement would surface as a
-/// deployment that reads its own config back wrong.
-impl Default for LlmConfig {
-    fn default() -> Self {
-        toml::from_str("").expect("an empty table is the serde defaults")
-    }
-}
-
-#[derive(Debug, serde::Deserialize, Clone)]
+/// An absent `[llm]` table must mean exactly what an empty one means. Every
+/// field here is a plain `#[serde(default)]`, so the derived `Default` is that
+/// meaning; a field given `#[serde(default = "...")]` would make the two
+/// disagree, and `an_absent_llm_table_is_an_empty_one` fails when they do.
+#[derive(Debug, serde::Deserialize, Clone, Default, PartialEq)]
 pub struct LlmConfig {
     /// Named preset — `ns-app providers` lists them. Supplies base_url,
     /// api_key_env, a default model, the provider's rate limit and whether
@@ -2033,6 +2025,23 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One-process plan A0: `LlmConfig::default()` is derived, so this pins it
+    /// to what serde makes of an empty `[llm]` and of no `[llm]` at all.
+    #[test]
+    fn an_absent_llm_table_is_an_empty_one() {
+        let empty: LlmConfig = toml::from_str("").expect("an empty table");
+        assert_eq!(LlmConfig::default(), empty);
+        #[derive(serde::Deserialize)]
+        struct Holder {
+            #[serde(default)]
+            llm: LlmConfig,
+        }
+        let absent: Holder = toml::from_str("").expect("no table");
+        let present: Holder = toml::from_str("[llm]\n").expect("an empty table");
+        assert_eq!(absent.llm, empty);
+        assert_eq!(present.llm, empty);
+    }
 
     /// WhatsApp plan W0c: the salt is gone, and a file written before still
     /// loads with its `session_salt_env` ignored.
