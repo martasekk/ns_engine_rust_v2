@@ -14,7 +14,7 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-pub(crate) use nssettings::secrets::{read, SECRETS_FILE};
+pub(crate) use nssettings::secrets::{read, try_read, SECRETS_FILE};
 // The page's half, under the paths this file's tests call it by.
 #[cfg(test)]
 use nsadmin::secrets::{remove, set};
@@ -25,12 +25,17 @@ use nssettings::secrets::{Reference, SecretStatus, Source};
 /// exported alone. Called once at startup, before any config is read.
 ///
 /// Silent when the file is not there, which is the normal case for a
-/// deployment that exports its own variables.
+/// deployment that exports its own variables. A file that is there and cannot
+/// be read is said on stderr and loads nothing (review M1); the start goes on,
+/// and nothing writes over the file it could not read.
 ///
 /// Returns the names it set: the ones [`current`] reads from the file again.
 pub(crate) fn load_into_environment(dir: &Path) -> BTreeSet<String> {
     let mut set = BTreeSet::new();
-    for (name, value) in read(&dir.join(SECRETS_FILE)) {
+    let Some(values) = readable(dir) else {
+        return set;
+    };
+    for (name, value) in values {
         if !crate::env::is_set(&name) {
             std::env::set_var(&name, value);
             set.insert(name);
@@ -44,9 +49,12 @@ pub(crate) fn load_into_environment(dir: &Path) -> BTreeSet<String> {
 /// the values the start takes are the file's as it is now. A name the file gave the process
 /// takes its new value, or leaves the environment when it left the file; a name nobody set is
 /// set; a name exported before the process started is left alone. `from_file` is what
-/// [`load_into_environment`] returned, and is kept up to date.
+/// [`load_into_environment`] returned, and is kept up to date. A file that cannot be read is
+/// said on stderr and the environment is left as it was (review M1).
 pub(crate) fn reload_into_environment(dir: &Path, from_file: &mut BTreeSet<String>) {
-    let values = read(&dir.join(SECRETS_FILE));
+    let Some(values) = readable(dir) else {
+        return;
+    };
     from_file.retain(|name| {
         let kept = values.contains_key(name);
         if !kept {
@@ -58,6 +66,23 @@ pub(crate) fn reload_into_environment(dir: &Path, from_file: &mut BTreeSet<Strin
         if from_file.contains(&name) || !crate::env::is_set(&name) {
             std::env::set_var(&name, value);
             from_file.insert(name);
+        }
+    }
+}
+
+/// The file's values, or `None` after saying on stderr that the file is there and could not be
+/// read (review M1).
+fn readable(dir: &Path) -> Option<std::collections::BTreeMap<String, String>> {
+    let path = dir.join(SECRETS_FILE);
+    match try_read(&path) {
+        Ok(values) => Some(values),
+        Err(e) => {
+            eprintln!(
+                "ns-app: {} cannot be read ({e}): no value was loaded from it, and it is left \
+                 as it is; save it as UTF-8, or fix its permissions",
+                path.display()
+            );
+            None
         }
     }
 }

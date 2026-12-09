@@ -77,10 +77,23 @@ pub enum Source {
 
 /// Reads the file into name → value. Deliberately never returned to a
 /// caller that renders: `status`, in `ns-app`, is the shape the page sees.
+///
+/// A file that cannot be read reads as empty: for a caller that only looks.
+/// A caller that writes the file back reads it with [`try_read`].
 pub fn read(path: &Path) -> BTreeMap<String, String> {
+    try_read(path).unwrap_or_default()
+}
+
+/// [`read`], for a caller that writes the file back or must say it could not
+/// read it (review M1): a file that is not there reads as empty; one that is
+/// there and cannot be read (not UTF-8, no permission) is the error, so
+/// nothing writes over a file it could not read.
+pub fn try_read(path: &Path) -> std::io::Result<BTreeMap<String, String>> {
     let mut values = BTreeMap::new();
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return values;
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(values),
+        Err(e) => return Err(e),
     };
     for line in text.lines() {
         let line = line.trim();
@@ -100,7 +113,7 @@ pub fn read(path: &Path) -> BTreeMap<String, String> {
             .unwrap_or(value);
         values.insert(name.trim().to_string(), value.to_string());
     }
-    values
+    Ok(values)
 }
 
 pub fn write(path: &Path, values: &BTreeMap<String, String>) -> Result<(), String> {

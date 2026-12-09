@@ -14,7 +14,9 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-pub(crate) use nssettings::secrets::{read, write, Reference, SecretStatus, Source, SECRETS_FILE};
+pub(crate) use nssettings::secrets::{
+    read, try_read, write, Reference, SecretStatus, Source, SECRETS_FILE,
+};
 
 /// Sets one variable in the file, and in this process, so a page that just
 /// added a provider key does not need a restart to report it as set
@@ -51,7 +53,7 @@ pub fn set_in_file(dir: &Path, name: &str, value: &str) -> Result<(), String> {
         return Err("a value cannot contain a newline".into());
     }
     let path = dir.join(SECRETS_FILE);
-    let mut values = read(&path);
+    let mut values = read_to_write(&path)?;
     values.insert(name.to_string(), value.to_string());
     write(&path, &values)
 }
@@ -61,9 +63,21 @@ pub fn set_in_file(dir: &Path, name: &str, value: &str) -> Result<(), String> {
 // shortcut: String errors, as `set`.
 pub fn remove(dir: &Path, name: &str) -> Result<(), String> {
     let path = dir.join(SECRETS_FILE);
-    let mut values = read(&path);
+    let mut values = read_to_write(&path)?;
     values.remove(name);
     write(&path, &values)
+}
+
+/// The file's values for a change that writes them back: a file that is there and cannot be
+/// read is refused, naming it, and left as it is (review M1).
+fn read_to_write(path: &Path) -> Result<BTreeMap<String, String>, String> {
+    try_read(path).map_err(|e| {
+        format!(
+            "{} cannot be read ({e}), so it was left as it is: save it as UTF-8, or fix its \
+             permissions",
+            path.display()
+        )
+    })
 }
 
 /// What the page is told about every variable the config names.
@@ -142,5 +156,46 @@ fn blank(
             (false, true) => Source::File,
             (false, false) => Source::None,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A `.env` holding a key that is not UTF-8 (Windows PowerShell 5.1's `Set-Content`).
+    const NOT_UTF8: &[u8] = b"OTHER_KEY=\"caf\xe9\"\n";
+
+    fn unreadable_env() -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(SECRETS_FILE);
+        std::fs::write(&path, NOT_UTF8).expect("file");
+        (dir, path)
+    }
+
+    /// Review M1: a set over a `.env` that cannot be read is refused, naming the file, and the
+    /// file is left byte for byte as it was.
+    #[test]
+    fn set_in_file_over_an_unreadable_env_file_is_refused_and_leaves_it_unchanged() {
+        let (dir, path) = unreadable_env();
+        let refused = set_in_file(dir.path(), "NEW_KEY", "value");
+        assert!(
+            matches!(&refused, Err(e) if e.contains(&path.display().to_string())),
+            "{refused:?}"
+        );
+        assert_eq!(std::fs::read(&path).expect("still there"), NOT_UTF8);
+    }
+
+    /// Review M1: a remove from a `.env` that cannot be read is refused, naming the file, and
+    /// the file is left byte for byte as it was.
+    #[test]
+    fn remove_from_an_unreadable_env_file_is_refused_and_leaves_it_unchanged() {
+        let (dir, path) = unreadable_env();
+        let refused = remove(dir.path(), "OTHER_KEY");
+        assert!(
+            matches!(&refused, Err(e) if e.contains(&path.display().to_string())),
+            "{refused:?}"
+        );
+        assert_eq!(std::fs::read(&path).expect("still there"), NOT_UTF8);
     }
 }

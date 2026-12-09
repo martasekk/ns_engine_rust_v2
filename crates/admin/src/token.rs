@@ -14,7 +14,9 @@
 
 use std::path::Path;
 
-use crate::secrets::{read, write, SECRETS_FILE};
+#[cfg(test)]
+use crate::secrets::read;
+use crate::secrets::{try_read, write, SECRETS_FILE};
 
 /// The variable in `.env` that holds the settings page's token.
 pub const ADMIN_TOKEN_VAR: &str = "NS_ADMIN_TOKEN";
@@ -31,6 +33,13 @@ pub enum TokenError {
          failed ({0})"
     )]
     Random(String),
+    /// `.env` is there and could not be read (review M1): no token was minted and the file was
+    /// not written, since writing it back would lose what it holds.
+    #[error(
+        "the settings page's token cannot be read: {0}; the file was left as it is (save it as \
+         UTF-8, or fix its permissions)"
+    )]
+    Read(String),
     /// A token was minted and could not be kept in `.env`.
     #[error("the settings page's token cannot be kept in {SECRETS_FILE}: {0}")]
     Write(String),
@@ -65,7 +74,8 @@ fn token_from(
         return Ok(token);
     }
     let path = root.join(SECRETS_FILE);
-    let mut values = read(&path);
+    let mut values =
+        try_read(&path).map_err(|e| TokenError::Read(format!("{}: {e}", path.display())))?;
     if let Some(token) = usable(values.get(ADMIN_TOKEN_VAR).map(String::as_str)) {
         return Ok(token);
     }
@@ -141,5 +151,31 @@ mod tests {
         let values = read(&dir.path().join(SECRETS_FILE));
         assert_eq!(values.get("OTHER_KEY").map(String::as_str), Some("kept"));
         assert!(values.contains_key(ADMIN_TOKEN_VAR));
+    }
+
+    /// Review M1: a `.env` that is there and cannot be read (here not UTF-8, as Windows
+    /// PowerShell 5.1's `Set-Content` writes it) refuses the mint, naming the file, and is left
+    /// byte for byte as it was.
+    #[test]
+    fn an_unreadable_env_file_refuses_the_mint_and_is_left_unchanged() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(SECRETS_FILE);
+        let bytes: &[u8] = b"OTHER_KEY=\"caf\xe9\"\n";
+        std::fs::write(&path, bytes).expect("file");
+        let refused = admin_token(dir.path(), None);
+        assert!(
+            matches!(&refused, Err(TokenError::Read(e)) if e.contains(&path.display().to_string())),
+            "{refused:?}"
+        );
+        assert_eq!(std::fs::read(&path).expect("still there"), bytes);
+    }
+
+    /// Review M1: with no `.env` at all the token is minted and the file written, as before.
+    #[test]
+    fn a_missing_env_file_is_written_with_the_minted_token() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let token = admin_token(dir.path(), None).expect("minted");
+        let values = read(&dir.path().join(SECRETS_FILE));
+        assert_eq!(values.get(ADMIN_TOKEN_VAR), Some(&token));
     }
 }
