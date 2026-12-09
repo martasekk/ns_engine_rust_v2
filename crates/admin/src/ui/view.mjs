@@ -279,10 +279,11 @@ export function overrideText(ids) {
 // `keys[path]` is `{ own, shared }`, each `{ name, set }` or null, with `resolved` beside them
 // when the bot names no key (review S2): the variable its provider resolves to; `vault` is
 // `/api/vault`'s entries. The answer:
-//   current:  { kind: "own" | "shared" | "provider" | "none", name, set }  what the field resolves to now
+//   current:  { kind: "own" | "shared" | "provider" | "local" | "none", name, set }  what the field resolves to now
 //   shared:   { name, set } or null                           Shared's key (none for Telegram)
-//   fallback: { kind: "shared" | "provider", name, set } or null  what naming no key of its own
-//             gives: its provider's key where that is not Shared's, else Shared's
+//   fallback: { kind: "shared" | "provider" | "local", name, set } or null  what naming no key
+//             of its own gives: none on a local provider ("local", name null), its provider's
+//             key where that is not Shared's, else Shared's
 //   saved:    [{ name, set }]                                 the variables it may pick instead
 // `saved` is the vault in its order without the page's own token and the fallback (offered
 // apart), for Telegram without a token another bot names, and with the bot's own variable first
@@ -294,7 +295,10 @@ export function keyChoices(path, bot, row, vault) {
   const own = pair(key.own);
   const shared = path === "telegram_token_env" ? null : pair(key.shared);
   const resolved = path === "telegram_token_env" ? null : pair(key.resolved);
-  const fallback = resolved && (!shared || resolved.name !== shared.name)
+  // Fix review 3b: `resolved` is `{ local: true }` for a local provider, which needs no key.
+  const local = path !== "telegram_token_env" && !!(key.resolved && key.resolved.local === true);
+  const fallback = local ? { kind: "local", name: null, set: false }
+    : resolved && (!shared || resolved.name !== shared.name)
     ? { kind: "provider", ...resolved } : shared ? { kind: "shared", ...shared } : null;
   const current = own ? { kind: "own", ...own }
     : fallback || { kind: "none", name: null, set: false };
@@ -305,7 +309,8 @@ export function keyChoices(path, bot, row, vault) {
     });
   const saved = (Array.isArray(vault) ? vault : [])
     .filter((s) => s && typeof s.name === "string" && s.name)
-    .filter((s) => s.name !== PAGE_TOKEN && !(fallback && s.name === fallback.name))
+    // Fix review 8: Windows variable names ignore case.
+    .filter((s) => s.name.toUpperCase() !== PAGE_TOKEN && !(fallback && s.name === fallback.name))
     .filter((s) => path !== "telegram_token_env" || !otherBots(s))
     .map((s) => ({ name: s.name, set: !!s.set }));
   if (own && !saved.some((s) => s.name === own.name)) saved.unshift(own);
@@ -313,8 +318,10 @@ export function keyChoices(path, bot, row, vault) {
 }
 
 // A key choice as words (review S2): "this bot's: X · set", "Shared's: X · not set", or
-// "its provider's: X · set" for a provider of the bot's own whose key is not Shared's.
+// "its provider's: X · set" for a provider of the bot's own whose key is not Shared's, or "no key needed" for a local
+// provider (fix review 3b).
 export function keyText(choice) {
+  if (choice.kind === "local") return "no key needed: its provider is local";
   const whose = choice.kind === "own" ? "this bot's" : choice.kind === "provider"
     ? "its provider's" : "Shared's";
   return whose + ": " + choice.name + " · " + (choice.set ? "set" : "not set");

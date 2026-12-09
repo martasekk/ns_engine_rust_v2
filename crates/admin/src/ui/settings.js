@@ -103,8 +103,10 @@ function mintName(field) {
 // yet — plus one option that mints a new name and asks for the value once.
 function envNamePicker(field, value) {
   const NEW = "+new";
-  // The page's own token is never a key's variable (review S3): the save refuses it.
-  const names = (state.vault || []).map((s) => s.name).filter((n) => n !== more.PAGE_TOKEN);
+  // The page's own token is never a key's variable (review S3): the save refuses it, in any
+  // letter case (fix review 8: Windows variable names ignore case).
+  const names = (state.vault || []).map((s) => s.name)
+    .filter((n) => String(n).toUpperCase() !== more.PAGE_TOKEN);
   if (value && !names.includes(value)) names.unshift(value);
 
   const select = el("select", { id: "f:" + field.path },

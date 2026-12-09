@@ -397,3 +397,20 @@ test("keyChoices calls the key Shared's when the bot's provider resolves to Shar
   assert.equal(keyText({ kind: "own", name: "NS_BOT_SALES_LLM_KEY", set: true }),
     "this bot's: NS_BOT_SALES_LLM_KEY · set");
 });
+
+test("keyChoices says a bot on a local provider needs no key, not Shared's", () => {
+  const row = { keys: { "llm.api_key_env": { own: null,
+    shared: { name: "OPENROUTER_API_KEY", set: true }, resolved: { local: true } } } };
+  const vault = vaultOf(["OPENROUTER_API_KEY", true], ["SPARE", false]);
+  const got = keyChoices("llm.api_key_env", "sales", row, vault);
+  assert.deepEqual(got.current, { kind: "local", name: null, set: false });
+  assert.deepEqual(got.fallback, { kind: "local", name: null, set: false });
+  assert.equal(keyText(got.current), "no key needed: its provider is local");
+  assert.deepEqual(got.saved.map((s) => s.name), ["OPENROUTER_API_KEY", "SPARE"]);
+});
+
+test("keyChoices leaves the page's token out whatever its letter case", () => {
+  const vault = vaultOf([PAGE_TOKEN.toLowerCase(), true], ["SPARE", false]);
+  const got = keyChoices("llm.api_key_env", "sales", { keys: {} }, vault);
+  assert.deepEqual(got.saved.map((s) => s.name), ["SPARE"]);
+});

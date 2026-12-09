@@ -740,6 +740,9 @@ impl Admin {
             .ok()
             .filter(|target| !target.local)
             .map(|target| target.api_key_env);
+        // Fix review 3a: each row's resolved key is built from its own entry, as the test chat
+        // builds it (`try_chat::model_config`), so a bot the loader refuses takes no other's.
+        let shared_table: Option<toml::Table> = toml::from_str(base_text).ok();
         let rows = base
             .bots
             .iter()
@@ -807,15 +810,21 @@ impl Admin {
                     })
                     .collect();
                 row["own"] = serde_json::Value::Object(own);
-                // Review S2: the provider key the bot's loaded config resolves to, which is
-                // Shared's only when the bot is on Shared's provider; none on a local server.
-                let resolved_key = loaded
+                // Review S2: the provider key the bot's own config resolves to, which is
+                // Shared's only when the bot is on Shared's provider. Fix review 3b: a local
+                // server is said as `{"local": true}`, needing no key, not left out.
+                let resolved_key = shared_table
                     .as_ref()
-                    .ok()
-                    .and_then(|set| set.iter().find(|b| b.id == id))
-                    .and_then(|bot| bot.app.llm.role(crate::config::Role::Emitter).ok())
-                    .filter(|target| !target.local)
-                    .map(|target| target.api_key_env);
+                    .and_then(|table| crate::bots::bot_app(table, entry).ok())
+                    .and_then(|app| app.llm.role(crate::config::Role::Emitter).ok())
+                    .map(|target| {
+                        if target.local {
+                            serde_json::json!({ "local": true })
+                        } else {
+                            variable(Some(target.api_key_env))
+                        }
+                    })
+                    .unwrap_or(serde_json::Value::Null);
                 let keys: serde_json::Map<String, serde_json::Value> = KEY_FIELDS
                     .iter()
                     .map(|path| {
@@ -837,7 +846,7 @@ impl Admin {
                         });
                         // What a bot naming no key of its own is on (review S2).
                         if *path == "llm.api_key_env" && !names_own {
-                            key["resolved"] = variable(resolved_key.clone());
+                            key["resolved"] = resolved_key.clone();
                         }
                         (path.to_string(), key)
                     })
@@ -1465,7 +1474,8 @@ fn overrides_of(doc: &toml_edit::DocumentMut, base: &AppConfig) -> serde_json::V
 /// the credential it is opened with could lock out every other tab, or be kept open by whoever
 /// set it. It is rotated by removing it from `.env` by hand and restarting (3e).
 fn refuse_the_page_token(name: &str) -> Option<Response> {
-    (name.trim() == ADMIN_TOKEN_VAR).then(|| {
+    // Fix review 8: Windows variable names ignore case, so `ns_admin_token` is the same one.
+    name.trim().eq_ignore_ascii_case(ADMIN_TOKEN_VAR).then(|| {
         bad_request(format!(
             "{ADMIN_TOKEN_VAR} is this page's own token, so the page neither sets nor removes \
              it. To rotate it, take it out of {} by hand and restart.",
@@ -1479,7 +1489,9 @@ fn refuse_the_page_token(name: &str) -> Option<Response> {
 fn refuse_the_page_token_as_a_key(field: &schema::Field, setting: &Setting) -> Option<Response> {
     let names_a_variable = field.kind == schema::Kind::EnvName || field.path.ends_with("_env");
     match setting {
-        Setting::Text(name) if names_a_variable && name.trim() == ADMIN_TOKEN_VAR => {
+        Setting::Text(name)
+            if names_a_variable && name.trim().eq_ignore_ascii_case(ADMIN_TOKEN_VAR) =>
+        {
             Some(bad_request(format!(
                 "{ADMIN_TOKEN_VAR} is this page's own token, so {} cannot name it: whatever \
                  reads {} would be sent the page's credential. Name a variable of its own.",
@@ -4291,6 +4303,73 @@ page_url = "https://www.shop.example"
             returns["keys"]["llm.api_key_env"]["resolved"]["name"], "OPENROUTER_API_KEY",
             "{returns}"
         );
+    }
+
+    /// Fix review 3a: a bot's resolved key comes from its own entry, so another bot the loader
+    /// refuses does not take it away.
+    #[tokio::test]
+    async fn a_refused_bot_beside_it_leaves_a_bot_s_resolved_key() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[llm]\nprovider = \"openrouter\"\n\n\
+             [[bots]]\nid = \"sales\"\nmodel = \"mistral-small-latest\"\nllm.provider = \"mistral\"\n\n\
+             [[bots]]\nid = \"returns\"\nllm.provider = \"no-such-provider\"\n",
+        )
+        .expect("the config");
+        let admin = file_only_admin(dir.path(), Arc::default());
+        let state = rows(&admin).await;
+        let (sales, returns) = (&state["bots"][0], &state["bots"][1]);
+        assert!(returns["problem"].is_string(), "{returns}");
+        assert_eq!(
+            sales["keys"]["llm.api_key_env"]["resolved"],
+            serde_json::json!({ "name": "MISTRAL_API_KEY", "set": false }),
+            "{sales}"
+        );
+    }
+
+    /// Fix review 3b: a bot on a local provider that names no key says it needs none, rather
+    /// than leaving the page to name Shared's.
+    #[tokio::test]
+    async fn a_bot_on_a_local_provider_resolves_to_no_key() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        keyed_bots(
+            dir.path(),
+            "model = \"llama3\"\nllm.provider = \"ollama\"\n",
+        );
+        let admin = file_only_admin(dir.path(), Arc::default());
+        let state = rows(&admin).await;
+        let sales = &state["bots"][0];
+        assert!(sales["problem"].is_null(), "{sales}");
+        assert_eq!(
+            sales["keys"]["llm.api_key_env"]["resolved"],
+            serde_json::json!({ "local": true }),
+            "{sales}"
+        );
+    }
+
+    /// Fix review 8: the page token is refused whatever its letter case, as a key variable and
+    /// through the secrets routes; Windows variable names ignore case.
+    #[tokio::test]
+    async fn the_page_token_is_refused_in_any_letter_case() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        keyed_bots(dir.path(), "");
+        let admin = file_only_admin(dir.path(), Arc::default());
+        let before = config_of(dir.path());
+        let lower = ADMIN_TOKEN_VAR.to_ascii_lowercase();
+        let body = serde_json::json!({ "values": { "llm.api_key_env": lower } }).to_string();
+        let refused = post(&admin, "/api/settings", &body).await;
+        assert_eq!(refused.status, 400, "{}", body_text(&refused));
+        assert_eq!(config_of(dir.path()), before);
+        let body = serde_json::json!({ "name": lower, "value": "chosen-by-the-page" }).to_string();
+        let refused = post(&admin, "/api/secret", &body).await;
+        assert_eq!(refused.status, 400, "{}", body_text(&refused));
+        assert!(
+            body_text(&refused).contains("own token"),
+            "{}",
+            body_text(&refused)
+        );
+        assert!(!env_of(dir.path()).contains_key(&lower));
     }
 
     /// Review S3: the page's own token is refused as the variable of every Shared field that
