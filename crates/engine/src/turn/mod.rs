@@ -20,6 +20,7 @@
 //! | [`config`]      | every knob, and the defaults                      |
 //! | [`diagnostics`] | turning a failure into a sentence                 |
 //! | [`elements`]    | the buttons and forms under a reply, and answers  |
+//! | [`conversation_facts`] | the customer's facts and a conversation's    |
 //!
 //! One iteration of the loop reads as that list, in order: project the log,
 //! decide the legal set, compose the prompt, ask for a proposal, then either
@@ -28,6 +29,7 @@
 mod accounting;
 mod builtins;
 pub mod config;
+mod conversation_facts;
 mod diagnostics;
 mod elements;
 mod gate;
@@ -98,11 +100,23 @@ impl Engine {
         )
     }
 
+    /// Builds the engine. The store is wrapped so a customer's conversations
+    /// share the customer's facts and keep their flows' details apart
+    /// (`conversation_facts`); every session that is not a conversation's
+    /// reads and writes exactly what it would unwrapped.
     pub fn with_clock(
-        parts: HarnessParts,
-        cfg: EngineConfig,
+        mut parts: HarnessParts,
+        mut cfg: EngineConfig,
         clock: Box<dyn Fn() -> Timestamp + Send + Sync>,
     ) -> Self {
+        let routes = std::sync::Arc::new(conversation_facts::Routes::default());
+        cfg.scope_for = routes.clone().scope_for(cfg.scope_for.clone());
+        let keys = conversation_facts::conversation_keys(cfg.flow.as_deref(), cfg.flows.as_deref());
+        parts.memory = std::sync::Arc::new(conversation_facts::ConversationFacts::new(
+            parts.memory,
+            keys,
+            routes,
+        ));
         let guards = builtin_guards(cfg.confirm_irreversible);
         Self {
             parts,

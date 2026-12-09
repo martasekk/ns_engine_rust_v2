@@ -113,6 +113,12 @@ pub const CUSTOMER_KEY_PREFIXES: [&str; 2] = ["customer.", "user."];
 
 /// The customer's fact scope inside a conversation's scope: `Some("web/u1")`
 /// for a scope shaped `{bot}/web/{sub}/{conversation}`, else `None`.
+///
+/// It reads the shape only, and a shape is not proof: a shared-login session
+/// named `web/x/c1` has the scope `shared/web/x/c1`, the shape of conversation
+/// `c1` of customer `x` on a bot named `shared`. Never use it to decide that a
+/// scope is a conversation's; decide from the session id
+/// ([`SessionId::web_owner`] naming another session), as the engine does.
 pub fn customer_scope(scope: &str) -> Option<&str> {
     let parts = WebParts::of(scope)?;
     let conversation = parts.conversation?;
