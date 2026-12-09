@@ -1,0 +1,40 @@
+# Review of 9 Dec's work on `one-process` (independent, read-only)
+
+Four reviews on 9 Dec, by agents that did not write the code, at `7cdcb7a`-`c92840d`: the page plan
+(`2026-12-09-page.md`), and the code of the one-process, conversations and page plans. None ran a
+build. Every must-fix below was read in the code by the session that ordered the reviews and holds
+as described. **Nothing here is fixed yet; it waits for the owner's go-ahead.**
+
+## Must-fix before the merge
+
+| # | Plan | Where | What |
+|---|---|---|---|
+| M1 | one-process | `settings/src/secrets.rs:80` `read`, `admin/src/token.rs:67` | `read` returns an empty map on any read error, not only "no file". A `.env` that is not UTF-8 (PowerShell 5.1's `Set-Content` writes the ANSI code page) reads as empty, and serve's start mints the page token and writes `.env` back holding only `NS_ADMIN_TOKEN`: every key is gone. `set_in_file` and `remove` share the reader. Fix: `read` returns a `Result` ("not found" is empty, anything else an error) and nothing writes over a file it could not read |
+| M2 | conversations | `engine/src/dispatch.rs:600`, `engine/src/turn/mod.rs:115` | The idle learning pass runs fact consolidation over `parts.memory`, which K8 wrapped in `ConversationFacts` (a per-turn view mixing a conversation's facts with the customer's). Merging squash-equal keys (`order.number`, `order_number`) can forget one in the wrong scope: a customer's fact for every bot, or a conversation's mid-flow. Needs evolution on and a turn in that conversation since start. Fix: keep the unwrapped store on `Engine` and pass it to the consolidator; one test |
+| M3 | page | `settings/src/bots.rs:689` `account_rule` | A bot that sets only its own key (Q9: keeps Shared's provider, model and shape) loses Shared's role-level `base_url`: a summarizer Shared points at a local model goes to `[llm]`'s provider (customer text to a cloud provider) on the pasted key. Fix: drop a role's `base_url` only when the account differs; a key-only test whose Shared has a role `base_url` |
+| M4 | page | `settings/src/bots.rs:832` `check_bot_resolves`, `config.rs:1551` | A bot given its own endpoint and no key of its own sends Shared's key, or `OPENROUTER_API_KEY`, to that endpoint (own `llm.base_url`: falls to the default; own `llm.summarizer.base_url` alone: Shared's `[llm] api_key_env`). Fix: refuse at load a role whose endpoint is not Shared's while its key is Shared's or the default and the entry does not name it; one test per case |
+| M5 | page | the plan's "Browser check" row | Nothing of the page has run under `ns-app serve`: saves, rebuilds, Set for this bot, Reset to shared, a pasted key, live badges. The owner's manual checks (in the page plan, after its progress table) |
+
+## Should-fix
+
+- **S1, page, the test chat ignores a bot's own settings** (`admin/src/try_chat.rs:300`): it lays only `model` over Shared with `apply_bot_model`, so a bot on its own provider is tried on Shared's provider and key. Plan 3b said `bot_app`. Fix: `bot_app` there, delete `apply_bot_model` (about -30 lines). Two reviews.
+- **S2, page, the key picker names Shared's key** for a bot whose own provider resolves to another (`admin/src/lib.rs:736`, `:819`): take the resolved name from the bot's loaded config. Two reviews.
+- **S3, page, `NS_ADMIN_TOKEN` may be saved as a provider key** on Shared (`save_settings`): refuse it as the value of any `*_env` field, as `refuse_the_page_token` does for the vault.
+- **S4, page, no test that a paste never overwrites a variable another bot names** (`admin/src/lib.rs:1292`).
+- **S5, page, an unreadable `contact_activity.bots` cell fails every later turn of that customer** (`memory-sqlite/src/activity.rs:467`): rebuild the contact row from its sessions instead of parsing the stored JSON.
+- **S6, conversations, delete `nscore::customer_scope`** (stale, unused, wrong for serve's scopes; about -35 lines).
+- **S7, conversations, one session's full mailbox stalls the whole bot** (`engine/src/dispatch.rs:51` `MAILBOX_DEPTH = 16` < `UNFINISHED_CAP = 32`; existed before, K9 makes it last longer): `MAILBOX_DEPTH = 32` tied to the cap by a comment.
+- **S8, one-process, a retried `POST /v1/messages` and a later window both get one saved reply** (`channel-http/src/messages.rs:96`): settle the row delivered on the retry; needs a port change (owner).
+- **S9, one-process, no hub-level test of the session pump's resend after a crash** (`channel-hub/src/inbox.rs:478`).
+- **S10, one-process, one shared "reported" counter** makes a reconnect burst skip missed replies until the next attach (`channel-hub/src/missed.rs`): count per session.
+- **S11, one-process, while the page serves alone a save starts the bots but the same hand edit does not** (`app/src/serve/control.rs:118`): the owner accepts the limit, or watch the two files there too.
+
+## Nice to have
+
+Page: a reused paste name that is exported does nothing; the Conversations list reads `/api/overview` every 10 s for bot names; a new `too_many_arguments` allow on `build_pass` the plan did not list; `915437b` alone fails `node --check` (squash `dd5f612` into it); the K8 tests use the plan's scope shape, not serve's; plan 3b of the conversations plan still names the old scope shape; titles accept bidi control characters; no CSP or `nosniff` on the page; channel names in three unlinked lists; `SessionIndex`'s "at most `limit + 1` rows" is not what the filters do, and one customer is found by paging a prefix list; the activity rebuilds cannot delete a row (the customers plan's erase needs it). One-process: two config reads on async threads; no rule on who may depend on `ns-admin`, and `CLAUDE.md` names neither new crate; a minted message id repeated after a clock change drops a message silently.
+
+## For the owner
+
+- One-process's four points, the reviewer's advice: D1's `phone(&rows[0].message)` accept; the narrower `TryChatEngines` port take it; removing the first bot rebuilds the next accept (reordering `[[bots]]` rebuilds two); the live area's missing inbox backlog matters most, add a step or strike it from section 1.
+- Page Q1-Q13, hardest first: Q10 (a bot with its own account still sends its customers' text to Shared's provider through the judge and the remote encoder); Q3 (numbers in full, a token that never expires, customer ids in browser history, `last_text` kept with no retention); Q5 (`SessionIndex` and seven public types went into `core` on the recommendation, not an explicit yes; the first start rewrites `ns.sqlite`); Q8 (the file accepts 72 override paths, the page offers 13, and nothing proves the engine honours each per bot: cutting to the 13 is cheap now); Q4 (under `serve.auth = "shared"` web customers are channel `shared` and Customers lists none of them); Q11 (a second paste overwrites with no way back).
+- Conversations: `forget_all` in one conversation does not reach the others' scopes (by design until the customers plan's erase).
