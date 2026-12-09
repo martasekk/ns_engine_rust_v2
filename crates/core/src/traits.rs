@@ -2,7 +2,10 @@ use crate::action::{
     ActionSpec, ClassifiedProposal, Fact, Incoming, LegalActionSet, Proposal, StagedEffect,
     ToolOutput, Verdict,
 };
-use crate::event::{Event, SessionId, Timestamp};
+use crate::conversation::{
+    ConversationCaps, ConversationId, ConversationRecord, ConversationState, Opened,
+};
+use crate::event::{Event, EventId, SessionId, Timestamp};
 use crate::value::ArtifactId;
 use async_trait::async_trait;
 
@@ -620,29 +623,66 @@ pub trait Consolidator: Send + Sync {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct InboxRowId(pub i64);
 
-/// One message a platform delivered, as the inbox keeps it until it is
-/// handled. It holds the customer's and the business's ids, never a session
-/// id (worked out when the row is taken, so a customer moved meanwhile runs
-/// under their new id) and never a secret (the adapter adds its token at each
-/// send).
+/// The way in of a message whose session was resolved at its hello (one-process plan, 3f).
+/// The same verified token gives the same session whichever way it came in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Via {
+    /// A chat window over the WebSocket.
+    Web,
+    /// `POST /v1/messages`.
+    Http,
+    /// The TCP listener.
+    Tcp,
+}
+
+/// The `platform` word under which the inbox keeps a session's messages
+/// (one-process plan 3f, M5). The session id is their `customer`, so the
+/// rows of one session are one conversation whichever way they came in: pass
+/// this word and the session id to `waiting`, `replied`, `outcome` and
+/// `undelivered`.
+pub const SESSION_PLATFORM: &str = "session";
+
+/// Where an inbox message came from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InboxFrom {
+    /// A platform customer: the session is worked out when the row is taken,
+    /// so a customer moved meanwhile runs under their new id. Never a secret:
+    /// the adapter adds its token at each send.
+    Platform {
+        /// The platform's name, as in its route: `whatsapp`.
+        platform: String,
+        /// The customer, in the platform's terms. WhatsApp: their
+        /// business-scoped user id, or their number when Meta sent no such id.
+        customer: String,
+        /// The customer's phone number, when the platform sent it. WhatsApp
+        /// leaves it out for a user with a username it may not share.
+        phone: Option<String>,
+        /// The business side it was addressed to: WhatsApp's `phone_number_id`.
+        business: String,
+    },
+    /// A way in that already resolved the session at its hello.
+    Session {
+        /// Which way in it came by.
+        via: Via,
+        /// The session its hello resolved.
+        session: SessionId,
+    },
+}
+
+/// One message as the inbox keeps it until it is handled.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InboxMessage {
-    /// The platform's name, as in its route: `whatsapp`.
-    pub platform: String,
     pub bot: String,
-    /// The platform's own id for the message. Unique per platform: a retry
-    /// carries the same one and is stored once.
+    /// The message's id. For a platform, the platform's own id, unique per
+    /// platform: a retry carries the same one and is stored once.
     pub message_id: String,
-    /// The customer, in the platform's terms. WhatsApp: their business-scoped
-    /// user id, or their number when Meta sent no such id.
-    pub customer: String,
-    /// The customer's phone number, when the platform sent it. WhatsApp
-    /// leaves it out for a user with a username it may not share.
-    pub phone: Option<String>,
-    /// The business side it was addressed to: WhatsApp's `phone_number_id`.
-    pub business: String,
+    /// Where it came from.
+    pub from: InboxFrom,
     pub text: String,
-    /// The platform's timestamp, unix seconds.
+    /// An answer to an offered element (a press or a form), when the message
+    /// is one. Platforms send none yet.
+    pub answer: Option<crate::chat::Answer>,
+    /// The sender's timestamp, unix seconds.
     pub at: u64,
 }
 
@@ -709,6 +749,22 @@ impl GaveUp {
     }
 }
 
+/// What became of a stored message, for a retry of it (one-process plan Q19).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    /// Stored, not yet handed to its bot.
+    Waiting,
+    /// Handed to its bot, or its saved reply is being sent again.
+    Running,
+    /// Its turn ended with this reply, sent or not. The text only: the log's
+    /// `Replied` holds no elements. Empty when the log does not name the
+    /// reply: a platform row (its session is not stored with it) or a row
+    /// seeded as done.
+    Answered { text: String },
+    /// Not run, and not run again, with no reply on record.
+    GaveUp(GaveUp),
+}
+
 /// How a reply ended at the platform.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Sent {
@@ -716,6 +772,38 @@ pub enum Sent {
     Delivered,
     /// Given up after the send attempts.
     Abandoned,
+}
+
+/// The bounds [`Inbox::receive_capped`] checks in the same transaction as
+/// its insert (conversations plan 3f, Q18). Unfinished is as
+/// [`Inbox::unfinished`] counts it: waiting, or handed over and not answered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionCaps {
+    /// At most this many unfinished messages in the message's own
+    /// conversation.
+    pub session: usize,
+    /// At most this many unfinished messages over every session of one web
+    /// customer with the bot: the default conversation
+    /// ([`SessionId::web_owner`]) and each of its other conversations.
+    /// Counted only for a session message whose session has a web owner.
+    pub owner: usize,
+}
+
+/// What [`Inbox::receive_capped`] did with a message. Only `Stored` stored
+/// anything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Received {
+    /// Stored, waiting for its bot.
+    Stored,
+    /// A message with its `(platform, message_id)` was already stored: a
+    /// retry, whatever the caps say now.
+    Duplicate,
+    /// Its conversation already has `SessionCaps::session` unfinished
+    /// messages.
+    SessionFull,
+    /// Its web customer already has `SessionCaps::owner` unfinished messages
+    /// over all their sessions with the bot.
+    OwnerFull,
 }
 
 /// Where a platform's messages wait from the moment they arrive until their
@@ -757,12 +845,245 @@ pub trait Inbox: Send + Sync {
         text: &str,
         sent: Sent,
     ) -> Result<(), StoreError>;
-    /// The saved reply of a `Claim::Resend` row was sent or abandoned.
+    /// The saved reply of a `Claim::Resend` row was sent or abandoned; or
+    /// the reply of a row `undelivered` listed was sent (`Delivered` makes it
+    /// done, `Abandoned` leaves it as it was).
     async fn settle(&self, row: InboxRowId, sent: Sent) -> Result<(), StoreError>;
-    /// Deletes done rows received before `done_before`. Rows given up are
-    /// kept: they can be the only copy of what the customer wrote. Returns
-    /// how many went.
+    /// Deletes done rows received before `done_before`, and session rows
+    /// given up with their turn on record received before it (the log holds
+    /// what the person wrote). Other rows given up are kept: they can be the
+    /// only copy of what the customer wrote. Returns how many went.
     async fn trim(&self, done_before: Timestamp) -> Result<usize, StoreError>;
+    /// What became of the message stored as `(platform, message_id)`, or
+    /// `None` when no such message is stored.
+    async fn outcome(
+        &self,
+        platform: &str,
+        message_id: &str,
+    ) -> Result<Option<Outcome>, StoreError>;
+    /// The row of the message stored as `(platform, message_id)` when its
+    /// reply is one nobody saw (a row `undelivered` would list), so a retry
+    /// answered with that reply can `settle` it; `None` for any other row or
+    /// none.
+    async fn unseen_row(
+        &self,
+        platform: &str,
+        message_id: &str,
+    ) -> Result<Option<InboxRowId>, StoreError>;
+    /// The replies of a conversation that nobody saw (its rows given up as
+    /// `ReplyNotDelivered`), oldest first, each with its row, so the caller
+    /// can `settle` it once sent. Text only. Only a session's rows name the
+    /// log their reply is in, so a platform's conversation gives none.
+    async fn undelivered(
+        &self,
+        platform: &str,
+        bot: &str,
+        customer: &str,
+    ) -> Result<Vec<(InboxRowId, String)>, StoreError>;
+    /// How many rows of a conversation are unfinished: waiting, or handed to
+    /// their bot and not yet answered. The hub no longer calls it: it caps a
+    /// session's (and a web customer's) unfinished messages with
+    /// [`Inbox::receive_capped`], which counts as this does in the same
+    /// transaction as its insert (conversations plan 3f). Nothing outside
+    /// the store's own tests calls it now; it stays a port method for a
+    /// reader that only needs the count.
+    async fn unfinished(
+        &self,
+        platform: &str,
+        bot: &str,
+        customer: &str,
+    ) -> Result<usize, StoreError>;
+    /// Stores one message unless it is already stored or a cap of `caps`
+    /// refuses it: the duplicate first (a retry is answered whatever the caps
+    /// say), then its conversation's count, then, for a session message
+    /// whose session has a web owner, the owner's count. The counts and the
+    /// insert are one transaction under one lock, so callers storing at the
+    /// same moment cannot pass either cap.
+    async fn receive_capped(
+        &self,
+        message: &InboxMessage,
+        now: Timestamp,
+        caps: SessionCaps,
+    ) -> Result<Received, StoreError>;
+}
+
+/// The registry of a verified web customer's conversations with one bot
+/// (conversations plan, 3c). `owner` is always the customer's default
+/// session, [`SessionId::web_owner`]: it holds the bot, so every lookup is per
+/// bot. Only the `/v1/conversations` routes write it; the resolver reads
+/// `state`.
+///
+/// Times are passed in: the store reads no clock.
+#[async_trait]
+pub trait Conversations: Send + Sync {
+    /// Starts a conversation for `owner` with the next id never used by it,
+    /// closed ones counted, unless `caps` refuses; both checked and stored
+    /// under one lock. `title` is already checked by the caller.
+    async fn open(
+        &self,
+        owner: &SessionId,
+        title: Option<&str>,
+        now: Timestamp,
+        caps: ConversationCaps,
+    ) -> Result<Opened, StoreError>;
+    /// The default conversation first, then the open ones, newest activity
+    /// first.
+    async fn list(&self, owner: &SessionId) -> Result<Vec<ConversationRecord>, StoreError>;
+    /// The state of one of `owner`'s conversations, `None` when it has none
+    /// by that id.
+    async fn state(
+        &self,
+        owner: &SessionId,
+        conversation: &ConversationId,
+    ) -> Result<Option<ConversationState>, StoreError>;
+    /// Closes an open conversation of `owner`. `false` when it has no open
+    /// one by that id.
+    async fn close(
+        &self,
+        owner: &SessionId,
+        conversation: &ConversationId,
+        now: Timestamp,
+    ) -> Result<bool, StoreError>;
+}
+
+/// One session as the page lists it (page plan 3i): when it began and last
+/// moved, and what was said last. Its bot, channel and subject are
+/// [`SessionId::parts`] of `session`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionActivity {
+    pub session: SessionId,
+    /// The time of its first logged event.
+    pub first_at: Timestamp,
+    /// The time of its last logged event.
+    pub last_at: Timestamp,
+    /// How many turns its log holds.
+    pub turns: u32,
+    /// The last thing the customer or the bot said, at most 200 characters.
+    pub last_text: String,
+    /// The title a web conversation was started with; `None` without one,
+    /// and for every session the conversations registry has no row for.
+    pub title: Option<String>,
+    /// The registry's state of a web conversation; `None` for every session
+    /// the registry has no row for (a customer's default conversation
+    /// included).
+    pub state: Option<ConversationState>,
+}
+
+/// Which sessions [`SessionIndex::recent`] lists. Every field left `None`
+/// matches every session.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionFilter {
+    /// Only this bot's sessions ([`crate::SessionParts::bot`]).
+    pub bot: Option<String>,
+    /// Only sessions on this channel ([`crate::SessionParts::channel`]).
+    pub channel: Option<String>,
+    /// Only this customer's sessions, as [`SessionId::contact`] gives it:
+    /// `(channel, subject)`.
+    pub contact: Option<(String, String)>,
+    /// Only sessions whose last event is at or after this time: "active".
+    pub since: Option<Timestamp>,
+}
+
+/// One customer as the page lists it (page plan 3k): a contact
+/// `(channel, subject)`, [`SessionId::contact`] of their sessions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContactActivity {
+    pub channel: String,
+    pub subject: String,
+    /// The time of the first event of any of their sessions.
+    pub first_at: Timestamp,
+    /// The time of the last event of any of their sessions.
+    pub last_at: Timestamp,
+    /// The bots they wrote to, sorted, each once.
+    pub bots: Vec<String>,
+    /// How many sessions they have, over every bot and conversation.
+    pub sessions: usize,
+}
+
+/// Which customers [`SessionIndex::contacts`] lists. Every field left `None`
+/// matches every customer.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ContactFilter {
+    /// Only customers on this channel.
+    pub channel: Option<String>,
+    /// Only customers whose subject starts with this text.
+    pub subject_prefix: Option<String>,
+    /// Only customers whose last event is at or after this time.
+    pub since: Option<Timestamp>,
+}
+
+/// A session's messages the inbox still holds unanswered (page plan 3k's
+/// badges), counted as [`Outcome`] names them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenMessages {
+    pub session: SessionId,
+    /// Stored, not yet handed to its bot ([`Outcome::Waiting`]).
+    pub waiting: usize,
+    /// Handed to its bot and not answered yet ([`Outcome::Running`]).
+    pub answering: usize,
+    /// Given up with no reply on record ([`Outcome::GaveUp`]).
+    pub not_answered: usize,
+}
+
+/// One bot's line on the page's home (page plan 1, 3k).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotOverview {
+    pub bot: String,
+    /// Its sessions whose last event is at or after the `since` asked.
+    pub active: usize,
+    /// Its messages stored and not yet handed to it.
+    pub waiting: usize,
+}
+
+/// What the page reads about sessions and customers (page plan 3i), kept by
+/// the store beside its log. Read-only.
+///
+/// Lists page by key: `before` is the key of the last row of the previous
+/// page, and a list is newest first, at most `limit` rows. Every read is an
+/// index range of at most `limit + 1` rows.
+#[async_trait]
+pub trait SessionIndex: Send + Sync {
+    /// Sessions matching `filter`, newest `last_at` first, then by session id
+    /// descending; after `before`, the `(last_at, session)` of the last row
+    /// already shown.
+    async fn recent(
+        &self,
+        filter: &SessionFilter,
+        before: Option<(Timestamp, SessionId)>,
+        limit: usize,
+    ) -> Result<Vec<SessionActivity>, StoreError>;
+    /// One session's line, `None` when it has logged nothing.
+    async fn activity(&self, session: &SessionId) -> Result<Option<SessionActivity>, StoreError>;
+    /// A session's log as a person reads it, at most `limit` events before
+    /// `before` (the newest when `None`), oldest first. Only what the
+    /// customer wrote (`UserSaid`), what the bot said (`Said`, `Replied`)
+    /// and that a reply failed (`ReplyFailed`): never a tool's arguments, a
+    /// model call or a check.
+    async fn transcript(
+        &self,
+        session: &SessionId,
+        before: Option<EventId>,
+        limit: usize,
+    ) -> Result<Vec<Event>, StoreError>;
+    /// Customers matching `filter`, newest `last_at` first, then by
+    /// `(channel, subject)` descending; after `before`, the `(last_at,
+    /// channel, subject)` of the last row already shown.
+    async fn contacts(
+        &self,
+        filter: &ContactFilter,
+        before: Option<(Timestamp, String, String)>,
+        limit: usize,
+    ) -> Result<Vec<ContactActivity>, StoreError>;
+    /// The inbox's unanswered messages of each of `sessions` that has any;
+    /// a session with none is left out.
+    async fn open_messages(&self, sessions: &[SessionId]) -> Result<Vec<OpenMessages>, StoreError>;
+    /// One line per bot of `bots`, in that order, counts 0 included;
+    /// `active` counts sessions whose last event is at or after `since`.
+    async fn overview(
+        &self,
+        bots: &[String],
+        since: Timestamp,
+    ) -> Result<Vec<BotOverview>, StoreError>;
 }
 
 #[cfg(test)]
@@ -808,6 +1129,15 @@ mod tests {
             Claim::Resend { text: "a".into() },
             Claim::Resend { text: "b".into() }
         );
+    }
+
+    /// The page reads the index as `Arc<dyn SessionIndex>` (page plan 3j).
+    #[test]
+    fn the_session_index_is_object_safe() {
+        fn takes(_: Option<std::sync::Arc<dyn SessionIndex>>) {}
+        takes(None);
+        assert_eq!(SessionFilter::default().bot, None);
+        assert_eq!(ContactFilter::default().subject_prefix, None);
     }
 
     struct Dummy(ActionSpec);

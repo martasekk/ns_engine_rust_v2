@@ -13,6 +13,8 @@
 //! `NS_PRESTASHOP_URL` names another shop (default `https://www.repasovnik.cz`).
 //! It prints counts, ids and timings, never the key or a body.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+// Live tests take their service address and key from the environment.
+#![allow(clippy::disallowed_methods)]
 
 use nsdatastore::{
     ApiKey, AuthScheme, Currency, DatastoreError, Method, OrderLines, PrestaShopSettings,

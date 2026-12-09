@@ -1,0 +1,591 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ns-engine admin</title>
+<!-- The shell of `ns-app admin`: one bar (title, the places, the live pill) and one container per
+     part. Every screen has an address (#/bots/sales/settings, view.mjs): the flow editor
+     (#flows-app) draws a bot's flows and Shared's; the settings (#settings-app) draw the bot list,
+     a bot's settings and Shared's settings, keys and library; conversations and customers have
+     #activity-app. The scripts and the one sheet are compiled in and served at /ui/<name>.
+     docs/plans/archive/2026-12-03-one-app-ui.md (UI-1, UI-2), docs/plans/2026-12-09-page.md (P5). -->
+<link rel="stylesheet" href="/ui/app.css">
+<style>
+  /* --top is the bar's height: the settings start below it, the editor's panels move down by it. */
+  :root { --top: 44px; }
+  * { box-sizing: border-box; }
+  /* Both scripts hide things with the `hidden` attribute, the tab containers included; a rule that
+     sets `display` must not win over it. */
+  [hidden] { display: none !important; }
+  body { margin: 0; }
+  #shell-bar { position: fixed; top: 0; left: 0; right: 0; height: var(--top); z-index: 20;
+    display: flex; align-items: center; gap: 16px; padding: 0 14px;
+    background: #1c1f26; border-bottom: 1px solid #2a2e38; color: #d7dae0;
+    font: 14px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  #shell-bar .shell-title { font-weight: 600; white-space: nowrap; }
+  /* The places (Bots, Conversations, Customers, and Shared at the right end) and, beside them, the
+     screens of the bot or of Shared that is open. */
+  #shell-tabs, #shell-sub, #shell-shared { display: flex; gap: 2px; height: 100%; overflow-x: auto; align-items: stretch; }
+  #shell-tabs a, #shell-sub a, #shell-shared a { display: flex; align-items: center; border-bottom: 2px solid transparent;
+    color: #8a90a0; text-decoration: none; padding: 0 12px; white-space: nowrap; }
+  #shell-tabs a:hover, #shell-sub a:hover, #shell-shared a:hover { color: #d7dae0; }
+  #shell-tabs a[aria-current="page"], #shell-sub a[aria-current="page"],
+  #shell-shared a[aria-current="page"] { color: #d7dae0;
+    border-bottom-color: #5b9dd9; }
+  #shell-sub { border-left: 1px solid #2a2e38; padding-left: 6px; }
+  #shell-sub .crumb { display: flex; align-items: center; padding: 0 8px; color: #d7dae0;
+    white-space: nowrap; font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 13px; }
+  #shell-shared { margin-left: auto; }
+  /* Conversations and customers: a place each, drawn here once the page reads them. */
+  #activity-app { min-height: 100vh; padding: calc(var(--top) + 24px) 24px 24px; background: #14161a;
+    color: #d7dae0; font: 15px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  #activity-app main { max-width: 860px; margin: 0 auto; }
+  #activity-app .dim { color: #8a90a0; }
+  /* The conversations (conversations.js, page plan P7): the filters, the list, a transcript. */
+  #activity-app a { color: #5b9dd9; }
+  #activity-app .bad { color: #d95b5b; }
+  #activity-app .mono { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 13px; }
+  #activity-app select, #activity-app button { font: inherit; color: #d7dae0; background: #1c1f26;
+    border: 1px solid #2a2e38; border-radius: 6px; padding: 3px 8px; }
+  #activity-app button { cursor: pointer; }
+  #activity-app button:disabled { opacity: .5; cursor: default; }
+  .conv-filters { display: flex; flex-wrap: wrap; gap: 14px; align-items: center; margin: 0 0 12px; }
+  .conv-list, .conv-messages { list-style: none; margin: 0; padding: 0; }
+  .conv-row { padding: 10px 0; border-bottom: 1px solid #2a2e38; }
+  .conv-top { display: flex; flex-wrap: wrap; gap: 8px; align-items: baseline; }
+  .conv-name { font-weight: 600; }
+  .conv-meta { font-size: 13px; }
+  .conv-last { color: #b5bac5; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #activity-app .badge { font-size: 12px; border: 1px solid #2a2e38; border-radius: 99px; padding: 0 8px;
+    color: #8a90a0; }
+  #activity-app .badge.ok { color: #4caf7d; border-color: #4caf7d; }
+  #activity-app .badge.warn { color: #d9a441; border-color: #d9a441; }
+  #activity-app .badge.bad { color: #d95b5b; border-color: #d95b5b; }
+  .conv-msg { margin: 10px 0; padding: 8px 12px; border-radius: 10px; background: #1c1f26; max-width: 80%; }
+  .conv-msg.from-bot { margin-left: auto; background: #1f2a36; }
+  .conv-msg.note { max-width: none; background: none; border: 1px dashed #d95b5b; }
+  .conv-who { font-size: 12px; color: #8a90a0; }
+  .conv-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+  /* One customer's facts (customers.js, page plan P8). */
+  #activity-app h3 { margin: 22px 0 8px; font-size: 16px; }
+  #activity-app input[type=search] { font: inherit; color: #d7dae0; background: #1c1f26;
+    border: 1px solid #2a2e38; border-radius: 6px; padding: 3px 8px; width: 12em; }
+  .cust-facts { width: 100%; border-collapse: collapse; font-size: 14px; }
+  .cust-facts th { text-align: left; color: #8a90a0; font-weight: 500; }
+  .cust-facts th, .cust-facts td { padding: 5px 8px 5px 0; border-bottom: 1px solid #2a2e38;
+    vertical-align: top; }
+  #shell-notice { margin: 0; padding: calc(var(--top) + 24px) 24px 0;
+    font: 15px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  /* What runs behind the page (GET /api/live): a short line at the bar's right end, and the whole of
+     it in a panel under the bar that the line opens. */
+  #shell-live { font: 13px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif;
+    color: #8a90a0; background: none; border: 1px solid #2a2e38; border-radius: 99px;
+    padding: 2px 10px; cursor: pointer; white-space: nowrap; }
+  #shell-live:hover { color: #d7dae0; }
+  #shell-live.ok { color: #4caf7d; border-color: #4caf7d; }
+  #shell-live.warn { color: #d9a441; border-color: #d9a441; }
+  #shell-live.bad { color: #d95b5b; border-color: #d95b5b; }
+  #shell-live-panel { position: fixed; top: calc(var(--top) + 6px); right: 14px; z-index: 30;
+    width: min(420px, calc(100vw - 28px)); max-height: calc(100vh - var(--top) - 20px); overflow-y: auto;
+    background: #1c1f26; border: 1px solid #2a2e38; border-radius: 10px; padding: 12px 14px;
+    color: #d7dae0; font: 13px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, .4); }
+  #shell-live-panel h3 { font-size: 14px; margin: 0 0 8px; }
+  #shell-live-panel p { margin: 0 0 8px; }
+  #shell-live-panel .dim { color: #8a90a0; }
+  #shell-live-panel .bad { color: #d95b5b; }
+  #shell-live-panel .warn { color: #d9a441; }
+  #shell-live-panel .ok { color: #4caf7d; }
+  #shell-live-panel .bots { list-style: none; margin: 0 0 8px; padding: 0; }
+  #shell-live-panel .bots li { padding: 5px 0; border-bottom: 1px solid #2a2e38; }
+  #shell-live-panel .bots li:last-child { border-bottom: none; }
+  #shell-live-panel .mono { font-family: ui-monospace, Menlo, Consolas, monospace; }
+</style>
+</head>
+<body>
+<header id="shell-bar">
+  <span class="shell-title">ns-engine</span>
+  <nav id="shell-tabs" aria-label="Places">
+    <a data-place="bots" href="#/bots">Bots</a>
+    <a data-place="conversations" href="#/conversations">Conversations</a>
+    <a data-place="customers" href="#/customers">Customers</a>
+  </nav>
+  <nav id="shell-sub" aria-label="This place's screens" hidden></nav>
+  <nav id="shell-shared" aria-label="Shared">
+    <a data-place="shared" href="#/shared/settings"
+      title="the defaults every bot starts from, the process's own settings, the keys, the shared library and flows">Shared</a>
+  </nav>
+  <button id="shell-live" type="button" aria-expanded="false" aria-controls="shell-live-panel"
+    title="what runs behind this page now" hidden></button>
+</header>
+<div id="shell-live-panel" role="region" aria-label="What runs now" hidden></div>
+<p id="shell-notice" hidden>No token: run <code>ns-app admin-link</code> and open the link it prints.</p>
+
+<div id="activity-app" hidden><main id="activity-main"></main></div>
+
+<div id="settings-app" hidden>
+  <div class="where" id="settings-root"></div>
+  <main id="settings-main"></main>
+</div>
+
+<div id="flows-app" hidden>
+<!-- In heading order: the page (h1), the open flow (h2), then its nodes and the inspector (h3).
+     Every block is position: fixed, so this order decides nothing about where it is drawn. -->
+<div id="left" class="panel">
+  <h1>Flows</h1>
+  <div id="flowlist" class="muted">loading…</div>
+  <div id="tree"></div>
+  <div class="foot">
+    <button onclick="newFlow()">+ flow</button>
+    <button id="cmapbtn" onclick="setMapMode('bot')" hidden
+      title="every flow of the bot: what switches them on, the tools they unlock, the details they share">bot map</button>
+    <button id="mapbtn" onclick="setMapMode(mapMode === 'lanes' ? 'canvas' : 'lanes')">canvas view</button>
+    <button class="canvasonly" onclick="fitView()">fit view</button>
+    <button class="canvasonly" onclick="autoLayout(true); fitView()">auto-layout</button>
+  </div>
+</div>
+
+<div id="topbar" class="panel" hidden>
+  <h2 id="title"></h2>
+  <span class="muted" style="white-space:nowrap">latest v<span id="latest">?</span>
+    → saves as v<span id="nextv">?</span></span>
+  <span id="history"></span>
+  <button id="chatbtn" onclick="toggleChat()"
+    title="type as a customer and watch this flow drive the engine, against a made-up shop">Test chat</button>
+  <button onclick="runValidate()">Validate</button>
+  <button class="primary" id="savebtn" onclick="save()"
+    title="saves a new version; a running ns-app serve rebuilds the bots that run this flow">Save</button>
+  <!-- Page plan 3h: a shared flow the bot runs, open in the bot's editor, is read-only there. -->
+  <span id="sharedbar" hidden>
+    <span class="muted" id="sharedsaid"></span>
+    <button class="primary" onclick="copyIntoBot()"
+      title="saves this flow into the bot's own folder; the copy then stands in for the shared one">Copy into this bot</button>
+    <button onclick="editInShared()" title="the shared flows, which every bot without its own may run">Edit in Shared</button>
+  </span>
+</div>
+<div id="report"></div>
+
+<div id="viewport"><div id="world"><svg id="edges"></svg></div></div>
+
+<div id="lanes" hidden><div id="lanesin"></div><div id="usedby" class="hint"></div></div>
+
+<div id="cmap" hidden><div id="cmapin"></div></div>
+
+<div id="right" class="panel" hidden>
+  <div id="modetoggle"><b id="mode-ui" onclick="setMode('ui')">UI</b><b id="mode-json"
+    onclick="setMode('json')">JSON</b></div>
+  <h3 id="objtitle">nothing selected</h3>
+  <div class="path" id="objpath"></div>
+  <div id="objnote" class="notrun" hidden></div>
+  <div id="objform" hidden></div>
+  <textarea id="objedit"></textarea>
+  <div class="btns" id="jsonbtns">
+    <button class="primary" onclick="applyObj()">Apply</button>
+    <button class="row-del" id="objdel" onclick="deleteObj()" hidden>delete</button>
+  </div>
+  <div class="hint" id="objhint"></div>
+</div>
+
+<div id="chat" class="panel" hidden>
+  <h3>Test chat <span class="muted" id="chatmodel"></span><b onclick="toggleChat()" title="close">✕</b></h3>
+  <div id="slots"></div>
+  <div id="offer"></div>
+  <div id="log"></div>
+  <form id="chatform" onsubmit="sendChat(event)">
+    <input id="chatin" autocomplete="off" placeholder="Where is my order ZR-1002?">
+    <button class="primary" id="chatsend">Send</button>
+  </form>
+  <div class="foot">
+    <button onclick="resetChat()" title="forget this chat's messages and details, and restock the sample shop">reset chat</button>
+    <button onclick="seedSamples()" title="adds the sample flows (order_status, returns, arrange_pickup, triage) that are not there yet; never overwrites one">load sample flows</button>
+    <button onclick="toggleShop()">sample shop data</button>
+  </div>
+  <div id="shopdata" hidden></div>
+</div>
+
+<div id="zoomhud" hidden><b onclick="undo()" title="undo (Ctrl+Z)">↶</b><b onclick="redo()"
+    title="redo (Ctrl+Shift+Z)">↷</b> ·
+  <b onclick="zoomBy(1/1.2)">−</b>
+  <span id="zoomlvl">100%</span> <b onclick="zoomBy(1.2)">+</b>
+  <b onclick="fitView()" title="fit the whole flow into the window">fit</b>
+  <span class="muted" style="margin-left:6px"
+    title="Ctrl+Z undo · Ctrl+Shift+Z redo · Ctrl+C/X/V copy/cut/paste the selected object · Ctrl+D duplicate · Del delete · Ctrl+S save · Esc cancel">keys?</span></div>
+
+<div id="ctx" hidden></div>
+</div>
+
+<script type="module">
+// The shell. It runs before either part's script: it takes the token out of the link, settles which
+// place the address names (view.mjs: an old address is rewritten, the editor's bot is a load-time
+// value), then loads /ui/flows.js and /ui/settings.js. flows.js is a global script (its buttons
+// call its functions by name); settings.js keeps to a scope of its own. The one name the shell adds
+// to the page is window.nsShell.
+import {
+  parseRoute, routeHash, redirectOld, screenOf, editorAddress, placeOf, fieldPlace, ago, activeLabel,
+  sharedDefault, usedByText,
+} from "/ui/view.mjs";
+
+(() => {
+  const KEY = "ns_admin_token";
+  const flowsApp = document.getElementById("flows-app");
+  const settingsApp = document.getElementById("settings-app");
+  const activityApp = document.getElementById("activity-app");
+  const activityMain = document.getElementById("activity-main");
+  const notice = document.getElementById("shell-notice");
+  const places = [...document.querySelectorAll("#shell-bar [data-place]")];
+  const sub = document.getElementById("shell-sub");
+
+  // The token is in the link's fragment, which is never sent with a request. Kept in sessionStorage
+  // so a reload of this browser tab still works; the fragment then names the place instead.
+  const fromHash = new URLSearchParams(location.hash.slice(1)).get("token");
+  if (fromHash) sessionStorage.setItem(KEY, fromHash);
+  const token = sessionStorage.getItem(KEY) || "";
+
+  let route = null;  // the place shown now (view.mjs, parseRoute)
+  let shown = "";    // its whole address, to go back to when a move is refused
+
+  // The place the address names, with the address made right first: an old one rewritten
+  // (redirectOld), one that names no place sent home. Null when nothing is to be drawn: the page
+  // reloads for the editor's other bot (it reads its bot once, from ?bot=), or the editor's
+  // unsaved edits were kept and the address goes back.
+  function settle() {
+    const old = redirectOld(location.pathname, location.search, location.hash);
+    if (old) history.replaceState(null, "", old);
+    let next = parseRoute(location.hash);
+    if (!next) {
+      next = { place: "bots" };
+      history.replaceState(null, "", "/" + location.search + routeHash(next));
+    }
+    const reload = editorAddress(next, location.search);
+    if (!reload) return next;
+    if (typeof flowsMayLeave === "function" && !flowsMayLeave()) {
+      if (shown) history.replaceState(null, "", shown);
+      return null;
+    }
+    location.assign(reload);
+    return null;
+  }
+
+  function node(tag, cls, text) {
+    const n = document.createElement(tag);
+    if (cls) n.className = cls;
+    if (text !== undefined && text !== null) n.textContent = text;
+    return n;
+  }
+
+  function link(text, to, current, title) {
+    const a = node("a", null, text);
+    a.href = routeHash(to);
+    if (current) a.setAttribute("aria-current", "page");
+    if (title) a.title = title;
+    return a;
+  }
+
+  // Beside the places: the screens of the bot that is open, or of Shared.
+  function drawSub(at) {
+    const parts = [];
+    if (at.place === "bot") {
+      parts.push(node("span", "crumb", "› " + at.bot));
+      for (const [part, text] of [["settings", "Settings"], ["flows", "Flows"],
+        ["conversations", "Conversations"]]) {
+        parts.push(link(text, { place: "bot", bot: at.bot, part }, at.part === part));
+      }
+    } else if (at.place === "shared") {
+      for (const [part, text, title] of [
+        ["settings", "Settings", "the defaults every bot starts from, and the process's own settings"],
+        ["keys", "Keys", "the values of the variables the config names"],
+        ["library", "Shared library", "personas and modules, named by the bots"],
+        ["flows", "Shared flows", "the flows/ every bot without its own may run"]]) {
+        parts.push(link(text, { place: "shared", part }, at.part === part, title));
+      }
+    }
+    sub.replaceChildren(...parts);
+    sub.hidden = !parts.length;
+  }
+
+  // Conversations and customers: their places exist, and say so, before the page reads them.
+  function drawActivity(at) {
+    const whose = at.place === "bot" ? " of " + at.bot : "";
+    const [title, what] =
+      at.place === "conversation" ? ["Conversation", at.session]
+      : at.place === "customers" ? ["Customers", null]
+      : at.place === "customer" ? ["Customer", at.channel + " " + at.subject]
+      : ["Conversations" + whose, null];
+    activityMain.replaceChildren(
+      node("h2", null, title),
+      what ? node("p", "dim", what) : "",
+      node("p", null, "Not on this page yet: this place lists them once the page reads them " +
+        "from the store."));
+  }
+
+  function show(next) {
+    // The no-token line stays the whole page: there is nothing behind the places.
+    if (!notice.hidden) return;
+    route = next;
+    shown = location.pathname + location.search + location.hash;
+    const { tab, app } = screenOf(next);
+    document.body.dataset.tab = app;
+    document.body.classList.toggle("tab-flows", app === "flows");
+    flowsApp.hidden = app !== "flows";
+    settingsApp.hidden = app !== "settings";
+    activityApp.hidden = app !== "activity";
+    for (const a of places) {
+      if (a.dataset.place === tab) a.setAttribute("aria-current", "page");
+      else a.removeAttribute("aria-current");
+    }
+    drawSub(next);
+    if (app === "activity") drawActivity(next);
+    window.dispatchEvent(new CustomEvent("ns:route", { detail: next }));
+    // The editor measures its lanes and bot map, which measure as nothing while hidden.
+    if (app === "flows" && typeof flowsTabShown === "function") {
+      try { flowsTabShown(); } catch (e) { console.error(e); }
+    }
+  }
+
+  // Goes to a place: a new address, which the hashchange below settles and shows.
+  function go(to) {
+    location.hash = routeHash(to);
+  }
+
+  function noToken(text) {
+    notice.textContent = text;
+    notice.hidden = false;
+    flowsApp.hidden = true;
+    settingsApp.hidden = true;
+    activityApp.hidden = true;
+    // Without a token neither part's script loads, so there is no place to show.
+    for (const id of ["shell-tabs", "shell-sub", "shell-shared"]) {
+      document.getElementById(id).hidden = true;
+    }
+  }
+
+  function loadScripts() {
+    for (const name of ["flows.js", "settings.js"]) {
+      const script = document.createElement("script");
+      script.src = "/ui/" + name;
+      script.async = false;
+      document.body.append(script);
+    }
+    // The conversations (page plan P7): a module, which imports view.mjs itself.
+    const activity = document.createElement("script");
+    activity.type = "module";
+    activity.src = "/ui/conversations.js";
+    document.body.append(activity);
+    // The customers (page plan P8): a module too.
+    const customers = document.createElement("script");
+    customers.type = "module";
+    customers.src = "/ui/customers.js";
+    document.body.append(customers);
+  }
+
+  // ---- what runs behind the page (one-process plan C4) ----
+  // GET /api/live: read when the page opens, every 5 s while it is visible, and after each save.
+  // Everything the server says is set as text, never as markup.
+  const liveButton = document.getElementById("shell-live");
+  const livePanel = document.getElementById("shell-live-panel");
+  const LIVE_EVERY_MS = 5000;
+  let live = null;          // the last answer, or null before the first
+  let liveFailed = false;   // the last read got no answer
+
+  function node(tag, cls, text) {
+    const n = document.createElement(tag);
+    if (cls) n.className = cls;
+    if (text !== undefined && text !== null) n.textContent = text;
+    return n;
+  }
+
+  // A server's reason, without the full stop a sentence around it adds again.
+  function reason(text) {
+    return String(text || "no reason given").replace(/[.\s]+$/, "");
+  }
+
+  // The line in the bar, and how it is coloured: "", "ok", "warn" or "bad".
+  function liveSummary() {
+    if (liveFailed) return ["no answer", "bad"];
+    if (!live) return ["", ""];
+    if (live.kind === "standalone") return ["settings only", ""];
+    if (live.kind === "page_only") return ["bots not started", "bad"];
+    if (live.kind === "starting") return ["starting the bots", "warn"];
+    const bots = Array.isArray(live.bots) ? live.bots : [];
+    const count = (state) => bots.filter((b) => b.state === state).length;
+    const parts = [count("running") + " running"];
+    if (count("restarting")) parts.push(count("restarting") + " restarting");
+    if (count("refused")) parts.push(count("refused") + " refused");
+    const waiting = (live.needs_restart || []).length;
+    if (waiting) parts.push("needs a restart");
+    const tone = count("refused") ? "bad" : count("restarting") || waiting ? "warn" : "ok";
+    return [parts.join(" · "), tone];
+  }
+
+  function drawLive() {
+    const [summary, tone] = liveSummary();
+    liveButton.textContent = summary;
+    liveButton.className = tone;
+    liveButton.hidden = !summary;
+    if (!summary) openLive(false);
+    const parts = [node("h3", null, "What runs now")];
+    if (liveFailed) {
+      parts.push(node("p", "bad", "The page's server did not answer. Is ns-app still running?"));
+    } else if (live && live.kind === "standalone") {
+      parts.push(node("p", null, "This is ns-app admin: no bots run behind this page. A save is " +
+        "written to the files, and ns-app serve applies it when it runs."));
+    } else if (live && live.kind === "page_only") {
+      parts.push(node("p", null, "ns-app serve runs, but no bot is started, because:"));
+      parts.push(node("p", "bad mono", reason(live.error)));
+      parts.push(node("p", "dim", "A save on this page that fixes it starts the bots. A fix made " +
+        "in the files by hand needs a restart of ns-app serve."));
+    } else if (live && live.kind === "starting") {
+      parts.push(node("p", null, "ns-app serve is starting the bots."));
+    } else if (live && live.kind === "serving") {
+      const bots = Array.isArray(live.bots) ? live.bots : [];
+      if (!bots.length) parts.push(node("p", "dim", "No bot is running."));
+      const list = node("ul", "bots");
+      for (const row of bots) {
+        const item = node("li");
+        item.append(node("span", "mono", row.bot), " ");
+        if (row.state === "running") {
+          item.append(node("span", "ok", "running"));
+        } else if (row.state === "restarting") {
+          item.append(node("span", "warn", "restarting: finishing its turns, or building"));
+        } else {
+          item.append(node("span", "bad", row.serving
+            ? "refused; the old version keeps serving" : "refused; not running"));
+          item.append(node("div", "dim", reason(row.error)));
+        }
+        list.append(item);
+      }
+      if (bots.length) parts.push(list);
+      const waiting = live.needs_restart || [];
+      if (waiting.length) {
+        parts.push(node("p", "warn", "Needs a restart of ns-app serve: " + waiting.join(", ") + "."));
+      }
+    } else {
+      parts.push(node("p", "dim", "Not read yet."));
+    }
+    parts.push(node("p", "dim", "Read every 5 seconds while this page is open, and after each save."));
+    livePanel.replaceChildren(...parts);
+    // The bot list shows each bot's state beside its row (settings.js).
+    window.dispatchEvent(new CustomEvent("ns:live", { detail: live }));
+  }
+
+  function openLive(open) {
+    livePanel.hidden = !open;
+    liveButton.setAttribute("aria-expanded", String(open));
+  }
+
+  // Reads the live state and redraws it. The answer, or null when there is none.
+  async function readLive() {
+    try {
+      const res = await fetch("/api/live", { headers: { "authorization": "Bearer " + token } });
+      // A refused token is the shell's notice to give (from /api/state): nothing to draw here.
+      if (res.status === 401) { live = null; liveFailed = false; drawLive(); return null; }
+      if (!res.ok) throw new Error("the server answered " + res.status);
+      live = await res.json();
+      liveFailed = false;
+    } catch (e) {
+      liveFailed = true;
+    }
+    drawLive();
+    return liveFailed ? null : live;
+  }
+
+  // What a save did, from its answer's "applied" field and the live state read just after it:
+  // { text, tone }, tone "ok", "warn" or "bad". Null for an answer without the field, and the
+  // caller says what it said before.
+  function appliedSaid(applied, now) {
+    if (!applied || typeof applied !== "object") return null;
+    if (applied.kind === "saved") {
+      return { text: "Saved. ns-app serve applies it when it runs.", tone: "ok" };
+    }
+    if (applied.kind === "starting") return { text: "Saved. The bots are starting.", tone: "warn" };
+    if (applied.kind === "kept") {
+      const after = now && now.kind === "page_only" ? " No bot is started yet."
+        : now && now.kind === "serving" ? " The bots run as they were." : "";
+      return { text: "Saved, not applied: " + reason(applied.error) + "." + after, tone: "bad" };
+    }
+    if (applied.kind !== "serve") return null;
+    const bots = Array.isArray(applied.bots) ? applied.bots : [];
+    const running = now && now.kind === "serving" && Array.isArray(now.bots) ? now.bots : [];
+    // A refused bot: its error, and from the live state whether its old version still serves.
+    const refused = (row) => {
+      const was = running.find((b) => b.bot === row.bot && b.state === "refused");
+      return reason(row.error) +
+        (!was ? "" : was.serving ? "; the old version keeps serving" : "; it is not running");
+    };
+    const said = (row) => row.outcome === "applied" ? "applied"
+      : row.outcome === "restarting" ? "restarting (finishing its turns)"
+      : "refused: " + refused(row);
+    const changed = bots.filter((b) => b.outcome !== "unchanged");
+    let text;
+    if (!changed.length) text = "Saved. No bot needed a change.";
+    else if (bots.length === 1 && changed[0].outcome === "applied") text = "Saved and applied.";
+    else if (bots.length === 1 && changed[0].outcome === "restarting") {
+      text = "Saved. Restarting: the bot is finishing its turns.";
+    } else if (bots.length === 1) text = "Saved, but refused: " + refused(changed[0]) + ".";
+    else text = "Saved. " + changed.map((b) => b.bot + ": " + said(b)).join("; ") + ".";
+    const waiting = Array.isArray(applied.needs_restart) ? applied.needs_restart : [];
+    if (waiting.length) text += " Needs a restart: " + waiting.join(", ") + ".";
+    const tone = changed.some((b) => b.outcome === "refused") ? "bad"
+      : waiting.length || changed.some((b) => b.outcome === "restarting") ? "warn" : "ok";
+    return { text, tone };
+  }
+
+  // Called by both scripts with a save's answer: reads the live state again, then says what the
+  // save did (appliedSaid).
+  async function afterSave(answer) {
+    const now = await readLive();
+    return appliedSaid(answer && answer.applied, now);
+  }
+
+  liveButton.addEventListener("click", (e) => { e.stopPropagation(); openLive(livePanel.hidden); });
+  document.addEventListener("click", (e) => {
+    if (!livePanel.hidden && !livePanel.contains(e.target)) openLive(false);
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && !livePanel.hidden) openLive(false);
+  });
+
+  window.nsShell = {
+    go,
+    route: () => route,
+    live: () => live,
+    afterSave,
+    view: { routeHash, placeOf, fieldPlace, ago, activeLabel, sharedDefault, usedByText },
+  };
+  window.addEventListener("hashchange", () => {
+    const again = new URLSearchParams(location.hash.slice(1)).get("token");
+    // A new link pasted into this browser tab: its token replaces the one kept.
+    if (again) { sessionStorage.setItem(KEY, again); location.reload(); return; }
+    const next = settle();
+    if (next) show(next);
+  });
+
+  if (!token) { noToken(notice.textContent); return; }
+  const first = settle();
+  // Reloading for the editor's bot: the page that loads next draws it.
+  if (!first) return;
+  show(first);
+  drawLive();
+  readLive();
+  setInterval(() => { if (document.visibilityState === "visible") readLive(); }, LIVE_EVERY_MS);
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") readLive();
+  });
+
+  // A token the page does not hold is said once, here, instead of by both scripts.
+  fetch("/api/state", { headers: { "authorization": "Bearer " + token } })
+    .then((res) => {
+      if (res.status === 401) {
+        noToken("This link's token is not the page's: run ns-app admin-link and open the link " +
+          "it prints.");
+        return;
+      }
+      loadScripts();
+    })
+    // The server did not answer as expected: the scripts load anyway and say what they get.
+    .catch(() => loadScripts());
+})();
+</script>
+</body>
+</html>

@@ -660,12 +660,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "ns-admin"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "getrandom 0.4.3",
+ "ns-channel-http",
+ "ns-components-std",
+ "ns-core",
+ "ns-datastore",
+ "ns-engine",
+ "ns-memory-sqlite",
+ "ns-settings",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "toml",
+ "toml_edit",
+]
+
+[[package]]
 name = "ns-app"
 version = "0.1.0"
 dependencies = [
  "arc-swap",
  "async-trait",
  "notify",
+ "ns-admin",
  "ns-channel-cli",
  "ns-channel-http",
  "ns-channel-hub",
@@ -679,6 +702,7 @@ dependencies = [
  "ns-llm",
  "ns-memory-sqlite",
  "ns-pointer",
+ "ns-settings",
  "ns-testkit",
  "serde",
  "serde_json",
@@ -872,6 +896,25 @@ version = "0.1.0"
 dependencies = [
  "ns-core",
  "serde_json",
+]
+
+[[package]]
+name = "ns-settings"
+version = "0.1.0"
+dependencies = [
+ "ns-channel-http",
+ "ns-components-std",
+ "ns-core",
+ "ns-datastore",
+ "ns-engine",
+ "ns-evolution",
+ "ns-llm",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "toml",
+ "toml_edit",
 ]
 
 [[package]]

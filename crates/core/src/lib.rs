@@ -2,6 +2,7 @@
 pub mod action;
 pub mod budget;
 pub mod chat;
+pub mod conversation;
 pub mod event;
 pub mod flow;
 pub mod learned;
@@ -16,6 +17,7 @@ pub mod value;
 
 pub use action::*;
 pub use budget::*;
+pub use conversation::*;
 pub use event::*;
 pub use learned::*;
 pub use memory::*;

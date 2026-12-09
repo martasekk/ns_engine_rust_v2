@@ -1,5 +1,6 @@
-// The settings tabs of the shell (index.html): Bot, Connectors, Keys and Advanced, drawn from the
-// schema's sections (admin/schema.rs), each with its tab and its owner. In a scope of its own, because flows.js shares the page and has a TOKEN, an api and an el of its own.
+// The settings places of the shell (index.html): the bot list (#/bots), a bot's settings
+// (#/bots/<id>/settings), and Shared's settings, keys and library (#/shared/...), drawn from the
+// schema's sections (admin/schema.rs), each placed by view.mjs's placeOf. In a scope of its own, because flows.js shares the page and has a TOKEN, an api and an el of its own.
 (() => {
 // The token came in the link's fragment, which is never sent with a request; the shell has moved
 // it into sessionStorage and out of the address bar.
@@ -7,11 +8,31 @@ const TOKEN = sessionStorage.getItem("ns_admin_token") || "";
 
 const main = document.getElementById("settings-main");
 let state = null;
-// The bot the Bot tab's bot sections edit: the shell's ?bot=, the same the Flows tab reads. A
-// row's click switches it with a reload, through the shell, as its picker does.
-const chosenBot = new URLSearchParams(location.search).get("bot");
-// The shell's tab: flows, bot, connectors, keys or advanced. It says when it changes.
-let tab = document.body.dataset.tab || "flows";
+// The place the shell shows (view.mjs, parseRoute); it says when it changes, and nothing reloads.
+let route = null;
+// The bot whose page is open: its sections edit that bot's [[bots]] entry. Null on every other
+// place.
+let chosenBot = null;
+function setRoute(next) {
+  route = next || null;
+  chosenBot = route && route.place === "bot" ? route.bot : null;
+}
+setRoute(window.nsShell && window.nsShell.route ? window.nsShell.route() : null);
+// The shell's pure helpers (view.mjs): where a section is drawn, and a place's address.
+const view = (window.nsShell && window.nsShell.view) || {};
+function placeOf(section) {
+  return view.placeOf ? view.placeOf(section, (state.bots || []).length > 0) : null;
+}
+function hrefOf(to) { return view.routeHash ? view.routeHash(to) : "#/bots"; }
+// The rest of view.mjs (a bot's settings over Shared, page plan 3e, 3f), imported here rather than
+// handed on by the shell; the same module the shell loaded. Empty until load() has it, or if it
+// does not load, and then the page draws as before: no key picker, no Set for this bot.
+let more = {};
+async function loadMore() {
+  if (more.keyChoices) return;
+  try { more = await import("/ui/view.mjs"); } catch (e) { more = {}; }
+}
+function go(to) { if (window.nsShell && window.nsShell.go) window.nsShell.go(to); }
 
 async function api(path, body) {
   const res = await fetch(path, {
@@ -31,13 +52,15 @@ async function api(path, body) {
 
 // A save reloads the state and redraws the page, which takes the form's own
 // "saved" line with it. The line waits here, keyed by the form it belongs
-// to, and that form's next drawing shows it once.
+// to, and that form's next drawing shows it once. A line is its text, or
+// { text, tone } where tone is "ok", "warn" or "bad" (what a save did, C4).
 const savedLines = {};
 
 function savedLine(key) {
-  const text = savedLines[key];
+  const line = savedLines[key];
   delete savedLines[key];
-  return el("span", { class: text ? "msg ok" : "msg" }, text || null);
+  const { text, tone } = typeof line === "string" ? { text: line, tone: "ok" } : (line || {});
+  return el("span", { class: text ? "msg " + (tone || "ok") : "msg" }, text || null);
 }
 
 async function reloadSaying(key, text) {
@@ -80,7 +103,10 @@ function mintName(field) {
 // yet — plus one option that mints a new name and asks for the value once.
 function envNamePicker(field, value) {
   const NEW = "+new";
-  const names = (state.vault || []).map((s) => s.name);
+  // The page's own token is never a key's variable (review S3): the save refuses it, in any
+  // letter case (fix review 8: Windows variable names ignore case).
+  const names = (state.vault || []).map((s) => s.name)
+    .filter((n) => String(n).toUpperCase() !== more.PAGE_TOKEN);
   if (value && !names.includes(value)) names.unshift(value);
 
   const select = el("select", { id: "f:" + field.path },
@@ -108,6 +134,10 @@ function envNamePicker(field, value) {
 
 // One control, drawn for what the field says it is.
 function control(field, value) {
+  // A bot's key field (its Telegram token) is the key picker, which saves on its own.
+  if (field.kind === "envname" && field.owner === "bot" && more.keyChoices && botRow(chosenBot)) {
+    return keyField(field);
+  }
   const id = "f:" + field.path;
   let input;
   if (field.kind === "envname") {
@@ -144,7 +174,7 @@ function control(field, value) {
       own.addEventListener("change", show);
       show();
       input.prepend(el("label", { class: "row check" }, own,
-        el("span", {}, "its own list (off: config.toml's, under Advanced)")));
+        el("span", {}, "its own list (off: Shared's, under Shared › Settings)")));
     }
   } else if (field.kind === "paragraph") {
     input = el("textarea", { id });
@@ -205,12 +235,12 @@ function collect(scope) {
   return values;
 }
 
-// The sections the schema draws on this tab: always, and those for a config with bots or with
-// none (S5p).
-function sectionsOn(name) {
+// The sections the schema draws at `place` ("bot" or "shared", view.mjs's placeOf) among those of
+// the schema's tab `name`: always, and those for a config with bots or with none (S5p).
+function sectionsOn(name, place) {
   const which = (state.bots || []).length ? "bots" : "nobots";
   return (state.sections || []).filter((s) => s.tab === name &&
-    (s.shown === "always" || s.shown === which));
+    (s.shown === "always" || s.shown === which) && placeOf(s) === place);
 }
 
 // A section of one bot's keys (S5p), or of config.toml's own.
@@ -233,65 +263,31 @@ function fieldShown(field) {
   return true;
 }
 
-// What a running `ns-app serve` reads again by itself when config.toml changes (WhatsApp plan W4,
-// Telegram plan T4): the WhatsApp account, the verification variable and a bot's numbers; the
-// Telegram tokens, the public address and the Bot API. Everything else waits for a restart. The
-// same paths name the platform keys in the vault's references, a bot's token as
-// `bots.<id>.telegram_token_env`.
-const LIVE = new Set(["whatsapp.phone_number_id", "whatsapp.access_token_env",
-  "whatsapp.app_secret_env", "http.whatsapp_verify_token_env", "whatsapp_numbers",
-  "telegram_token_env", "telegram.token_env", "telegram.api_base", "http.public_url"]);
-
-function isLive(path) {
-  return LIVE.has(path) || /^bots\.[^.]+\.telegram_token_env$/.test(path);
-}
-const PICKED_UP = "a running ns-app serve picks this up at once";
-
-// A value as the form draws it, so a saved value and a collected one compare: a list as its
-// lines, an unset flag as its default.
-function asDrawn(field, value) {
-  if (field.kind === "flag") {
-    return String(value === true || ((value === null || value === undefined) && field.default === "on"));
-  }
-  if (Array.isArray(value)) return value.join("\n");
-  return value === null || value === undefined ? "" : String(value).trim();
+// What a save did, from its answer's "applied" field (one-process plan C4): the shell reads the
+// live state again and words it, the same for both scripts. { text, tone }, tone "ok", "warn" or
+// "bad"; `fallback` for an answer without the field.
+async function whatSaveDid(out, fallback) {
+  const words = window.nsShell && window.nsShell.afterSave
+    ? await window.nsShell.afterSave(out).catch(() => null) : null;
+  return words || { text: fallback, tone: "ok" };
 }
 
-// What a save says about when it takes effect, from the fields it changed.
-function takesEffect(section, values) {
-  const saved = valuesFor(section);
-  const changed = section.fields
-    .filter((f) => f.path in values && asDrawn(f, values[f.path]) !== asDrawn(f, saved[f.path]))
-    .map((f) => f.path);
-  const live = changed.filter(isLive);
-  if (live.length && live.length === changed.length) return PICKED_UP + ".";
-  if (live.length) {
-    return "a running ns-app serve picks up the WhatsApp or Telegram change at once; restart " +
-      "ns-app for the rest.";
-  }
-  return "restart ns-app for it to take effect.";
-}
-
-// True for a variable config.toml names as a WhatsApp key or a Telegram token.
-function isPlatformKey(name) {
+// A saved key: what the save did, and a key exported into the process says so, since the
+// exported value is the one in force, not the file's.
+async function keySaved(name, out) {
+  const words = await whatSaveDid(out, "Saved to the vault.");
   const known = vaultEntry(name);
-  return !!known && (known.referenced_by || []).some((r) => isLive(r.path));
-}
-
-// What a saved key says: a platform key is read again by a running serve, unless it was exported
-// before serve started (serve names those when it starts).
-function keySaved(name) {
-  return isPlatformKey(name)
-    ? "Saved to the vault — " + PICKED_UP + ", unless it was exported before serve started."
-    : "Saved to the vault.";
+  return known && known.source === "environment"
+    ? { text: words.text + " " + name + " is exported into this process, so its exported value " +
+        "is the one in force.", tone: "warn" }
+    : words;
 }
 
 async function saveValues(section, values, key) {
-  const when = takesEffect(section, values);
   const out = isBotSection(section)
     ? await api("/api/settings", { bot: chosenBot, values })
     : await api("/api/settings", { values });
-  await reloadSaying(key, "Saved to " + out.saved + " — " + when);
+  await reloadSaying(key, await whatSaveDid(out, "Saved to " + out.saved + "."));
 }
 
 // One section with its own Save, into config.toml. Inside a connector card it is a part of the
@@ -306,7 +302,7 @@ function sectionForm(section, extra, inCard, shape) {
         isBotSection(section) ? chosenBot + "'s entry in config.toml" : "config.toml")),
     section.note ? el("p", { class: "note" }, section.note) : null,
     extra || null,
-    ...section.fields.filter(fieldShown).map((f) => control(f, values[f.path])));
+    ...section.fields.filter(fieldShown).map((f) => noted(control(f, values[f.path]), fieldNote(f, section))));
   box.append(el("div", { class: "row" },
     el("button", { class: "do", onclick: async () => {
       msg.className = "msg"; msg.textContent = "Saving…";
@@ -378,12 +374,14 @@ function botsSection() {
   const bots = state.bots || [];
   const said = el("p", { class: "help" });
   const fail = (e) => { said.className = "msg bad"; said.textContent = e.message; };
-  const rows = bots.map((b) => el("tr", { class: b.id === chosenBot ? "chosen" : null,
-      onclick: () => { if (b.id !== chosenBot) window.nsShell.switchBot(b.id); } },
-    el("td", {}, el("div", {}, b.name || b.id),
+  const page = (id) => ({ place: "bot", bot: id, part: "settings" });
+  const rows = bots.map((b) => el("tr", { onclick: () => go(page(b.id)) },
+    el("td", {}, el("div", {}, el("a", { href: hrefOf(page(b.id)) }, b.name || b.id)),
       b.name ? el("div", { class: "help mono" }, b.id) : null,
       b.problem ? el("div", { class: "msg bad" }, b.problem) : null,
       b.flow_warning ? el("div", { class: "help sharing" }, b.flow_warning) : null),
+    liveCell(b.id),
+    overviewCell(b.id),
     el("td", {}, b.model || "—"),
     el("td", {}, b.reach.length ? b.reach.join(", ")
       : el("span", { class: "pill missing" }, "nothing reaches it")),
@@ -403,13 +401,17 @@ function botsSection() {
           (own.length ? ", and with it its own settings (" + own.join(", ") + "), which adding " +
             b.id + " again does not bring back" : "") + ". Its learned " +
           "rules, its ledger, bots/" + b.id + "/ and its conversations stay on disk, and adding " +
-          b.id + " again picks them up. Restart ns-app serve afterwards.");
+          b.id + " again picks them up. A running ns-app serve stops it once its turns in " +
+          "flight finish; messages for it after that wait in the inbox.");
         if (!ok) return;
         try {
           const out = await api("/api/bot/remove", { id: b.id });
-          savedLines["bots"] = "Removed " + b.id + "; left on disk: " + out.left_on_disk.join("; ") +
-            ((out.settings_gone || []).length ? ". Gone with its entry: " + out.settings_gone.join(", ") : "");
-          if (b.id === chosenBot) window.nsShell.switchBot(""); else await load();
+          const words = await whatSaveDid(out, "");
+          savedLines["bots"] = { tone: words.tone, text: "Removed " + b.id + "; left on disk: " +
+            out.left_on_disk.join("; ") +
+            ((out.settings_gone || []).length ? ". Gone with its entry: " + out.settings_gone.join(", ") : "") +
+            (words.text ? ". " + words.text : "") };
+          await load();
         } catch (err) { fail(err); }
       } }, "Remove")))));
   const newId = el("input", { type: "text", placeholder: bots.length ? "new bot id, e.g. returns" : "local" });
@@ -417,14 +419,14 @@ function botsSection() {
   return el("section", {},
     el("h2", {}, "Bots"),
     el("p", { class: "note" },
-      "The bots config.toml runs, one [[bots]] entry each. Click a row to edit that bot below " +
-      "and its flows on the Flows tab."),
+      "The bots config.toml runs, one [[bots]] entry each. Click a row to open that bot: its " +
+      "settings, its flows, its conversations. Every bot starts from Shared's settings."),
     state.botsWarning ? el("p", { class: "help sharing" }, state.botsWarning) : null,
-    rows.length
-      ? el("table", { class: "pick" }, el("thead", {}, el("tr", {},
-          el("th", {}, "Bot"), el("th", {}, "Model"), el("th", {}, "Reached by"), el("th", {}, ""))),
-          el("tbody", {}, ...rows))
-      : el("p", { class: "help" }, "None listed: config.toml runs one bot, local."),
+    el("table", { class: "pick" }, el("thead", {}, el("tr", {},
+        el("th", {}, "Bot"), el("th", {}, "Now"), el("th", {}, "Conversations"), el("th", {}, "Model"),
+        el("th", {}, "Reached by"),
+        el("th", {}, ""))),
+      el("tbody", {}, ...(rows.length ? rows : [localRow()]))),
     el("div", { class: "row", style: "margin-top:14px" }, newId,
       el("button", { class: "quiet", onclick: async () => {
         const id = newId.value.trim() || (bots.length ? "" : "local");
@@ -439,7 +441,8 @@ function botsSection() {
         try {
           const out = await api("/api/bot", { id });
           if (out.leaves_behind) savedLines["bots"] = "Added " + id + "; left behind: " + out.leaves_behind.join("; ");
-          window.nsShell.switchBot(id);
+          await load();
+          go(page(id));
         } catch (e) { fail(e); }
       } }, "Add a bot")),
     msg, said,
@@ -447,21 +450,140 @@ function botsSection() {
       "Rename changes the name this page shows."));
 }
 
-function botTab() {
+// With no [[bots]], the list's one row: local, which config.toml's own settings make.
+function localRow() {
+  const page = { place: "bot", bot: "local", part: "settings" };
+  return el("tr", { onclick: () => go(page) },
+    el("td", {}, el("div", {}, el("a", { href: hrefOf(page) }, "local")),
+      el("div", { class: "help" }, "config.toml lists no bot, so it runs this one")),
+    liveCell("local"),
+    overviewCell("local"),
+    el("td", {}, "—"),
+    el("td", {}, "config.toml's connectors"),
+    el("td", {}));
+}
+
+// A bot's state now, from the live state the shell reads (/api/live), kept up to date in place
+// (liveCells) so a read every few seconds does not redraw what is being typed.
+function liveText(id) {
+  const live = window.nsShell && window.nsShell.live ? window.nsShell.live() : null;
+  if (!live) return ["", ""];
+  if (live.kind === "standalone") return ["not run by this page", ""];
+  if (live.kind === "page_only") return ["not started", "bad"];
+  if (live.kind === "starting") return ["starting", "warn"];
+  const row = (Array.isArray(live.bots) ? live.bots : []).find((b) => b.bot === id);
+  if (!row) return ["not running", ""];
+  if (row.state === "running") return ["running", "ok"];
+  if (row.state === "restarting") return ["restarting", "warn"];
+  return [row.serving ? "refused; the old version serves" : "refused", "bad"];
+}
+function liveCell(id, tag) {
+  const cell = el(tag || "td", { "data-live": id });
+  fillLive(cell);
+  return cell;
+}
+function fillLive(cell) {
+  const [text, tone] = liveText(cell.dataset.live);
+  cell.textContent = text || "—";
+  cell.className = tone ? "msg " + tone : "";
+}
+function liveCells() {
+  for (const cell of main.querySelectorAll("[data-live]")) fillLive(cell);
+}
+
+// Each bot's conversations active now and messages waiting (/api/overview, page plan 3k), read
+// apart from the settings: without a store (ns-app admin with no ns.sqlite) it answers 503, and the
+// settings still draw. Kept up to date in place, as the live cells are. Null until the first read.
+let overview = null;
+async function readOverview() {
+  try { overview = await api("/api/overview"); }
+  catch (e) { overview = { error: e.message }; }
+  overviewCells();
+}
+function overviewCell(id) {
+  const cell = el("td", { "data-overview": id });
+  fillOverview(cell);
+  return cell;
+}
+function fillOverview(cell) {
+  const id = cell.dataset.overview;
+  cell.removeAttribute("title");
+  if (!overview) { cell.replaceChildren("…"); return; }
+  const row = overview.error ? null : (overview.bots || []).find((b) => b.bot === id);
+  if (!row) {
+    cell.replaceChildren("—");
+    if (overview.error) cell.title = overview.error;
+    return;
+  }
+  const minutes = overview.active_minutes || 30;
+  const list = { place: "bot", bot: id, part: "conversations", query: { active: String(minutes) } };
+  const parts = [el("a", { href: hrefOf(list), onclick: (e) => e.stopPropagation(),
+    title: "conversations with a message in the last " + minutes + " min" }, row.active + " active")];
+  if (row.waiting) {
+    parts.push(el("div", { class: "msg warn", title: "messages in the inbox not yet answered" },
+      row.waiting + " waiting"));
+  }
+  cell.replaceChildren(...parts);
+}
+function overviewCells() {
+  for (const cell of main.querySelectorAll("[data-overview]")) fillOverview(cell);
+}
+// Read again every 10 seconds while the home is on screen.
+setInterval(() => {
+  if (route && route.place === "bots" && document.visibilityState === "visible" &&
+    !document.getElementById("settings-app").hidden) readOverview();
+}, 10000);
+
+// #/bots: the page's home.
+function botsHome() {
+  return el("div", {}, botsSection());
+}
+
+// #/bots/<id>/settings: the sections of the bot's own keys (with no [[bots]], local's: the old Bot
+// tab's, written into config.toml).
+function botPage() {
   const hasBots = (state.bots || []).length > 0;
-  const forBot = (s) => !isBotSection(s) || !!botRow(chosenBot);
+  const row = botRow(chosenBot);
+  if (hasBots ? !row : chosenBot !== "local") {
+    return el("section", {},
+      el("h2", {}, "No bot " + chosenBot),
+      el("p", { class: "note" }, "config.toml lists no bot with this id."),
+      el("a", { href: hrefOf({ place: "bots" }) }, "All bots"));
+  }
+  const head = row
+    ? el("section", {},
+        el("h2", {}, row.name || row.id, " ", row.name ? el("span", { class: "pill" }, row.id) : null),
+        el("p", { class: "note" }, "Now: ", liveCell(row.id, "span"), " · model " + (row.model || "—") +
+          " · reached by " + (row.reach.length ? row.reach.join(", ") : "nothing")),
+        row.problem ? el("p", { class: "msg bad" }, row.problem) : null,
+        row.flow_warning ? el("p", { class: "help sharing" }, row.flow_warning) : null,
+        el("p", { class: "help" }, "Every setting not here is Shared's, the same for every bot."))
+    : el("div", { class: "banner" }, "config.toml lists no bot, so it runs one, local, made " +
+        "from config.toml's own settings: these are written there.");
+  return el("div", {}, head,
+    ...(row ? overrideSections().map(overrideSection) : []),
+    ...sectionsOn("bot", "bot").map((s) =>
+      s.fields.some((f) => f.path === "library.persona") ? personaSection(s) : sectionForm(s)));
+}
+
+// #/shared/settings: the defaults every bot starts from, how messages reach the bots, and the
+// process's own settings.
+function sharedSettings() {
+  const defaults = sectionsOn("bot", "shared");
   return el("div", {},
     el("div", { class: "banner" },
-      hasBots
-        ? "config.toml's settings, and below the bot chosen above. Every bot takes config.toml's " +
-          "unless its [[bots]] entry says otherwise."
-        : "config.toml's settings: it runs one bot, local."),
-    botsSection(),
-    hasBots && !botRow(chosenBot)
-      ? el("p", { class: "help" }, "Choose a bot above to edit its own settings.")
-      : null,
-    ...sectionsOn("bot").filter(forBot).map((s) =>
-      s.fields.some((f) => f.path === "library.persona") ? personaSection(s) : sectionForm(s)),
+      (state.bots || []).length
+        ? "Shared: the defaults every bot starts from, in config.toml's own tables. A bot takes " +
+          "these unless its [[bots]] entry sets its own."
+        : "Shared: config.toml's own settings, which make its one bot, local."),
+    ...defaults.map((s) => sectionForm(s)),
+    connectorsTab(),
+    advancedTab());
+}
+
+// #/shared/library: the personas and modules the bots name.
+function libraryPage() {
+  return el("div", {},
     el("h2", { class: "chosen-name" }, "Shared personas and modules"),
     libraryEditor());
 }
@@ -493,9 +615,9 @@ function keySetter(name, what) {
     if (!input.value) return;
     msg.className = "msg"; msg.textContent = "Saving…";
     try {
-      await api("/api/secret", { name, value: input.value });
+      const out = await api("/api/secret", { name, value: input.value });
       input.value = "";
-      await reloadSaying(key, keySaved(name));
+      await reloadSaying(key, await keySaved(name, out));
     } catch (e) { msg.className = "msg bad"; msg.textContent = e.message; }
   };
   input.addEventListener("keydown", (e) => { if (e.key === "Enter") save(); });
@@ -571,7 +693,7 @@ function keysOf(section) {
 }
 
 function connectorsTab() {
-  const sections = sectionsOn("connectors");
+  const sections = sectionsOn("connectors", "shared");
   const used = new Set();
   const sectionWith = (path) => {
     const found = sections.find((s) => s.fields.some((f) => f.path === path)) || null;
@@ -587,7 +709,7 @@ function connectorsTab() {
     cards.push(card("Socket", statusOf(true, keys),
       "One JSON object per line, for a desktop app or a script. Always open: its address " +
       "has a default." + (shared() ? "" :
-        " Under jwt each client signs a token with the keys under Advanced, not a shared token."),
+        " Under jwt each client signs a token with the signing keys under Credentials below, not a shared token."),
       keys, sectionForm(socket, null, true)));
   }
 
@@ -651,7 +773,7 @@ function connectorsTab() {
     el("div", { class: "banner" },
       "How messages reach the bots. The socket, the web chat endpoint and the WhatsApp account " +
       "are config.toml's, shared by every bot. A key field names a variable; its value is set in " +
-      "the card or on the Keys tab, never shown."),
+      "the card or under Shared › Keys, never shown."),
     ...cards,
     // Anything the schema adds to this tab that no card draws yet, as a plain section.
     ...sections.filter((s) => !used.has(s)).map((s) => sectionForm(s)));
@@ -659,7 +781,7 @@ function connectorsTab() {
 
 
 function advancedTab() {
-  const drawn = sectionsOn("advanced").filter((s) => {
+  const drawn = sectionsOn("advanced", "shared").filter((s) => {
     // The signing keys are read only under jwt.
     if (s.fields.some((f) => f.path.startsWith("auth."))) return !shared();
     return true;
@@ -688,9 +810,9 @@ function keysTab() {
       if (!input.value) return;
       msg.className = "msg"; msg.textContent = "Saving…";
       try {
-        await api("/api/secret", { name: s.name, value: input.value });
+        const out = await api("/api/secret", { name: s.name, value: input.value });
         input.value = "";
-        await reloadSaying(key, keySaved(s.name));
+        await reloadSaying(key, await keySaved(s.name, out));
       } catch (e) { msg.className = "msg bad"; msg.textContent = e.message; }
     };
     input.addEventListener("keydown", (e) => { if (e.key === "Enter") save(); });
@@ -778,8 +900,8 @@ function libraryEntry(entry) {
     }
     msg.className = "msg"; msg.textContent = "Saving…";
     try {
-      await api("/api/library", { kind: entry.kind, name: entry.name, text: area.value });
-      await reloadSaying(key, "Saved — restart ns-app for it to take effect.");
+      const out = await api("/api/library", { kind: entry.kind, name: entry.name, text: area.value });
+      await reloadSaying(key, await whatSaveDid(out, "Saved."));
     } catch (e) { msg.className = "msg bad"; msg.textContent = e.message; }
   };
 
@@ -841,13 +963,197 @@ function libraryEditor() {
         } }, "Create"))));
 }
 
+// ---- A bot's settings over Shared (page plan 3e, 3f) ----
+
+// A field of config.toml's own tables, by path: Shared's side of a bot's setting.
+function sharedField(path) {
+  for (const s of state.sections || []) {
+    const found = s.fields.find((f) => f.owner === "config" && f.path === path);
+    if (found) return found;
+  }
+  return null;
+}
+function sharedValue(path) { return ((state.process || {}).values || {})[path]; }
+// Shared's value of `path` in words: "openrouter", "on", "default: 6".
+function sharedSays(path) {
+  const field = sharedField(path);
+  return field && more.valueText ? more.valueText(field, sharedValue(path)) : "";
+}
+
+// A field's control with a line under it, when there is one.
+function noted(node, note) {
+  if (note) node.append(note);
+  return node;
+}
+
+// The line under a field: on a bot's page, the Shared value its own key stands in for; on Shared,
+// which bots set their own value (/api/state's overrides).
+function fieldNote(field, section) {
+  if (isBotSection(section)) {
+    const said = field.shared && chosenBot ? sharedSays(field.shared) : "";
+    return said ? el("p", { class: "help" }, "Left empty, it takes Shared's: " + said + ".") : null;
+  }
+  const text = more.overrideText ? more.overrideText((state.overrides || {})[field.path]) : "";
+  return text ? el("p", { class: "help sharing" }, text + ".") : null;
+}
+
+// The Shared fields a bot may set for itself (view.mjs's fieldPlace "both"), in a Shared section.
+function overrideFields(section) {
+  return section.fields.filter((f) => view.fieldPlace && view.fieldPlace(f) === "both" && fieldShown(f));
+}
+
+// The Shared sections holding such fields, drawn on a bot's page with those fields alone.
+function overrideSections() {
+  return (state.sections || []).filter((s) => s.shown !== "nobots" && !isBotSection(s) &&
+    overrideFields(s).length);
+}
+
+function overrideSection(section) {
+  const fields = overrideFields(section);
+  const account = fields.some((f) => more.isAccountPath && more.isAccountPath(f.path));
+  return el("section", {},
+    el("h2", {}, section.title, " ",
+      el("span", { class: "pill" }, "Shared's, or " + chosenBot + "'s own")),
+    el("p", { class: "note" }, "Each takes Shared's value until it is set for this bot. A value " +
+      "set here is written in " + chosenBot + "'s entry in config.toml and changes " + chosenBot +
+      " alone; Reset to shared takes it out again."),
+    account ? el("p", { class: "help" }, "Provider, endpoint and key are one account: Reset to " +
+      "shared on any of them resets all of them. NS_PROVIDER and NS_MODEL, when exported, still " +
+      "override every bot.") : null,
+    ...fields.map((f) => (more.KEY_PATHS || []).includes(f.path) && more.keyChoices
+      ? keyField(f) : overrideRow(f)));
+}
+
+// One Shared field on a bot's page: Shared's value and Set for this bot, or the bot's own value,
+// marked, with Reset to shared (a save of null, which takes the key out of the entry).
+function overrideRow(field) {
+  const own = ((botRow(chosenBot) || {}).own || {})[field.path];
+  const isOwn = own !== null && own !== undefined;
+  const key = "override:" + field.path;
+  const msg = savedLine(key);
+  const box = el("div", { "data-override": field.path });
+  const send = async (values, reset) => {
+    msg.className = "msg"; msg.textContent = "Saving…";
+    try {
+      const out = await api("/api/settings", { bot: chosenBot, values });
+      const words = await whatSaveDid(out, reset ? "Reset to shared." : "Saved for " + chosenBot + ".");
+      const gone = reset && (out.reset || []).length
+        ? " Reset to shared: " + out.reset.join(", ") + "." : "";
+      await reloadSaying(key, { text: words.text + gone, tone: words.tone });
+    } catch (e) { msg.className = "msg bad"; msg.textContent = e.message; }
+  };
+  function draw(editing) {
+    const shared = "Shared's: " + sharedSays(field.path);
+    if (!isOwn && !editing) {
+      box.replaceChildren(el("div", { class: "field" },
+        el("label", {}, field.label, " ", el("span", { class: "pill" }, "shared")),
+        el("p", { class: "help" }, shared),
+        el("div", { class: "row" },
+          el("button", { class: "quiet", onclick: () => draw(true) }, "Set for this bot"), msg)));
+      return;
+    }
+    // The control opens filled with the bot's own value, or with Shared's to start from.
+    const ctl = control(field, isOwn ? own : sharedValue(field.path));
+    const label = ctl.querySelector("label");
+    if (label) {
+      label.append(" ", el("span", { class: isOwn ? "pill set" : "pill" },
+        isOwn ? "this bot's" : "setting it for this bot"));
+    }
+    box.replaceChildren(ctl, el("p", { class: "help" }, shared),
+      el("div", { class: "row" },
+        el("button", { class: "do", onclick: () => send(collect(box), false) }, "Save"),
+        isOwn
+          ? el("button", { class: "quiet", onclick: () => send({ [field.path]: null }, true) },
+              "Reset to shared")
+          : el("button", { class: "quiet", onclick: () => draw(false) }, "Cancel"),
+        msg));
+  }
+  draw(false);
+  return box;
+}
+
+// A bot's key field (page plan 3e): Shared's default (none for Telegram), a saved variable, or a
+// key pasted now, which POST /api/bot/key saves as a variable named for this bot. The lists are
+// view.mjs's keyChoices; each choice is saved with its own button, apart from its section's Save.
+function keyField(field) {
+  const path = field.path;
+  const choices = more.keyChoices(path, chosenBot, botRow(chosenBot), state.vault || []);
+  const { current, fallback } = choices;
+  const key = "botkey:" + path;
+  const msg = savedLine(key);
+  const PASTE = "+paste";
+  const setWord = (v) => (v.set ? "set" : "not set");
+  const none = path === "telegram_token_env" ? "none: " + field.default : "Shared's: " + field.default;
+  const select = el("select", { id: "k:" + path },
+    el("option", { value: "" }, fallback ? more.keyText(fallback) : none),
+    ...choices.saved.map((s) => el("option", { value: s.name }, s.name + " · " + setWord(s))),
+    el("option", { value: PASTE }, "paste a new key…"));
+  const chosen = current.kind === "own" ? current.name : "";
+  select.value = chosen;
+  const pasted = el("input", { type: "password", placeholder: "paste the key", autocomplete: "off" });
+  const use = el("button", { class: "do" });
+  const show = () => {
+    pasted.hidden = select.value !== PASTE;
+    use.hidden = select.value === chosen;
+    use.textContent = select.value === PASTE ? "Save key" : "Use";
+  };
+  select.addEventListener("change", show);
+  const apply = async () => {
+    msg.className = "msg"; msg.textContent = "Saving…";
+    try {
+      if (select.value === PASTE) {
+        if (!pasted.value.trim()) { msg.textContent = "Paste the key first."; return; }
+        const out = await api("/api/bot/key", { bot: chosenBot, path, value: pasted.value });
+        pasted.value = "";
+        const words = await whatSaveDid(out, "Saved.");
+        await reloadSaying(key, { text: "Saved as " + out.name + ". " + words.text, tone: words.tone });
+      } else {
+        const out = await api("/api/settings", { bot: chosenBot, values: { [path]: select.value || null } });
+        const words = await whatSaveDid(out, "Saved.");
+        const gone = (out.reset || []).length ? " Reset to shared: " + out.reset.join(", ") + "." : "";
+        await reloadSaying(key, { text: words.text + gone, tone: words.tone });
+      }
+    } catch (e) { msg.className = "msg bad"; msg.textContent = e.message; }
+  };
+  use.addEventListener("click", apply);
+  pasted.addEventListener("keydown", (e) => { if (e.key === "Enter") apply(); });
+  show();
+  const own = current.kind === "own";
+  const now = current.kind === "none" ? none : more.keyText(current);
+  const reset = own && path === "llm.api_key_env"
+    ? el("button", { class: "quiet", onclick: () => { select.value = ""; apply(); } }, "Reset to shared")
+    : null;
+  return el("div", { class: "field" },
+    el("label", { for: "k:" + path }, field.label, " ",
+      el("span", { class: own ? "pill " + (current.set ? "set" : "missing") : "pill" },
+        own ? "this bot's" : current.kind === "shared" ? "shared"
+          : current.kind === "provider" ? "its provider's" : "none")),
+    el("p", { class: "help" }, now),
+    el("div", { class: "row" }, select, pasted, use, reset),
+    el("p", { class: "help" }, field.help + " A key pasted here is saved to " +
+      (state.secretsFile || ".env") + " as a variable named for " + chosenBot +
+      ", and never shown again." + (reset ? " Shared's resets this bot's whole account." : "")),
+    msg);
+}
+
+// The screen of the place shown; nothing for a place another part of the page draws (the editor,
+// conversations, customers).
+function screen() {
+  const place = route && route.place;
+  const part = route && route.part;
+  if (place === "bots") return botsHome();
+  if (place === "bot" && part === "settings") return botPage();
+  if (place === "shared" && part === "settings") return sharedSettings();
+  if (place === "shared" && part === "keys") return keysTab();
+  if (place === "shared" && part === "library") return libraryPage();
+  return null;
+}
+
+// Draws the place shown; true when it is one of these.
 function render() {
-  if (tab === "flows") return;
-  main.replaceChildren(
-    tab === "bot" ? botTab()
-      : tab === "connectors" ? connectorsTab()
-      : tab === "advanced" ? advancedTab()
-      : keysTab());
+  const drawn = screen();
+  if (drawn) main.replaceChildren(drawn);
+  return !!drawn;
 }
 
 async function load() {
@@ -856,20 +1162,25 @@ async function load() {
   // not — a key minted before anything names it.
   state.vault = (await api("/api/vault")).entries || [];
   state.library = (await api("/api/library")).entries || [];
+  await loadMore();
   document.getElementById("settings-root").textContent = state.root;
   render();
 }
 
-window.addEventListener("ns:tab", (e) => {
-  tab = e.detail;
-  if (state) render();
+window.addEventListener("ns:route", (e) => {
+  setRoute(e.detail);
+  // A new place opens at its top; a redraw after a save (load) stays where it was.
+  if (state && render()) window.scrollTo(0, 0);
+  if (route && route.place === "bots") readOverview();
 });
+window.addEventListener("ns:live", () => { if (state) liveCells(); });
 
-load().catch((e) => {
+load().then(readOverview, (e) => {
   main.replaceChildren(el("section", {},
     el("h2", {}, "Cannot read the settings"),
     el("p", { class: "msg bad" }, e.message),
     el("p", { class: "help" },
-      "If this says 401, open the link ns-app printed — it carries the token for this run.")));
+      "If this says 401, the link's token is not the page's: run ns-app admin-link and open " +
+      "the link it prints.")));
 });
 })();

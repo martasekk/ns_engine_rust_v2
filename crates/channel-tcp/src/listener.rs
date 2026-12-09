@@ -5,9 +5,11 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use nschannel_hub::{Hub, Ingress};
-use nsidentity::{Hello, IdentityResolver, SharedTokenResolver};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use nschannel_hub::{Hub, Ingress, SinkHandle, TakeInError, TakenIn};
+use nscore::{Sent, Via};
+use nsidentity::{Denied, Hello, IdentityResolver, SharedTokenResolver};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::tcp::OwnedWriteHalf;
 use tokio::net::{TcpListener, TcpStream};
 
 use crate::wire::{write_replies, Text, HELLO_MAX, HELLO_TIMEOUT};
@@ -246,7 +248,7 @@ async fn accept_loop(listener: TcpListener, listen: Arc<Listen>) {
 /// the socket stops taking replies — and another connection joining the
 /// same session touches neither.
 async fn connection(listen: &Listen, stream: TcpStream, peer: SocketAddr) {
-    let (r, w) = stream.into_split();
+    let (r, mut w) = stream.into_split();
     let mut reader = BufReader::new(r);
     let mut line = String::new();
     // The hello, under a deadline and a length bound: a peer that says
@@ -290,6 +292,16 @@ async fn connection(listen: &Listen, stream: TcpStream, peer: SocketAddr) {
     // the resolver does not know.
     let (bot, session) = match listen.resolver.resolve(hello).await {
         Ok(identity) => (identity.bot, identity.session),
+        // The one refusal told apart, and only after the token was verified
+        // (conversations plan, Q6): one line, then the close.
+        Err(denied @ Denied::UnknownConversation { .. }) => {
+            eprintln!("tcp: {peer}: refused ({denied})");
+            let mut line = crate::wire::unknown_conversation_line();
+            line.push('\n');
+            let _ = w.write_all(line.as_bytes()).await;
+            let _ = w.flush().await;
+            return;
+        }
         Err(denied) => {
             eprintln!("tcp: {peer}: refused ({denied})");
             return;
@@ -305,8 +317,17 @@ async fn connection(listen: &Listen, stream: TcpStream, peer: SocketAddr) {
             session.0
         );
     }
+    // The replies nobody saw, after the attach and before anything this
+    // connection is sent live (one-process plan D6): a reply that starts now
+    // waits in the receiver until they are written.
+    if !write_missed(&held, &bot, &mut w, peer).await {
+        return;
+    }
     // Writing is its own task, so a reply never waits behind a read.
-    let mut writer = tokio::spawn(write_replies(w, session.clone(), rx));
+    // This connection's refusals, for it alone. Small: a client is told of
+    // a refusal before its next line is read.
+    let (refused, refusals) = tokio::sync::mpsc::channel::<String>(8);
+    let mut writer = tokio::spawn(write_replies(w, session.clone(), rx, refusals));
 
     loop {
         line.clear();
@@ -345,20 +366,95 @@ async fn connection(listen: &Listen, stream: TcpStream, peer: SocketAddr) {
                 continue;
             }
         };
-        // Looked up now rather than at the hello, so this waits on the
-        // queue this company has at this moment and holds up nobody else.
-        let Some(tx) = listen.hub.sender_for(&bot) else {
+        // Through the inbox when the hub has one (stored before it runs),
+        // else straight to the queue this company has at this moment, as
+        // before. A line has no client id for its message.
+        let refusal = match listen.hub.take_in(&bot, Via::Tcp, incoming, None).await {
+            Ok(TakenIn::Stored { .. } | TakenIn::HandedOver | TakenIn::Retry { .. }) => continue,
             // The hub has gone, or this company has no queue (in production
             // the resolver only yields companies opened at startup); either
             // way nothing would read this.
-            break;
+            Err(TakeInError::NoQueue) => break,
+            Err(TakeInError::Busy) => {
+                eprintln!(
+                    "tcp: {peer}: refused a message on session {} (busy)",
+                    session.masked()
+                );
+                crate::wire::Refusal::busy(&session.0).line()
+            }
+            Err(TakeInError::CustomerBusy) => {
+                eprintln!(
+                    "tcp: {peer}: refused a message on session {} (customer busy)",
+                    session.masked()
+                );
+                crate::wire::Refusal::customer_busy(&session.0).line()
+            }
+            // Its conversation was closed (conversations plan 3e): told as
+            // an unknown one, then the connection ends.
+            Err(TakeInError::Released) => {
+                eprintln!(
+                    "tcp: {peer}: refused a message on session {} (closed)",
+                    session.masked()
+                );
+                let _ = refused.send(crate::wire::unknown_conversation_line()).await;
+                break;
+            }
+            Err(TakeInError::Store(e)) => {
+                eprintln!("tcp: {peer}: could not take a message in ({e})");
+                crate::wire::Refusal::not_stored(&session.0).line()
+            }
         };
-        if !listen.hub.hand_over(&tx, incoming).await {
-            break;
+        // Told to this connection only; the message was not stored, so it
+        // is not shown to the session's other windows as sent.
+        if let Some(line) = refusal {
+            if refused.send(line).await.is_err() {
+                break;
+            }
         }
     }
 
     // Dropping the handle releases this connection's own sink, and the
     // session itself only once no window is left holding it.
     drop(held);
+}
+
+/// Writes the replies this session missed, oldest first, each as a plain
+/// reply line (text only), and reports each: written, it is marked seen; not
+/// written, it waits for the next window. False when the socket refused a
+/// line: the connection is over. A failed read is logged and writes nothing.
+async fn write_missed(
+    held: &SinkHandle,
+    bot: &str,
+    w: &mut OwnedWriteHalf,
+    peer: SocketAddr,
+) -> bool {
+    let missed = match held.missed_replies(bot).await {
+        Ok(missed) => missed,
+        Err(e) => {
+            eprintln!("tcp: {peer}: could not read the replies this session missed ({e})");
+            return true;
+        }
+    };
+    for (row, text) in missed {
+        let reply = nscore::chat::Reply::text(text);
+        let written = match crate::wire::Reply::new(&held.session().0, &reply).line() {
+            Some(mut line) => {
+                line.push('\n');
+                w.write_all(line.as_bytes()).await.is_ok() && w.flush().await.is_ok()
+            }
+            None => false,
+        };
+        let sent = if written {
+            Sent::Delivered
+        } else {
+            Sent::Abandoned
+        };
+        if let Err(e) = held.replayed(row, sent).await {
+            eprintln!("tcp: {peer}: could not mark a missed reply seen ({e})");
+        }
+        if !written {
+            return false;
+        }
+    }
+    true
 }

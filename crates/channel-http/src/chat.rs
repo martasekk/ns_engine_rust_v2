@@ -16,8 +16,9 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use nschannel_hub::Outgoing;
-use nsidentity::Hello;
+use nschannel_hub::{Outgoing, SinkHandle, TakeInError, TakenIn};
+use nscore::{Sent, Via};
+use nsidentity::{Denied, Hello};
 use tokio::io::BufReader;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::mpsc;
@@ -33,6 +34,9 @@ const PING_EVERY: std::time::Duration = std::time::Duration::from_secs(25);
 /// What the writing task sends, whoever asked for it.
 enum Out {
     Reply(Arc<Outgoing>),
+    /// A message this window sent was refused before it was taken in: the
+    /// refusal's line, for this window only.
+    Refused(String),
     /// A keepalive this task sends itself.
     Ping,
     /// The answer to a peer's ping, carrying its payload back.
@@ -100,12 +104,18 @@ pub(crate) async fn serve(
     };
     // The session is the resolver's to say, never the client's to claim, and
     // the company is the resolver's too. One flat refusal whatever was
-    // wrong: which it was goes in the log and not to the caller.
+    // wrong: which it was goes in the log and not to the caller. The one
+    // exception is a conversation that is not open, told only to a genuine
+    // token's holder (conversations plan, Q6).
     let (bot, session) = match serve.resolver.resolve(hello).await {
         Ok(identity) => (identity.bot, identity.session),
         Err(denied) => {
             eprintln!("http: {peer}: refused ({denied})");
-            let _ = ws::write_close(&mut w, close::REFUSED).await;
+            let code = match denied {
+                Denied::UnknownConversation { .. } => close::UNKNOWN_CONVERSATION,
+                _ => close::REFUSED,
+            };
+            let _ = ws::write_close(&mut w, code).await;
             return;
         }
     };
@@ -119,6 +129,12 @@ pub(crate) async fn serve(
             "http: {peer} joins session {} ({holders} windows)",
             session.0
         );
+    }
+    // The replies nobody saw, after the attach and before anything this
+    // window is sent live (one-process plan D6): a reply that starts now
+    // waits in the receiver until they are written.
+    if !write_missed(&held, &bot, &mut w, peer).await {
+        return;
     }
     let (control, control_rx) = mpsc::channel::<Out>(8);
     let mut writer = tokio::spawn(write_out(w, session.clone(), replies, control_rx));
@@ -183,21 +199,93 @@ pub(crate) async fn serve(
                 continue;
             }
         };
-        // Looked up per message, so this waits on the queue that company has
-        // at this moment and holds up nobody else's.
-        let Some(tx) = serve.hub.sender_for(&bot) else {
+        // Through the inbox when the hub has one (stored before it runs),
+        // else straight to the queue that company has at this moment, as
+        // before. A window has no client id for its messages.
+        let refusal = match serve.hub.take_in(&bot, Via::Web, incoming, None).await {
+            Ok(TakenIn::Stored { .. } | TakenIn::HandedOver | TakenIn::Retry { .. }) => continue,
             // The hub has gone, or this company has no queue; nothing would
             // read this.
-            break;
+            Err(TakeInError::NoQueue) => break,
+            Err(TakeInError::Busy) => {
+                eprintln!(
+                    "http: {peer}: refused a message on session {} (busy)",
+                    session.masked()
+                );
+                crate::wire::Refusal::busy(&session.0).line()
+            }
+            Err(TakeInError::CustomerBusy) => {
+                eprintln!(
+                    "http: {peer}: refused a message on session {} (customer busy)",
+                    session.masked()
+                );
+                crate::wire::Refusal::customer_busy(&session.0).line()
+            }
+            // Its conversation was closed (conversations plan 3e): the
+            // window ends as one naming an unknown conversation does.
+            Err(TakeInError::Released) => {
+                eprintln!(
+                    "http: {peer}: refused a message on session {} (closed)",
+                    session.masked()
+                );
+                let _ = control.try_send(Out::Close(close::UNKNOWN_CONVERSATION));
+                break;
+            }
+            Err(TakeInError::Store(e)) => {
+                eprintln!("http: {peer}: could not take a message in ({e})");
+                crate::wire::Refusal::not_stored(&session.0).line()
+            }
         };
-        if !serve.hub.hand_over(&tx, incoming).await {
-            break;
+        // Told to this window only; the message was not stored, so it is
+        // not shown to the session's other windows as sent.
+        if let Some(line) = refusal {
+            if control.send(Out::Refused(line)).await.is_err() {
+                break;
+            }
         }
     }
 
     // Releasing the sink is what ends the writer, which is what closes the
     // socket; the session's entry goes only once no window is left.
     drop(held);
+}
+
+/// Writes the replies this session missed, oldest first, each as a plain
+/// reply (text only), and reports each: written, it is marked seen; not
+/// written, it waits for the next window. False when the socket refused a
+/// frame: the window is over. A failed read is logged and writes nothing.
+async fn write_missed(
+    held: &SinkHandle,
+    bot: &str,
+    w: &mut OwnedWriteHalf,
+    peer: SocketAddr,
+) -> bool {
+    let missed = match held.missed_replies(bot).await {
+        Ok(missed) => missed,
+        Err(e) => {
+            eprintln!("http: {peer}: could not read the replies this session missed ({e})");
+            return true;
+        }
+    };
+    for (row, text) in missed {
+        let reply = nscore::chat::Reply::text(text);
+        let written = match crate::wire::Reply::new(&held.session().0, &reply).line() {
+            Some(line) => ws::write_text(w, &line).await.is_ok(),
+            None => false,
+        };
+        let sent = if written {
+            Sent::Delivered
+        } else {
+            Sent::Abandoned
+        };
+        if let Err(e) = held.replayed(row, sent).await {
+            eprintln!("http: {peer}: could not mark a missed reply seen ({e})");
+        }
+        if !written {
+            return false;
+        }
+    }
+    true
 }
 
 /// The one task that writes to this socket: replies from the hub, pongs and
@@ -235,6 +323,7 @@ async fn write_out(
                 Some(line) => ws::write_text(&mut w, &line).await,
                 None => Ok(()),
             },
+            Out::Refused(line) => ws::write_text(&mut w, &line).await,
             Out::Ping => ws::write_frame(&mut w, 0x9, b"").await,
             Out::Pong(payload) => ws::write_frame(&mut w, 0xa, &payload).await,
             Out::Close(code) => {

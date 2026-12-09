@@ -15,10 +15,18 @@ use nspointer::Session;
 use tokio::io::BufReader;
 use tokio::net::TcpStream;
 
+/// `name` from the process environment, `None` when unset or not unicode.
+// shortcut: a bin reads its own two settings straight from the environment (clippy.toml disallows it
+// elsewhere); upgrade to a lookup passed in if the pointer bins ever gain a config file.
+#[allow(clippy::disallowed_methods)]
+fn env(name: &str) -> Option<String> {
+    std::env::var(name).ok()
+}
+
 #[tokio::main]
 async fn main() {
-    let addr = std::env::var("NS_POINTER_ADDR").unwrap_or_else(|_| "127.0.0.1:7373".into());
-    let Ok(token) = std::env::var("NS_POINTER_TOKEN") else {
+    let addr = env("NS_POINTER_ADDR").unwrap_or_else(|| "127.0.0.1:7373".into());
+    let Some(token) = env("NS_POINTER_TOKEN") else {
         // Failing loudly beats starting a server that cannot do anything: an
         // MCP client would otherwise show eight tools that all error.
         eprintln!("NS_POINTER_TOKEN is not set. There is no unauthenticated mode.");

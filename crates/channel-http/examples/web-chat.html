@@ -1,6 +1,6 @@
 <!doctype html>
 <!--
-  A custom web chat window, complete, in about two hundred lines.
+  A custom web chat window, complete, in under five hundred lines.
 
   Open it beside a running `ns-app serve` with `[http] listen` set, paste a
   token the company's back end minted, and talk. It is meant to be read and
@@ -15,6 +15,18 @@
   drawn with `textContent` or `value`, never as HTML: labels come from the
   company's flows. The server decides what is still answerable, so an older
   element is only greyed out here once a later reply carries one.
+
+  Conversations (docs/connecting-clients.md section 4.1): with a verified
+  token the bar under the header lists the customer's conversations with the
+  bot (`GET /v1/conversations`), starts one with an optional title
+  (`POST /v1/conversations`), switches between them (a new window whose hello
+  names `conversation`), and closes one (`POST /v1/conversations/{id}/close`).
+  The default conversation is listed first and cannot be closed. Titles are
+  the client's text and are drawn with `textContent` too. There is no history
+  route, so a switch shows only what arrives from then on: the replies nobody
+  saw first, then new ones. A window whose conversation is closed ends; its
+  reconnect is refused with 4004, and the page goes back to the default one.
+  The shared token has no conversations: the bar stays hidden.
 
   The token is minted by your back end, never in the page: an HS256 JWT
   signed with the company's key, `bot` the bot's id, `sub` an opaque
@@ -39,6 +51,10 @@
            display: flex; gap: 10px; align-items: center; }
   header strong { font-weight: 600; }
   #state { margin-left: auto; font-size: 13px; opacity: .7; }
+  #picker { padding: 8px 16px; border-bottom: 1px solid var(--line);
+            display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  #picker[hidden] { display: none; }
+  #conversation { flex: 1; min-width: 16ch; }
   #log { flex: 1; overflow-y: auto; padding: 16px; display: flex;
          flex-direction: column; gap: 10px; }
   .msg { max-width: min(72ch, 86%); padding: 8px 12px; border-radius: 12px;
@@ -71,6 +87,12 @@
     <button id="connect" type="button">connect</button>
     <span id="state">not connected</span>
   </header>
+  <nav id="picker" hidden>
+    <select id="conversation" aria-label="conversation"></select>
+    <input id="title" placeholder="title (optional)" maxlength="100" size="18" autocomplete="off">
+    <button id="new" type="button">new</button>
+    <button id="close" type="button" disabled>close</button>
+  </nav>
   <div id="log"></div>
   <form id="composer">
     <input id="text" placeholder="Say something" autocomplete="off" disabled>
@@ -94,13 +116,23 @@ const ENDPOINT = (() => {
   return (location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/chat";
 })();
 
+// The JSON routes are on the same listener as the window, over HTTP.
+const HTTP_BASE = ENDPOINT.replace(/^ws/, "http").replace(/\/chat$/, "");
+
 const log = document.getElementById("log");
 const state = document.getElementById("state");
 const composer = document.getElementById("composer");
 const text = document.getElementById("text");
+const picker = document.getElementById("picker");
+const choose = document.getElementById("conversation");
+const titleInput = document.getElementById("title");
+const newButton = document.getElementById("new");
+const closeButton = document.getElementById("close");
 
 let socket = null;
 let token = "";
+// The conversation this window names in its hello; "" is the default one.
+let conversation = "";
 // Grows while the shard is unreachable, so a restart is not a hot loop.
 let backoff = 500;
 
@@ -208,33 +240,56 @@ function drawForm(element) {
 function ready(open) {
   text.disabled = !open;
   composer.querySelector("button").disabled = !open;
-  state.textContent = open ? "connected" : "not connected";
+  state.textContent = open
+    ? "connected" + (conversation ? " to " + conversation : "")
+    : "not connected";
 }
 
 function connect() {
-  socket = new WebSocket(ENDPOINT);
+  const mine = new WebSocket(ENDPOINT);
+  socket = mine;
 
-  socket.onopen = () => {
+  mine.onopen = () => {
     // The hello is the first frame. The session is the server's to decide:
-    // it comes from the token, and naming one here would be ignored.
-    socket.send(JSON.stringify({ token }));
+    // it comes from the token, and naming one here would be ignored. A
+    // conversation may be named, one of this customer's open ones.
+    const hello = { token };
+    if (conversation) hello.conversation = conversation;
+    mine.send(JSON.stringify(hello));
     backoff = 500;
     ready(true);
   };
 
-  socket.onmessage = (event) => {
+  mine.onmessage = (event) => {
     const reply = JSON.parse(event.data);
+    // A message refused before it was taken in (the bot is busy, or it
+    // could not be stored) comes back with an error and no text.
+    if (reply.error) {
+      say(reply.error, "note");
+      return;
+    }
     say(reply.text, "theirs");
     draw(reply.elements);
   };
 
-  socket.onclose = (event) => {
+  mine.onclose = (event) => {
+    // Replaced on purpose (a switch, or a new token): nothing to do.
+    if (mine !== socket) return;
     ready(false);
     // 4001 is "the hello was not accepted" — a token that is wrong, expired
     // or for another company. Reconnecting with it would fail identically,
     // so the page asks for a new one instead of retrying.
     if (event.code === 4001) {
       say("That token was not accepted. Paste a fresh one.", "note");
+      return;
+    }
+    // 4004: the token is fine, but the conversation it named is not open
+    // (closed, here or elsewhere). Back to the default one, which always is.
+    if (event.code === 4004) {
+      say("That conversation is not open any more. Back to the first one.", "note");
+      conversation = "";
+      refresh();
+      connect();
       return;
     }
     if (event.code === 1009) say("That message was too long.", "note");
@@ -244,8 +299,121 @@ function connect() {
   };
 
   // `onclose` always follows, and it is where the reconnect lives.
-  socket.onerror = () => {};
+  mine.onerror = () => {};
 }
+
+// One call to a JSON route with the token. The body, when there is one, is
+// parsed if it is JSON; a 204 has none.
+async function api(method, path, body) {
+  const headers = { authorization: "Bearer " + token };
+  if (body) headers["content-type"] = "application/json";
+  const response = await fetch(HTTP_BASE + path, {
+    method,
+    headers,
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  let data = null;
+  try {
+    data = await response.json();
+  } catch (e) {
+    /* no JSON body */
+  }
+  return { status: response.status, data };
+}
+
+// What a refused call said, or its status.
+function why(got) {
+  if (got.data && typeof got.data.error === "string") return got.data.error;
+  return "refused (" + got.status + ")";
+}
+
+// How a conversation is listed: its title or id, and when it was last active.
+function label(c) {
+  const name = c.conversation
+    ? (c.title ? c.title + " (" + c.conversation + ")" : c.conversation)
+    : "First conversation";
+  if (typeof c.last_activity !== "number") return name;
+  return name + " \u00b7 " + new Date(c.last_activity).toLocaleString();
+}
+
+// Lists the customer's conversations into the picker, or hides it when this
+// token or this server has none.
+async function refresh() {
+  let got;
+  try {
+    got = await api("GET", "/v1/conversations");
+  } catch (e) {
+    picker.hidden = true;
+    return;
+  }
+  if (got.status !== 200 || !got.data || !Array.isArray(got.data.conversations)) {
+    picker.hidden = true;
+    if (got.status === 403) say("This token has no conversations; only the first one is here.", "note");
+    if (got.status === 404) say("This server keeps no conversations; only the first one is here.", "note");
+    return;
+  }
+  choose.replaceChildren();
+  for (const c of got.data.conversations) {
+    const option = document.createElement("option");
+    option.value = typeof c.conversation === "string" ? c.conversation : "";
+    option.textContent = label(c);
+    choose.append(option);
+  }
+  choose.value = conversation;
+  closeButton.disabled = !conversation;
+  picker.hidden = false;
+}
+
+// A new window on another conversation. The page shows only what arrives
+// from now on: the replies nobody saw there, then new ones.
+function switchTo(id) {
+  conversation = id;
+  choose.value = id;
+  closeButton.disabled = !id;
+  log.replaceChildren();
+  live = [];
+  say(id ? "Conversation " + id : "The first conversation", "note");
+  const old = socket;
+  connect();
+  if (old) old.close();
+}
+
+choose.onchange = () => switchTo(choose.value);
+
+newButton.onclick = async () => {
+  if (!token) return;
+  const title = titleInput.value.trim();
+  let got;
+  try {
+    got = await api("POST", "/v1/conversations", title ? { title } : {});
+  } catch (e) {
+    say("Could not reach " + HTTP_BASE, "note");
+    return;
+  }
+  if (got.status !== 201 || !got.data || typeof got.data.conversation !== "string") {
+    say(why(got), "note");
+    return;
+  }
+  titleInput.value = "";
+  await refresh();
+  switchTo(got.data.conversation);
+};
+
+closeButton.onclick = async () => {
+  if (!conversation) return;
+  const id = conversation;
+  // Off it first, so the close does not end the window this page is using.
+  switchTo("");
+  let got;
+  try {
+    got = await api("POST", "/v1/conversations/" + encodeURIComponent(id) + "/close");
+  } catch (e) {
+    say("Could not reach " + HTTP_BASE, "note");
+    return;
+  }
+  if (got.status !== 204) say(why(got), "note");
+  await refresh();
+};
 
 // A token in `#token=…` connects on load, which is how you try this without
 // pasting anything. The *fragment*, deliberately: a fragment is never sent
@@ -270,11 +438,16 @@ if (fragment) {
 document.getElementById("connect").onclick = () => {
   token = document.getElementById("token").value.trim();
   if (!token) return;
-  if (socket) socket.close();
+  // A new token may be another customer: back to their default conversation.
+  conversation = "";
+  picker.hidden = true;
+  const old = socket;
   // Said once, because "nothing happens" and "it is talking to the wrong
   // port" look identical from here.
   say("Connecting to " + ENDPOINT, "note");
   connect();
+  if (old) old.close();
+  refresh();
 };
 
 composer.onsubmit = (event) => {

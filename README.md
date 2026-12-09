@@ -130,24 +130,56 @@ bind), and export the token. `NS_POINTER_ADDR` overrides the address.
 ## Setting it up
 
 ```sh
-ns-app admin      # a settings page on loopback, with a one-time token
+ns-app serve        # the bots, and the settings page on 127.0.0.1:7777
+ns-app admin-link   # prints the page's link, with its token
+ns-app admin        # the page alone, with no bots behind it
 ```
+
+`ns-app serve` opens the settings page first, on `[admin] listen` (loopback only; default
+`127.0.0.1:7777`), then starts the bots. The page's token is kept in `.env` as
+`NS_ADMIN_TOKEN`, minted the first time it is needed; the same link works for serve's page and
+for `ns-app admin`, and after a restart. The start line prints the link with its token only when
+standard output is a terminal; otherwise it prints the address, and `ns-app admin-link` prints the
+link. To change the token, remove `NS_ADMIN_TOKEN` from `.env` and restart.
+
+A save on the page, or a hand edit of the files, is applied by a running serve without a
+restart: a bot added, changed or removed is rebuilt on its own while the other bots serve, and a
+rebuild that fails leaves the old version serving. The page says what each save did (applied,
+restarting, refused and why, or which shared sections need a restart) and shows what runs now.
+`config.example.toml` lists the sections that need a restart.
+
+When the config does not load at start, or a bot does not build:
+
+- started from a terminal, or with `--keep-up`: serve keeps the page up. With a config that does
+  not load, no bot starts, and a save on the page that fixes it starts them, as does a fix made
+  in `config.toml` or `.env` by hand. A bot that does not build is refused by name and the other bots
+  serve.
+- started without a terminal (a service), or with `--strict`: serve prints the error and exits 1,
+  as it always has, so the supervisor sees it.
+
+When `[admin] listen` is taken (an `ns-app admin` holds it), serve says so in one line and serves
+the bots without the page. At start serve also prints `inbox: N messages were taken but not
+finished before the last stop; they wait again` when the last stop left messages unanswered; they
+are answered after the start.
 
 Provider and models, the listen addresses, and the credentials the process
 needs. It edits `config.toml` in place with its comments intact, and refuses
 any save that would not load — so a mistake is a message on screen rather
 than a process that will not start. The bots it runs are `[[bots]]` entries
-in `config.toml`: the Bot tab adds them, renames them (a display name; the id
-never changes), removes them, and edits each one's model, persona, modules,
-flows and WhatsApp numbers (`config.example.toml`, `docs/connecting-clients.md`).
+in `config.toml`: the page opens on **Bots**, which adds them, renames them (a
+display name; the id never changes) and removes them; each bot has its own
+settings over **Shared**'s (`docs/settings.md`), its flows and its
+conversations. **Conversations** and **Customers** show, read-only, what
+customers wrote and what the bots keep about them, so the page's link is a
+password (`docs/connecting-clients.md`, section 0).
 
 The page links to a second one, **Flows**: an editor for the flows kept in
 `flows/<id>/<version>.json` beside the config, or a bot's own in
 `bots/<id>/flows/`. A flow narrows which of a bot's tools the model is offered
 and names the details it still has to collect. A bot runs the one it names, its
 default flow — `flow = "<id>"` in its entry, or `[library] flow` — marked in the
-editor, where "make default" changes it. A save is always a new version file, and
-`ns-app` picks it up at its next restart. `docs/flows-spec.md` is the
+editor, where "make default" changes it. A save is always a new version file, and a
+running `ns-app serve` rebuilds the bots that run it. `docs/flows-spec.md` is the
 reference.
 
 Keys are the part worth knowing about. The config never holds one: it names
@@ -173,10 +205,14 @@ They are four envelopes, not four conversations. A customer with a tab open,
 that customer's desktop app and that customer on WhatsApp share one session,
 one engine and one log; the engine has no field with which to ask which is
 which. The socket and the WebSocket speak the same three JSON objects, so one
-client library serves both.
+client library serves both. A verified web customer can also hold several
+conversations with one bot, started, listed and closed over `/v1/conversations`
+and named by an optional `conversation` in the hello; the customer's facts carry
+over between them, the details a flow collects do not.
 
 `docs/connecting-clients.md` is the guide, with a worked client of each kind in
-`crates/channel-http/examples/` — a complete chat page, a desktop client, and
+`crates/channel-http/examples/` — a complete chat page with a conversation
+picker, a desktop client, and
 the `[serve]`/`[http]`/`[whatsapp]` config they need.
 
 ## Docs

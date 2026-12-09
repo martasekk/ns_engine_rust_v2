@@ -20,6 +20,7 @@
 //! | [`config`]      | every knob, and the defaults                      |
 //! | [`diagnostics`] | turning a failure into a sentence                 |
 //! | [`elements`]    | the buttons and forms under a reply, and answers  |
+//! | [`conversation_facts`] | the customer's facts and a conversation's    |
 //!
 //! One iteration of the loop reads as that list, in order: project the log,
 //! decide the legal set, compose the prompt, ask for a proposal, then either
@@ -28,6 +29,7 @@
 mod accounting;
 mod builtins;
 pub mod config;
+mod conversation_facts;
 mod diagnostics;
 mod elements;
 mod gate;
@@ -57,6 +59,10 @@ use nscore::{HarnessParts, Timestamp};
 
 pub struct Engine {
     parts: HarnessParts,
+    /// The store as given, before `with_clock` wrapped `parts.memory` in the
+    /// per-turn conversation view: what store-wide work outside a turn (the
+    /// idle consolidation pass) must see.
+    store: std::sync::Arc<dyn nscore::MemoryStore>,
     cfg: EngineConfig,
     clock: Box<dyn Fn() -> Timestamp + Send + Sync>,
     /// Always-on guard chain, checked before plugin guards. Plugins cannot
@@ -98,14 +104,28 @@ impl Engine {
         )
     }
 
+    /// Builds the engine. The store is wrapped so a customer's conversations
+    /// share the customer's facts and keep their flows' details apart
+    /// (`conversation_facts`); every session that is not a conversation's
+    /// reads and writes exactly what it would unwrapped.
     pub fn with_clock(
-        parts: HarnessParts,
-        cfg: EngineConfig,
+        mut parts: HarnessParts,
+        mut cfg: EngineConfig,
         clock: Box<dyn Fn() -> Timestamp + Send + Sync>,
     ) -> Self {
+        let routes = std::sync::Arc::new(conversation_facts::Routes::default());
+        cfg.scope_for = routes.clone().scope_for(cfg.scope_for.clone());
+        let keys = conversation_facts::conversation_keys(cfg.flow.as_deref(), cfg.flows.as_deref());
+        let store = parts.memory.clone();
+        parts.memory = std::sync::Arc::new(conversation_facts::ConversationFacts::new(
+            store.clone(),
+            keys,
+            routes,
+        ));
         let guards = builtin_guards(cfg.confirm_irreversible);
         Self {
             parts,
+            store,
             cfg,
             clock,
             builtin_guards: guards,
@@ -114,10 +134,18 @@ impl Engine {
     }
 
     /// The wiring, for the dispatcher (`dispatch.rs`): it runs the
-    /// consolidator against the memory and hands the channel to the session
+    /// consolidator (over `store`, not `memory`) and hands the channel to the session
     /// tasks. Crate-private so the roles stay the engine's to call.
     pub(crate) fn parts(&self) -> &HarnessParts {
         &self.parts
+    }
+
+    /// The unwrapped store, for store-wide work outside a turn: the
+    /// dispatcher hands it to the consolidator, which walks every scope and
+    /// must forget a fact in the scope that holds it, not where the
+    /// conversation view would route it.
+    pub(crate) fn store(&self) -> &dyn nscore::MemoryStore {
+        &*self.store
     }
 
     pub(crate) fn config(&self) -> &EngineConfig {

@@ -54,19 +54,19 @@ fn every_sample_flow_round_trips_and_has_no_inputs() {
     for (name, src) in [
         (
             "order_status",
-            include_str!("../../../app/src/admin/sample_flows/order_status.json"),
+            include_str!("../../admin/src/sample_flows/order_status.json"),
         ),
         (
             "returns",
-            include_str!("../../../app/src/admin/sample_flows/returns.json"),
+            include_str!("../../admin/src/sample_flows/returns.json"),
         ),
         (
             "arrange_pickup",
-            include_str!("../../../app/src/admin/sample_flows/arrange_pickup.json"),
+            include_str!("../../admin/src/sample_flows/arrange_pickup.json"),
         ),
         (
             "triage",
-            include_str!("../../../app/src/admin/sample_flows/triage.json"),
+            include_str!("../../admin/src/sample_flows/triage.json"),
         ),
         ("hello", include_str!("fixtures/flows/hello.json")),
         ("trip_test", include_str!("fixtures/flows/trip_test.json")),

@@ -15,6 +15,14 @@ use crate::vocabulary::{
 impl IdentityResolver<Hello> for Hs256Verifier {
     async fn resolve(&self, arrival: Hello) -> Result<Identity, Denied> {
         let claims = self.verify(&arrival.token)?;
+        // No registry behind this resolver: a named conversation is refused,
+        // never quietly answered in the default one (conversations plan,
+        // hazard 2). `ConversationResolver` clears the field before it asks.
+        if arrival.named_conversation().is_some() {
+            return Err(Denied::NoConversations {
+                why: "this resolver keeps no conversation registry".into(),
+            });
+        }
         Ok(Identity {
             session: session_id(&claims.bot, &claims.sub),
             bot: claims.bot,
@@ -53,6 +61,12 @@ impl IdentityResolver<Hello> for SharedTokenResolver {
                 bot: self.bot.clone(),
             });
         }
+        // The shared login has no conversations (conversations plan, Q12).
+        if arrival.named_conversation().is_some() {
+            return Err(Denied::NoConversations {
+                why: "the shared token has no conversations".into(),
+            });
+        }
         // The client is the only thing that can name a session under this
         // resolver, so a hello that names none is refused rather than given a
         // made-up id: substituting one would silently join every anonymous
@@ -89,25 +103,13 @@ mod tests {
     use super::*;
     use crate::minting::*;
 
-    /// This crate has no async runtime of its own and needs none: a resolver's
-    /// future does no I/O yet, so the test drives it to completion by hand.
-    fn block_on<F: std::future::Future>(fut: F) -> F::Output {
-        use std::task::{Context, Poll, Waker};
-        let mut cx = Context::from_waker(Waker::noop());
-        let mut fut = std::pin::pin!(fut);
-        loop {
-            if let Poll::Ready(out) = fut.as_mut().poll(&mut cx) {
-                return out;
-            }
-        }
-    }
-
     #[test]
     fn a_valid_token_resolves_to_a_verified_identity() {
         let v = verifier(acme(None, 0));
         let id = block_on(v.resolve(Hello {
             token: good_token(KEY),
             session: None,
+            conversation: None,
         }))
         .expect("valid token");
         assert_eq!(
@@ -127,6 +129,7 @@ mod tests {
         let id = block_on(v.resolve(Hello {
             token: good_token(KEY),
             session: Some("acme/web/somebody-else".into()),
+            conversation: None,
         }))
         .expect("valid token");
         assert_eq!(id.session, SessionId("acme/web/u1".into()));
@@ -139,6 +142,7 @@ mod tests {
         let id = block_on(r.resolve(Hello {
             token: "dev-token".into(),
             session: Some("a".into()),
+            conversation: None,
         }))
         .expect("the shared token");
         assert_eq!(
@@ -153,6 +157,7 @@ mod tests {
         let err = block_on(r.resolve(Hello {
             token: "wrong".into(),
             session: Some("a".into()),
+            conversation: None,
         }))
         .unwrap_err();
         assert!(matches!(err, Denied::WrongSharedToken { .. }), "{err:?}");
@@ -168,9 +173,34 @@ mod tests {
             let err = block_on(r.resolve(Hello {
                 token: "dev-token".into(),
                 session,
+                conversation: None,
             }))
             .unwrap_err();
             assert!(matches!(err, Denied::Malformed(_)), "{err:?}");
         }
+    }
+
+    #[test]
+    fn the_jwt_resolver_refuses_a_named_conversation() {
+        let v = verifier(acme(None, 0));
+        let err = block_on(v.resolve(Hello {
+            token: good_token(KEY),
+            session: None,
+            conversation: Some("c1".into()),
+        }))
+        .unwrap_err();
+        assert!(matches!(err, Denied::NoConversations { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn the_shared_resolver_refuses_a_named_conversation() {
+        let r = SharedTokenResolver::new("dev-token", "local");
+        let err = block_on(r.resolve(Hello {
+            token: "dev-token".into(),
+            session: Some("a".into()),
+            conversation: Some("c1".into()),
+        }))
+        .unwrap_err();
+        assert!(matches!(err, Denied::NoConversations { .. }), "{err:?}");
     }
 }

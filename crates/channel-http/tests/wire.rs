@@ -22,8 +22,8 @@ use async_trait::async_trait;
 use nschannel_http::{HttpChannel, HttpConfig, Origins, PlatformEndpoint};
 use nschannel_hub::{BotChannel, Hub};
 use nscore::{
-    Channel, Claim, Inbox, InboxMessage, InboxRow, InboxRowId, Incoming, Sent, SessionId,
-    StoreError, Timestamp,
+    Channel, Claim, Inbox, InboxFrom, InboxMessage, InboxRow, InboxRowId, Incoming, Sent,
+    SessionId, StoreError, Timestamp,
 };
 use nsidentity::{hmac_sha256, Hello, Hs256Verifier, IdentityResolver, SigningKeys};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -617,6 +617,14 @@ impl MemoryInbox {
     }
 }
 
+/// The platform a stored message came by; `None` for a session message.
+fn platform_of(message: &InboxMessage) -> Option<&str> {
+    match &message.from {
+        InboxFrom::Platform { platform, .. } => Some(platform),
+        InboxFrom::Session { .. } => None,
+    }
+}
+
 #[async_trait]
 impl Inbox for MemoryInbox {
     async fn receive(&self, batch: &[InboxMessage], now: Timestamp) -> Result<usize, StoreError> {
@@ -627,7 +635,8 @@ impl Inbox for MemoryInbox {
         let mut stored = 0;
         for message in batch {
             let known = rows.iter().any(|(r, _)| {
-                r.message.platform == message.platform && r.message.message_id == message.message_id
+                platform_of(&r.message) == platform_of(message)
+                    && r.message.message_id == message.message_id
             });
             if !known {
                 let id = InboxRowId(rows.len() as i64 + 1);
@@ -659,7 +668,7 @@ impl Inbox for MemoryInbox {
             .iter()
             .filter(|(r, taken)| {
                 !taken
-                    && r.message.platform == platform
+                    && platform_of(&r.message) == Some(platform)
                     && r.message.bot == bot
                     && after.is_none_or(|a| r.id > a)
             })
@@ -711,6 +720,77 @@ impl Inbox for MemoryInbox {
     async fn trim(&self, _done_before: Timestamp) -> Result<usize, StoreError> {
         self.trims.fetch_add(1, Ordering::SeqCst);
         Ok(0)
+    }
+
+    /// Waiting until claimed, then running: this double ends no row.
+    async fn outcome(
+        &self,
+        platform: &str,
+        message_id: &str,
+    ) -> Result<Option<nscore::Outcome>, StoreError> {
+        Ok(self
+            .rows
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(r, _)| {
+                platform_of(&r.message) == Some(platform) && r.message.message_id == message_id
+            })
+            .map(|(_, taken)| match taken {
+                true => nscore::Outcome::Running,
+                false => nscore::Outcome::Waiting,
+            }))
+    }
+
+    /// This double gives no row up, so no reply is unseen.
+    async fn unseen_row(&self, _: &str, _: &str) -> Result<Option<InboxRowId>, StoreError> {
+        Ok(None)
+    }
+
+    /// This double gives no row up, so no reply is undelivered.
+    async fn undelivered(
+        &self,
+        _platform: &str,
+        _bot: &str,
+        _customer: &str,
+    ) -> Result<Vec<(InboxRowId, String)>, StoreError> {
+        Ok(Vec::new())
+    }
+
+    /// This double ends no row, so every stored row is unfinished.
+    async fn unfinished(
+        &self,
+        _platform: &str,
+        _bot: &str,
+        _customer: &str,
+    ) -> Result<usize, StoreError> {
+        Ok(self.rows.lock().unwrap().len())
+    }
+
+    /// `receive` of the one message, with the session cap over every stored
+    /// row (each is unfinished here); this double keeps no owners.
+    async fn receive_capped(
+        &self,
+        message: &InboxMessage,
+        now: Timestamp,
+        caps: nscore::SessionCaps,
+    ) -> Result<nscore::Received, StoreError> {
+        let known = self.rows.lock().unwrap().iter().any(|(r, _)| {
+            platform_of(&r.message) == platform_of(message)
+                && r.message.message_id == message.message_id
+        });
+        if known {
+            return Ok(nscore::Received::Duplicate);
+        }
+        if self.rows.lock().unwrap().len() >= caps.session {
+            return Ok(nscore::Received::SessionFull);
+        }
+        Ok(
+            match self.receive(std::slice::from_ref(message), now).await? {
+                0 => nscore::Received::Duplicate,
+                _ => nscore::Received::Stored,
+            },
+        )
     }
 }
 
@@ -961,13 +1041,16 @@ async fn a_full_queue_delays_a_message_and_loses_none() {
 async fn messages_stored_before_start_are_handed_over_with_a_reply_route() {
     let inbox = Arc::new(MemoryInbox::default());
     let stored = |id: &str, text: &str| InboxMessage {
-        platform: "whatsapp".into(),
         bot: "acme".into(),
         message_id: id.into(),
-        customer: CUSTOMER_ID.into(),
-        phone: Some("15551234567".into()),
-        business: "111".into(),
+        from: InboxFrom::Platform {
+            platform: "whatsapp".into(),
+            customer: CUSTOMER_ID.into(),
+            phone: Some("15551234567".into()),
+            business: "111".into(),
+        },
         text: text.into(),
+        answer: None,
         at: 1_700_000_000,
     };
     inbox
@@ -1677,13 +1760,16 @@ async fn messages_waiting_while_closed_are_answered_when_it_opens() {
     inbox
         .receive(
             &[InboxMessage {
-                platform: "whatsapp".into(),
                 bot: "acme".into(),
                 message_id: "wamid.waiting".into(),
-                customer: CUSTOMER_ID.into(),
-                phone: Some("15551234567".into()),
-                business: "111".into(),
+                from: InboxFrom::Platform {
+                    platform: "whatsapp".into(),
+                    customer: CUSTOMER_ID.into(),
+                    phone: Some("15551234567".into()),
+                    business: "111".into(),
+                },
                 text: "while you were closed".into(),
+                answer: None,
                 at: 1_700_000_000,
             }],
             Timestamp(1),
@@ -1706,4 +1792,1705 @@ async fn messages_waiting_while_closed_are_answered_when_it_opens() {
         .expect("send");
     let sent = sent_n(&transport, 1).await;
     assert_eq!(sent[0].1["to"], "15551234567");
+}
+
+// ------------------------------------------------- every way in, stored first
+
+/// What a session row is in this double: the store's states.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Row {
+    Waiting,
+    Queued,
+    Done,
+    GaveUp(nscore::GaveUp),
+}
+
+/// D4's inbox, in memory, kept the way the store keeps session rows: one
+/// row per `(platform, message_id)`, a conversation per `(platform, bot,
+/// customer)`, a claim moving a waiting row to handed over, a reply marking
+/// the oldest handed-over row of its conversation (done when a window took
+/// it, given up as not delivered when none did), and `outcome` and
+/// `unfinished` read from those states. What the store decides is
+/// `ns-memory-sqlite`'s to test; here it is what the ways in tell it.
+#[derive(Default)]
+struct SessionInbox {
+    /// Each row, its state, and the reply that marked it.
+    rows: std::sync::Mutex<Vec<(InboxRow, Row, Option<String>)>>,
+    /// How many times `outcome` was asked.
+    outcomes: std::sync::atomic::AtomicUsize,
+    /// How many `replied` calls have started.
+    replying: std::sync::atomic::AtomicUsize,
+    /// When set, each `replied` waits for a permit before it marks: a
+    /// reply held between its delivery and its mark.
+    held: Option<tokio::sync::Semaphore>,
+}
+
+/// The conversation a stored message is in, as the store keys it.
+fn conversation_of(message: &InboxMessage) -> (String, String) {
+    match &message.from {
+        InboxFrom::Platform {
+            platform, customer, ..
+        } => (platform.clone(), customer.clone()),
+        InboxFrom::Session { session, .. } => {
+            (nscore::SESSION_PLATFORM.to_string(), session.0.clone())
+        }
+    }
+}
+
+impl SessionInbox {
+    fn new() -> Arc<SessionInbox> {
+        Arc::new(SessionInbox::default())
+    }
+
+    /// Each row's way in and state, in the order they were stored.
+    fn rows(&self) -> Vec<(nscore::Via, Row)> {
+        self.rows
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(r, state, _)| match &r.message.from {
+                InboxFrom::Session { via, .. } => (*via, *state),
+                InboxFrom::Platform { .. } => panic!("a platform row in a session test"),
+            })
+            .collect()
+    }
+
+    fn len(&self) -> usize {
+        self.rows.lock().unwrap().len()
+    }
+}
+
+#[async_trait]
+impl Inbox for SessionInbox {
+    async fn receive(&self, batch: &[InboxMessage], now: Timestamp) -> Result<usize, StoreError> {
+        let mut rows = self.rows.lock().unwrap();
+        let mut stored = 0;
+        for message in batch {
+            let known = rows.iter().any(|(r, _, _)| {
+                conversation_of(&r.message).0 == conversation_of(message).0
+                    && r.message.message_id == message.message_id
+            });
+            if !known {
+                let id = InboxRowId(rows.len() as i64 + 1);
+                let row = InboxRow {
+                    id,
+                    message: message.clone(),
+                    received: now,
+                };
+                rows.push((row, Row::Waiting, None));
+                stored += 1;
+            }
+        }
+        Ok(stored)
+    }
+
+    async fn waiting(
+        &self,
+        platform: &str,
+        bot: &str,
+        after: Option<InboxRowId>,
+        limit: usize,
+    ) -> Result<Vec<InboxRow>, StoreError> {
+        Ok(self
+            .rows
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(r, state, _)| {
+                *state == Row::Waiting
+                    && conversation_of(&r.message).0 == platform
+                    && r.message.bot == bot
+                    && after.is_none_or(|a| r.id > a)
+            })
+            .take(limit)
+            .map(|(r, _, _)| r.clone())
+            .collect())
+    }
+
+    async fn claim(
+        &self,
+        row: InboxRowId,
+        _: &SessionId,
+        _: Timestamp,
+    ) -> Result<Claim, StoreError> {
+        let mut rows = self.rows.lock().unwrap();
+        let (_, state, _) = rows
+            .iter_mut()
+            .find(|(r, _, _)| r.id == row)
+            .ok_or(StoreError::NotFound)?;
+        if *state != Row::Waiting {
+            return Err(StoreError::Io(format!("row {} is not waiting", row.0)));
+        }
+        *state = Row::Queued;
+        Ok(Claim::Run)
+    }
+
+    async fn replied(
+        &self,
+        platform: &str,
+        bot: &str,
+        customer: &str,
+        _: &SessionId,
+        text: &str,
+        sent: Sent,
+    ) -> Result<(), StoreError> {
+        self.replying.fetch_add(1, Ordering::SeqCst);
+        if let Some(held) = &self.held {
+            held.acquire().await.expect("open").forget();
+        }
+        let mut rows = self.rows.lock().unwrap();
+        let oldest = rows.iter_mut().find(|(r, state, reply)| {
+            *state == Row::Queued
+                && reply.is_none()
+                && r.message.bot == bot
+                && conversation_of(&r.message) == (platform.to_string(), customer.to_string())
+        });
+        if let Some((_, state, reply)) = oldest {
+            *reply = Some(text.to_string());
+            *state = match sent {
+                Sent::Delivered => Row::Done,
+                Sent::Abandoned => Row::GaveUp(nscore::GaveUp::ReplyNotDelivered),
+            };
+        }
+        Ok(())
+    }
+
+    async fn settle(&self, row: InboxRowId, sent: Sent) -> Result<(), StoreError> {
+        let mut rows = self.rows.lock().unwrap();
+        let (_, state, reply) = rows
+            .iter_mut()
+            .find(|(r, _, _)| r.id == row)
+            .ok_or(StoreError::NotFound)?;
+        if sent == Sent::Delivered && reply.is_some() {
+            *state = Row::Done;
+        }
+        Ok(())
+    }
+
+    async fn trim(&self, _: Timestamp) -> Result<usize, StoreError> {
+        Ok(0)
+    }
+
+    async fn outcome(
+        &self,
+        platform: &str,
+        message_id: &str,
+    ) -> Result<Option<nscore::Outcome>, StoreError> {
+        self.outcomes.fetch_add(1, Ordering::SeqCst);
+        Ok(self
+            .rows
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(r, _, _)| {
+                conversation_of(&r.message).0 == platform && r.message.message_id == message_id
+            })
+            .map(|(_, state, reply)| match (*state, reply) {
+                (Row::Waiting, _) => nscore::Outcome::Waiting,
+                (Row::Queued, _) => nscore::Outcome::Running,
+                (Row::Done, reply) => nscore::Outcome::Answered {
+                    text: reply.clone().unwrap_or_default(),
+                },
+                (Row::GaveUp(nscore::GaveUp::ReplyNotDelivered), Some(text)) => {
+                    nscore::Outcome::Answered { text: text.clone() }
+                }
+                (Row::GaveUp(why), _) => nscore::Outcome::GaveUp(why),
+            }))
+    }
+
+    async fn unseen_row(
+        &self,
+        platform: &str,
+        message_id: &str,
+    ) -> Result<Option<InboxRowId>, StoreError> {
+        Ok(self
+            .rows
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(r, state, reply)| {
+                conversation_of(&r.message).0 == platform
+                    && r.message.message_id == message_id
+                    && *state == Row::GaveUp(nscore::GaveUp::ReplyNotDelivered)
+                    && reply.is_some()
+            })
+            .map(|(r, _, _)| r.id))
+    }
+
+    async fn undelivered(
+        &self,
+        platform: &str,
+        bot: &str,
+        customer: &str,
+    ) -> Result<Vec<(InboxRowId, String)>, StoreError> {
+        Ok(self
+            .rows
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(r, state, _)| {
+                *state == Row::GaveUp(nscore::GaveUp::ReplyNotDelivered)
+                    && r.message.bot == bot
+                    && conversation_of(&r.message) == (platform.to_string(), customer.to_string())
+            })
+            .filter_map(|(r, _, reply)| reply.clone().map(|text| (r.id, text)))
+            .collect())
+    }
+
+    async fn unfinished(
+        &self,
+        platform: &str,
+        bot: &str,
+        customer: &str,
+    ) -> Result<usize, StoreError> {
+        Ok(self
+            .rows
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(r, state, _)| {
+                matches!(state, Row::Waiting | Row::Queued)
+                    && r.message.bot == bot
+                    && conversation_of(&r.message) == (platform.to_string(), customer.to_string())
+            })
+            .count())
+    }
+
+    /// As the store does: the duplicate, then the conversation's count,
+    /// then a web owner's count over its sessions, and the row stored, all
+    /// under the one lock.
+    async fn receive_capped(
+        &self,
+        message: &InboxMessage,
+        now: Timestamp,
+        caps: nscore::SessionCaps,
+    ) -> Result<nscore::Received, StoreError> {
+        let mut rows = self.rows.lock().unwrap();
+        let (platform, customer) = conversation_of(message);
+        let known = rows.iter().any(|(r, _, _)| {
+            conversation_of(&r.message).0 == platform && r.message.message_id == message.message_id
+        });
+        if known {
+            return Ok(nscore::Received::Duplicate);
+        }
+        let unfinished = |of: &dyn Fn(&str) -> bool| {
+            rows.iter()
+                .filter(|(r, state, _)| {
+                    let (p, c) = conversation_of(&r.message);
+                    matches!(state, Row::Waiting | Row::Queued)
+                        && r.message.bot == message.bot
+                        && p == platform
+                        && of(&c)
+                })
+                .count()
+        };
+        if unfinished(&|c| c == customer) >= caps.session {
+            return Ok(nscore::Received::SessionFull);
+        }
+        let owner = match &message.from {
+            InboxFrom::Session { session, .. } => session.web_owner(),
+            InboxFrom::Platform { .. } => None,
+        };
+        if let Some(owner) = owner {
+            let under = |c: &str| {
+                c.strip_prefix(owner.0.as_str())
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            };
+            if unfinished(&under) >= caps.owner {
+                return Ok(nscore::Received::OwnerFull);
+            }
+        }
+        let id = InboxRowId(rows.len() as i64 + 1);
+        let row = InboxRow {
+            id,
+            message: message.clone(),
+            received: now,
+        };
+        rows.push((row, Row::Waiting, None));
+        Ok(nscore::Received::Stored)
+    }
+}
+
+/// A shard whose hub has `inbox`, with the HTTP way in and a socket on the
+/// same hub, and acme's queue opened. No session pump runs until the test
+/// starts it, so what is stored can be seen before it runs.
+async fn bound_with_inbox(
+    cfg: HttpConfig,
+    inbox: Arc<SessionInbox>,
+) -> (
+    Arc<HttpChannel>,
+    Arc<nschannel_tcp::TcpChannel>,
+    Arc<Hub>,
+    Arc<BotChannel>,
+) {
+    let hub = Hub::with_inbox(inbox);
+    let acme = open(&hub, "acme");
+    let http = HttpChannel::bind_on(hub.clone(), cfg, verifier(ACME, &["acme"]), Vec::new())
+        .await
+        .expect("bind http");
+    let tcp = nschannel_tcp::TcpChannel::bind_on(
+        hub.clone(),
+        "127.0.0.1:0",
+        verifier(ACME, &["acme"]),
+        8,
+        false,
+        Duration::from_secs(2),
+    )
+    .await
+    .expect("bind tcp");
+    (http, tcp, hub, acme)
+}
+
+/// True when nothing reaches this bot's queue within `QUIET`.
+async fn nothing_received(ch: &BotChannel) -> bool {
+    timeout(QUIET, ch.recv()).await.is_err()
+}
+
+/// The session `token(ACME, "acme", "u1")` resolves to.
+fn acme_u1() -> SessionId {
+    SessionId("acme/web/u1".into())
+}
+
+/// Plays the engine's reply to a turn: through `send_reply`, the delivery
+/// that answers a row.
+async fn answer_turn(acme: &BotChannel, session: &SessionId, text: &str) {
+    let _ = acme
+        .send_reply(
+            session,
+            &Reply::text(text.to_string()),
+            &nscore::chat::Labels::default(),
+        )
+        .await;
+}
+
+/// Fills acme/web/u1 up to the inbox's cap of unfinished messages.
+async fn fill_to_the_cap(hub: &Hub) {
+    for n in 0..32 {
+        let taken = hub
+            .take_in(
+                "acme",
+                nscore::Via::Web,
+                Incoming::text(acme_u1(), format!("m{n}")),
+                None,
+            )
+            .await
+            .expect("stored");
+        assert!(
+            matches!(taken, nschannel_hub::TakenIn::Stored { .. }),
+            "{taken:?}"
+        );
+    }
+}
+
+/// A socket on `tcp`, past its hello as acme/web/u1.
+async fn socket_u1(tcp: &nschannel_tcp::TcpChannel) -> (BufReader<OwnedReadHalf>, OwnedWriteHalf) {
+    let stream = TcpStream::connect(tcp.local_addr()).await.expect("connect");
+    let (r, mut w) = stream.into_split();
+    let hello = serde_json::json!({ "token": token(ACME, "acme", "u1") });
+    w.write_all(format!("{hello}\n").as_bytes())
+        .await
+        .expect("write");
+    (BufReader::new(r), w)
+}
+
+/// D4: a window's message is stored in the inbox before it runs, and runs
+/// once the bot's session pump hands it over.
+#[tokio::test]
+async fn a_window_message_is_stored_before_it_runs() {
+    let inbox = SessionInbox::new();
+    let (http, _tcp, hub, acme) = bound_with_inbox(config(), inbox.clone()).await;
+    let mut window = WebClient::open(http.local_addr(), None).await;
+    window.hello(&token(ACME, "acme", "u1")).await;
+    window.say("from the window").await;
+
+    until("the window's row", || inbox.len() == 1).await;
+    assert_eq!(inbox.rows(), [(nscore::Via::Web, Row::Waiting)]);
+    assert!(nothing_received(&acme).await, "stored, not run yet");
+    assert!(hub.start_session_pump("acme"));
+    assert_eq!(bot_recv(&acme).await.text, "from the window");
+    assert_eq!(inbox.rows(), [(nscore::Via::Web, Row::Queued)]);
+}
+
+/// D4: a posted message is stored before it runs, and the request still
+/// gets its reply in the response.
+#[tokio::test]
+async fn a_posted_message_is_stored_before_it_runs() {
+    let inbox = SessionInbox::new();
+    let (http, _tcp, hub, acme) = bound_with_inbox(config(), inbox.clone()).await;
+    let auth = format!("authorization: Bearer {}\r\n", token(ACME, "acme", "u1"));
+    let addr = http.local_addr();
+    let posting = tokio::spawn(async move {
+        request(
+            addr,
+            &post("/v1/messages", &auth, r#"{"text":"from a request"}"#),
+        )
+        .await
+    });
+
+    until("the request's row", || inbox.len() == 1).await;
+    assert_eq!(inbox.rows(), [(nscore::Via::Http, Row::Waiting)]);
+    assert!(nothing_received(&acme).await, "stored, not run yet");
+    assert!(hub.start_session_pump("acme"));
+    let incoming = bot_recv(&acme).await;
+    assert_eq!(incoming.text, "from a request");
+    answer_turn(&acme, &incoming.session, "answered").await;
+    let (status, body) = timeout(T, posting).await.expect("in time").expect("joined");
+    assert_eq!(status, 200, "{body}");
+    let answered: serde_json::Value = serde_json::from_str(&body).expect("a JSON body");
+    assert_eq!(answered["text"], "answered");
+    assert_eq!(inbox.rows(), [(nscore::Via::Http, Row::Done)]);
+}
+
+/// D4: a socket's message is stored before it runs.
+#[tokio::test]
+async fn a_socket_message_is_stored_before_it_runs() {
+    let inbox = SessionInbox::new();
+    let (_http, tcp, hub, acme) = bound_with_inbox(config(), inbox.clone()).await;
+    let (_desktop, mut w) = socket_u1(&tcp).await;
+    w.write_all(b"{\"text\":\"from the desktop\"}\n")
+        .await
+        .expect("write");
+
+    until("the socket's row", || inbox.len() == 1).await;
+    assert_eq!(inbox.rows(), [(nscore::Via::Tcp, Row::Waiting)]);
+    assert!(nothing_received(&acme).await, "stored, not run yet");
+    assert!(hub.start_session_pump("acme"));
+    assert_eq!(bot_recv(&acme).await.text, "from the desktop");
+    assert_eq!(inbox.rows(), [(nscore::Via::Tcp, Row::Queued)]);
+}
+
+/// Q19: a request sent again with its `message_id` while its turn runs
+/// waits with the first one: both get the one reply, and the turn runs
+/// once.
+#[tokio::test]
+async fn a_request_retried_while_its_turn_runs_gets_the_one_reply() {
+    let inbox = SessionInbox::new();
+    let (http, _tcp, hub, acme) = bound_with_inbox(config(), inbox.clone()).await;
+    assert!(hub.start_session_pump("acme"));
+    let send = || {
+        let addr = http.local_addr();
+        let auth = format!("authorization: Bearer {}\r\n", token(ACME, "acme", "u1"));
+        tokio::spawn(async move {
+            let body = r#"{"text":"one order","message_id":"r1"}"#;
+            request(addr, &post("/v1/messages", &auth, body)).await
+        })
+    };
+    let first = send();
+    let incoming = bot_recv(&acme).await;
+    // The first try read that its id was new; the retry reads that the turn
+    // is running, and waits.
+    until("the first try's lookup", || {
+        inbox.outcomes.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    let retry = send();
+    until("the retry's lookup", || {
+        inbox.outcomes.load(Ordering::SeqCst) >= 2
+    })
+    .await;
+
+    answer_turn(&acme, &incoming.session, "the one reply").await;
+    for posting in [first, retry] {
+        let (status, body) = timeout(T, posting).await.expect("in time").expect("joined");
+        assert_eq!(status, 200, "{body}");
+        let answered: serde_json::Value = serde_json::from_str(&body).expect("a JSON body");
+        assert_eq!(answered["text"], "the one reply");
+    }
+    assert!(nothing_received(&acme).await, "the turn ran once");
+    assert_eq!(inbox.rows(), [(nscore::Via::Http, Row::Done)]);
+}
+
+/// Q19: a request sent again with its `message_id` after its turn ended
+/// gets the saved reply's text at once, and nothing runs again.
+#[tokio::test]
+async fn a_request_retried_after_its_turn_ended_gets_the_saved_text_at_once() {
+    // A retry that waited would wait this long, past the client's deadline.
+    let cfg = HttpConfig {
+        reply_timeout: Duration::from_secs(60),
+        ..config()
+    };
+    let inbox = SessionInbox::new();
+    let (http, _tcp, hub, acme) = bound_with_inbox(cfg, inbox.clone()).await;
+    assert!(hub.start_session_pump("acme"));
+    let auth = format!("authorization: Bearer {}\r\n", token(ACME, "acme", "u1"));
+    let body = r#"{"text":"one order","message_id":"r1"}"#;
+    let engine = tokio::spawn({
+        let acme = acme.clone();
+        async move {
+            let incoming = bot_recv(&acme).await;
+            answer_turn(&acme, &incoming.session, "saved reply").await;
+        }
+    });
+    let (status, first) = request(http.local_addr(), &post("/v1/messages", &auth, body)).await;
+    assert_eq!(status, 200, "{first}");
+    timeout(T, engine).await.expect("in time").expect("joined");
+    assert_eq!(inbox.rows(), [(nscore::Via::Http, Row::Done)]);
+
+    let (status, again) = request(http.local_addr(), &post("/v1/messages", &auth, body)).await;
+    assert_eq!(status, 200, "{again}");
+    let answered: serde_json::Value = serde_json::from_str(&again).expect("a JSON body");
+    assert_eq!(answered["text"], "saved reply");
+    assert_eq!(answered["session"], acme_u1().0);
+    assert!(nothing_received(&acme).await, "nothing ran again");
+    assert_eq!(inbox.len(), 1, "stored once");
+}
+
+/// Q19: a request sent again after its message was given up, with no reply
+/// on record, is told so (409) and nothing runs.
+#[tokio::test]
+async fn a_request_retried_after_its_message_was_given_up_is_a_409() {
+    let inbox = SessionInbox::new();
+    let (http, _tcp, hub, acme) = bound_with_inbox(config(), inbox.clone()).await;
+    let taken = hub
+        .take_in(
+            "acme",
+            nscore::Via::Http,
+            Incoming::text(acme_u1(), "one order".into()),
+            Some("r1"),
+        )
+        .await
+        .expect("stored");
+    assert!(
+        matches!(taken, nschannel_hub::TakenIn::Stored { .. }),
+        "{taken:?}"
+    );
+    inbox.rows.lock().unwrap()[0].1 = Row::GaveUp(nscore::GaveUp::TooOld);
+
+    let auth = format!("authorization: Bearer {}\r\n", token(ACME, "acme", "u1"));
+    let body = r#"{"text":"one order","message_id":"r1"}"#;
+    let (status, refused) = request(http.local_addr(), &post("/v1/messages", &auth, body)).await;
+    assert_eq!(status, 409, "{refused}");
+    assert!(
+        refused.contains(nscore::GaveUp::TooOld.as_str()),
+        "{refused}"
+    );
+    assert!(hub.start_session_pump("acme"));
+    assert!(nothing_received(&acme).await, "nothing ran");
+    assert_eq!(inbox.len(), 1);
+}
+
+/// Q19: a retry waiting with its turn learns from the inbox that the turn
+/// ended even when the reply went out before the retry held the session,
+/// and gets the saved text well before its deadline.
+#[tokio::test]
+async fn a_waiting_retry_learns_from_the_inbox_that_its_turn_ended() {
+    let cfg = HttpConfig {
+        reply_timeout: Duration::from_secs(60),
+        ..config()
+    };
+    let inbox = SessionInbox::new();
+    let (http, _tcp, hub, _acme) = bound_with_inbox(cfg, inbox.clone()).await;
+    hub.take_in(
+        "acme",
+        nscore::Via::Http,
+        Incoming::text(acme_u1(), "one order".into()),
+        Some("r1"),
+    )
+    .await
+    .expect("stored");
+    // Handed over: its turn is running.
+    inbox.rows.lock().unwrap()[0].1 = Row::Queued;
+    let auth = format!("authorization: Bearer {}\r\n", token(ACME, "acme", "u1"));
+    let addr = http.local_addr();
+    let retry = tokio::spawn(async move {
+        let body = r#"{"text":"one order","message_id":"r1"}"#;
+        request(addr, &post("/v1/messages", &auth, body)).await
+    });
+    until("the retry's lookup", || {
+        inbox.outcomes.load(Ordering::SeqCst) >= 2
+    })
+    .await;
+
+    // The turn's reply reached nobody this retry holds, and was saved.
+    {
+        let mut rows = inbox.rows.lock().unwrap();
+        rows[0].1 = Row::Done;
+        rows[0].2 = Some("saved meanwhile".into());
+    }
+    let (status, body) = timeout(T, retry).await.expect("in time").expect("joined");
+    assert_eq!(status, 200, "{body}");
+    let answered: serde_json::Value = serde_json::from_str(&body).expect("a JSON body");
+    assert_eq!(answered["text"], "saved meanwhile");
+}
+
+/// The replies nobody saw on acme/web/u1, as a window attaching would read
+/// them.
+async fn undelivered_on_u1(inbox: &SessionInbox) -> Vec<(InboxRowId, String)> {
+    inbox
+        .undelivered(nscore::SESSION_PLATFORM, "acme", &acme_u1().0)
+        .await
+        .expect("read")
+}
+
+/// S8: the first request gives up with a 504, its reply finds no window and
+/// is saved as not delivered; the retry gets it (200) and settles it, so no
+/// later window or socket on the session gets it again.
+#[tokio::test]
+async fn a_retry_answered_with_a_reply_nobody_saw_settles_it() {
+    let cfg = HttpConfig {
+        reply_timeout: Duration::from_millis(300),
+        ..config()
+    };
+    let inbox = SessionInbox::new();
+    let (http, _tcp, hub, acme) = bound_with_inbox(cfg, inbox.clone()).await;
+    assert!(hub.start_session_pump("acme"));
+    let auth = format!("authorization: Bearer {}\r\n", token(ACME, "acme", "u1"));
+    let body = r#"{"text":"one order","message_id":"r1"}"#;
+    let first = tokio::spawn({
+        let addr = http.local_addr();
+        let auth = auth.clone();
+        async move { request(addr, &post("/v1/messages", &auth, body)).await }
+    });
+    let incoming = bot_recv(&acme).await;
+    let (status, timed_out) = timeout(T, first).await.expect("in time").expect("joined");
+    assert_eq!(status, 504, "{timed_out}");
+
+    answer_turn(&acme, &incoming.session, "nobody saw this").await;
+    until("the reply saved as not delivered", || {
+        inbox.rows()
+            == [(
+                nscore::Via::Http,
+                Row::GaveUp(nscore::GaveUp::ReplyNotDelivered),
+            )]
+    })
+    .await;
+    assert_eq!(undelivered_on_u1(&inbox).await.len(), 1);
+
+    let (status, again) = request(http.local_addr(), &post("/v1/messages", &auth, body)).await;
+    assert_eq!(status, 200, "{again}");
+    let answered: serde_json::Value = serde_json::from_str(&again).expect("a JSON body");
+    assert_eq!(answered["text"], "nobody saw this");
+    assert_eq!(undelivered_on_u1(&inbox).await, []);
+    assert_eq!(inbox.rows(), [(nscore::Via::Http, Row::Done)]);
+}
+
+/// S8: a retry of a message whose reply was delivered gets the saved text
+/// and changes nothing in the inbox.
+#[tokio::test]
+async fn a_retry_answered_with_a_delivered_reply_changes_nothing() {
+    let inbox = SessionInbox::new();
+    let (http, _tcp, hub, _acme) = bound_with_inbox(config(), inbox.clone()).await;
+    hub.take_in(
+        "acme",
+        nscore::Via::Http,
+        Incoming::text(acme_u1(), "one order".into()),
+        Some("r1"),
+    )
+    .await
+    .expect("stored");
+    {
+        let mut rows = inbox.rows.lock().unwrap();
+        rows[0].1 = Row::Done;
+        rows[0].2 = Some("seen already".into());
+    }
+    let auth = format!("authorization: Bearer {}\r\n", token(ACME, "acme", "u1"));
+    let body = r#"{"text":"one order","message_id":"r1"}"#;
+    let (status, again) = request(http.local_addr(), &post("/v1/messages", &auth, body)).await;
+    assert_eq!(status, 200, "{again}");
+    let answered: serde_json::Value = serde_json::from_str(&again).expect("a JSON body");
+    assert_eq!(answered["text"], "seen already");
+    assert_eq!(inbox.rows(), [(nscore::Via::Http, Row::Done)]);
+    assert_eq!(
+        inbox.rows.lock().unwrap()[0].2.as_deref(),
+        Some("seen already")
+    );
+    assert_eq!(undelivered_on_u1(&inbox).await, []);
+}
+
+/// S8: a retry waiting with its turn that learns on a recheck that the
+/// reply went to nobody gets it (200) and settles it.
+#[tokio::test]
+async fn a_waiting_retry_that_learns_its_reply_went_to_nobody_settles_it() {
+    let cfg = HttpConfig {
+        reply_timeout: Duration::from_secs(60),
+        ..config()
+    };
+    let inbox = SessionInbox::new();
+    let (http, _tcp, hub, _acme) = bound_with_inbox(cfg, inbox.clone()).await;
+    hub.take_in(
+        "acme",
+        nscore::Via::Http,
+        Incoming::text(acme_u1(), "one order".into()),
+        Some("r1"),
+    )
+    .await
+    .expect("stored");
+    // Handed over: its turn is running.
+    inbox.rows.lock().unwrap()[0].1 = Row::Queued;
+    let auth = format!("authorization: Bearer {}\r\n", token(ACME, "acme", "u1"));
+    let addr = http.local_addr();
+    let retry = tokio::spawn(async move {
+        let body = r#"{"text":"one order","message_id":"r1"}"#;
+        request(addr, &post("/v1/messages", &auth, body)).await
+    });
+    until("the retry's lookup", || {
+        inbox.outcomes.load(Ordering::SeqCst) >= 2
+    })
+    .await;
+
+    // The turn's reply reached no window and was saved as not delivered.
+    {
+        let mut rows = inbox.rows.lock().unwrap();
+        rows[0].1 = Row::GaveUp(nscore::GaveUp::ReplyNotDelivered);
+        rows[0].2 = Some("nobody saw this".into());
+    }
+    let (status, body) = timeout(T, retry).await.expect("in time").expect("joined");
+    assert_eq!(status, 200, "{body}");
+    let answered: serde_json::Value = serde_json::from_str(&body).expect("a JSON body");
+    assert_eq!(answered["text"], "nobody saw this");
+    assert_eq!(undelivered_on_u1(&inbox).await, []);
+    assert_eq!(inbox.rows(), [(nscore::Via::Http, Row::Done)]);
+}
+
+/// S11: the 33rd unfinished message of a session over `POST` is `429`, and
+/// nothing of it is stored.
+#[tokio::test]
+async fn the_33rd_unfinished_request_is_a_429_and_nothing_is_stored() {
+    let inbox = SessionInbox::new();
+    let (http, _tcp, hub, _acme) = bound_with_inbox(config(), inbox.clone()).await;
+    fill_to_the_cap(&hub).await;
+    let auth = format!("authorization: Bearer {}\r\n", token(ACME, "acme", "u1"));
+    let (status, body) = request(
+        http.local_addr(),
+        &post("/v1/messages", &auth, r#"{"text":"one too many"}"#),
+    )
+    .await;
+    assert_eq!(status, 429, "{body}");
+    assert!(body.contains("busy"), "{body}");
+    assert_eq!(inbox.len(), 32);
+}
+
+/// S11: the 33rd unfinished message from a window gets the busy frame on
+/// that window, nothing of it is stored, and the window stays open.
+#[tokio::test]
+async fn the_33rd_unfinished_window_message_gets_the_busy_frame_and_nothing_is_stored() {
+    let inbox = SessionInbox::new();
+    let (http, _tcp, hub, acme) = bound_with_inbox(config(), inbox.clone()).await;
+    fill_to_the_cap(&hub).await;
+    let mut window = WebClient::open(http.local_addr(), None).await;
+    window.hello(&token(ACME, "acme", "u1")).await;
+    window.say("one too many").await;
+
+    let (opcode, payload) = window.frame().await.expect("a frame");
+    assert_eq!(opcode, 0x1);
+    let refused: serde_json::Value = serde_json::from_slice(&payload).expect("a JSON frame");
+    assert_eq!(refused["code"], 429);
+    assert_eq!(refused["session"], acme_u1().0);
+    assert!(refused["error"]
+        .as_str()
+        .expect("an error")
+        .contains("busy"));
+    assert!(refused.get("text").is_none(), "not drawn as a reply");
+    assert_eq!(inbox.len(), 32);
+
+    // Still open: a reply to the session reaches it.
+    answer_turn(&acme, &acme_u1(), "still here").await;
+    assert_eq!(window.reply().await.as_deref(), Some("still here"));
+}
+
+/// S11: the 33rd unfinished message from a socket gets the busy line on
+/// that socket, nothing of it is stored, and the socket stays open.
+#[tokio::test]
+async fn the_33rd_unfinished_socket_message_gets_the_busy_line_and_nothing_is_stored() {
+    let inbox = SessionInbox::new();
+    let (_http, tcp, hub, acme) = bound_with_inbox(config(), inbox.clone()).await;
+    fill_to_the_cap(&hub).await;
+    let (mut desktop, mut w) = socket_u1(&tcp).await;
+    w.write_all(b"{\"text\":\"one too many\"}\n")
+        .await
+        .expect("write");
+
+    let mut line = String::new();
+    timeout(T, desktop.read_line(&mut line))
+        .await
+        .expect("a line in time")
+        .expect("read");
+    let refused: serde_json::Value = serde_json::from_str(&line).expect("a JSON line");
+    assert_eq!(refused["code"], 429);
+    assert_eq!(refused["session"], acme_u1().0);
+    assert!(refused["error"]
+        .as_str()
+        .expect("an error")
+        .contains("busy"));
+    assert!(refused.get("text").is_none(), "not drawn as a reply");
+    assert_eq!(inbox.len(), 32);
+
+    answer_turn(&acme, &acme_u1(), "still here").await;
+    line.clear();
+    timeout(T, desktop.read_line(&mut line))
+        .await
+        .expect("a line in time")
+        .expect("read");
+    let reply: serde_json::Value = serde_json::from_str(&line).expect("a reply object");
+    assert_eq!(reply["text"], "still here");
+}
+
+// ------------------------------------------------- missed replies on attach
+
+/// Runs one turn per `(said, reply)` on acme/web/u1 with no window holding
+/// the session: each reply marks its row as not delivered. Starts acme's
+/// session pump.
+async fn replies_nobody_saw(hub: &Hub, acme: &BotChannel, turns: &[(&str, &str)]) {
+    assert!(hub.start_session_pump("acme"));
+    for (said, reply) in turns {
+        hub.take_in(
+            "acme",
+            nscore::Via::Web,
+            Incoming::text(acme_u1(), said.to_string()),
+            None,
+        )
+        .await
+        .expect("stored");
+        let incoming = bot_recv(acme).await;
+        assert_eq!(incoming.text, *said);
+        answer_turn(acme, &incoming.session, reply).await;
+    }
+}
+
+/// Waits until `windows` ways in hold acme/web/u1, counted by attaching a
+/// probe that reads no missed replies and lets go at once.
+async fn attached(hub: &Hub, windows: usize) {
+    until("the window to attach", || {
+        hub.attach(&acme_u1()).0.holders() == windows + 1
+    })
+    .await;
+}
+
+/// True when the window is sent nothing within `QUIET`.
+async fn window_quiet(window: &mut WebClient) -> bool {
+    timeout(QUIET, window.frame()).await.is_err()
+}
+
+/// D6: a window that attaches after a reply nobody saw is sent it, once, as
+/// a plain reply, and its row is done.
+#[tokio::test]
+async fn a_window_that_attaches_after_a_reply_nobody_saw_gets_it_once() {
+    let inbox = SessionInbox::new();
+    let (http, _tcp, hub, acme) = bound_with_inbox(config(), inbox.clone()).await;
+    replies_nobody_saw(&hub, &acme, &[("hi", "nobody saw this")]).await;
+    assert_eq!(
+        inbox.rows(),
+        [(
+            nscore::Via::Web,
+            Row::GaveUp(nscore::GaveUp::ReplyNotDelivered)
+        )]
+    );
+
+    let mut window = WebClient::open(http.local_addr(), None).await;
+    window.hello(&token(ACME, "acme", "u1")).await;
+    let line = window.raw_reply().await.expect("the missed reply");
+    let reply: serde_json::Value = serde_json::from_str(&line).expect("a reply object");
+    assert_eq!(reply["text"], "nobody saw this");
+    assert_eq!(reply["session"], acme_u1().0);
+    assert!(window_quiet(&mut window).await, "sent once");
+    assert_eq!(inbox.rows(), [(nscore::Via::Web, Row::Done)]);
+}
+
+/// D6: a second window, attaching after the first was given the missed
+/// reply, is not given it again: the first thing it hears is a later live
+/// reply.
+#[tokio::test]
+async fn a_second_window_gets_no_missed_reply_the_first_was_given() {
+    let inbox = SessionInbox::new();
+    let (http, _tcp, hub, acme) = bound_with_inbox(config(), inbox.clone()).await;
+    replies_nobody_saw(&hub, &acme, &[("hi", "nobody saw this")]).await;
+    let mut first = WebClient::open(http.local_addr(), None).await;
+    first.hello(&token(ACME, "acme", "u1")).await;
+    assert_eq!(first.reply().await.as_deref(), Some("nobody saw this"));
+
+    let mut second = WebClient::open(http.local_addr(), None).await;
+    second.hello(&token(ACME, "acme", "u1")).await;
+    attached(&hub, 2).await;
+    answer_turn(&acme, &acme_u1(), "later").await;
+    assert_eq!(second.reply().await.as_deref(), Some("later"));
+    assert_eq!(first.reply().await.as_deref(), Some("later"));
+}
+
+/// Hazard 13: a reply that found no window and is being marked while a
+/// window attaches reaches that window once: not lost because the window
+/// read the inbox before the mark, and not twice.
+#[tokio::test]
+async fn a_reply_delivered_while_the_window_attaches_arrives_once() {
+    let inbox = Arc::new(SessionInbox {
+        held: Some(tokio::sync::Semaphore::new(0)),
+        ..SessionInbox::default()
+    });
+    let (http, _tcp, hub, acme) = bound_with_inbox(config(), inbox.clone()).await;
+    assert!(hub.start_session_pump("acme"));
+    hub.take_in(
+        "acme",
+        nscore::Via::Web,
+        Incoming::text(acme_u1(), "hi".into()),
+        None,
+    )
+    .await
+    .expect("stored");
+    let session = bot_recv(&acme).await.session;
+    let replying = tokio::spawn({
+        let acme = acme.clone();
+        async move { answer_turn(&acme, &session, "in flight").await }
+    });
+    until("the reply to be marked", || {
+        inbox.replying.load(Ordering::SeqCst) == 1
+    })
+    .await;
+
+    let mut window = WebClient::open(http.local_addr(), None).await;
+    window.hello(&token(ACME, "acme", "u1")).await;
+    attached(&hub, 1).await;
+    inbox.held.as_ref().expect("held").add_permits(1);
+    timeout(T, replying)
+        .await
+        .expect("in time")
+        .expect("joined");
+
+    assert_eq!(window.reply().await.as_deref(), Some("in flight"));
+    assert!(window_quiet(&mut window).await, "sent once");
+    assert_eq!(inbox.rows(), [(nscore::Via::Web, Row::Done)]);
+}
+
+/// D6: a socket that attaches after a reply nobody saw is sent it as a plain
+/// reply line, once, and its row is done.
+#[tokio::test]
+async fn a_socket_gets_its_missed_reply_the_same_way() {
+    let inbox = SessionInbox::new();
+    let (_http, tcp, hub, acme) = bound_with_inbox(config(), inbox.clone()).await;
+    replies_nobody_saw(&hub, &acme, &[("hi", "nobody saw this")]).await;
+
+    let (mut desktop, _w) = socket_u1(&tcp).await;
+    let mut line = String::new();
+    timeout(T, desktop.read_line(&mut line))
+        .await
+        .expect("a line in time")
+        .expect("read");
+    let reply: serde_json::Value = serde_json::from_str(&line).expect("a reply object");
+    assert_eq!(reply["text"], "nobody saw this");
+    assert_eq!(reply["session"], acme_u1().0);
+    assert!(reply.get("elements").is_none(), "text only");
+    line.clear();
+    assert!(
+        timeout(QUIET, desktop.read_line(&mut line)).await.is_err(),
+        "sent once: {line}"
+    );
+    assert_eq!(inbox.rows(), [(nscore::Via::Web, Row::Done)]);
+}
+
+/// D6: two missed replies arrive in the order their turns ran, and both
+/// before the reply of a turn that starts after the attach.
+#[tokio::test]
+async fn two_missed_replies_arrive_in_order_before_a_later_turns_reply() {
+    let inbox = SessionInbox::new();
+    let (http, _tcp, hub, acme) = bound_with_inbox(config(), inbox.clone()).await;
+    replies_nobody_saw(&hub, &acme, &[("one", "first"), ("two", "second")]).await;
+
+    let mut window = WebClient::open(http.local_addr(), None).await;
+    window.hello(&token(ACME, "acme", "u1")).await;
+    attached(&hub, 1).await;
+    hub.take_in(
+        "acme",
+        nscore::Via::Web,
+        Incoming::text(acme_u1(), "three".into()),
+        None,
+    )
+    .await
+    .expect("stored");
+    assert_eq!(bot_recv(&acme).await.text, "three");
+    answer_turn(&acme, &acme_u1(), "third").await;
+
+    for expected in ["first", "second", "third"] {
+        assert_eq!(window.reply().await.as_deref(), Some(expected));
+    }
+    assert_eq!(
+        inbox.rows(),
+        [
+            (nscore::Via::Web, Row::Done),
+            (nscore::Via::Web, Row::Done),
+            (nscore::Via::Web, Row::Done)
+        ]
+    );
+}
+
+/// D6: a hub without an inbox keeps no missed replies, so a window
+/// attaching after a reply nobody saw is sent nothing on attach: the first
+/// thing it hears is a later live reply.
+#[tokio::test]
+async fn a_hub_without_an_inbox_sends_nothing_on_attach() {
+    let (http, hub, opened) = bound(Vec::new()).await;
+    let acme = opened.acme;
+    answer_turn(&acme, &acme_u1(), "nobody saw this").await;
+
+    let mut window = WebClient::open(http.local_addr(), None).await;
+    window.hello(&token(ACME, "acme", "u1")).await;
+    attached(&hub, 1).await;
+    answer_turn(&acme, &acme_u1(), "later").await;
+    assert_eq!(window.reply().await.as_deref(), Some("later"));
+}
+
+/// A `message_id` that is empty, over 128 bytes or holds a control character
+/// is a bad request (400), and nothing of the message is stored.
+#[tokio::test]
+async fn a_bad_message_id_is_a_400_and_nothing_is_stored() {
+    let inbox = SessionInbox::new();
+    let (http, _tcp, _hub, _acme) = bound_with_inbox(config(), inbox.clone()).await;
+    let auth = format!("authorization: Bearer {}\r\n", token(ACME, "acme", "u1"));
+    let long = "a".repeat(129);
+    for id in ["", long.as_str(), "r\\u00011"] {
+        let body = format!(r#"{{"text":"one order","message_id":"{id}"}}"#);
+        let (status, refused) =
+            request(http.local_addr(), &post("/v1/messages", &auth, &body)).await;
+        assert_eq!(status, 400, "{id:?}: {refused}");
+    }
+    assert_eq!(inbox.len(), 0);
+}
+
+// ------------------------------------------------------------ conversations
+
+use nscore::{
+    ConversationCaps, ConversationId, ConversationRecord, ConversationState, Conversations,
+};
+use nsidentity::ConversationResolver;
+
+/// acme/web/u1's conversations as the resolver reads them: `c1` and `c2`
+/// open, `c3` closed, nothing else. Only `state` is ever asked.
+struct Registry;
+
+#[async_trait]
+impl Conversations for Registry {
+    async fn open(
+        &self,
+        _: &SessionId,
+        _: Option<&str>,
+        _: Timestamp,
+        _: ConversationCaps,
+    ) -> Result<nscore::Opened, StoreError> {
+        Err(StoreError::Io("a hello never opens".into()))
+    }
+
+    async fn list(&self, _: &SessionId) -> Result<Vec<ConversationRecord>, StoreError> {
+        Err(StoreError::Io("a hello never lists".into()))
+    }
+
+    async fn state(
+        &self,
+        owner: &SessionId,
+        conversation: &ConversationId,
+    ) -> Result<Option<ConversationState>, StoreError> {
+        Ok(match (owner.0.as_str(), conversation.as_str()) {
+            ("acme/web/u1", "c1" | "c2") => Some(ConversationState::Open),
+            ("acme/web/u1", "c3") => Some(ConversationState::Closed),
+            _ => None,
+        })
+    }
+
+    async fn close(
+        &self,
+        _: &SessionId,
+        _: &ConversationId,
+        _: Timestamp,
+    ) -> Result<bool, StoreError> {
+        Err(StoreError::Io("a hello never closes".into()))
+    }
+}
+
+/// The HTTP way in on `hub`, its hellos and requests allowed to name one of
+/// acme/web/u1's conversations, checked against [`Registry`], as serve
+/// wraps its resolver.
+async fn bound_conversations(hub: Arc<Hub>) -> Arc<HttpChannel> {
+    let resolver = ConversationResolver::new(verifier(ACME, &["acme"]), Arc::new(Registry));
+    HttpChannel::bind_on(hub, config(), Arc::new(resolver), Vec::new())
+        .await
+        .expect("bind http")
+}
+
+impl WebClient {
+    /// A hello naming `conversation`.
+    async fn hello_in(&mut self, token: &str, conversation: &str) {
+        self.send(&serde_json::json!({ "token": token, "conversation": conversation }).to_string())
+            .await;
+    }
+}
+
+/// K5a: one token, two conversations: each window's messages run in its own
+/// session, and each reply comes back on its own window.
+#[tokio::test]
+async fn two_conversations_of_one_token_are_two_sessions_with_their_own_replies() {
+    let hub = Hub::new();
+    let acme = open(&hub, "acme");
+    let http = bound_conversations(hub).await;
+    let mut one = WebClient::open(http.local_addr(), None).await;
+    let mut two = WebClient::open(http.local_addr(), None).await;
+    one.hello_in(&token(ACME, "acme", "u1"), "c1").await;
+    two.hello_in(&token(ACME, "acme", "u1"), "c2").await;
+    one.say("in c1").await;
+    two.say("in c2").await;
+
+    let mut got = [bot_recv(&acme).await, bot_recv(&acme).await];
+    got.sort_by(|x, y| x.session.0.cmp(&y.session.0));
+    assert_eq!(got[0].session.0, "acme/web/u1/c1");
+    assert_eq!(got[0].text, "in c1");
+    assert_eq!(got[1].session.0, "acme/web/u1/c2");
+    assert_eq!(got[1].text, "in c2");
+
+    acme.send(&got[1].session, "r2").await.expect("send");
+    acme.send(&got[0].session, "r1").await.expect("send");
+    assert_eq!(one.reply().await.as_deref(), Some("r1"));
+    assert_eq!(two.reply().await.as_deref(), Some("r2"));
+}
+
+/// K5a: a reply in a conversation reaches no window of the customer's
+/// default conversation, and the other way round.
+#[tokio::test]
+async fn a_reply_in_one_conversation_reaches_no_window_of_the_other() {
+    let hub = Hub::new();
+    let acme = open(&hub, "acme");
+    let http = bound_conversations(hub).await;
+    let mut default = WebClient::open(http.local_addr(), None).await;
+    let mut c1 = WebClient::open(http.local_addr(), None).await;
+    default.hello(&token(ACME, "acme", "u1")).await;
+    c1.hello_in(&token(ACME, "acme", "u1"), "c1").await;
+    // Each has attached once its message has reached the bot.
+    default.say("in the default").await;
+    c1.say("in c1").await;
+    bot_recv(&acme).await;
+    bot_recv(&acme).await;
+
+    acme.send(&SessionId("acme/web/u1/c1".into()), "for c1")
+        .await
+        .expect("send");
+    assert_eq!(c1.reply().await.as_deref(), Some("for c1"));
+    assert!(
+        window_quiet(&mut default).await,
+        "c1's reply never reached the default"
+    );
+
+    acme.send(&acme_u1(), "for the default")
+        .await
+        .expect("send");
+    assert_eq!(default.reply().await.as_deref(), Some("for the default"));
+    assert!(
+        window_quiet(&mut c1).await,
+        "the default's reply never reached c1"
+    );
+}
+
+/// K5a: a window whose genuine token names a conversation that is not open
+/// (unknown or closed) is closed with 4004; a bad token naming an open one
+/// gets the flat 4001.
+#[tokio::test]
+async fn a_window_naming_an_unknown_conversation_is_closed_4004_and_a_bad_token_4001() {
+    let hub = Hub::new();
+    let acme = open(&hub, "acme");
+    let http = bound_conversations(hub).await;
+    for named in ["c9", "c3"] {
+        let mut window = WebClient::open(http.local_addr(), None).await;
+        window.hello_in(&token(ACME, "acme", "u1"), named).await;
+        assert_eq!(window.close_code().await, Some(4004), "{named}");
+    }
+    let mut window = WebClient::open(http.local_addr(), None).await;
+    window
+        .hello_in(&token(b"not-the-key", "acme", "u1"), "c1")
+        .await;
+    assert_eq!(window.close_code().await, Some(4001));
+    assert!(nothing_received(&acme).await, "nothing reached the bot");
+}
+
+/// K5a: a request whose genuine token names a conversation that is not open
+/// (unknown or closed) is a 404 saying so; a bad token naming an open one is
+/// the flat 401.
+#[tokio::test]
+async fn a_post_naming_an_unknown_conversation_is_a_404_and_a_bad_token_a_401() {
+    let hub = Hub::new();
+    let acme = open(&hub, "acme");
+    let http = bound_conversations(hub).await;
+    let auth = format!("authorization: Bearer {}\r\n", token(ACME, "acme", "u1"));
+    for named in ["c9", "c3"] {
+        let body = format!(r#"{{"text":"hello","conversation":"{named}"}}"#);
+        let (status, refused) =
+            request(http.local_addr(), &post("/v1/messages", &auth, &body)).await;
+        assert_eq!(status, 404, "{named}: {refused}");
+        let refused: serde_json::Value = serde_json::from_str(&refused).expect("a JSON body");
+        assert_eq!(refused["error"], "no such conversation", "{named}");
+    }
+    let bad = format!(
+        "authorization: Bearer {}\r\n",
+        token(b"not-the-key", "acme", "u1")
+    );
+    let (status, refused) = request(
+        http.local_addr(),
+        &post(
+            "/v1/messages",
+            &bad,
+            r#"{"text":"hello","conversation":"c1"}"#,
+        ),
+    )
+    .await;
+    assert_eq!(status, 401, "{refused}");
+    assert!(nothing_received(&acme).await, "nothing reached the bot");
+}
+
+/// K5a, D4: a `message_id` already answered in the default conversation is
+/// a new message in `c1`, run and answered there; sent again in `c1`, it is
+/// that conversation's retry and gets `c1`'s saved reply.
+#[tokio::test]
+async fn a_retried_message_id_is_per_conversation() {
+    let inbox = SessionInbox::new();
+    let hub = Hub::with_inbox(inbox.clone());
+    let acme = open(&hub, "acme");
+    let http = bound_conversations(hub.clone()).await;
+    assert!(hub.start_session_pump("acme"));
+    let auth = format!("authorization: Bearer {}\r\n", token(ACME, "acme", "u1"));
+    let default = r#"{"text":"one order","message_id":"r1"}"#;
+    let in_c1 = r#"{"text":"one order","message_id":"r1","conversation":"c1"}"#;
+    // Answers each turn with the session it ran in.
+    let engine = tokio::spawn({
+        let acme = acme.clone();
+        async move {
+            for _ in 0..2 {
+                let incoming = bot_recv(&acme).await;
+                let text = format!("answered in {}", incoming.session.0);
+                answer_turn(&acme, &incoming.session, &text).await;
+            }
+        }
+    });
+
+    for (body, session) in [(default, "acme/web/u1"), (in_c1, "acme/web/u1/c1")] {
+        let (status, answered) =
+            request(http.local_addr(), &post("/v1/messages", &auth, body)).await;
+        assert_eq!(status, 200, "{answered}");
+        let answered: serde_json::Value = serde_json::from_str(&answered).expect("a JSON body");
+        assert_eq!(answered["session"], session);
+        assert_eq!(answered["text"], format!("answered in {session}"));
+    }
+    timeout(T, engine).await.expect("in time").expect("joined");
+    assert_eq!(inbox.len(), 2, "one message per conversation");
+
+    let (status, again) = request(http.local_addr(), &post("/v1/messages", &auth, in_c1)).await;
+    assert_eq!(status, 200, "{again}");
+    let again: serde_json::Value = serde_json::from_str(&again).expect("a JSON body");
+    assert_eq!(again["text"], "answered in acme/web/u1/c1");
+    assert!(nothing_received(&acme).await, "the retry ran nothing");
+    assert_eq!(inbox.len(), 2);
+}
+
+// ------------------------------------------------- K5b: list, start, close
+
+use nschannel_http::CONVERSATIONS_PATH;
+
+/// One started conversation: `(owner, seq, title, created, state)`.
+type Started = (SessionId, u64, Option<String>, Timestamp, ConversationState);
+
+/// The registry kept in memory the way the store keeps it: per owner, ids
+/// `c{seq}` never reused, closed rows kept, the open and total caps checked
+/// inside `open`. While `stale` is set, `state` reports every row open, as a
+/// hello resolved just before a close read it.
+#[derive(Default)]
+struct MemRegistry {
+    /// `(owner, seq, title, created, state)`, in the order started.
+    rows: std::sync::Mutex<Vec<Started>>,
+    stale: AtomicBool,
+}
+
+impl MemRegistry {
+    fn new() -> Arc<MemRegistry> {
+        Arc::new(MemRegistry::default())
+    }
+
+    fn len(&self) -> usize {
+        self.rows.lock().unwrap().len()
+    }
+}
+
+#[async_trait]
+impl Conversations for MemRegistry {
+    async fn open(
+        &self,
+        owner: &SessionId,
+        title: Option<&str>,
+        now: Timestamp,
+        caps: ConversationCaps,
+    ) -> Result<nscore::Opened, StoreError> {
+        let mut rows = self.rows.lock().unwrap();
+        let mine: Vec<_> = rows.iter().filter(|r| r.0 == *owner).collect();
+        if mine.len() >= caps.total {
+            return Ok(nscore::Opened::TooMany { cap: caps.total });
+        }
+        let open = mine
+            .iter()
+            .filter(|r| r.4 == ConversationState::Open)
+            .count();
+        if open >= caps.open {
+            return Ok(nscore::Opened::TooManyOpen { cap: caps.open });
+        }
+        let seq = mine.iter().map(|r| r.1).max().unwrap_or(0) + 1;
+        let id = ConversationId::parse(&format!("c{seq}")).unwrap();
+        rows.push((
+            owner.clone(),
+            seq,
+            title.map(str::to_owned),
+            now,
+            ConversationState::Open,
+        ));
+        Ok(nscore::Opened::New(ConversationRecord {
+            session: owner.in_conversation(&id).unwrap(),
+            conversation: Some(id),
+            title: title.map(str::to_owned),
+            created: Some(now),
+            last_activity: Some(now),
+            state: ConversationState::Open,
+        }))
+    }
+
+    async fn list(&self, owner: &SessionId) -> Result<Vec<ConversationRecord>, StoreError> {
+        let rows = self.rows.lock().unwrap();
+        let default = ConversationRecord {
+            session: owner.clone(),
+            conversation: None,
+            title: None,
+            created: None,
+            last_activity: None,
+            state: ConversationState::Open,
+        };
+        let open = rows
+            .iter()
+            .rev()
+            .filter(|r| r.0 == *owner && r.4 == ConversationState::Open)
+            .map(|r| {
+                let id = ConversationId::parse(&format!("c{}", r.1)).unwrap();
+                ConversationRecord {
+                    session: owner.in_conversation(&id).unwrap(),
+                    conversation: Some(id),
+                    title: r.2.clone(),
+                    created: Some(r.3),
+                    last_activity: Some(r.3),
+                    state: r.4,
+                }
+            });
+        Ok(std::iter::once(default).chain(open).collect())
+    }
+
+    async fn state(
+        &self,
+        owner: &SessionId,
+        conversation: &ConversationId,
+    ) -> Result<Option<ConversationState>, StoreError> {
+        let stale = self.stale.load(Ordering::SeqCst);
+        Ok(self
+            .rows
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|r| r.0 == *owner && format!("c{}", r.1) == conversation.as_str())
+            .map(|r| if stale { ConversationState::Open } else { r.4 }))
+    }
+
+    async fn close(
+        &self,
+        owner: &SessionId,
+        conversation: &ConversationId,
+        _: Timestamp,
+    ) -> Result<bool, StoreError> {
+        let mut rows = self.rows.lock().unwrap();
+        let row = rows.iter_mut().find(|r| {
+            r.0 == *owner
+                && format!("c{}", r.1) == conversation.as_str()
+                && r.4 == ConversationState::Open
+        });
+        Ok(match row {
+            Some(row) => {
+                row.4 = ConversationState::Closed;
+                true
+            }
+            None => false,
+        })
+    }
+}
+
+/// The HTTP way in on `hub` with `registry` behind the conversation routes,
+/// and hellos checked against it, as serve binds it.
+async fn bound_registry(
+    hub: Arc<Hub>,
+    inner: Arc<dyn IdentityResolver<Hello>>,
+    registry: Arc<MemRegistry>,
+) -> Arc<HttpChannel> {
+    let resolver = ConversationResolver::new(inner, registry.clone());
+    HttpChannel::bind_with(
+        hub,
+        config(),
+        Arc::new(resolver),
+        Vec::new(),
+        Some(registry),
+    )
+    .await
+    .expect("bind http")
+}
+
+/// acme/web/u1's bearer header.
+fn u1_auth() -> String {
+    format!("authorization: Bearer {}\r\n", token(ACME, "acme", "u1"))
+}
+
+fn get_request(path: &str, headers: &str) -> String {
+    format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nconnection: close\r\n{headers}\r\n")
+}
+
+/// `GET /v1/conversations` as JSON.
+async fn listed(addr: SocketAddr, auth: &str) -> Vec<serde_json::Value> {
+    let (status, body) = request(addr, &get_request(CONVERSATIONS_PATH, auth)).await;
+    assert_eq!(status, 200, "{body}");
+    let body: serde_json::Value = serde_json::from_str(&body).expect("a JSON body");
+    body["conversations"].as_array().expect("a list").clone()
+}
+
+/// `POST /v1/conversations` with `body`: the status and the JSON answer.
+async fn started(addr: SocketAddr, auth: &str, body: &str) -> (u16, serde_json::Value) {
+    let (status, answer) = request(addr, &post(CONVERSATIONS_PATH, auth, body)).await;
+    (
+        status,
+        serde_json::from_str(&answer).expect("a JSON answer"),
+    )
+}
+
+/// `POST /v1/conversations/{id}/close`: the status.
+async fn closed(addr: SocketAddr, auth: &str, id: &str) -> u16 {
+    let path = format!("{CONVERSATIONS_PATH}/{id}/close");
+    request(addr, &post(&path, auth, "")).await.0
+}
+
+/// K5b: list, start, close, list: the default first and always there, the
+/// started one listed with its title until it is closed.
+#[tokio::test]
+async fn conversations_are_listed_started_and_closed_over_http() {
+    let hub = Hub::new();
+    let _acme = open(&hub, "acme");
+    let http = bound_registry(hub, verifier(ACME, &["acme"]), MemRegistry::new()).await;
+    let addr = http.local_addr();
+
+    let before = listed(addr, &u1_auth()).await;
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0]["conversation"], serde_json::Value::Null);
+    assert_eq!(before[0]["session"], "acme/web/u1");
+    assert_eq!(before[0]["state"], "open");
+
+    let (status, c1) = started(addr, &u1_auth(), r#"{"title":"Order 1001"}"#).await;
+    assert_eq!(status, 201, "{c1}");
+    assert_eq!(c1["conversation"], "c1");
+    assert_eq!(c1["session"], "acme/web/u1/c1");
+    assert_eq!(c1["title"], "Order 1001");
+    assert_eq!(c1["state"], "open");
+
+    let during = listed(addr, &u1_auth()).await;
+    assert_eq!(during.len(), 2);
+    assert_eq!(during[0]["conversation"], serde_json::Value::Null);
+    assert_eq!(during[1]["conversation"], "c1");
+
+    assert_eq!(closed(addr, &u1_auth(), "c1").await, 204);
+    let after = listed(addr, &u1_auth()).await;
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0]["conversation"], serde_json::Value::Null);
+}
+
+/// K5b: a closed, an unknown and a malformed id, and the default
+/// conversation (which has none), are each `404` to close.
+#[tokio::test]
+async fn closing_a_closed_unknown_or_default_conversation_is_404() {
+    let hub = Hub::new();
+    let _acme = open(&hub, "acme");
+    let http = bound_registry(hub, verifier(ACME, &["acme"]), MemRegistry::new()).await;
+    let addr = http.local_addr();
+    assert_eq!(started(addr, &u1_auth(), "").await.0, 201);
+    assert_eq!(closed(addr, &u1_auth(), "c1").await, 204);
+    for id in ["c1", "c9", "C1", ""] {
+        assert_eq!(closed(addr, &u1_auth(), id).await, 404, "{id:?}");
+    }
+}
+
+/// K5b: no token, or a token that does not verify, is the flat `401`, and
+/// nothing is started.
+#[tokio::test]
+async fn a_conversations_request_with_no_or_a_bad_token_is_401() {
+    let hub = Hub::new();
+    let _acme = open(&hub, "acme");
+    let registry = MemRegistry::new();
+    let http = bound_registry(hub, verifier(ACME, &["acme"]), registry.clone()).await;
+    let addr = http.local_addr();
+    let bad = format!(
+        "authorization: Bearer {}\r\n",
+        token(b"not-the-key", "acme", "u1")
+    );
+    for auth in ["", bad.as_str()] {
+        assert_eq!(
+            request(addr, &get_request(CONVERSATIONS_PATH, auth))
+                .await
+                .0,
+            401
+        );
+        assert_eq!(started(addr, auth, "").await.0, 401);
+        assert_eq!(closed(addr, auth, "c1").await, 401);
+    }
+    assert_eq!(registry.len(), 0);
+}
+
+/// K5b (Q12): the shared token is right but proves nobody, so it has no
+/// conversations: `403`, and nothing is started.
+#[tokio::test]
+async fn a_conversations_request_under_the_shared_token_is_403() {
+    let hub = Hub::new();
+    let _acme = open(&hub, "acme");
+    let registry = MemRegistry::new();
+    let shared = Arc::new(nsidentity::SharedTokenResolver::new("dev-token", "acme"));
+    let http = bound_registry(hub, shared, registry.clone()).await;
+    let addr = http.local_addr();
+    let auth = "authorization: Bearer dev-token\r\n";
+    assert_eq!(
+        request(addr, &get_request(CONVERSATIONS_PATH, auth))
+            .await
+            .0,
+        403
+    );
+    assert_eq!(started(addr, auth, "").await.0, 403);
+    assert_eq!(registry.len(), 0);
+}
+
+/// K5b: a way in bound with no registry serves no conversation routes.
+#[tokio::test]
+async fn the_conversations_routes_are_404_without_a_registry() {
+    let (http, _hub, _opened) = bound(Vec::new()).await;
+    let addr = http.local_addr();
+    assert_eq!(
+        request(addr, &get_request(CONVERSATIONS_PATH, &u1_auth()))
+            .await
+            .0,
+        404
+    );
+    assert_eq!(started(addr, &u1_auth(), "").await.0, 404);
+    assert_eq!(closed(addr, &u1_auth(), "c1").await, 404);
+}
+
+/// K5b: a bot with no queue (a removed bot whose token still verifies) gets
+/// `503` and no new rows.
+#[tokio::test]
+async fn a_conversations_request_for_a_bot_with_no_queue_is_503() {
+    let hub = Hub::new();
+    let _acme = open(&hub, "acme");
+    let registry = MemRegistry::new();
+    let http = bound_registry(hub, verifier(ACME, &["acme", "beta"]), registry.clone()).await;
+    let addr = http.local_addr();
+    let beta = format!("authorization: Bearer {}\r\n", token(ACME, "beta", "u1"));
+    assert_eq!(
+        request(addr, &get_request(CONVERSATIONS_PATH, &beta))
+            .await
+            .0,
+        503
+    );
+    assert_eq!(started(addr, &beta, "").await.0, 503);
+    assert_eq!(registry.len(), 0);
+}
+
+/// K5b (Q4): the 21st open conversation is `409` with the cap, and is not
+/// started.
+#[tokio::test]
+async fn starting_a_conversation_past_the_open_cap_is_409_with_the_cap() {
+    let hub = Hub::new();
+    let _acme = open(&hub, "acme");
+    let registry = MemRegistry::new();
+    let http = bound_registry(hub, verifier(ACME, &["acme"]), registry.clone()).await;
+    let addr = http.local_addr();
+    for n in 1..=20 {
+        let (status, answer) = started(addr, &u1_auth(), "").await;
+        assert_eq!(status, 201, "{n}: {answer}");
+    }
+    let (status, refused) = started(addr, &u1_auth(), "").await;
+    assert_eq!(status, 409, "{refused}");
+    assert_eq!(refused["cap"], 20);
+    assert_eq!(registry.len(), 20);
+}
+
+/// K5b (Q7): a title holding a newline is `400`, and nothing is started.
+#[tokio::test]
+async fn a_title_with_a_newline_is_400_and_nothing_is_started() {
+    let hub = Hub::new();
+    let _acme = open(&hub, "acme");
+    let registry = MemRegistry::new();
+    let http = bound_registry(hub, verifier(ACME, &["acme"]), registry.clone()).await;
+    let (status, refused) =
+        started(http.local_addr(), &u1_auth(), r#"{"title":"Order\n1001"}"#).await;
+    assert_eq!(status, 400, "{refused}");
+    assert_eq!(registry.len(), 0);
+}
+
+/// K5b (Q13): closing a conversation ends the window on it, and the
+/// window's reconnect is closed with 4004.
+#[tokio::test]
+async fn a_window_on_a_closed_conversation_is_closed_and_its_reconnect_gets_4004() {
+    let hub = Hub::new();
+    let acme = open(&hub, "acme");
+    let http = bound_registry(hub, verifier(ACME, &["acme"]), MemRegistry::new()).await;
+    let addr = http.local_addr();
+    assert_eq!(started(addr, &u1_auth(), "").await.0, 201);
+    let mut window = WebClient::open(addr, None).await;
+    window.hello_in(&token(ACME, "acme", "u1"), "c1").await;
+    // Attached once its message has reached the bot.
+    window.say("in c1").await;
+    assert_eq!(bot_recv(&acme).await.session.0, "acme/web/u1/c1");
+
+    assert_eq!(closed(addr, &u1_auth(), "c1").await, 204);
+    assert_eq!(window.reply().await, None, "the window was closed");
+
+    let mut again = WebClient::open(addr, None).await;
+    again.hello_in(&token(ACME, "acme", "u1"), "c1").await;
+    assert_eq!(again.close_code().await, Some(4004));
+}
+
+/// K5b, hazard 5: a request whose hello resolved before the close (the
+/// registry still said open) and whose message is taken in after it is
+/// `404`, and nothing is stored or run.
+#[tokio::test]
+async fn a_post_resolved_before_the_close_and_taken_in_after_is_404() {
+    let inbox = SessionInbox::new();
+    let hub = Hub::with_inbox(inbox.clone());
+    let acme = open(&hub, "acme");
+    let registry = MemRegistry::new();
+    let http = bound_registry(hub.clone(), verifier(ACME, &["acme"]), registry.clone()).await;
+    assert!(hub.start_session_pump("acme"));
+    let addr = http.local_addr();
+    assert_eq!(started(addr, &u1_auth(), "").await.0, 201);
+    assert_eq!(closed(addr, &u1_auth(), "c1").await, 204);
+    registry.stale.store(true, Ordering::SeqCst);
+
+    let body = r#"{"text":"after the close","conversation":"c1"}"#;
+    let (status, refused) = request(addr, &post("/v1/messages", &u1_auth(), body)).await;
+    assert_eq!(status, 404, "{refused}");
+    let refused: serde_json::Value = serde_json::from_str(&refused).expect("a JSON body");
+    assert_eq!(refused["error"], "no such conversation");
+    assert_eq!(inbox.len(), 0);
+    assert!(nothing_received(&acme).await, "nothing ran");
+}
+
+/// K5b, hazard 5 (Q19): a request whose message was stored before its
+/// conversation was closed is `409` with the stored message id, not `503`:
+/// it is answered into the log and must not be sent again.
+#[tokio::test]
+async fn a_stored_post_whose_conversation_is_closed_is_409_with_its_message_id() {
+    let inbox = SessionInbox::new();
+    let hub = Hub::with_inbox(inbox.clone());
+    let _acme = open(&hub, "acme");
+    let http = bound_registry(hub, verifier(ACME, &["acme"]), MemRegistry::new()).await;
+    let addr = http.local_addr();
+    assert_eq!(started(addr, &u1_auth(), "").await.0, 201);
+
+    let body = r#"{"text":"before the close","conversation":"c1","message_id":"m1"}"#;
+    let waiting =
+        tokio::spawn(async move { request(addr, &post("/v1/messages", &u1_auth(), body)).await });
+    until("the message to be stored", || inbox.len() == 1).await;
+    assert_eq!(closed(addr, &u1_auth(), "c1").await, 204);
+
+    let (status, answer) = timeout(T, waiting).await.expect("in time").expect("joined");
+    assert_eq!(status, 409, "{answer}");
+    let answer: serde_json::Value = serde_json::from_str(&answer).expect("a JSON body");
+    assert_eq!(answer["message_id"], "acme/web/u1/c1:c:m1");
+    assert_eq!(
+        answer["error"],
+        "the conversation was closed; the message is stored and answered into its log"
+    );
+    assert_eq!(inbox.len(), 1, "the message stays stored");
 }

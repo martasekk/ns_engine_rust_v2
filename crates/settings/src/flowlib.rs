@@ -6,17 +6,17 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// The library directory flows live in, beside personas/ and modules/.
-pub(crate) const FLOW_DIR: &str = "flows";
+pub const FLOW_DIR: &str = "flows";
 
 /// One row of the flow list.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-pub(crate) struct FlowSummary {
-    pub(crate) id: String,
+pub struct FlowSummary {
+    pub id: String,
     pub(crate) latest_version: u32,
 }
 
 /// The directory of one flow: `root/flows/id`.
-pub(crate) fn flow_dir(root: &Path, id: &str) -> PathBuf {
+pub fn flow_dir(root: &Path, id: &str) -> PathBuf {
     root.join(FLOW_DIR).join(id)
 }
 
@@ -32,7 +32,7 @@ fn check_name(id: &str) -> Result<(), String> {
 }
 
 /// The version numbers stored for one flow, ascending. Only files named exactly `<n>.json` count.
-pub(crate) fn versions(root: &Path, id: &str) -> Result<Vec<u32>, String> {
+pub fn versions(root: &Path, id: &str) -> Result<Vec<u32>, String> {
     check_name(id)?;
     let dir = flow_dir(root, id);
     if !dir.exists() {
@@ -57,7 +57,7 @@ pub(crate) fn versions(root: &Path, id: &str) -> Result<Vec<u32>, String> {
 }
 
 /// Every flow under `root/flows` that has at least one version, sorted by id.
-pub(crate) fn list(root: &Path) -> Result<Vec<FlowSummary>, String> {
+pub fn list(root: &Path) -> Result<Vec<FlowSummary>, String> {
     let dir = root.join(FLOW_DIR);
     if !dir.exists() {
         return Ok(vec![]);
@@ -82,7 +82,7 @@ pub(crate) fn list(root: &Path) -> Result<Vec<FlowSummary>, String> {
 
 /// The flows under `root/flows` whose newest version is switched off (`disabled`): kept on disk,
 /// listed, and not run.
-pub(crate) fn switched_off(root: &Path) -> Result<std::collections::BTreeSet<String>, String> {
+pub fn switched_off(root: &Path) -> Result<std::collections::BTreeSet<String>, String> {
     let mut off = std::collections::BTreeSet::new();
     for summary in list(root)? {
         if load(root, &summary.id, None)?.is_some_and(|f| f.disabled) {
@@ -93,7 +93,7 @@ pub(crate) fn switched_off(root: &Path) -> Result<std::collections::BTreeSet<Str
 }
 
 /// One version of a flow; `None` means the latest. A missing version is `Ok(None)`, not an error.
-pub(crate) fn load(root: &Path, id: &str, version: Option<u32>) -> Result<Option<FlowDef>, String> {
+pub fn load(root: &Path, id: &str, version: Option<u32>) -> Result<Option<FlowDef>, String> {
     let vs = versions(root, id)?;
     let Some(v) = version.or(vs.last().copied()) else {
         return Ok(None);
@@ -109,7 +109,7 @@ pub(crate) fn load(root: &Path, id: &str, version: Option<u32>) -> Result<Option
 }
 
 /// Writes a new version file for `flow`; an existing version is never overwritten. Returns its path.
-pub(crate) fn put(root: &Path, flow: &FlowDef) -> Result<PathBuf, String> {
+pub fn put(root: &Path, flow: &FlowDef) -> Result<PathBuf, String> {
     check_name(&flow.id)?;
     let dir = flow_dir(root, &flow.id);
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -127,7 +127,7 @@ pub(crate) fn put(root: &Path, flow: &FlowDef) -> Result<PathBuf, String> {
 }
 
 /// Removes one version file. The flow's directory is left in place even when empty.
-pub(crate) fn delete(root: &Path, id: &str, version: u32) -> Result<(), String> {
+pub fn delete(root: &Path, id: &str, version: u32) -> Result<(), String> {
     check_name(id)?;
     let path = flow_dir(root, id).join(format!("{version}.json"));
     std::fs::remove_file(&path).map_err(|e| format!("{}: {e}", path.display()))

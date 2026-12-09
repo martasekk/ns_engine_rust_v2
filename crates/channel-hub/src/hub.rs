@@ -6,14 +6,15 @@
 //! counted — because with two ingresses on one hub, "the listener was
 //! dropped" is no longer a sentence about one socket.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
-use nscore::{Incoming, SessionId};
+use nscore::{Inbox, Incoming, SessionId};
 use tokio::sync::futures::Notified;
 use tokio::sync::{mpsc, Notify};
 
+use crate::missed::Claims;
 use crate::outbound::Sink;
 use crate::queues::Queue;
 
@@ -26,6 +27,16 @@ pub struct Hub {
     /// Which sinks hold each session, and the way to write to each. A
     /// session with no holder has no entry at all.
     pub(crate) sinks: StdMutex<HashMap<SessionId, Vec<Sink>>>,
+    /// The sessions [`Hub::release_session`] released: closed
+    /// conversations, which no window attaches to and no message is taken
+    /// in for again. Changed and read for `attach` only while the sinks lock
+    /// is held (sinks, then this), so an attach is either before a release
+    /// (and its sink is dropped by it) or after (and gets none).
+    ///
+    /// shortcut: the set lives as long as the process (a few bytes per
+    /// close); after a restart the registry refuses at the hello. Upgrade if
+    /// closes ever number in millions.
+    pub(crate) released: StdMutex<HashSet<SessionId>>,
     /// One queue per company, made by [`Hub::open`] at startup and cleared
     /// by the shutdown.
     pub(crate) queues: StdMutex<HashMap<String, Queue>>,
@@ -42,10 +53,42 @@ pub struct Hub {
     /// flag, so neither order loses the wakeup.
     pub(crate) closed: AtomicBool,
     pub(crate) shutdown: Notify,
+    /// Where session messages are stored before they run (one-process plan
+    /// 3f). `None` for a hub that hands them straight to the queue (the
+    /// terminal, tests).
+    pub(crate) inbox: Option<Arc<dyn Inbox>>,
+    /// One session pump per bot, each with the wake it waits on. A stopped
+    /// pump leaves at once; one that ends on its own removes only its own
+    /// entry (`crate::inbox`).
+    pub(crate) session_pumps: StdMutex<HashMap<String, Arc<Notify>>>,
+    /// Numbers the message ids the hub mints, with the receive time.
+    pub(crate) next_minted: AtomicU64,
+    /// Set once the first session pump has started the daily trim.
+    pub(crate) trimming: AtomicBool,
+    /// Replies per session between their delivery and their inbox mark
+    /// (`crate::missed`).
+    pub(crate) replying: StdMutex<HashMap<SessionId, usize>>,
+    /// Woken each time one of those replies is marked.
+    pub(crate) replied_wake: Notify,
+    /// Missed replies listed to a window and not yet reported.
+    pub(crate) claims: StdMutex<Claims>,
 }
 
 impl Hub {
+    /// A hub with no inbox: a message is handed straight to its bot's
+    /// queue, as before the one-process plan.
     pub fn new() -> Arc<Hub> {
+        Self::build(None)
+    }
+
+    /// A hub that stores every session message in `inbox` before it runs
+    /// ([`Hub::take_in`]) and hands it over through a session pump per bot
+    /// ([`Hub::start_session_pump`]); a reply then marks its row.
+    pub fn with_inbox(inbox: Arc<dyn Inbox>) -> Arc<Hub> {
+        Self::build(Some(inbox))
+    }
+
+    fn build(inbox: Option<Arc<dyn Inbox>>) -> Arc<Hub> {
         // Cyclic because two of the things a hub hands out hold it: a bot
         // channel, which delivers replies through the sink map, and a sink
         // handle, which removes its own entry. Keeping the reference here
@@ -54,11 +97,19 @@ impl Hub {
         Arc::new_cyclic(|me| Hub {
             me: me.clone(),
             sinks: StdMutex::new(HashMap::new()),
+            released: StdMutex::new(HashSet::new()),
             queues: StdMutex::new(HashMap::new()),
             next_sink: AtomicU64::new(0),
             ingresses: AtomicUsize::new(0),
             closed: AtomicBool::new(false),
             shutdown: Notify::new(),
+            inbox,
+            session_pumps: StdMutex::new(HashMap::new()),
+            next_minted: AtomicU64::new(0),
+            trimming: AtomicBool::new(false),
+            replying: StdMutex::new(HashMap::new()),
+            replied_wake: Notify::new(),
+            claims: StdMutex::new(Claims::default()),
         })
     }
 
@@ -119,6 +170,18 @@ impl Hub {
     /// what a panic can leave is a value, never half of one.
     pub(crate) fn sinks(&self) -> std::sync::MutexGuard<'_, HashMap<SessionId, Vec<Sink>>> {
         self.sinks.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The released sessions, recovered from a poison as the other maps
+    /// are: every update through it is one insert. Take it after the sinks
+    /// lock when both are needed, never before.
+    pub(crate) fn released(&self) -> std::sync::MutexGuard<'_, HashSet<SessionId>> {
+        self.released.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// True once `session` was [released](Self::release_session).
+    pub(crate) fn is_released(&self, session: &SessionId) -> bool {
+        self.released().contains(session)
     }
 
     /// The queues, recovered from a poison for the same reason as

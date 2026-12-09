@@ -22,6 +22,8 @@
 //! prefix `nsds5c_<nanos>`; the indexes and both keys are deleted at the end,
 //! also when the test fails. No key is printed.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+// Live tests take their service address and key from the environment.
+#![allow(clippy::disallowed_methods)]
 
 use nsdatastore::{
     ApiKey, AuthScheme, DatastoreError, EnvName, Filter, Force, Importer, IndexNames, IndexUid,

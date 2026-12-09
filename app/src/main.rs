@@ -1,13 +1,14 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // shortcut: lint debt, removed crate by crate in Phase 1
 mod admin;
-mod bots;
+#[cfg(test)]
+mod bots_tests;
 mod budget;
 mod cli;
 mod clients;
-mod config;
+mod env;
+use nssettings::{bots, config};
 mod eval;
 mod factory;
-mod flowlib;
 mod grade;
 mod models;
 mod recall_eval;
@@ -15,13 +16,13 @@ mod serve;
 
 // The names `factory.rs` knows the client plumbing under: it asks the crate
 // root for both, and a split is not a reason to rewrite its imports.
-pub(crate) use clients::{client_for, env_override};
+pub(crate) use clients::client_for;
+pub(crate) use env::{env_override, env_value};
 
 use config::AppConfig;
 
-/// The one bot a process with no bot set is: `ns-app` on its own is
-/// the bot called `local` (plan §2).
-pub(crate) const DEFAULT_BOT: &str = "local";
+// The one bot a process with no bot set, under the name the rest of `app` knows it by (A2).
+pub(crate) use nssettings::DEFAULT_BOT;
 
 /// What was asked for, in the order it has to be asked in: a subcommand
 /// that answers and stops, `serve`, or the terminal.
@@ -33,57 +34,39 @@ async fn main() {
     // The names it set are the ones serve may read from the file again
     // (WhatsApp plan W2).
     let from_env_file = admin::secrets::load_into_environment(std::path::Path::new("."));
-    let cfg_text = std::fs::read_to_string("config.toml").unwrap_or_default();
-    let mut cfg = match AppConfig::parse(&cfg_text) {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("config.toml: {e}");
-            std::process::exit(1);
-        }
-    };
-    // A swap without editing config: NS_PROVIDER=ollama ns-app.
-    cfg.llm
-        .apply_overrides(env_override("NS_PROVIDER"), env_override("NS_MODEL"));
-    let cfg = cfg;
-    // M10 T1.3: resolved once, here, because every subcommand that prices or
-    // sends a tool array has to price or send the same one.
-    let schema_profile = match cfg.llm.schema_profile() {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("{e}");
-            std::process::exit(1);
-        }
-    };
-    // M10 T2.3, resolved here for the same reason: an unreadable depth is a
-    // startup error, not a turn that silently runs at the default.
-    if let Err(e) = cfg.router.depth() {
-        eprintln!("{e}");
-        std::process::exit(1);
-    }
     let args: Vec<String> = std::env::args().collect();
 
-    // `ns-app admin [host:port]`: the settings page. Before `run_oneshot`
-    // and before the bot set, because the whole point of it is the
-    // config that does not load yet — a page that refused to open until the
-    // config was already right would be no help at all.
+    // `ns-app admin [host:port]`: the settings page. Before `config.toml` is
+    // parsed, before `run_oneshot` and before the bot set, because the whole
+    // point of it is the config that does not load yet — a page that refused
+    // to open until the config was already right would be no help at all.
+    //
+    // Without an address it listens where serve's page does, `[admin] listen` or its fallback
+    // (one-process plan C3), so the one link `ns-app admin-link` prints works for either.
     if args.get(1).map(String::as_str) == Some("admin") {
-        let listen = args
-            .get(2)
-            .cloned()
-            .unwrap_or_else(|| "127.0.0.1:7777".into());
+        let listen = args.get(2).cloned().unwrap_or_else(|| {
+            let text = std::fs::read_to_string("config.toml").unwrap_or_default();
+            nssettings::config::AdminSection::listen_of(&text)
+        });
         let root = std::path::PathBuf::from(".");
         admin::keep_secrets_out_of_git(&root);
-        if let Err(e) = admin::run(root, &listen).await {
+        if let Err(e) = admin::run(root, &listen, &from_env_file).await {
             eprintln!("{e}");
             std::process::exit(1);
         }
         return;
     }
 
-    // Every subcommand that answers out of a local log or a local config
-    // and then stops. The live session below is what is left when none of
-    // them was asked for.
-    if cli::run_oneshot(&args, &cfg, schema_profile).await {
+    // `ns-app admin-link`: the settings page's link, with its token (one-process plan C3, Q3),
+    // minted into `.env` when there is none. Before the config parse for the same reason as
+    // `admin`, and it starts nothing.
+    if args.get(1).map(String::as_str) == Some("admin-link") {
+        let text = std::fs::read_to_string("config.toml").unwrap_or_default();
+        match admin::link(std::path::Path::new("."), &text, &from_env_file) {
+            // Alone on stdout, as `ns-app token` prints its token.
+            Ok(link) => println!("{link}"),
+            Err(e) => match refused(e) {},
+        }
         return;
     }
 
@@ -93,6 +76,53 @@ async fn main() {
     // at the points that differ: the channel, the fact scope, the banner.
     let serve = args.get(1).map(String::as_str) == Some("serve");
 
+    let cfg_text = std::fs::read_to_string("config.toml").unwrap_or_default();
+    // One-process plan C2a (3d): serve binds its settings page before anything below can fail,
+    // so a config that does not load can be fixed in the page. Whether such a failure keeps the
+    // page up is Q4's rule, from the same flags as a bot that does not build (Q17); a flag error
+    // is reported below as it always was, and until then stops rather than keeps up.
+    let on_refusal = serve.then(|| {
+        use std::io::IsTerminal as _;
+        let rest = args.get(2..).map(<[String]>::to_vec).unwrap_or_default();
+        match serve::take_start_flag(rest) {
+            Ok((flag, _)) => serve::on_refusal(std::io::stdin().is_terminal(), flag),
+            Err(_) => serve::OnRefusal::Exit,
+        }
+    });
+    if let Some(on_refusal) = on_refusal {
+        // The decision taken here, before the config parse, from the same flags: one decision
+        // for the page and for a bot that does not build. From here serve reads the config
+        // itself, again after each save through the page that may fix a failed start (C2b).
+        let control = serve::ControlPlane::bind(&cfg_text, on_refusal, from_env_file).await;
+        serve::run(&args, on_refusal, control).await;
+        return;
+    }
+    let mut cfg = match AppConfig::parse(&cfg_text) {
+        Ok(c) => c,
+        Err(e) => match refused(format!("config.toml: {e}")) {},
+    };
+    // A swap without editing config: NS_PROVIDER=ollama ns-app.
+    cfg.llm
+        .apply_overrides(env_override("NS_PROVIDER"), env_override("NS_MODEL"));
+    let cfg = cfg;
+    // M10 T1.3: resolved once, here, because every subcommand that prices or
+    // sends a tool array has to price or send the same one.
+    let schema_profile = match cfg.llm.schema_profile() {
+        Ok(p) => p,
+        Err(e) => match refused(e) {},
+    };
+    // M10 T2.3, resolved here for the same reason: an unreadable depth is a
+    // startup error, not a turn that silently runs at the default.
+    if let Err(e) = cfg.router.depth() {
+        match refused(e) {}
+    }
+    // Every subcommand that answers out of a local log or a local config
+    // and then stops. The live session below is what is left when none of
+    // them was asked for.
+    if cli::run_oneshot(&args, &cfg, schema_profile).await {
+        return;
+    }
+
     // The bots `config.toml` configures (S3). With no
     // `[[bots]]` that is one bot called `local` built from `config.toml`
     // alone, which is this process exactly as it was; a bot that will not
@@ -101,10 +131,10 @@ async fn main() {
     // Read before the flags because `token` is a subcommand of the *set*
     // rather than of a session, and flag parsing would otherwise refuse its
     // arguments before the set had been looked at.
-    let set = bots::load_bots(&cfg_text, std::path::Path::new(".")).unwrap_or_else(|e| {
-        eprintln!("{e}");
-        std::process::exit(1);
-    });
+    let set = match bots::load_bots(&cfg_text, std::path::Path::new(".")) {
+        Ok(set) => set,
+        Err(e) => match refused(e) {},
+    };
 
     // `ns-app evolve [--bot ID] [--dry-run] [--spend]`: the idle pass by hand, for one bot (S3):
     // the one `--bot` names, or the first, picked as the terminal picks it.
@@ -140,19 +170,12 @@ async fn main() {
         return;
     }
 
-    // M12 T6.1: the metered-session flags. `serve` takes its session ids
-    // from its clients, so only the ceiling means anything there.
-    let flags_from = if serve { 2 } else { 1 };
-    // S3: `--bot <id>` picks the terminal's bot; `serve` runs every bot.
-    let (bot, flags) =
-        cli::take_bot_flag(&args[flags_from.min(args.len())..]).unwrap_or_else(|e| {
-            eprintln!("{e}");
-            std::process::exit(2);
-        });
-    if serve && bot.is_some() {
-        eprintln!("`ns-app serve` runs every bot in config.toml; --bot is for the terminal");
+    // M12 T6.1: the metered-session flags (serve reads its own, in `serve::run`).
+    // S3: `--bot <id>` picks the terminal's bot.
+    let (bot, flags) = cli::take_bot_flag(&args[1.min(args.len())..]).unwrap_or_else(|e| {
+        eprintln!("{e}");
         std::process::exit(2);
-    }
+    });
     let (max_requests, cli_session) = match cli::parse_repl_args(
         &flags,
         env_override("NS_MAX_REQUESTS"),
@@ -165,13 +188,7 @@ async fn main() {
         }
     };
 
-    // `serve` is the whole set: one socket, and every bot's engine built
-    // at startup (S1). The terminal below runs one bot, one
-    // dispatcher: the one `--bot` names, or the first (S3).
-    if serve {
-        serve::serve_shard(set, max_requests, from_env_file).await;
-        return;
-    }
+    // The terminal runs one bot, one dispatcher: the one `--bot` names, or the first (S3).
     let mut bot = serve::pick_bot(set, bot.as_deref()).unwrap_or_else(|e| {
         eprintln!("{e}");
         std::process::exit(1);
@@ -205,4 +222,11 @@ async fn main() {
         }
         Err(e) => eprintln!("engine stopped: {e}"),
     }
+}
+
+/// A command other than `serve` that cannot start: the message and exit 1, as it always was.
+/// (`serve` hands such a failure to its settings page: `serve::run`, one-process plan C2a.)
+fn refused(error: impl std::fmt::Display) -> std::convert::Infallible {
+    eprintln!("{error}");
+    std::process::exit(1)
 }

@@ -33,7 +33,12 @@
 //!   than displacing them. One conversation across a user's windows is the
 //!   normal case — a second tab is not an impostor — and displacing would
 //!   leave two tabs knocking each other offline in a loop (runtime plan
-//!   Phase 5, hazard H7).
+//!   Phase 5, hazard H7). The hello may add `"conversation":"c3"`, one of
+//!   a verified customer's conversations; absent or empty is the default
+//!   one. A conversation that is not an open one of that customer is the
+//!   one refusal told apart: the line
+//!   `{"code":404,"error":"no such conversation"}`, then the close, and
+//!   only once the token was verified.
 //! - Then, from the client: `{"text":"…"}` per message. A line that is not
 //!   that object is ignored, with one line on stderr naming the peer. EOF
 //!   ends the connection's task and releases its slot.

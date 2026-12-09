@@ -48,6 +48,11 @@ pub struct Claims {
 /// telling an attacker whether the bot is unknown, the signature wrong or
 /// the token merely stale hands them an oracle. Log the `Denied` and send back
 /// one flat refusal.
+///
+/// The one exception is [`Denied::UnknownConversation`], which a caller tells
+/// apart (`404`, close 4004). It comes only after the token was verified, so
+/// it tells nothing to somebody without a genuine token, and the token's
+/// holder learns only that one of their own conversations is not open.
 #[derive(Debug, thiserror::Error)]
 pub enum Denied {
     #[error("malformed token: {0}")]
@@ -68,6 +73,21 @@ pub enum Denied {
     LifetimeTooLong { lifetime: u64, max: u64 },
     #[error("presented token does not match the shared token of bot {bot:?}")]
     WrongSharedToken { bot: String },
+    /// The hello names a conversation where there are none to reach: the
+    /// resolver keeps no conversation registry, the identity is not a
+    /// verified web customer's, or the registry could not be read. Refused
+    /// rather than given the default conversation, so a client never talks in
+    /// a conversation it did not name.
+    #[error("no conversations here: {why}")]
+    NoConversations { why: String },
+    /// The token was verified, and the conversation it names is not an open
+    /// one of that customer with that bot: unknown, closed or malformed. The
+    /// one variant a caller tells apart (see the type's doc).
+    #[error("no open conversation {conversation:?} of {}", .owner.masked())]
+    UnknownConversation {
+        owner: SessionId,
+        conversation: String,
+    },
 }
 
 /// Turns one channel's arrival into an identity.
@@ -101,20 +121,36 @@ pub trait TokenVerifier: Send + Sync {
 /// derives the session from the token and ignores this field, so a client
 /// cannot name itself into somebody else's conversation. The field stays on
 /// the wire so that the format, and every existing test of it, is unchanged.
+///
+/// `conversation` names one of a verified web customer's conversations
+/// (`c3`); only [`ConversationResolver`](crate::ConversationResolver) honours
+/// it, every other resolver refuses a hello that names one. Absent or empty is
+/// the customer's default conversation, as before conversations existed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hello {
     pub token: String,
     #[serde(default)]
     pub session: Option<String>,
+    /// The conversation to attach to; `None` or `""` is the default one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation: Option<String>,
 }
 
-/// The one place that knows how a verified session id is shaped.
+impl Hello {
+    /// The conversation this hello names, `None` when the field is absent or
+    /// empty.
+    pub(crate) fn named_conversation(&self) -> Option<&str> {
+        self.conversation.as_deref().filter(|c| !c.is_empty())
+    }
+}
+
+/// A verified session id, shaped by [`SessionId::web`] in `ns-core`.
 ///
 /// `/` is the namespace separator, which is exactly why [`valid_claim`] refuses
 /// a claim containing one: a `sub` of `"b/web/c"` would otherwise let a token
 /// for bot `a` name the session of any subject it liked.
 pub fn session_id(bot: &str, sub: &str) -> SessionId {
-    SessionId(format!("{bot}/web/{sub}"))
+    SessionId::web(bot, sub)
 }
 
 /// `[A-Za-z0-9_.:-]{1,64}`, the charset a claim may use to become part of a

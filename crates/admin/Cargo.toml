@@ -1,0 +1,32 @@
+[package]
+name = "ns-admin"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "nsadmin"
+
+[dependencies]
+ns-core = { path = "../core" }
+ns-engine = { path = "../engine" }
+ns-settings = { path = "../settings" }
+ns-channel-http = { path = "../channel-http" }
+ns-components-std = { path = "../components-std" }
+ns-datastore = { path = "../datastore" }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = { workspace = true }
+toml_edit = { workspace = true }
+thiserror = { workspace = true }
+async-trait = { workspace = true }
+# The page's kept token (one-process plan C3, Q16): the operating system's random source.
+getrandom = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+# The page's views read a real store in their tests (page plan P3).
+ns-memory-sqlite = { path = "../memory-sqlite" }
+
+[lints]
+workspace = true

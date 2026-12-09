@@ -1,4 +1,4 @@
-#[derive(Debug, serde::Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, serde::Deserialize, Default)]
 pub struct AppConfig {
     #[serde(default)]
     pub llm: LlmConfig,
@@ -32,7 +32,6 @@ pub struct AppConfig {
     /// Ordered, so the page lists them the same way on every box.
     // Owner, 7 Dec (S5, answer 6): `[groups]` stays a key that parses and nothing reads; the
     // admin's group routes that wrote it are gone. Read only by the test that says it is inert.
-    #[cfg_attr(not(test), expect(dead_code))]
     #[serde(default)]
     pub groups: std::collections::BTreeMap<String, Vec<String>>,
     #[serde(default)]
@@ -57,6 +56,9 @@ pub struct AppConfig {
     /// var holds its token.
     #[serde(default)]
     pub serve: ServeSection,
+    /// [admin] — where `ns-app serve` hosts the settings page (one-process plan C2a).
+    #[serde(default)]
+    pub admin: AdminSection,
     /// [auth] — the signing material for `auth = "jwt"` (plan A6): one key set for every web
     /// bot, a token's `bot` claim naming the bot (S4b).
     #[serde(default)]
@@ -78,7 +80,7 @@ pub struct AppConfig {
     #[serde(default)]
     pub telegram: Option<TelegramSection>,
     /// [chat] — buttons, choice lists and forms in replies (chat-elements plan). The switch and the
-    /// words are every bot's.
+    /// words are Shared's, and a `[[bots]]` entry may set its own (`chat.elements = true`).
     #[serde(default)]
     pub chat: ChatSection,
     /// The flow `[library] flow` names, loaded and validated by `bots::resolve_library`. Never read
@@ -108,9 +110,11 @@ pub struct AppConfig {
 /// One `[[bots]]` entry: what one bot sets for itself. A field left out takes this file's value
 /// (`[library]`, `[persona] text`); `modules`, when given, replaces `[library] modules`.
 ///
-/// `deny_unknown_fields`, so a bot cannot carry a shared section (`[store]`, `[llm]`, `[auth]`, …)
-/// that would then be silently ignored.
-#[derive(Debug, Default, serde::Deserialize)]
+/// `deny_unknown_fields`, so a bot cannot carry a section that is the process's (`[store]`,
+/// `[auth]`, …) and would then be silently ignored. The seven overlay tables (`llm`, `engine`,
+/// `memory`, `evolution`, `router`, `chat`, `templates`) hold the bot's own value of a setting
+/// listed in [`crate::bots::BOT_OVERRIDES`], laid over the shared section by `bots::bot_app`.
+#[derive(Debug, Clone, PartialEq, Default, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BotSection {
     /// `[A-Za-z0-9_-]{1,64}`, unique ignoring ASCII case: it names the bot's learned and ledger
@@ -152,6 +156,29 @@ pub struct BotSection {
     /// calls itself. The id, which names its files, sessions and tokens, never changes.
     #[serde(default)]
     pub name: Option<String>,
+    /// The bot's own `[llm]` keys (`llm.provider`, `llm.api_key_env`, `llm.emitter.reasoning`, …),
+    /// kept as written so a key left out is told from a default. Setting an account key gives
+    /// the bot its own provider account (`bots::bot_app`).
+    #[serde(default)]
+    pub llm: Option<toml::Table>,
+    /// The bot's own `[engine]` keys, as written.
+    #[serde(default)]
+    pub engine: Option<toml::Table>,
+    /// The bot's own `[memory]` keys, as written; the store-wide ones stay Shared's.
+    #[serde(default)]
+    pub memory: Option<toml::Table>,
+    /// The bot's own `[evolution]` keys, as written.
+    #[serde(default)]
+    pub evolution: Option<toml::Table>,
+    /// The bot's own `[router]` keys, as written. A list replaces Shared's whole list.
+    #[serde(default)]
+    pub router: Option<toml::Table>,
+    /// The bot's own `[chat]` keys, as written.
+    #[serde(default)]
+    pub chat: Option<toml::Table>,
+    /// The bot's own `[templates]`, as written: each id replaces or adds to Shared's.
+    #[serde(default)]
+    pub templates: Option<toml::Table>,
 }
 
 /// The startup line for a catalogue behind the router: the chat tier carries
@@ -664,9 +691,8 @@ fn default_pointer_token_env() -> String {
 }
 
 impl PointerSection {
-    pub fn token(&self) -> Option<String> {
-        std::env::var(&self.token_env)
-            .ok()
+    pub fn token(&self, lookup: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+        lookup(&self.token_env)
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty())
     }
@@ -688,6 +714,49 @@ impl PointerSection {
         let (host, port) = self.addr.rsplit_once(':')?;
         let port: u16 = port.parse().ok()?;
         Some(format!("{host}:{}", port.checked_add(1)?))
+    }
+}
+
+/// Where the settings page listens when `config.toml` does not say, or cannot be read: the address
+/// `ns-app admin` has always defaulted to (one-process plan 3d).
+pub const DEFAULT_ADMIN_LISTEN: &str = "127.0.0.1:7777";
+
+/// [admin] — the settings page `ns-app serve` hosts on its own socket (one-process plan C2a).
+/// Loopback only, with no `allow_remote`: the page edits credentials and has no TLS.
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+pub struct AdminSection {
+    /// `host:port` the page listens on. Bound once at start, so a change takes a restart.
+    #[serde(default = "default_admin_listen")]
+    pub listen: String,
+}
+
+fn default_admin_listen() -> String {
+    DEFAULT_ADMIN_LISTEN.into()
+}
+
+impl Default for AdminSection {
+    fn default() -> Self {
+        Self {
+            listen: default_admin_listen(),
+        }
+    }
+}
+
+impl AdminSection {
+    /// The page's address as `config.toml`'s text says it, read on its own so that a mistake
+    /// elsewhere in the file does not move the page: `[admin] listen` when the text is TOML and
+    /// that key is a string, [`DEFAULT_ADMIN_LISTEN`] otherwise (a syntax error, no such key).
+    pub fn listen_of(toml_text: &str) -> String {
+        toml::from_str::<toml::Table>(toml_text)
+            .ok()
+            .and_then(|table| {
+                table
+                    .get("admin")?
+                    .get("listen")?
+                    .as_str()
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(default_admin_listen)
     }
 }
 
@@ -786,11 +855,13 @@ impl AuthSection {
     /// unset is the operator's mistake rather than an invitation to run on
     /// one fewer key, so it comes back as its own name for the refusal to
     /// print.
-    pub fn signing_keys(&self) -> Result<Vec<Vec<u8>>, String> {
+    pub fn signing_keys(
+        &self,
+        lookup: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<Vec<Vec<u8>>, String> {
         let mut keys = Vec::new();
         for name in &self.signing_key_envs {
-            let value = std::env::var(name)
-                .ok()
+            let value = lookup(name)
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty())
                 .ok_or_else(|| name.clone())?;
@@ -845,11 +916,11 @@ pub struct TelegramSection {
     pub api_base: String,
 }
 
-pub(crate) fn default_telegram_api_base() -> String {
+pub fn default_telegram_api_base() -> String {
     nschannel_http::telegram::DEFAULT_API_BASE.into()
 }
 
-pub(crate) fn default_graph_version() -> String {
+pub fn default_graph_version() -> String {
     nschannel_http::whatsapp::DEFAULT_GRAPH_VERSION.into()
 }
 
@@ -868,16 +939,15 @@ impl Default for ServeSection {
 
 impl ServeSection {
     /// The token, or `None` when the variable is unset or blank.
-    pub fn token(&self) -> Option<String> {
-        std::env::var(&self.token_env)
-            .ok()
+    pub fn token(&self, lookup: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+        lookup(&self.token_env)
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty())
     }
 }
 
 /// [memory] — working memory sizes (M6 spec §4, §10).
-#[derive(Debug, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
 pub struct MemorySection {
     /// Completed turns rendered verbatim into both model contexts.
     #[serde(default = "default_window_turns")]
@@ -1243,12 +1313,10 @@ impl RoleTarget {
         self.base_url.as_deref().unwrap_or(DEFAULT_BASE_URL)
     }
 
-    /// The key from the environment; a local server gets a placeholder.
-    pub fn key(&self) -> Option<String> {
-        match std::env::var(&self.api_key_env)
-            .ok()
-            .filter(|k| !k.is_empty())
-        {
+    /// The key `lookup` gives for `api_key_env` (the caller reads the
+    /// environment); a local server gets a placeholder.
+    pub fn key(&self, lookup: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+        match lookup(&self.api_key_env).filter(|k| !k.is_empty()) {
             Some(k) => Some(k),
             None if self.local => Some("local".into()),
             None => None,
@@ -1268,7 +1336,7 @@ impl RoleTarget {
 
 /// One model role in config. Every field is optional: unset falls back to
 /// `[llm]`, and for the summarizer to the emitter.
-#[derive(Debug, serde::Deserialize, Default, Clone)]
+#[derive(Debug, serde::Deserialize, Default, Clone, PartialEq)]
 pub struct RoleSection {
     /// `"model-id"`, or `"provider:model-id"` to point this role at a
     /// different provider than the rest.
@@ -1302,19 +1370,11 @@ pub struct RoleSection {
     pub thinking: Option<bool>,
 }
 
-/// An absent `[llm]` table must mean exactly what an empty one means, and
-/// since M13 one field's default is no longer `bool::default()`. Deserializing
-/// nothing is the only spelling of that which cannot drift from the
-/// `#[serde(default = ...)]` attributes below: a derived `Default` would
-/// quietly disagree with them, and the disagreement would surface as a
-/// deployment that reads its own config back wrong.
-impl Default for LlmConfig {
-    fn default() -> Self {
-        toml::from_str("").expect("an empty table is the serde defaults")
-    }
-}
-
-#[derive(Debug, serde::Deserialize, Clone)]
+/// An absent `[llm]` table must mean exactly what an empty one means. Every
+/// field here is a plain `#[serde(default)]`, so the derived `Default` is that
+/// meaning; a field given `#[serde(default = "...")]` would make the two
+/// disagree, and `an_absent_llm_table_is_an_empty_one` fails when they do.
+#[derive(Debug, serde::Deserialize, Clone, Default, PartialEq)]
 pub struct LlmConfig {
     /// Named preset — `ns-app providers` lists them. Supplies base_url,
     /// api_key_env, a default model, the provider's rate limit and whether
@@ -1597,7 +1657,7 @@ impl LlmConfig {
     }
 }
 
-#[derive(Debug, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
 pub struct EngineSection {
     pub max_iterations: u32,
     pub max_emit_retries: u32,
@@ -1705,7 +1765,7 @@ impl EngineSection {
     }
 }
 
-#[derive(Debug, serde::Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, serde::Deserialize, Default)]
 pub struct PersonaSection {
     #[serde(default)]
     pub text: String,
@@ -1722,7 +1782,7 @@ pub struct PersonaSection {
 /// The names are spelled here rather than at the top level because
 /// `[persona]` is already a table: `persona = "support-brief"` beside
 /// `[persona] text = "…"` is a config that cannot be parsed at all.
-#[derive(Debug, Default, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, serde::Deserialize)]
 pub struct LibrarySection {
     /// `personas/<name>.md`. Ignored, and reported as overridden, when this
     /// bot writes its own `[persona] text`.
@@ -1745,7 +1805,7 @@ pub struct LibrarySection {
     pub rest_flow: Option<String>,
 }
 
-#[derive(Debug, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
 pub struct StoreSection {
     pub path: String,
 }
@@ -1759,7 +1819,7 @@ impl Default for StoreSection {
 }
 
 /// [evolution] — the self-improvement pass (spec 2026-09-02).
-#[derive(Debug, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
 pub struct EvolutionSection {
     #[serde(default = "default_true")]
     pub enabled: bool,
@@ -2030,9 +2090,28 @@ impl AppConfig {
     }
 }
 
+// Tests read the environment directly; clippy has no in-tests switch for disallowed_methods.
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
+
+    /// One-process plan A0: `LlmConfig::default()` is derived, so this pins it
+    /// to what serde makes of an empty `[llm]` and of no `[llm]` at all.
+    #[test]
+    fn an_absent_llm_table_is_an_empty_one() {
+        let empty: LlmConfig = toml::from_str("").expect("an empty table");
+        assert_eq!(LlmConfig::default(), empty);
+        #[derive(serde::Deserialize)]
+        struct Holder {
+            #[serde(default)]
+            llm: LlmConfig,
+        }
+        let absent: Holder = toml::from_str("").expect("no table");
+        let present: Holder = toml::from_str("[llm]\n").expect("an empty table");
+        assert_eq!(absent.llm, empty);
+        assert_eq!(present.llm, empty);
+    }
 
     /// WhatsApp plan W0c: the salt is gone, and a file written before still
     /// loads with its `session_salt_env` ignored.
@@ -2448,7 +2527,8 @@ mod tests {
             .llm
             .role(Role::Emitter)
             .unwrap();
-        assert_eq!(local.key().as_deref(), Some("local"));
+        let env = |name: &str| std::env::var(name).ok();
+        assert_eq!(local.key(&env).as_deref(), Some("local"));
         let remote = AppConfig::parse(
             "[llm]\nprovider = \"mistral\"\napi_key_env = \"NS_TEST_KEY_ENV_THAT_IS_UNSET\"",
         )
@@ -2456,7 +2536,7 @@ mod tests {
         .llm
         .role(Role::Emitter)
         .unwrap();
-        assert_eq!(remote.key(), None);
+        assert_eq!(remote.key(&env), None);
     }
 
     #[test]
@@ -2480,7 +2560,7 @@ mod tests {
     /// anyone copies.
     #[test]
     fn config_example_parses_and_resolves_every_role() {
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../config.example.toml");
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../config.example.toml");
         let text = std::fs::read_to_string(path).expect("config.example.toml");
         let cfg = AppConfig::parse(&text).expect("example parses");
         for t in cfg.llm.roles().expect("example resolves") {
@@ -2488,11 +2568,23 @@ mod tests {
         }
     }
 
+    /// One-process plan C4: the example's `[admin]` parses, and says the address the page has
+    /// without it, read whole or on its own.
+    #[test]
+    fn config_example_admin_section_is_the_default_address() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../config.example.toml");
+        let text = std::fs::read_to_string(path).expect("config.example.toml");
+        let cfg = AppConfig::parse(&text).expect("example parses");
+        assert!(text.contains("\n[admin]"), "the example has [admin]");
+        assert_eq!(cfg.admin.listen, DEFAULT_ADMIN_LISTEN);
+        assert_eq!(AdminSection::listen_of(&text), DEFAULT_ADMIN_LISTEN);
+    }
+
     /// DS-7: the example's `[datastore]` is commented out, so the test above
     /// never reads it. Uncommented, it must pass the datastore's own checks.
     #[test]
     fn config_example_datastore_section_checks_once_uncommented() {
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../config.example.toml");
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../config.example.toml");
         let text = std::fs::read_to_string(path).expect("config.example.toml");
         let section: String = text
             .lines()
@@ -2941,6 +3033,36 @@ mod tests {
     /// connections and no remote bind; each field parses on its own, and
     /// the token is read from the named variable, trimmed, blank meaning
     /// unset.
+    /// `[admin] listen` defaults to `127.0.0.1:7777`, the address `ns-app admin` always took, and
+    /// parses when given (one-process plan C2a).
+    #[test]
+    fn admin_listen_defaults_and_parses() {
+        let cfg = AppConfig::parse("").unwrap();
+        assert_eq!(cfg.admin, AdminSection::default());
+        assert_eq!(cfg.admin.listen, "127.0.0.1:7777");
+        let cfg = AppConfig::parse("[admin]\nlisten = \"127.0.0.1:7800\"\n").unwrap();
+        assert_eq!(cfg.admin.listen, "127.0.0.1:7800");
+    }
+
+    /// Serve reads the page's address before it knows whether the config loads: a key given is
+    /// read even when another section would not load, and a file that is not TOML, or has no such
+    /// key, gives the fallback (3d).
+    #[test]
+    fn admin_listen_of_reads_the_key_alone_and_falls_back() {
+        let given = "[admin]\nlisten = \"127.0.0.1:7801\"\n[llm]\nprovider = 5\n";
+        assert!(AppConfig::parse(given).is_err(), "the rest does not load");
+        assert_eq!(AdminSection::listen_of(given), "127.0.0.1:7801");
+        assert_eq!(
+            AdminSection::listen_of("[llm\nprovider = "),
+            DEFAULT_ADMIN_LISTEN
+        );
+        assert_eq!(AdminSection::listen_of("[serve]\n"), DEFAULT_ADMIN_LISTEN);
+        assert_eq!(
+            AdminSection::listen_of("[admin]\nlisten = 7\n"),
+            DEFAULT_ADMIN_LISTEN
+        );
+    }
+
     #[test]
     fn serve_section_defaults_and_parses() {
         let cfg = AppConfig::parse("").unwrap();
@@ -2970,12 +3092,13 @@ mod tests {
         // A variable no other test touches, so this cannot race one.
         let cfg =
             AppConfig::parse("[serve]\ntoken_env = \"NS_TEST_SERVE_TOKEN_2026_09_10\"\n").unwrap();
+        let env = |name: &str| std::env::var(name).ok();
         std::env::remove_var("NS_TEST_SERVE_TOKEN_2026_09_10");
-        assert_eq!(cfg.serve.token(), None);
+        assert_eq!(cfg.serve.token(&env), None);
         std::env::set_var("NS_TEST_SERVE_TOKEN_2026_09_10", "  ");
-        assert_eq!(cfg.serve.token(), None, "blank is unset");
+        assert_eq!(cfg.serve.token(&env), None, "blank is unset");
         std::env::set_var("NS_TEST_SERVE_TOKEN_2026_09_10", " s3cret ");
-        assert_eq!(cfg.serve.token().as_deref(), Some("s3cret"));
+        assert_eq!(cfg.serve.token(&env).as_deref(), Some("s3cret"));
         std::env::remove_var("NS_TEST_SERVE_TOKEN_2026_09_10");
     }
 

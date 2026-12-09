@@ -58,9 +58,9 @@ pub(crate) struct Sink {
 /// Phase 5, hazard H7) — and it is a guard rather than a method pair so that
 /// a connection task ending on any path, including a panic, still lets go.
 pub struct SinkHandle {
-    hub: Arc<Hub>,
-    session: SessionId,
-    id: u64,
+    pub(crate) hub: Arc<Hub>,
+    pub(crate) session: SessionId,
+    pub(crate) id: u64,
 }
 
 impl SinkHandle {
@@ -77,6 +77,9 @@ impl SinkHandle {
 
 impl Drop for SinkHandle {
     fn drop(&mut self) {
+        // The missed replies this window was given and did not report wait
+        // for the next one.
+        self.hub.release_claims(self.id);
         let mut map = self.hub.sinks();
         if let Some(holders) = map.get_mut(&self.session) {
             holders.retain(|s| s.id != self.id);
@@ -97,13 +100,26 @@ impl Hub {
     /// Joining, not taking over: the sinks already there keep their
     /// receivers, and so their windows. The caller drains the receiver and
     /// holds the [`SinkHandle`] for exactly as long as it can write.
+    ///
+    /// A session [released](Self::release_session) gets no sink: the
+    /// receiver handed back has already ended, so the window closes at once,
+    /// and the handle holds nothing.
     pub fn attach(&self, session: &SessionId) -> (SinkHandle, mpsc::Receiver<Arc<Outgoing>>) {
         let (tx, rx) = mpsc::channel(OUTBOUND_DEPTH);
         let id = self.next_sink_id();
-        self.sinks()
-            .entry(session.clone())
-            .or_default()
-            .push(Sink { id, tx });
+        let mut sinks = self.sinks();
+        // Under the sinks lock, as `release_session` records the session
+        // under it: an attach is wholly before a release or wholly after.
+        if self.is_released(session) {
+            // The only sender goes, so the receiver reports the end.
+            drop(tx);
+        } else {
+            sinks
+                .entry(session.clone())
+                .or_default()
+                .push(Sink { id, tx });
+        }
+        drop(sinks);
         (
             SinkHandle {
                 hub: self.me(),
@@ -112,6 +128,39 @@ impl Hub {
             },
             rx,
         )
+    }
+
+    /// How many sinks hold each of `sessions` now, in that order: 0 for one
+    /// nobody holds (page plan 3j). A sink is a chat window or socket, or a
+    /// platform's reply path (WhatsApp and Telegram keep one for an hour
+    /// after their customer last wrote); which of those a count means is
+    /// the reader's to tell by the session's channel. One lock, once.
+    pub fn holders(&self, sessions: &[SessionId]) -> Vec<usize> {
+        let sinks = self.sinks();
+        sessions
+            .iter()
+            .map(|session| sinks.get(session).map_or(0, Vec::len))
+            .collect()
+    }
+
+    /// Ends every window holding `session` and keeps any other from
+    /// attaching to it again, for a conversation its customer closed
+    /// (conversations plan 3e, Q13). Each sink is dropped, so each window's
+    /// receiver ends and its connection closes; from now on
+    /// [`attach`](Self::attach) gives the session no sink and
+    /// [`take_in`](Self::take_in) refuses it ([`TakeInError::Released`]).
+    /// A reply for it still goes to its log, and to no window. Returns how
+    /// many sinks were dropped.
+    ///
+    /// [`TakeInError::Released`]: crate::TakeInError::Released
+    pub fn release_session(&self, session: &SessionId) -> usize {
+        let mut sinks = self.sinks();
+        self.released().insert(session.clone());
+        let dropped = sinks.remove(session).unwrap_or_default();
+        drop(sinks);
+        // Dropped outside the lock: each is a sender, and what its window
+        // does when its receiver ends is that window's.
+        dropped.len()
     }
 }
 
@@ -220,6 +269,109 @@ mod tests {
         assert!(
             hub.sinks().get(&session).is_none(),
             "no holder, no entry at all"
+        );
+    }
+
+    /// K5b (Q13): releasing a session ends every window on it, and only on
+    /// it: another conversation of the same customer still hears its reply.
+    #[tokio::test]
+    async fn releasing_a_session_ends_its_windows_and_no_other() {
+        let hub = Hub::new();
+        let _open = hub.ingress();
+        let c1 = SessionId("acme/web/u1/c1".into());
+        let c2 = SessionId("acme/web/u1/c2".into());
+        let (_a, mut a) = hub.attach(&c1);
+        let (_b, mut b) = hub.attach(&c1);
+        let (_other, mut other) = hub.attach(&c2);
+
+        assert_eq!(hub.release_session(&c1), 2, "both windows on c1");
+        assert!(
+            matches!(a.try_recv(), Err(mpsc::error::TryRecvError::Disconnected)),
+            "the first window's sink ended"
+        );
+        assert!(
+            matches!(b.try_recv(), Err(mpsc::error::TryRecvError::Disconnected)),
+            "the second window's sink ended"
+        );
+        assert_eq!(deliver(&hub, &c1, Arc::new(Outgoing::text("late"))), 0);
+        assert_eq!(deliver(&hub, &c2, Arc::new(Outgoing::text("to c2"))), 1);
+        assert_eq!(
+            other
+                .try_recv()
+                .ok()
+                .map(|o| o.reply.text.clone())
+                .as_deref(),
+            Some("to c2")
+        );
+    }
+
+    /// K5b, hazard 5: a hello resolved before the close and attached after
+    /// it gets no sink: its receiver has already ended, and a reply on the
+    /// session reaches nobody.
+    #[tokio::test]
+    async fn a_window_attached_after_the_release_gets_no_sink() {
+        let hub = Hub::new();
+        let _open = hub.ingress();
+        let c1 = SessionId("acme/web/u1/c1".into());
+        assert_eq!(hub.release_session(&c1), 0, "nobody held it");
+
+        let (late, mut rx) = hub.attach(&c1);
+        assert_eq!(late.holders(), 0);
+        assert!(
+            matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Disconnected)),
+            "ended at once"
+        );
+        assert!(hub.sinks().get(&c1).is_none(), "no entry was made");
+        assert_eq!(deliver(&hub, &c1, Arc::new(Outgoing::text("late"))), 0);
+    }
+
+    /// Page plan 3j: the page's count of open windows is each session's
+    /// sinks now, in the order asked, 0 for one nobody holds; a window that
+    /// leaves is no longer counted.
+    #[tokio::test]
+    async fn holders_counts_each_session_s_sinks_in_the_order_asked() {
+        let hub = Hub::new();
+        let _open = hub.ingress();
+        let c1 = SessionId("acme/web/u1/c1".into());
+        let c2 = SessionId("acme/web/u1/c2".into());
+        let nobody = SessionId("acme/web/u2".into());
+        let (first, _a) = hub.attach(&c1);
+        let (_second, _b) = hub.attach(&c1);
+        let (_other, _c) = hub.attach(&c2);
+
+        assert_eq!(
+            hub.holders(&[nobody.clone(), c1.clone(), c2.clone()]),
+            [0, 2, 1]
+        );
+        drop(first);
+        assert_eq!(hub.holders(&[c1, c2, nobody]), [1, 1, 0]);
+        assert!(hub.holders(&[]).is_empty());
+    }
+
+    /// K5b, hazard 7: a window's handle dropped after its session was
+    /// released finds nothing to remove, and leaves the windows of another
+    /// session alone.
+    #[tokio::test]
+    async fn a_handle_dropped_after_the_release_finds_nothing() {
+        let hub = Hub::new();
+        let _open = hub.ingress();
+        let c1 = SessionId("acme/web/u1/c1".into());
+        let c2 = SessionId("acme/web/u1/c2".into());
+        let (released, _rx) = hub.attach(&c1);
+        let (kept, mut other) = hub.attach(&c2);
+        assert_eq!(hub.release_session(&c1), 1);
+
+        drop(released);
+        assert!(hub.sinks().get(&c1).is_none(), "nothing came back");
+        assert_eq!(kept.holders(), 1, "c2's window still holds it");
+        assert_eq!(deliver(&hub, &c2, Arc::new(Outgoing::text("still"))), 1);
+        assert_eq!(
+            other
+                .try_recv()
+                .ok()
+                .map(|o| o.reply.text.clone())
+                .as_deref(),
+            Some("still")
         );
     }
 }

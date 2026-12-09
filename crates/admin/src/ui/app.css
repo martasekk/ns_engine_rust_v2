@@ -47,6 +47,7 @@ body { background: var(--bg); color: var(--text); }
 #settings-app .msg { font-size: 13px; }
 #settings-app .msg.bad { color: var(--err); }
 #settings-app .msg.ok { color: var(--ok); }
+#settings-app .msg.warn { color: var(--warn); }
 #settings-app table { width: 100%; border-collapse: collapse; font-size: 14px; }
 #settings-app th, #settings-app td { text-align: left; padding: 8px 6px; border-bottom: 1px solid var(--line);
          vertical-align: top; }

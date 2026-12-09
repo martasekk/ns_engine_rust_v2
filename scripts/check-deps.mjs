@@ -25,6 +25,11 @@ const INFRASTRUCTURE = [
   "ns-datastore",
 ];
 const BINARIES = ["ns-app"];
+// The configuration layer beside the binary (docs/plans/2026-12-09-one-process.md, 3a, Q8). It is not
+// infrastructure: it may use the infrastructure crates, ns-engine and ns-evolution for their config types.
+const SETTINGS = "ns-settings";
+// The only library crates that may depend on ns-settings: ns-admin, the settings page (one-process plan, C1).
+const SETTINGS_USERS = ["ns-admin"];
 
 // Each rule: the packages it covers, a test for a forbidden dependency name, and the fix to print.
 const RULES = [
@@ -49,6 +54,12 @@ const RULES = [
     packages: INFRASTRUCTURE,
     forbidden: (dep) => ["ns-engine", "ns-evolution"].includes(dep),
     fix: "infrastructure implements ports from ns-core and must not depend on the application crates. Move the shared type into ns-core.",
+  },
+  {
+    packages: "every library crate",
+    forbidden: (dep) => dep === SETTINGS,
+    exempt: [SETTINGS, ...SETTINGS_USERS],
+    fix: "ns-settings is the configuration layer beside the binary: no library crate but ns-admin may depend on it. Pass the plain values the crate needs instead.",
   },
   {
     packages: "every library crate",
@@ -93,7 +104,9 @@ function runtimeDeps(pkg) {
 const failures = [];
 for (const rule of RULES) {
   const packages =
-    rule.packages === "every library crate" ? members.filter((m) => !BINARIES.includes(m)) : rule.packages;
+    rule.packages === "every library crate"
+      ? members.filter((m) => !BINARIES.includes(m) && !(rule.exempt ?? []).includes(m))
+      : rule.packages;
   for (const pkg of packages) {
     if (!members.includes(pkg)) {
       failures.push(`${pkg}: named in scripts/check-deps.mjs but not a workspace member. Update the rule.`);

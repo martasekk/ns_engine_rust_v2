@@ -37,7 +37,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use nschannel_hub::{Hub, SinkHandle};
-use nscore::{Inbox, InboxMessage, Sent, SessionId, Timestamp};
+use nscore::{Inbox, InboxFrom, InboxMessage, Sent, SessionId, Timestamp};
 use tokio::sync::Notify;
 
 use crate::http::{Request, Response};
@@ -67,7 +67,9 @@ pub struct PlatformEndpoint {
     pub(crate) inbox: Arc<dyn Inbox>,
     /// One entry per conversation with a reply path open.
     open: Mutex<HashMap<SessionId, ReplyPath>>,
-    /// The wakeup of each bot's pump, made by `start`.
+    /// The wakeup of each bot's pump, made by `start`, and the pump's
+    /// identity: `stop` takes it out, and so does the pump when it ends, if
+    /// the entry is still its own.
     pub(crate) pumps: Mutex<HashMap<String, Arc<Notify>>>,
     /// Set once `start` has started the daily trim, so it runs once.
     pub(crate) trimming: AtomicBool,
@@ -428,13 +430,16 @@ pub(crate) async fn delivery(serve: &Arc<Serve>, request: &Request, peer: Socket
     let batch: Vec<InboxMessage> = arrivals
         .iter()
         .map(|a| InboxMessage {
-            platform: endpoint.name().to_string(),
             bot: a.bot.clone(),
             message_id: a.message_id.clone(),
-            customer: a.reply_to.user.clone(),
-            phone: a.reply_to.phone.clone(),
-            business: a.reply_to.from.clone(),
+            from: InboxFrom::Platform {
+                platform: endpoint.name().to_string(),
+                customer: a.reply_to.user.clone(),
+                phone: a.reply_to.phone.clone(),
+                business: a.reply_to.from.clone(),
+            },
             text: a.text.clone(),
+            answer: None,
             at: a.at,
         })
         .collect();

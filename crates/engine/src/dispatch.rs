@@ -18,6 +18,13 @@
 //!    across all sessions. `1` is the CLI's serial behaviour; more overlaps
 //!    the *waiting* of several conversations under the one request budget,
 //!    never the requests themselves.
+//! 3. **One running turn per customer** (plan
+//!    `docs/plans/2026-12-09-conversations.md`, 3f, Q15). A verified web
+//!    customer may have several conversations with one bot, each its own
+//!    session; a turn of any of them first takes its owner's permit
+//!    ([`SessionId::web_owner`]), so one customer holds at most one of the
+//!    bot's worker slots and their other conversations wait in their
+//!    mailboxes. Every other session is untouched.
 //!
 //! Timers split as findings §2.5 says: a session quiet for `idle_after` lets
 //! its task go — the mailbox is recreated on its next message — and the whole
@@ -41,7 +48,17 @@ use crate::turn::{Engine, EngineError};
 /// How many messages a session's mailbox holds before the dispatcher — and
 /// with it the channel — waits for that session to catch up. Backpressure,
 /// never a drop: the `WithDesktop` rule.
-const MAILBOX_DEPTH: usize = 16;
+///
+/// While one mailbox is full the dispatcher reads nothing else, so every
+/// session of the bot waits. Keep it at least the inbox's per-session cap,
+/// `UNFINISHED_CAP` in `channel-hub/src/inbox.rs` (32, the message in flight
+/// included), so a session the inbox lets in never fills its mailbox. This
+/// crate cannot see that constant; `tests/dispatch_stop.rs`
+/// (`a_session_at_the_inbox_cap_does_not_stall_another`) names the number.
+// shortcut: platform rows (WhatsApp, Telegram) have no per-session cap, so a
+// chat with more than 32 waiting still stalls its bot until it drains; upgrade
+// when the platform webhook stores through `receive_capped`.
+const MAILBOX_DEPTH: usize = 32;
 
 /// What a dispatcher does with a turn that failed (the archived runtime
 /// plan of 13 Sep 2026, Phase 2, T2.1).
@@ -103,6 +120,10 @@ impl TurnFailure {
 ///
 /// # The acquisition order is the safety property
 ///
+/// A turn of a web customer takes its owner's permit before either (see
+/// [`OwnerPermits`]); nothing holding a bot or shard permit ever waits for
+/// an owner's, so that adds no cycle. Then:
+///
 /// A turn takes its bot's permit **first** and the shard's **second**,
 /// never the other way round. That order is total, so the wait-for graph has
 /// no cycle: a task may hold a bot permit while waiting for a shard
@@ -135,6 +156,79 @@ impl ShardSlots {
     }
 }
 
+/// One running turn per web customer per bot (plan
+/// `docs/plans/2026-12-09-conversations.md`, 3f, Q15): a semaphore of one
+/// permit per owner ([`SessionId::web_owner`]), made when a turn of that
+/// owner first asks and removed when the last guard for it goes.
+///
+/// The map's lock is a `std` mutex held only for a lookup or a removal,
+/// never across an `.await`.
+#[derive(Default)]
+struct OwnerPermits(std::sync::Mutex<HashMap<SessionId, Arc<Semaphore>>>);
+
+impl OwnerPermits {
+    /// Waits for the owner's permit of a turn of `session`. `None` at once
+    /// for a session with no web owner: shared, WhatsApp, Telegram, the
+    /// terminal and the test chat are not limited here.
+    async fn acquire(&self, session: &SessionId) -> Option<OwnerPermit<'_>> {
+        let owner = session.web_owner()?;
+        let semaphore = self
+            .lock()
+            .entry(owner.clone())
+            .or_insert_with(|| Arc::new(Semaphore::new(1)))
+            .clone();
+        // The guard exists before the wait, so a turn cancelled while
+        // waiting still takes its entry out of the map on the way.
+        let mut held = OwnerPermit {
+            permits: self,
+            owner,
+            semaphore,
+            acquired: false,
+        };
+        // Never closed, so this is always `Ok`; were it not, the turn would
+        // run unlimited rather than never.
+        held.acquired = held.semaphore.acquire().await.map(|p| p.forget()).is_ok();
+        Some(held)
+    }
+
+    /// The map, recovered from a poisoned lock: every change to it is one
+    /// statement, so a panic elsewhere cannot leave it half made.
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<SessionId, Arc<Semaphore>>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// A turn's claim on its owner's permit: held once `acquire` returned,
+/// waited for before. Dropping it, on any path, gives the permit back and
+/// removes the owner's entry when no other turn holds or waits for it.
+struct OwnerPermit<'a> {
+    permits: &'a OwnerPermits,
+    owner: SessionId,
+    semaphore: Arc<Semaphore>,
+    acquired: bool,
+}
+
+impl Drop for OwnerPermit<'_> {
+    fn drop(&mut self) {
+        if self.acquired {
+            self.semaphore.add_permits(1);
+        }
+        let mut map = self.permits.lock();
+        // Every clone of the semaphore is made under this lock, so the count
+        // is exact here: 2 is the map's and this guard's, and no other turn
+        // of the owner holds the permit or waits for it.
+        let idle = Arc::strong_count(&self.semaphore) == 2
+            && map
+                .get(&self.owner)
+                .is_some_and(|s| Arc::ptr_eq(s, &self.semaphore));
+        if idle {
+            map.remove(&self.owner);
+        }
+    }
+}
+
 /// Reads one channel and runs its sessions, each on its own task.
 pub struct Dispatcher {
     shared: Arc<Shared>,
@@ -160,6 +254,8 @@ struct Shared {
     /// process. `None` for every caller that has not asked for one, and that
     /// is today's behaviour exactly: `slots` is then the only bound.
     shard: Option<ShardSlots>,
+    /// One permit per web customer with a turn running or waiting.
+    owners: OwnerPermits,
     /// Turns completed since the consolidator last ran: the session tasks
     /// count, the dispatcher resets.
     turns_since_pass: AtomicU32,
@@ -226,8 +322,10 @@ enum Next {
 
 type TaskResult = Result<Stopped, JoinError>;
 
-/// Which of the dispatcher's two waits woke it.
+/// Which of the dispatcher's waits woke it.
 enum Woke {
+    /// The caller's stop signal ([`Dispatcher::run_until`]).
+    Stop,
     Task(Option<TaskResult>),
     Channel(Result<Next, EngineError>),
 }
@@ -256,6 +354,7 @@ impl Dispatcher {
                 channel,
                 slots: Semaphore::new(n_slots),
                 shard: None,
+                owners: OwnerPermits::default(),
                 turns_since_pass: AtomicU32::new(0),
                 idle_after,
                 policy,
@@ -284,22 +383,81 @@ impl Dispatcher {
     /// What a turn that fails costs is the dispatcher's [`TurnFailure`]
     /// policy: under `Fatal` the process, as it was when the loop ran the
     /// turn itself; under `Isolate` usually just that session.
-    pub async fn run(mut self) -> Result<(), EngineError> {
+    ///
+    /// [`Dispatcher::run_until`] with a stop that never fires.
+    pub async fn run(self) -> Result<(), EngineError> {
+        self.run_until(std::future::pending()).await
+    }
+
+    /// As [`Dispatcher::run`], but also ends when `stop` completes, so a
+    /// successor dispatcher can take over the same channel (plan
+    /// `docs/plans/2026-12-09-one-process.md`, 3b, B1).
+    ///
+    /// # Contract
+    ///
+    /// - **Nothing is taken after the stop.** `stop` is polled before the
+    ///   channel on every pass of the loop, so once it has completed no
+    ///   further `recv` can win. A stop that completed before this future was
+    ///   first polled, or between two receives, is seen on the next pass: the
+    ///   stop is a future, not a notification, so it cannot be missed. Build it
+    ///   from something that stays complete, e.g. `async { let _ = rx.await; }`
+    ///   on a `oneshot::Receiver` (whose sender being dropped is then a stop
+    ///   too) or a `watch` wait.
+    /// - **Nothing taken is lost.** On the stop the pending `recv` is dropped
+    ///   and the dispatcher takes the same path as a closed channel: every
+    ///   message already received is in a session's mailbox or in the
+    ///   hand-back queue, every mailbox closes, every turn in flight and every
+    ///   message already in a mailbox runs to the end, in session order, and
+    ///   only then does this return `Ok`.
+    /// - **Not prompt while busy.** The stop is not polled while a message is
+    ///   being handed to a full mailbox or while an evolution pass runs inside
+    ///   the loop; it is seen as soon as that finishes. A drain lasts as long
+    ///   as the longest turn left to run.
+    /// - **The channel's `recv` must be cancel-safe.** Dropping it must leave
+    ///   any message it had not yet returned in the channel. The hub's
+    ///   `BotChannel::recv` (an mpsc `recv` behind a `tokio::sync::Mutex`) is;
+    ///   `CliChannel`'s (`read_line`) is not, and must only be stopped by
+    ///   closing it.
+    /// - **Handing the channel on.** The dispatcher holds the channel as an
+    ///   `Arc<dyn Channel>`: the caller keeps a clone and gives it to the
+    ///   successor. Start the successor only after this has returned, so a
+    ///   session never has turns in two dispatchers at once and the messages
+    ///   left in the channel reach it in order.
+    ///
+    /// A failure that ends the run under the [`TurnFailure`] policy is `Err`,
+    /// before or after the stop, exactly as from `run`.
+    pub async fn run_until<S>(mut self, stop: S) -> Result<(), EngineError>
+    where
+        S: Future<Output = ()>,
+    {
+        let mut stop = std::pin::pin!(stop);
         let channel = self.shared.channel.clone();
         // One `recv` at a time, and never dropped half-way: `CliChannel`'s is
         // a `read_line`, and a timeout or a task stopping first must not lose
         // the bytes it has already taken. The future is created once, polled
         // through `&mut` by whatever waits on it, and replaced only after it
-        // has completed.
+        // has completed. The one exception is the caller's stop, which drops
+        // it unfinished; hence `run_until`'s cancel-safety requirement.
         let mut recv = channel.recv();
         loop {
             self.deliver_pending().await?;
             let woke = tokio::select! {
                 biased;
+                // First, so a stop that is ready always wins over a message
+                // that is ready: nothing is taken after it. Polled again only
+                // while pending; on completion the loop returns.
+                () = &mut stop => Woke::Stop,
                 stopped = self.tasks.join_next(), if !self.tasks.is_empty() => Woke::Task(stopped),
                 next = wait(&mut recv, self.shared.idle_after) => Woke::Channel(next),
             };
             match woke {
+                // `recv` is dropped here, unfinished, before the drain: no
+                // message is taken, and a channel whose `recv` holds a lock
+                // (the hub's) is free for a successor the moment this returns.
+                Woke::Stop => {
+                    drop(recv);
+                    return self.close().await;
+                }
                 Woke::Task(None) => {}
                 Woke::Task(Some(result)) => {
                     let stopped = self.reap(result)?;
@@ -448,14 +606,17 @@ impl Dispatcher {
         let Ok(_all_slots) = self.shared.slots.try_acquire_many(self.n_slots as u32) else {
             return;
         };
-        let parts = self.shared.engine.parts();
-        if let Err(e) = parts.consolidator.run(&*parts.memory).await {
+        // The store itself, not `parts.memory`: that is the per-turn view
+        // which mixes a conversation's facts with its customer's (review M2).
+        let engine = &self.shared.engine;
+        if let Err(e) = engine.parts().consolidator.run(engine.store()).await {
             eprintln!("evolution pass failed: {e}");
         }
         self.shared.turns_since_pass.store(0, Ordering::SeqCst);
     }
 
-    /// The channel closed. Every mailbox closes with it; each task finishes
+    /// The channel closed, or the caller asked the dispatcher to stop
+    /// ([`Dispatcher::run_until`]). Every mailbox closes with it; each task finishes
     /// what it holds and stops. A task that was stopping on idle at that
     /// moment may hand a message back, and that one still gets its turn.
     async fn close(mut self) -> Result<(), EngineError> {
@@ -637,6 +798,9 @@ async fn session_turns(
         };
         match next {
             Next::Message(incoming) => {
+                // Before the bot permit, never after: a turn waiting here
+                // holds nothing another turn could be waiting for.
+                let owner_permit = shared.owners.acquire(session).await;
                 let permit = shared
                     .slots
                     .acquire()
@@ -657,10 +821,14 @@ async fn session_turns(
                 // can never see every slot free and this turn uncounted.
                 shared.turns_since_pass.fetch_add(1, Ordering::SeqCst);
                 // Released in the reverse of the order they were taken, and
-                // both before the reply goes out: a send that blocks holds
-                // up neither this bot's slots nor the shard's.
+                // all before the reply goes out: a send that blocks holds
+                // up neither this bot's slots nor the shard's, nor the
+                // customer's other conversations. On every early return
+                // above (a failed turn, a panic, a cancelled task) the
+                // guards drop the same way.
                 drop(shard_permit);
                 drop(permit);
+                drop(owner_permit);
                 if let Err(e) = shared
                     .channel
                     .send_reply(session, &reply, engine.labels())
@@ -675,5 +843,101 @@ async fn session_turns(
             // hands back whatever is left in the mailbox.
             Next::Closed | Next::Idle => return None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every wait here is bounded by this, never a sleep.
+    const DEADLINE: Duration = Duration::from_secs(5);
+
+    fn sid(s: &str) -> SessionId {
+        SessionId(s.into())
+    }
+
+    /// How many clones of the owner's semaphore exist, `0` when it has no
+    /// entry: the map's, plus one per guard holding or waiting.
+    fn claims(owners: &OwnerPermits, owner: &str) -> usize {
+        owners.lock().get(&sid(owner)).map_or(0, Arc::strong_count)
+    }
+
+    /// Waits until the owner's semaphore has `n` clones.
+    async fn wait_claims(owners: &OwnerPermits, owner: &str, n: usize) {
+        tokio::time::timeout(DEADLINE, async {
+            while claims(owners, owner) != n {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the claims reached the count in time");
+    }
+
+    /// A turn holding its owner's permit is cancelled mid-turn (its task
+    /// aborted): the permit comes back, so the customer's other
+    /// conversation, waiting for it, runs; and once that one is done the
+    /// owner's entry is gone.
+    #[tokio::test]
+    async fn a_cancelled_turn_gives_its_owner_permit_back() {
+        let owners = Arc::new(OwnerPermits::default());
+        let (held_tx, held_rx) = tokio::sync::oneshot::channel();
+        let holder = tokio::spawn({
+            let owners = owners.clone();
+            async move {
+                let _permit = owners.acquire(&sid("acme/web/u1")).await;
+                let _ = held_tx.send(());
+                std::future::pending::<()>().await;
+            }
+        });
+        tokio::time::timeout(DEADLINE, held_rx)
+            .await
+            .expect("the first turn took the permit in time")
+            .expect("the holder signals");
+        let waiter = tokio::spawn({
+            let owners = owners.clone();
+            async move {
+                assert!(owners.acquire(&sid("acme/web/u1/c2")).await.is_some());
+            }
+        });
+        // The map's, the holder's and the waiter's.
+        wait_claims(&owners, "acme/web/u1", 3).await;
+        assert!(!waiter.is_finished(), "the waiter ran beside the holder");
+
+        holder.abort();
+        tokio::time::timeout(DEADLINE, waiter)
+            .await
+            .expect("the cancelled turn gave the permit back")
+            .expect("no panic");
+        assert_eq!(claims(&owners, "acme/web/u1"), 0, "the entry is gone");
+    }
+
+    /// A turn cancelled while it waits for its owner's permit leaves
+    /// nothing behind: when the holder is done the entry is gone, and the
+    /// next turn of the owner gets the permit at once.
+    #[tokio::test]
+    async fn a_turn_cancelled_while_waiting_leaves_no_owner_permit_behind() {
+        let owners = Arc::new(OwnerPermits::default());
+        let holder = owners.acquire(&sid("acme/web/u1")).await;
+        let waiter = tokio::spawn({
+            let owners = owners.clone();
+            async move {
+                let _permit = owners.acquire(&sid("acme/web/u1/c2")).await;
+            }
+        });
+        wait_claims(&owners, "acme/web/u1", 3).await;
+        waiter.abort();
+        assert!(
+            waiter.await.is_err_and(|e| e.is_cancelled()),
+            "the waiter was cancelled, not run"
+        );
+        assert_eq!(claims(&owners, "acme/web/u1"), 2, "the holder's alone");
+
+        drop(holder);
+        assert_eq!(claims(&owners, "acme/web/u1"), 0, "the entry is gone");
+        let next = tokio::time::timeout(DEADLINE, owners.acquire(&sid("acme/web/u1/c3")))
+            .await
+            .expect("the permit is free");
+        assert!(next.is_some());
     }
 }

@@ -10,7 +10,7 @@
 
 use crate::bots::BotConfig;
 use crate::config::{AppConfig, AuthMode, Role, RoleTarget, ServeSection};
-use crate::env_override;
+use crate::{env_override, env_value};
 use nscore::{Channel, HarnessBuilder, SessionId, Tool};
 use nsengine::store::NoopConsolidator;
 use nsengine::turn::{Engine, EngineConfig};
@@ -18,6 +18,15 @@ use nsidentity::{Hello, Hs256Verifier, IdentityResolver, SharedTokenResolver, Si
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::sync::Arc;
+
+// One-process plan A4: what the files want of the webhooks is decided in `ns-settings`; these
+// keep the paths serve, the watch and the tests have always used.
+#[cfg(test)]
+pub(crate) use nssettings::wanted::whatsapp_account;
+pub(crate) use nssettings::wanted::{
+    platforms_on_reload, telegram_wanted, whatsapp_key_names, whatsapp_wanted, Reload, Reloads,
+    TelegramClosed, TelegramWanted, Wanted, WhyClosed,
+};
 
 pub(crate) type RulesHandle = Arc<nsengine::arc_swap::ArcSwap<nscore::LearnedRules>>;
 
@@ -38,7 +47,22 @@ pub(crate) enum Mode {
         channel: Arc<dyn Channel>,
         addr: SocketAddr,
         store: Arc<dyn nscore::MemoryStore>,
+        /// Where this bot's model keys are read (page plan 3d): its own key variables through
+        /// `.env` as it is now, the shared ones from the environment as at start
+        /// ([`crate::env::own_keys`]). The terminal reads the environment.
+        keys: crate::env::Keys,
     },
+}
+
+impl Mode {
+    /// Where a build in this mode reads its model keys: the terminal's is the process
+    /// environment, as it always was; serve's is the lookup it carries.
+    pub(crate) fn keys(&self) -> crate::env::Keys {
+        match self {
+            Mode::Cli { .. } => Arc::new(env_value),
+            Mode::Serve { keys, .. } => keys.clone(),
+        }
+    }
 }
 
 /// A startup the bot refused, with the text `main` used to print before
@@ -91,6 +115,20 @@ pub(crate) enum StartupError {
     SharedAuthOffLoopback {
         listen: String,
     },
+    /// One-process plan B3 (Q18): the same rule for `[http] listen` with
+    /// `[http] allow_remote` set, refused at the bind, whether or not a web bot
+    /// exists yet: one added later would otherwise put the shared token on a
+    /// socket other machines can reach.
+    SharedAuthOffLoopbackHttp {
+        listen: String,
+    },
+    /// One-process plan B3: `[serve] auth` changed while the process runs.
+    /// The loopback rule the listeners checked at bind is the running mode's,
+    /// so the resolver is not swapped to another mode; that takes a restart.
+    AuthModeChanged {
+        running: AuthMode,
+        wanted: AuthMode,
+    },
     /// Plan B9: one shared token cannot tell two bots apart, so more than
     /// one web bot under `auth = "shared"` could only ever route every client
     /// to whichever bot the token was said to stand for. Refused at startup
@@ -103,6 +141,15 @@ pub(crate) enum StartupError {
     /// Assembly is a gate: a missing slot, a duplicated one, two tools
     /// claiming one name.
     Harness(String),
+    /// What `ns-settings` refused (a platform decision, A4), printed as it prints it: the same
+    /// text `Config` printed for the same case before the move.
+    Settings(nssettings::SettingsError),
+}
+
+impl From<nssettings::SettingsError> for StartupError {
+    fn from(e: nssettings::SettingsError) -> Self {
+        Self::Settings(e)
+    }
 }
 
 impl StartupError {
@@ -150,6 +197,21 @@ impl std::fmt::Display for StartupError {
                  everyone proves nothing, so it is loopback only — set auth = \"jwt\" to serve \
                  an address other machines can reach."
             ),
+            Self::SharedAuthOffLoopbackHttp { listen } => write!(
+                f,
+                "refusing to serve [http] listen = {listen:?} with [serve] auth = \"shared\" \
+                 and [http] allow_remote = true: one token for everyone proves nothing, so it \
+                 is loopback only, even before any bot has web = true - set auth = \"jwt\" to \
+                 serve an address other machines can reach."
+            ),
+            Self::AuthModeChanged { running, wanted } => write!(
+                f,
+                "[serve] auth changed from {:?} to {:?} while serve runs: the listeners were \
+                 bound for {:?}, so the new mode takes a restart.",
+                auth_name(*running),
+                auth_name(*wanted),
+                auth_name(*running)
+            ),
             Self::SharedAuthManyBots { bots } => write!(
                 f,
                 "{} web bots are configured ({}) with [serve] auth = \"shared\": one token for \
@@ -160,11 +222,20 @@ impl std::fmt::Display for StartupError {
             ),
             Self::Serve(e) => write!(f, "serve: {e}"),
             Self::Harness(e) => write!(f, "ns-harness: cannot assemble the harness: {e}"),
+            Self::Settings(e) => write!(f, "{e}"),
         }
     }
 }
 
 impl std::error::Error for StartupError {}
+
+/// `[serve] auth` as config.toml spells it.
+fn auth_name(mode: AuthMode) -> &'static str {
+    match mode {
+        AuthMode::Shared => "shared",
+        AuthMode::Jwt => "jwt",
+    }
+}
 
 /// The resolver the listener decides identity with, for every bot this
 /// process serves (plan A6; S3: one key set).
@@ -176,8 +247,22 @@ impl std::error::Error for StartupError {}
 /// that names one bot, so it serves exactly one web bot and refuses more,
 /// naming them. With no web bot at all, in either mode, the verifier refuses
 /// every token and no key is read: WhatsApp is the only way in.
+///
+/// The process environment's keys; `serve` itself goes through
+/// [`serve_resolver_with`] by way of `serve::auth::ServeAuth`.
+#[cfg(test)]
 pub(crate) fn serve_resolver(
     set: &[BotConfig],
+) -> Result<Arc<dyn IdentityResolver<Hello>>, StartupError> {
+    serve_resolver_with(set, &env_value)
+}
+
+/// [`serve_resolver`], with the serve token and the signing keys read through
+/// `lookup` (one-process plan B3): the start and every later swap of the
+/// swappable resolver make it the same way, with the same refusals.
+pub(crate) fn serve_resolver_with(
+    set: &[BotConfig],
+    lookup: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Arc<dyn IdentityResolver<Hello>>, StartupError> {
     let Some(first) = set.first() else {
         // `serve` refuses an empty set before it reaches this.
@@ -193,7 +278,7 @@ pub(crate) fn serve_resolver(
             bots: web.iter().map(|t| t.id.clone()).collect(),
         }),
         AuthMode::Shared => {
-            let Some(token) = cfg.serve.token() else {
+            let Some(token) = cfg.serve.token(lookup) else {
                 return Err(StartupError::MissingServeToken {
                     env: cfg.serve.token_env.clone(),
                 });
@@ -210,7 +295,7 @@ pub(crate) fn serve_resolver(
                 .join(", ");
             let bots: BTreeSet<String> = web.iter().map(|t| t.id.clone()).collect();
             Ok(Arc::new(Hs256Verifier::new(
-                signing_keys(cfg, &names)?,
+                signing_keys_with(cfg, &names, lookup)?,
                 bots,
             )))
         }
@@ -220,6 +305,15 @@ pub(crate) fn serve_resolver(
 /// The signing material of the one shared `[auth]`, or the refusal that
 /// names what is missing and the bots (`bots`) that needed it.
 pub(crate) fn signing_keys(cfg: &AppConfig, bots: &str) -> Result<SigningKeys, StartupError> {
+    signing_keys_with(cfg, bots, &env_value)
+}
+
+/// [`signing_keys`], with each key read through `lookup`.
+fn signing_keys_with(
+    cfg: &AppConfig,
+    bots: &str,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<SigningKeys, StartupError> {
     if cfg.auth.signing_key_envs.is_empty() {
         return Err(StartupError::MissingSigningKeys {
             bots: bots.to_string(),
@@ -228,7 +322,7 @@ pub(crate) fn signing_keys(cfg: &AppConfig, bots: &str) -> Result<SigningKeys, S
     }
     let keys = cfg
         .auth
-        .signing_keys()
+        .signing_keys(lookup)
         .map_err(|env| StartupError::MissingSigningKeys {
             bots: bots.to_string(),
             env,
@@ -323,457 +417,6 @@ pub(crate) fn whatsapp_endpoint(
     )
 }
 
-/// What `config.toml` and the keys want of the WhatsApp webhook (WhatsApp plan W3): the start
-/// and a reload both ask [`whatsapp_wanted`], so they cannot disagree. Deliberately not `Debug`:
-/// the account holds both secrets.
-pub(crate) enum Wanted {
-    Open(WhatsAppOpen),
-    Closed { why: WhyClosed },
-}
-
-/// An account ready to answer: what the adapter is built from.
-pub(crate) struct WhatsAppOpen {
-    pub(crate) account: nschannel_http::whatsapp::Account,
-    /// The numbers routed, each to a bot this process runs.
-    pub(crate) numbers: Vec<nschannel_http::whatsapp::Number>,
-    /// Numbers whose bot this process does not run (Q4): refused until a restart.
-    pub(crate) left_out: Vec<nschannel_http::whatsapp::Number>,
-    pub(crate) verify_token: String,
-    pub(crate) graph_version: String,
-}
-
-impl WhatsAppOpen {
-    /// The adapter for these numbers and keys.
-    pub(crate) fn adapter(self) -> nschannel_http::whatsapp::WhatsApp {
-        nschannel_http::whatsapp::WhatsApp::new(self.account, self.numbers, self.verify_token)
-            .with_graph_version(self.graph_version)
-    }
-}
-
-/// Why the WhatsApp webhook is closed. The texts are the ones serve printed before W3.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum WhyClosed {
-    /// No bot lists a number. At start this is no WhatsApp at all, not a closed webhook; on a
-    /// reload it is the last number taken away (N9).
-    NoNumber,
-    /// `[whatsapp]` names a variable for a secret that is unset. `bot` is the first bot with a
-    /// number, as the message always named one.
-    SecretUnset { bot: String, env: String },
-    /// `[http] listen` is empty.
-    NoListen,
-    /// `[http] whatsapp_verify_token_env` names no variable.
-    NoVerifyName,
-    /// The verification variable is named and unset.
-    VerifyUnset { env: String },
-}
-
-impl std::fmt::Display for WhyClosed {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::NoNumber => write!(f, "no bot lists a WhatsApp number"),
-            Self::SecretUnset { bot, env } => write!(
-                f,
-                "bot {bot:?} answers WhatsApp but [whatsapp] names {env}, which is unset: an \
-                 account whose secrets are missing would refuse every delivery Meta sent it"
-            ),
-            Self::NoListen => write!(
-                f,
-                "[http] listen is empty, so a platform has nowhere to deliver to"
-            ),
-            Self::NoVerifyName => write!(
-                f,
-                "[http] whatsapp_verify_token_env names no variable, and Meta does not deliver \
-                 to an endpoint that cannot answer its verification"
-            ),
-            Self::VerifyUnset { env } => write!(
-                f,
-                "[http] whatsapp_verify_token_env names {env}, which is unset"
-            ),
-        }
-    }
-}
-
-/// What the WhatsApp webhook should be, from a loaded bot set, `[http]`, the bots this process
-/// runs and the keys as `lookup` gives them.
-///
-/// An `Err` is a file that is wrong (a number claimed twice, numbers with no `[whatsapp]`): the
-/// start refuses it and a reload keeps what it has. An account not finished yet is
-/// [`Wanted::Closed`], with the reason.
-pub(crate) fn whatsapp_wanted(
-    set: &[BotConfig],
-    http: &crate::config::HttpSection,
-    running: &[String],
-    lookup: &dyn Fn(&str) -> Option<String>,
-) -> Result<Wanted, StartupError> {
-    let closed = |why: WhyClosed| Ok(Wanted::Closed { why });
-    let Some((account, numbers)) = whatsapp_account(set, lookup)? else {
-        return closed(WhyClosed::NoNumber);
-    };
-    let account = match account {
-        Ok(account) => account,
-        Err(why) => return closed(why),
-    };
-    let graph_version = set
-        .first()
-        .and_then(|t| t.app.whatsapp.as_ref())
-        .map(|w| w.graph_version.clone())
-        .unwrap_or_else(crate::config::default_graph_version);
-    if !http.enabled() {
-        return closed(WhyClosed::NoListen);
-    }
-    let verify_env = http.whatsapp_verify_token_env.trim();
-    if verify_env.is_empty() {
-        return closed(WhyClosed::NoVerifyName);
-    }
-    let Some(verify_token) = lookup(verify_env)
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
-    else {
-        return closed(WhyClosed::VerifyUnset {
-            env: verify_env.to_string(),
-        });
-    };
-    let routes = nschannel_http::whatsapp::routes(numbers, running);
-    Ok(Wanted::Open(WhatsAppOpen {
-        account,
-        numbers: routes.kept,
-        left_out: routes.left_out,
-        verify_token,
-        graph_version,
-    }))
-}
-
-/// What a reload does with a platform's webhook: WhatsApp's by default, Telegram's as
-/// `Reload<TelegramWanted>`.
-pub(crate) enum Reload<W = Wanted> {
-    /// Open, replace or close as the files now say.
-    Apply(W),
-    /// The files do not load: keep what serve has, and say why once (hazard 4c.4).
-    Keep { why: String },
-}
-
-/// The WhatsApp webhook as `config_text` (`config.toml` as it is now) and the keys want it, for a
-/// process that runs the bots in `running` (WhatsApp plan W3; W4 calls it on a file change).
-///
-/// A config that does not load is not applied. One exception (N9): a file refused only because
-/// `[whatsapp]` has no number left closes the webhook, since the owner took the number away.
-#[cfg(test)] // serve reads both platforms at once, through `platforms_on_reload`
-pub(crate) fn whatsapp_on_reload(
-    config_text: &str,
-    root: &std::path::Path,
-    running: &[String],
-    lookup: &dyn Fn(&str) -> Option<String>,
-) -> Reload {
-    platforms_on_reload(config_text, root, running, lookup).whatsapp
-}
-
-/// The account (or why it is not ready) and the numbers, each with the bot that lists it.
-type WhatsAppSetup = (
-    Result<nschannel_http::whatsapp::Account, WhyClosed>,
-    Vec<nschannel_http::whatsapp::Number>,
-);
-
-/// The deployment's one WhatsApp account, from the shared `[whatsapp]` secrets
-/// (`set[0]`'s copy: every bot parses the same config.toml), and each number a
-/// bot lists, routed to that bot. `None` when no bot lists a number. The account is `Err` with
-/// the reason when a secret it needs is unset; the numbers are checked either way.
-fn whatsapp_account(
-    set: &[BotConfig],
-    lookup: &dyn Fn(&str) -> Option<String>,
-) -> Result<Option<WhatsAppSetup>, StartupError> {
-    let Some(first) = set.iter().find(|t| !t.whatsapp_numbers.is_empty()) else {
-        return Ok(None);
-    };
-    let Some(cfg) = set.first().and_then(|t| t.app.whatsapp.as_ref()) else {
-        return Err(StartupError::Config(format!(
-            "bot {:?} lists whatsapp_numbers but there is no [whatsapp] section to take the \
-             account's secrets from",
-            first.id
-        )));
-    };
-    let mut numbers: Vec<nschannel_http::whatsapp::Number> = Vec::new();
-    for bot in set {
-        for number in &bot.whatsapp_numbers {
-            // Two bots on one business number would each receive the other's
-            // customers. `load_bots` refuses it already; refused here too, with
-            // both named, so no set reaches the adapter with it.
-            if let Some(other) = numbers.iter().find(|n| &n.phone_number_id == number) {
-                return Err(StartupError::Config(format!(
-                    "bots {:?} and {:?} both claim WhatsApp number {number}: a delivery for it \
-                     could only be given to one of them",
-                    other.bot, bot.id
-                )));
-            }
-            numbers.push(nschannel_http::whatsapp::Number {
-                phone_number_id: number.clone(),
-                bot: bot.id.clone(),
-            });
-        }
-    }
-    let secret = |env: &str| -> Result<String, WhyClosed> {
-        lookup(env)
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-            .ok_or_else(|| WhyClosed::SecretUnset {
-                bot: first.id.clone(),
-                env: env.to_string(),
-            })
-    };
-    let account = (|| {
-        Ok(nschannel_http::whatsapp::Account {
-            access_token: secret(&cfg.access_token_env)?,
-            app_secret: secret(&cfg.app_secret_env)?,
-        })
-    })();
-    Ok(Some((account, numbers)))
-}
-
-/// What `config.toml` and the keys want of the Telegram webhook (Telegram plan T3): the start
-/// and a reload both ask [`telegram_wanted`]. Deliberately not `Debug`: it holds the tokens.
-pub(crate) enum TelegramWanted {
-    Open(TelegramOpen),
-    Closed { why: TelegramClosed },
-}
-
-/// The Telegram bots ready to answer, and where Telegram is to deliver.
-pub(crate) struct TelegramOpen {
-    /// Every running bot whose token is set.
-    pub(crate) bots: Vec<nschannel_http::telegram::TelegramBot>,
-    /// Running bots that name a variable which is unset: `(bot, variable)`. Not answered until
-    /// it is set.
-    pub(crate) unset: Vec<(String, String)>,
-    /// Bots that name a token but that this process does not run (as WhatsApp's Q4): left out
-    /// until a restart.
-    pub(crate) left_out: Vec<String>,
-    /// `<public_url>/hooks/telegram`.
-    pub(crate) webhook_url: String,
-    pub(crate) api_base: String,
-}
-
-impl TelegramOpen {
-    /// The adapter for these bots.
-    pub(crate) fn adapter(&self) -> nschannel_http::telegram::Telegram {
-        nschannel_http::telegram::Telegram::new(self.bots.clone())
-            .with_api_base(self.api_base.clone())
-    }
-}
-
-/// Why the Telegram webhook is closed.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum TelegramClosed {
-    /// No running bot names a Telegram token. At start this is no Telegram at all.
-    NoBot,
-    /// `[http] listen` is empty.
-    NoListen,
-    /// `[http] public_url` is empty, so Telegram cannot be told where to deliver.
-    NoPublicUrl,
-    /// `[http] public_url` is one Telegram does not deliver to.
-    PublicUrl { url: String, why: &'static str },
-    /// Every token the bots name is unset.
-    NoTokenSet { envs: Vec<String> },
-}
-
-impl std::fmt::Display for TelegramClosed {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::NoBot => write!(f, "no bot names a Telegram token"),
-            Self::NoListen => write!(
-                f,
-                "[http] listen is empty, so Telegram has nowhere to deliver to"
-            ),
-            Self::NoPublicUrl => write!(
-                f,
-                "[http] public_url is empty, so Telegram cannot be told where to deliver"
-            ),
-            Self::PublicUrl { url, why } => write!(f, "[http] public_url {url:?}: {why}"),
-            Self::NoTokenSet { envs } => write!(
-                f,
-                "{} {} unset",
-                envs.join(", "),
-                if envs.len() == 1 { "is" } else { "are" }
-            ),
-        }
-    }
-}
-
-/// Where Telegram is told to deliver: `<public_url>/hooks/telegram`. Telegram delivers only over
-/// HTTPS, and only to port 443, 80, 88 or 8443 (Bot API, `setWebhook`).
-fn telegram_webhook_url(public_url: &str) -> Result<String, TelegramClosed> {
-    let url = public_url.trim();
-    if url.is_empty() {
-        return Err(TelegramClosed::NoPublicUrl);
-    }
-    let refused = |why| {
-        Err(TelegramClosed::PublicUrl {
-            url: url.to_string(),
-            why,
-        })
-    };
-    let Some(rest) = url.strip_prefix("https://") else {
-        return refused("Telegram delivers only over https://");
-    };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    // After an IPv6 literal's `]`, or the whole authority.
-    let host_end = authority.rfind(']').map_or(0, |at| at + 1);
-    if let Some((_, port)) = authority[host_end..].rsplit_once(':') {
-        if !matches!(port, "443" | "80" | "88" | "8443") {
-            return refused("Telegram delivers only to port 443, 80, 88 or 8443");
-        }
-    }
-    if authority[..host_end.max(authority.find(':').unwrap_or(authority.len()))].is_empty() {
-        return refused("it names no host");
-    }
-    Ok(format!(
-        "{}/hooks/{}",
-        url.trim_end_matches('/'),
-        nschannel_http::telegram::CHANNEL
-    ))
-}
-
-/// What the Telegram webhook should be, from a loaded bot set, `[http]`, the bots this process
-/// runs and the keys as `lookup` gives them.
-///
-/// An `Err` is two variables holding one token, so one Telegram bot would answer as two: the
-/// start refuses it and a reload keeps what it has. Unset tokens close only their bots.
-pub(crate) fn telegram_wanted(
-    set: &[BotConfig],
-    http: &crate::config::HttpSection,
-    running: &[String],
-    lookup: &dyn Fn(&str) -> Option<String>,
-) -> Result<TelegramWanted, StartupError> {
-    let closed = |why| Ok(TelegramWanted::Closed { why });
-    let named: Vec<(&BotConfig, &str)> = set
-        .iter()
-        .filter_map(|b| b.telegram_token_env.as_deref().map(|env| (b, env)))
-        .collect();
-    let left_out: Vec<String> = named
-        .iter()
-        .filter(|(b, _)| !running.contains(&b.id))
-        .map(|(b, _)| b.id.clone())
-        .collect();
-    let named: Vec<(&BotConfig, &str)> = named
-        .into_iter()
-        .filter(|(b, _)| running.contains(&b.id))
-        .collect();
-    if named.is_empty() {
-        return closed(TelegramClosed::NoBot);
-    }
-    let mut bots: Vec<(nschannel_http::telegram::TelegramBot, &str)> = Vec::new();
-    let mut unset = Vec::new();
-    for (bot, env) in &named {
-        let Some(token) = lookup(env)
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-        else {
-            unset.push((bot.id.clone(), (*env).to_string()));
-            continue;
-        };
-        if let Some((other, other_env)) = bots.iter().find(|(b, _)| b.token == token) {
-            return Err(StartupError::Config(format!(
-                "bots {:?} and {:?} hold the same Telegram token ({other_env} and {env}): one \
-                 Telegram bot would answer as both",
-                other.bot, bot.id
-            )));
-        }
-        bots.push((
-            nschannel_http::telegram::TelegramBot {
-                bot: bot.id.clone(),
-                token,
-            },
-            env,
-        ));
-    }
-    if !http.enabled() {
-        return closed(TelegramClosed::NoListen);
-    }
-    let webhook_url = match telegram_webhook_url(&http.public_url) {
-        Ok(url) => url,
-        Err(why) => return closed(why),
-    };
-    if bots.is_empty() {
-        return closed(TelegramClosed::NoTokenSet {
-            envs: unset.into_iter().map(|(_, env)| env).collect(),
-        });
-    }
-    let api_base = set
-        .first()
-        .and_then(|b| b.app.telegram.as_ref())
-        .map(|t| t.api_base.clone())
-        .unwrap_or_else(crate::config::default_telegram_api_base);
-    Ok(TelegramWanted::Open(TelegramOpen {
-        bots: bots.into_iter().map(|(b, _)| b).collect(),
-        unset,
-        left_out,
-        webhook_url,
-        api_base,
-    }))
-}
-
-/// The Telegram webhook as `config_text` and the keys want it, for a process that runs the bots
-/// in `running` (Telegram plan T3; the watch calls it on a file change). A config that does not
-/// load is kept, `[whatsapp]` with no number included: the file is refused as a whole.
-#[cfg(test)] // serve reads both platforms at once, through `platforms_on_reload`
-pub(crate) fn telegram_on_reload(
-    config_text: &str,
-    root: &std::path::Path,
-    running: &[String],
-    lookup: &dyn Fn(&str) -> Option<String>,
-) -> Reload<TelegramWanted> {
-    platforms_on_reload(config_text, root, running, lookup).telegram
-}
-
-/// What a reload does with each platform's webhook.
-pub(crate) struct Reloads {
-    pub(crate) whatsapp: Reload,
-    pub(crate) telegram: Reload<TelegramWanted>,
-}
-
-/// Both webhooks as `config_text` (`config.toml` as it is now) and the keys want them, for a
-/// process that runs the bots in `running`, from one load of the bots (Telegram plan 3e; the
-/// watch calls it on a file change).
-///
-/// A config that does not load keeps both as they are, said by each. One exception, WhatsApp
-/// plan W3: `[whatsapp]` left with no number closes WhatsApp, and Telegram is kept, because the
-/// file as a whole did not load.
-pub(crate) fn platforms_on_reload(
-    config_text: &str,
-    root: &std::path::Path,
-    running: &[String],
-    lookup: &dyn Fn(&str) -> Option<String>,
-) -> Reloads {
-    let keep = |why: String| Reloads {
-        whatsapp: Reload::Keep { why: why.clone() },
-        telegram: Reload::Keep { why },
-    };
-    let set = match crate::bots::load_bots(config_text, root) {
-        Ok(set) => set,
-        Err(e @ crate::bots::BotError::WhatsAppWithoutNumber) => {
-            return Reloads {
-                whatsapp: Reload::Apply(Wanted::Closed {
-                    why: WhyClosed::NoNumber,
-                }),
-                telegram: Reload::Keep { why: e.to_string() },
-            }
-        }
-        Err(e) => return keep(e.to_string()),
-    };
-    let Some(first) = set.first() else {
-        // `load_bots` always yields at least the bot `local`.
-        return keep("config.toml configures no bot".to_string());
-    };
-    let http = &first.app.http;
-    Reloads {
-        whatsapp: match whatsapp_wanted(&set, http, running, lookup) {
-            Ok(wanted) => Reload::Apply(wanted),
-            Err(e) => Reload::Keep { why: e.to_string() },
-        },
-        telegram: match telegram_wanted(&set, http, running, lookup) {
-            Ok(wanted) => Reload::Apply(wanted),
-            Err(e) => Reload::Keep { why: e.to_string() },
-        },
-    }
-}
-
 /// The process's one Telegram endpoint, closed and with no adapter, answering through the Bot
 /// API (Telegram plan T4). As WhatsApp's: opening, closing and replacing change what is inside it.
 pub(crate) fn telegram_endpoint(
@@ -784,29 +427,6 @@ pub(crate) fn telegram_endpoint(
         Arc::new(nschannel_http::platform::ReqwestReplyTransport::new()),
         inbox,
     )
-}
-
-/// The variables WhatsApp's keys are read from: `[whatsapp]`'s access token and app secret, and
-/// `[http]`'s verification token. Empty when no bot lists a number.
-pub(crate) fn whatsapp_key_names(
-    set: &[BotConfig],
-    http: &crate::config::HttpSection,
-) -> Vec<String> {
-    if set.iter().all(|t| t.whatsapp_numbers.is_empty()) {
-        return Vec::new();
-    }
-    let account = set.first().and_then(|t| t.app.whatsapp.as_ref());
-    [
-        account.map(|w| w.access_token_env.as_str()),
-        account.map(|w| w.app_secret_env.as_str()),
-        Some(http.whatsapp_verify_token_env.as_str()),
-    ]
-    .into_iter()
-    .flatten()
-    .map(str::trim)
-    .filter(|name| !name.is_empty())
-    .map(str::to_string)
-    .collect()
 }
 
 /// Plan A6: shared auth on an address other machines can reach, refused
@@ -872,12 +492,14 @@ pub(crate) async fn build_engine(
     // the factory a function of the bot's config alone.
     let schema_profile = cfg.llm.schema_profile().map_err(StartupError::Llm)?;
 
+    let keys = mode.keys();
     let (tcp, cli_session, shared_store) = match mode {
         Mode::Cli { session } => (None, session, None),
         Mode::Serve {
             channel,
             addr,
             store,
+            keys: _,
         } => (Some((channel, addr)), String::new(), Some(store)),
     };
     let serve = tcp.is_some();
@@ -890,7 +512,7 @@ pub(crate) async fn build_engine(
     // target to resolve. The summarizer still resolves on its own, and can
     // still sit on a different model from the turn loop.
     let emitter_target = role(cfg, Role::Emitter)?;
-    let emitter_key = key(&emitter_target)?;
+    let emitter_key = key(&emitter_target, &*keys)?;
 
     // Settled before anything is built or dialled. `build_tools` opens the
     // pointer socket and arms an agent; failing after that on a typo in
@@ -976,7 +598,7 @@ pub(crate) async fn build_engine(
     // key), so it can be swapped without touching the emitter or replier.
     if cfg.memory.summary_every_turns > 0 {
         let target = role(cfg, Role::Summarizer)?;
-        match target.key() {
+        match target.key(&*keys) {
             Some(role_key) => {
                 let c = crate::client_for(&target, transport.clone(), &role_key, trace_bot)
                     .with_usage_sink(usage.clone(), "summarizer");
@@ -1011,6 +633,7 @@ pub(crate) async fn build_engine(
             false,
             true,
             trace_bot,
+            &*keys,
         )));
     } else {
         if let (Some(cap), true) = (max_requests, cfg.evolution.enabled) {
@@ -1147,7 +770,7 @@ pub(crate) async fn build_tools(
         // with no key: refuse rather than run without the thing that was
         // asked for. An unreachable one is a warning: the machine being off
         // must not take the chat down with it, but it must be said.
-        let Some(token) = target.token() else {
+        let Some(token) = target.token(&env_value) else {
             return Err(StartupError::MissingPointerToken {
                 env: target.token_env.clone(),
                 addr: target.addr.clone(),
@@ -1234,7 +857,7 @@ pub(crate) async fn datastore_tools(
 async fn desktop_messages(cfg: &AppConfig) -> Option<nspointer::messages::Messages> {
     let target = cfg.pointer_target(env_override("NS_POINTER_ADDR"))?;
     let addr = target.messages_target()?;
-    let token = target.token()?;
+    let token = target.token(&env_value)?;
     match nspointer::messages::Messages::connect(&addr, &token).await {
         Ok(m) => {
             println!(
@@ -1305,7 +928,7 @@ fn judge_account(cfg: &AppConfig, emitter: &RoleTarget, key: &str) -> Option<(Ro
         return Some((emitter.clone(), key.to_string()));
     };
     match shared.role(Role::Emitter) {
-        Ok(target) => match target.key() {
+        Ok(target) => match target.key(&env_value) {
             Some(key) => Some((target, key)),
             None => {
                 eprintln!("{} is not set — judge skipped.", target.api_key_env);
@@ -1347,8 +970,8 @@ fn shape(
     }
 }
 
-fn key(target: &RoleTarget) -> Result<String, StartupError> {
-    match target.key() {
+fn key(target: &RoleTarget, keys: &dyn Fn(&str) -> Option<String>) -> Result<String, StartupError> {
+    match target.key(keys) {
         Some(k) => Ok(k),
         None => Err(StartupError::MissingApiKey {
             env: target.api_key_env.clone(),
@@ -1380,6 +1003,9 @@ fn idle_pass_allowed(max_requests: Option<u32>, enabled: bool) -> bool {
     enabled && max_requests.is_none()
 }
 
+// shortcut: eight arguments, the key lookup beside the run's flags; fold `dry_run`, `spend` and
+// `trace_bot` into one struct when a ninth is wanted.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_pass(
     cfg: &AppConfig,
     rules: RulesHandle,
@@ -1390,6 +1016,8 @@ pub(crate) fn build_pass(
     // Plan B7: the bot whose trace file the pass's own paid lanes append
     // to. `None` is the terminal and `ns-app evolve`, which are one bot.
     trace_bot: Option<&str>,
+    // Page plan 3d: where the notes lane reads the emitter's key, as the bot's build does.
+    keys: &dyn Fn(&str) -> Option<String>,
 ) -> nsevolution::pass::EvolutionPass {
     let specs: Vec<nscore::ActionSpec> = tools.iter().map(|t| t.spec().clone()).collect();
     let mut pass_cfg = cfg.evolution.pass_config(dry_run, &cfg.memory, &cfg.models);
@@ -1437,7 +1065,7 @@ pub(crate) fn build_pass(
             ),
         ));
     }
-    match emitter.key() {
+    match emitter.key(keys) {
         None => {
             eprintln!(
                 "{} is not set — notes lane skipped (symbolic lane needs no key).",
@@ -1555,17 +1183,13 @@ fn scope_mapping(serve: bool) -> Arc<dyn Fn(&SessionId) -> String + Send + Sync>
     }
 }
 
-/// The fact scope of a serve session: its id after the first `/`, which is the
-/// bot (`sales/web/u1` → `web/u1`), so the bots of one deployment share what they
-/// learn about one customer. The channel stays in the scope, so a WhatsApp customer
-/// and a web user never share facts. An id with no `/` is its own scope.
-pub(crate) fn fact_scope(sid: &SessionId) -> &str {
-    sid.0
-        .split_once('/')
-        .map_or(sid.0.as_str(), |(_bot, rest)| rest)
-}
+// The fact scope of a serve session moved to ns-settings, so the settings page's test chat
+// (ns-admin) scopes its facts by the same rule (one-process plan, C1).
+pub(crate) use nssettings::bots::fact_scope;
 
+// Tests read the environment directly; clippy has no in-tests switch for disallowed_methods.
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
 
@@ -1775,393 +1399,6 @@ mod tests {
         assert!(why.contains("[http] listen"), "{why}");
     }
 
-    /// A `config.toml` with `[http]`, one `[whatsapp]` account and each bot's numbers, as a reload
-    /// reads it (WhatsApp plan W3). `bots` is `(id, numbers)`.
-    fn reload_config(bots: &[(&str, &[&str])]) -> String {
-        let mut text = "[llm]\nprovider = \"ollama\"\n\
-             [http]\nlisten = \"127.0.0.1:0\"\nwhatsapp_verify_token_env = \"W3_VERIFY\"\n\
-             [whatsapp]\naccess_token_env = \"W3_TOKEN\"\napp_secret_env = \"W3_SECRET\"\n"
-            .to_string();
-        for (id, numbers) in bots {
-            text.push_str(&format!(
-                "[[bots]]\nid = {id:?}\nwhatsapp_numbers = {numbers:?}\n"
-            ));
-        }
-        text
-    }
-
-    /// The three keys, as a lookup over a map: no process environment is touched.
-    fn keys(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
-        let map: std::collections::HashMap<String, String> = pairs
-            .iter()
-            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
-            .collect();
-        move |name: &str| map.get(name).cloned()
-    }
-
-    fn all_keys(token: &str) -> impl Fn(&str) -> Option<String> {
-        keys(&[
-            ("W3_TOKEN", token),
-            ("W3_SECRET", "an-app-secret"),
-            ("W3_VERIFY", "verify-me"),
-        ])
-    }
-
-    fn running(ids: &[&str]) -> Vec<String> {
-        ids.iter().map(|id| (*id).to_string()).collect()
-    }
-
-    fn number(id: &str, bot: &str) -> nschannel_http::whatsapp::Number {
-        nschannel_http::whatsapp::Number {
-            phone_number_id: id.into(),
-            bot: bot.into(),
-        }
-    }
-
-    /// What a reload of `text` wants, when it is to open.
-    fn opened(text: &str, run: &[&str], lookup: &dyn Fn(&str) -> Option<String>) -> WhatsAppOpen {
-        let root = tempfile::tempdir().expect("tempdir");
-        match whatsapp_on_reload(text, root.path(), &running(run), lookup) {
-            Reload::Apply(Wanted::Open(open)) => open,
-            Reload::Apply(Wanted::Closed { why }) => panic!("closed: {why}"),
-            Reload::Keep { why } => panic!("kept: {why}"),
-        }
-    }
-
-    /// What a reload of `text` wants, when it is to close.
-    fn closed_by(text: &str, run: &[&str], lookup: &dyn Fn(&str) -> Option<String>) -> WhyClosed {
-        let root = tempfile::tempdir().expect("tempdir");
-        match whatsapp_on_reload(text, root.path(), &running(run), lookup) {
-            Reload::Apply(Wanted::Closed { why }) => why,
-            Reload::Apply(Wanted::Open(_)) => panic!("opened"),
-            Reload::Keep { why } => panic!("kept: {why}"),
-        }
-    }
-
-    /// W3, open: a finished account opens with every number routed to its bot.
-    #[test]
-    fn a_finished_account_opens_with_every_number_routed_to_its_bot() {
-        let text = reload_config(&[("sales", &["111"]), ("returns", &["222"])]);
-        let open = opened(&text, &["sales", "returns"], &all_keys("a-graph-token"));
-        assert_eq!(
-            open.numbers,
-            [number("111", "sales"), number("222", "returns")]
-        );
-        assert!(open.left_out.is_empty());
-        assert_eq!(open.account.access_token, "a-graph-token");
-        assert_eq!(open.account.app_secret, "an-app-secret");
-        assert_eq!(open.verify_token, "verify-me");
-        assert_eq!(open.graph_version, crate::config::default_graph_version());
-    }
-
-    /// W3, close: a secret taken away closes the webhook, naming the variable.
-    #[test]
-    fn a_removed_app_secret_closes_naming_the_variable() {
-        let text = reload_config(&[("sales", &["111"])]);
-        let lookup = keys(&[("W3_TOKEN", "a-graph-token"), ("W3_VERIFY", "verify-me")]);
-        let why = closed_by(&text, &["sales"], &lookup);
-        assert_eq!(
-            why,
-            WhyClosed::SecretUnset {
-                bot: "sales".into(),
-                env: "W3_SECRET".into()
-            }
-        );
-        assert!(why.to_string().contains("W3_SECRET"), "{why}");
-
-        // The verification token too.
-        let lookup = keys(&[("W3_TOKEN", "a-graph-token"), ("W3_SECRET", "s")]);
-        assert_eq!(
-            closed_by(&text, &["sales"], &lookup),
-            WhyClosed::VerifyUnset {
-                env: "W3_VERIFY".into()
-            }
-        );
-    }
-
-    /// W3, re-route: a number moved between two running bots is routed to the new one.
-    #[test]
-    fn a_number_moved_to_another_running_bot_is_routed_there() {
-        let lookup = all_keys("a-graph-token");
-        let run = ["sales", "returns"];
-        let before = opened(
-            &reload_config(&[("sales", &["111", "222"]), ("returns", &[])]),
-            &run,
-            &lookup,
-        );
-        assert_eq!(
-            before.numbers,
-            [number("111", "sales"), number("222", "sales")]
-        );
-        let after = opened(
-            &reload_config(&[("sales", &["111"]), ("returns", &["222"])]),
-            &run,
-            &lookup,
-        );
-        assert_eq!(
-            after.numbers,
-            [number("111", "sales"), number("222", "returns")]
-        );
-    }
-
-    /// W3, refresh: a rotated access token is in what the reload wants.
-    #[test]
-    fn a_rotated_access_token_is_what_the_reload_opens_with() {
-        let text = reload_config(&[("sales", &["111"])]);
-        let first = opened(&text, &["sales"], &all_keys("token-one"));
-        let second = opened(&text, &["sales"], &all_keys("token-two"));
-        assert_eq!(first.account.access_token, "token-one");
-        assert_eq!(second.account.access_token, "token-two");
-    }
-
-    /// W3, Q4: a number under a bot this process does not run is left out; the rest opens.
-    #[test]
-    fn a_number_under_a_bot_serve_does_not_run_is_left_out() {
-        let text = reload_config(&[("sales", &["111"]), ("support", &["333"])]);
-        let open = opened(&text, &["sales"], &all_keys("a-graph-token"));
-        assert_eq!(open.numbers, [number("111", "sales")]);
-        assert_eq!(open.left_out, [number("333", "support")]);
-    }
-
-    /// W3, hazard 4c.4: a config that does not load is not applied, and says why.
-    #[test]
-    fn a_config_that_does_not_load_is_kept() {
-        let root = tempfile::tempdir().expect("tempdir");
-        let lookup = all_keys("a-graph-token");
-        let run = running(&["sales", "returns"]);
-        // Half-written.
-        let half = &reload_config(&[("sales", &["111"])])[..40];
-        let Reload::Keep { why } = whatsapp_on_reload(half, root.path(), &run, &lookup) else {
-            panic!("a half-written file must be kept, not applied");
-        };
-        assert!(why.contains("config.toml"), "{why}");
-        // A number claimed twice.
-        let twice = reload_config(&[("sales", &["111"]), ("returns", &["111"])]);
-        let Reload::Keep { why } = whatsapp_on_reload(&twice, root.path(), &run, &lookup) else {
-            panic!("a number claimed twice must be kept, not applied");
-        };
-        assert!(why.contains("111"), "{why}");
-    }
-
-    /// W3, N9: `[whatsapp]` with no number left closes the webhook on a reload, and a start
-    /// still refuses the same file.
-    #[test]
-    fn whatsapp_with_no_number_closes_on_a_reload_and_is_refused_at_start() {
-        let text = reload_config(&[("sales", &[]), ("returns", &[])]);
-        assert_eq!(
-            closed_by(&text, &["sales", "returns"], &all_keys("a-graph-token")),
-            WhyClosed::NoNumber
-        );
-        let root = tempfile::tempdir().expect("tempdir");
-        let err = match crate::bots::load_bots(&text, root.path()) {
-            Err(e) => e,
-            Ok(_) => panic!("a start refuses [whatsapp] with no number"),
-        };
-        assert!(
-            matches!(err, crate::bots::BotError::WhatsAppWithoutNumber),
-            "{err}"
-        );
-        assert!(
-            err.to_string()
-                .contains("[whatsapp] is set but no number is"),
-            "{err}"
-        );
-    }
-
-    /// A `config.toml` with `[http]` and each bot's Telegram token variable (Telegram plan T3).
-    /// `bots` is `(id, variable)`.
-    fn telegram_config(public_url: &str, bots: &[(&str, Option<&str>)]) -> String {
-        let mut text = format!(
-            "[llm]\nprovider = \"ollama\"\n\
-             [http]\nlisten = \"127.0.0.1:0\"\npublic_url = {public_url:?}\n"
-        );
-        for (id, env) in bots {
-            text.push_str(&format!("[[bots]]\nid = {id:?}\n"));
-            if let Some(env) = env {
-                text.push_str(&format!("telegram_token_env = {env:?}\n"));
-            }
-        }
-        text
-    }
-
-    /// What a reload of `text` wants of Telegram.
-    fn telegram_reload(
-        text: &str,
-        run: &[&str],
-        lookup: &dyn Fn(&str) -> Option<String>,
-    ) -> Reload<TelegramWanted> {
-        let root = tempfile::tempdir().expect("tempdir");
-        telegram_on_reload(text, root.path(), &running(run), lookup)
-    }
-
-    fn telegram_opened(
-        text: &str,
-        run: &[&str],
-        lookup: &dyn Fn(&str) -> Option<String>,
-    ) -> TelegramOpen {
-        match telegram_reload(text, run, lookup) {
-            Reload::Apply(TelegramWanted::Open(open)) => open,
-            Reload::Apply(TelegramWanted::Closed { why }) => panic!("closed: {why}"),
-            Reload::Keep { why } => panic!("kept: {why}"),
-        }
-    }
-
-    fn telegram_closed_by(
-        text: &str,
-        run: &[&str],
-        lookup: &dyn Fn(&str) -> Option<String>,
-    ) -> TelegramClosed {
-        match telegram_reload(text, run, lookup) {
-            Reload::Apply(TelegramWanted::Closed { why }) => why,
-            Reload::Apply(TelegramWanted::Open(_)) => panic!("opened"),
-            Reload::Keep { why } => panic!("kept: {why}"),
-        }
-    }
-
-    fn tg_bots(open: &TelegramOpen) -> Vec<(String, String)> {
-        open.bots
-            .iter()
-            .map(|b| (b.bot.clone(), b.token.clone()))
-            .collect()
-    }
-
-    /// T3, open: every running bot with its token set, delivered to `<public_url>/hooks/telegram`.
-    #[test]
-    fn telegram_opens_with_every_bot_s_token() {
-        let text = telegram_config(
-            "https://bot.example.com/",
-            &[("sales", Some("T3_SALES")), ("returns", Some("T3_RETURNS"))],
-        );
-        let lookup = keys(&[("T3_SALES", "1:sales"), ("T3_RETURNS", "2:returns")]);
-        let open = telegram_opened(&text, &["sales", "returns"], &lookup);
-        assert_eq!(
-            tg_bots(&open),
-            [
-                ("sales".to_string(), "1:sales".to_string()),
-                ("returns".to_string(), "2:returns".to_string())
-            ]
-        );
-        assert_eq!(open.webhook_url, "https://bot.example.com/hooks/telegram");
-        assert_eq!(open.api_base, nschannel_http::telegram::DEFAULT_API_BASE);
-        assert!(open.unset.is_empty() && open.left_out.is_empty());
-    }
-
-    /// T3, close: a removed token closes that bot only; with every token gone, Telegram closes,
-    /// naming them. No bot naming a token is no Telegram.
-    #[test]
-    fn a_removed_telegram_token_closes_that_bot_only() {
-        let text = telegram_config(
-            "https://bot.example.com",
-            &[("sales", Some("T3_SALES")), ("returns", Some("T3_RETURNS"))],
-        );
-        let run = ["sales", "returns"];
-        let open = telegram_opened(&text, &run, &keys(&[("T3_SALES", "1:sales")]));
-        assert_eq!(
-            tg_bots(&open),
-            [("sales".to_string(), "1:sales".to_string())]
-        );
-        assert_eq!(
-            open.unset,
-            [("returns".to_string(), "T3_RETURNS".to_string())]
-        );
-        let why = telegram_closed_by(&text, &run, &keys(&[]));
-        assert_eq!(
-            why,
-            TelegramClosed::NoTokenSet {
-                envs: vec!["T3_SALES".into(), "T3_RETURNS".into()]
-            }
-        );
-        assert!(why.to_string().contains("T3_RETURNS"), "{why}");
-        let none = telegram_config("https://bot.example.com", &[("sales", None)]);
-        assert_eq!(
-            telegram_closed_by(&none, &["sales"], &keys(&[])),
-            TelegramClosed::NoBot
-        );
-    }
-
-    /// T3: Telegram delivers only over HTTPS and to four ports; without an address it cannot be
-    /// told where to deliver.
-    #[test]
-    fn a_public_url_telegram_cannot_deliver_to_closes_it() {
-        let lookup = keys(&[("T3_SALES", "1:sales")]);
-        let closed = |url: &str| {
-            telegram_closed_by(
-                &telegram_config(url, &[("sales", Some("T3_SALES"))]),
-                &["sales"],
-                &lookup,
-            )
-        };
-        assert_eq!(closed(""), TelegramClosed::NoPublicUrl);
-        for url in [
-            "https://bot.example.com:8787",
-            "http://bot.example.com",
-            "bot.example.com",
-            "https://",
-        ] {
-            assert!(
-                matches!(closed(url), TelegramClosed::PublicUrl { .. }),
-                "{url}"
-            );
-        }
-        for (url, webhook) in [
-            (
-                "https://bot.example.com:8443/ns/",
-                "https://bot.example.com:8443/ns/hooks/telegram",
-            ),
-            (
-                "https://[2001:db8::1]:443",
-                "https://[2001:db8::1]:443/hooks/telegram",
-            ),
-        ] {
-            let open = telegram_opened(
-                &telegram_config(url, &[("sales", Some("T3_SALES"))]),
-                &["sales"],
-                &lookup,
-            );
-            assert_eq!(open.webhook_url, webhook);
-        }
-    }
-
-    /// T3, as WhatsApp's Q4: a token under a bot this process does not run is left out.
-    #[test]
-    fn a_telegram_bot_serve_does_not_run_is_left_out() {
-        let text = telegram_config(
-            "https://bot.example.com",
-            &[("sales", Some("T3_SALES")), ("support", Some("T3_SUPPORT"))],
-        );
-        let lookup = keys(&[("T3_SALES", "1:sales"), ("T3_SUPPORT", "3:support")]);
-        let open = telegram_opened(&text, &["sales"], &lookup);
-        assert_eq!(
-            tg_bots(&open),
-            [("sales".to_string(), "1:sales".to_string())]
-        );
-        assert_eq!(open.left_out, ["support"]);
-    }
-
-    /// T3: one token in two variables would make one Telegram bot answer as two: refused at start,
-    /// kept on a reload. The adapter is built from the bots and the API base.
-    #[test]
-    fn one_telegram_token_in_two_variables_is_refused() {
-        let text = telegram_config(
-            "https://bot.example.com",
-            &[("sales", Some("T3_SALES")), ("returns", Some("T3_RETURNS"))],
-        );
-        let lookup = keys(&[("T3_SALES", "1:same"), ("T3_RETURNS", "1:same")]);
-        let Reload::Keep { why } = telegram_reload(&text, &["sales", "returns"], &lookup) else {
-            panic!("a token in two variables must be kept, not applied");
-        };
-        assert!(
-            why.contains("T3_SALES") && why.contains("T3_RETURNS"),
-            "{why}"
-        );
-        let root = tempfile::tempdir().expect("tempdir");
-        let set = crate::bots::load_bots(&text, root.path()).expect("loads");
-        assert!(telegram_wanted(&set, &set[0].app.http, &running(&["sales"]), &lookup).is_ok());
-        let open = telegram_opened(&text, &["sales"], &lookup);
-        use nschannel_http::platform::Platform as _;
-        assert_eq!(open.adapter().name(), nschannel_http::telegram::CHANNEL);
-    }
-
     /// One bot's side of a listener the caller has bound: what `serve`
     /// hands each engine, and what `Mode::Serve` takes. Opened on the
     /// listener's hub as `serve` opens each bot at startup; `local` is
@@ -2272,6 +1509,7 @@ mod tests {
         let hello = |bot: &str| Hello {
             token: token(bot),
             session: None,
+            conversation: None,
         };
         let sales = resolver
             .resolve(hello("sales"))
@@ -2314,6 +1552,7 @@ mod tests {
             token: nsidentity::mint_hs256(key, bot, "u1", nsidentity::now_secs(), 600)
                 .expect("a token"),
             session: None,
+            conversation: None,
         };
         for bot in ["sales", "returns"] {
             let id = resolver
@@ -2414,6 +1653,7 @@ mod tests {
                         channel,
                         addr,
                         store: opened.clone(),
+                        keys: Arc::new(env_value),
                     },
                     None,
                 )
@@ -2493,6 +1733,7 @@ mod tests {
                 channel: channel.clone(),
                 addr,
                 store: shared_store(&set),
+                keys: Arc::new(env_value),
             },
             None,
         )
@@ -2546,6 +1787,7 @@ mod tests {
                 channel: channel.clone(),
                 addr,
                 store: shared_store(&set),
+                keys: Arc::new(env_value),
             },
             None,
         )
@@ -2593,12 +1835,28 @@ mod tests {
                     channel: channel.clone(),
                     addr,
                     store: shared_store(&set),
+                    keys: Arc::new(env_value),
                 },
                 None,
             )
             .await
             .unwrap_or_else(|e| panic!("{} could not be built: {e}", bot.id));
         }
+    }
+
+    /// Page plan O4: the terminal still reads every model key from the process environment,
+    /// a bot's own key too; only serve carries a lookup that reads `.env` again.
+    #[test]
+    fn the_cli_reads_its_keys_from_the_environment_as_before() {
+        let name = "NS_TEST_O4_CLI_KEY";
+        std::env::set_var(name, "from the environment");
+        let keys = Mode::Cli {
+            session: "s".into(),
+        }
+        .keys();
+        assert_eq!(keys(name).as_deref(), Some("from the environment"));
+        std::env::remove_var(name);
+        assert_eq!(keys(name), None);
     }
 
     /// A cap the idle pass never sees is not a cap. Driver B runs between
@@ -2987,6 +2245,100 @@ mod tests {
         for other in ["returns/web/u2", "returns/whatsapp/u1", "returns/shared/u1"] {
             let read = store.facts(&scope(other), "").await.expect("a read");
             assert!(read.is_empty(), "{other} must not see u1's web fact");
+        }
+    }
+
+    /// K6a (conversations plan 3b, Q14 b): serve gives a conversation other than the default
+    /// one its own scope, `web/{sub}/{bot}/{c}`, with the three or more segments the engine's
+    /// conversation routes need; the default conversation keeps its customer's scope.
+    #[test]
+    fn serve_scopes_a_conversation_apart_from_its_customer() {
+        let serve = scope_mapping(true);
+        let sid = |id: &str| SessionId(id.into());
+        let c2 = serve(&sid("sales/web/u1/c2"));
+        assert_eq!(c2, "web/u1/sales/c2");
+        assert!(c2.split('/').count() >= 3, "{c2}");
+        assert_eq!(serve(&sid("sales/web/u1")), "web/u1");
+        assert_eq!(serve(&sid("returns/web/u1")), "web/u1");
+    }
+
+    /// K6a (hazard 1): conversation ids are minted per bot, so two bots' `c3` of one customer
+    /// are two scopes, and so are one bot's `c1` and `c2`.
+    #[test]
+    fn two_bots_conversations_with_one_id_never_share_a_scope() {
+        let serve = scope_mapping(true);
+        let sid = |id: &str| SessionId(id.into());
+        assert_ne!(
+            serve(&sid("sales/web/u1/c3")),
+            serve(&sid("returns/web/u1/c3"))
+        );
+        assert_ne!(
+            serve(&sid("sales/web/u1/c1")),
+            serve(&sid("sales/web/u1/c2"))
+        );
+    }
+
+    /// K6a: on a bot named `shared`, the shared login named `web/u1/c1` (and every other kind
+    /// of session) has a scope apart from conversation `c1` of customer `u1`, so it can neither
+    /// read nor write that conversation's own facts.
+    #[test]
+    fn a_shared_login_on_a_bot_named_shared_never_has_a_conversation_s_scope() {
+        let serve = scope_mapping(true);
+        let sid = |id: &str| SessionId(id.into());
+        let conversation = serve(&sid("shared/web/u1/c1"));
+        for other in [
+            "shared/shared/web/u1/c1",
+            "local/shared/web/u1/c1",
+            "shared/shared/web/u1/shared/c1",
+            "local/shared/web/u1/shared/c1",
+            "web/u1/shared/c1",
+            "shared/web/u1",
+            "shared/cli/cli",
+            "shared/try/c1",
+            "shared/whatsapp/u1",
+            "shared/telegram/u1",
+        ] {
+            assert_ne!(serve(&sid(other)), conversation, "{other}");
+        }
+    }
+
+    /// K6a, the S4d test's twin for conversations: in one store, a detail written in sales's
+    /// conversation `c2` is read by none of the customer's default scope, sales's `c1`,
+    /// returns's `c2`, nor the shared login on a bot named `shared`.
+    #[tokio::test]
+    async fn a_fact_one_conversation_writes_is_read_by_no_other_session() {
+        use nscore::{Fact, MemoryStore};
+        let root = tempfile::tempdir().expect("tempdir");
+        let store = nsmemory_sqlite::SqliteStore::open(&root.path().join("ns.sqlite"))
+            .expect("the store opens");
+        let serve = scope_mapping(true);
+        let scope = |id: &str| serve(&SessionId(id.into()));
+        store
+            .put_fact(Fact {
+                key: "order.number".into(),
+                value: serde_json::json!("A-1042"),
+                scope: scope("sales/web/u1/c2"),
+                ..Fact::default()
+            })
+            .await
+            .expect("conversation c2's write");
+
+        let read = store
+            .facts(&scope("sales/web/u1/c2"), "")
+            .await
+            .expect("c2's read");
+        assert_eq!(read.len(), 1, "c2 reads its own detail");
+        assert_eq!(read[0].value, serde_json::json!("A-1042"));
+
+        for other in [
+            "sales/web/u1",
+            "returns/web/u1",
+            "sales/web/u1/c1",
+            "returns/web/u1/c2",
+            "shared/shared/web/u1/c2",
+        ] {
+            let read = store.facts(&scope(other), "").await.expect("a read");
+            assert!(read.is_empty(), "{other} must not see c2's detail");
         }
     }
     /// S5b: the paid judge grades on config.toml's emitter account, not on the model a bot

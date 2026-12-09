@@ -420,7 +420,8 @@ fn only_the_two_files_wake_a_reload() {
 }
 
 /// A file that does not load keeps the webhook as it was and is said once, not on every save;
-/// a change applied says what changed and that everything else waits for a restart.
+/// a change applied says what changed. What else changed is applied to the bots, and a changed
+/// shared section is named as needing a restart (one-process plan B5, Q14).
 #[test]
 fn a_file_that_does_not_load_is_said_once() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -446,11 +447,20 @@ fn a_file_that_does_not_load_is_said_once() {
     };
     let lines = apply(&endpoint, closed("W4K_VERIFY"), &mut last);
     assert!(lines[0].contains("W4K_VERIFY"), "{lines:?}");
+    let shared = |listen: &str| {
+        crate::config::AppConfig::parse(&format!("[serve]\nlisten = {listen:?}\n"))
+            .expect("a config")
+    };
+    let restart = restart_lines(
+        &mut BTreeSet::new(),
+        &shared("127.0.0.1:7001"),
+        &shared("127.0.0.1:7002"),
+    );
     assert!(
-        lines
+        restart
             .last()
-            .is_some_and(|l| l.contains("waits for a restart")),
-        "{lines:?}"
+            .is_some_and(|l| l.contains("[serve]") && l.contains("needs a restart")),
+        "{restart:?}"
     );
     assert!(
         apply(&endpoint, closed("W4K_VERIFY"), &mut last).is_empty(),
@@ -460,3 +470,6 @@ fn a_file_that_does_not_load_is_said_once() {
 
 /// Telegram plan T4: the same watch, applying Telegram.
 mod telegram;
+
+/// One-process plan B5: the same watch, applying the bots.
+mod bots;

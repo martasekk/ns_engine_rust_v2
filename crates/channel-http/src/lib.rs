@@ -10,6 +10,7 @@
 //! |---|---|---|
 //! | `GET /chat` (upgraded) | a web chat window, a desktop app | over the same WebSocket, as it happens |
 //! | `POST /v1/messages` | a script, a back end, anything with `curl` | in the response to that request |
+//! | `GET`, `POST /v1/conversations` | a verified web customer's client | a list, the one started, or `204` for a close |
 //! | `POST /hooks/<platform>` | WhatsApp, Telegram, and platforms shaped like them | a call to the platform's API |
 //! | `GET /healthz` | whatever watches the process | — |
 //!
@@ -63,6 +64,7 @@
 //! | [`ws`]        | the upgrade, and frames both ways                  |
 //! | [`chat`]      | a window that holds a session while it is open     |
 //! | [`messages`]  | one message, one reply, nothing held open          |
+//! | [`conversations`] | list, start and close a customer's conversations |
 //! | [`hooks`]     | a platform's delivery, and the way back to it      |
 //! | [`platform`]  | what a platform adapter is, and the way out        |
 //! | [`whatsapp`]  | one such adapter, and the shape of the next        |
@@ -73,6 +75,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // shortcut: lint debt, removed crate by crate in Phase 1
 
 mod chat;
+mod conversations;
 mod hooks;
 pub mod http;
 mod messages;
@@ -88,6 +91,6 @@ mod ws;
 pub use hooks::PlatformEndpoint;
 pub use seen::SeenIds;
 pub use server::{
-    BindError, HttpChannel, HttpConfig, Origins, CHAT_PATH, HEALTH_PATH, HOOKS_PREFIX,
-    MESSAGES_PATH,
+    BindError, HttpChannel, HttpConfig, Origins, CHAT_PATH, CONVERSATIONS_PATH, HEALTH_PATH,
+    HOOKS_PREFIX, MESSAGES_PATH,
 };
