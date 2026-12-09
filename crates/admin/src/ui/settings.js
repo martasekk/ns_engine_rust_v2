@@ -378,6 +378,7 @@ function botsSection() {
       b.problem ? el("div", { class: "msg bad" }, b.problem) : null,
       b.flow_warning ? el("div", { class: "help sharing" }, b.flow_warning) : null),
     liveCell(b.id),
+    overviewCell(b.id),
     el("td", {}, b.model || "—"),
     el("td", {}, b.reach.length ? b.reach.join(", ")
       : el("span", { class: "pill missing" }, "nothing reaches it")),
@@ -419,7 +420,8 @@ function botsSection() {
       "settings, its flows, its conversations. Every bot starts from Shared's settings."),
     state.botsWarning ? el("p", { class: "help sharing" }, state.botsWarning) : null,
     el("table", { class: "pick" }, el("thead", {}, el("tr", {},
-        el("th", {}, "Bot"), el("th", {}, "Now"), el("th", {}, "Model"), el("th", {}, "Reached by"),
+        el("th", {}, "Bot"), el("th", {}, "Now"), el("th", {}, "Conversations"), el("th", {}, "Model"),
+        el("th", {}, "Reached by"),
         el("th", {}, ""))),
       el("tbody", {}, ...(rows.length ? rows : [localRow()]))),
     el("div", { class: "row", style: "margin-top:14px" }, newId,
@@ -452,6 +454,7 @@ function localRow() {
     el("td", {}, el("div", {}, el("a", { href: hrefOf(page) }, "local")),
       el("div", { class: "help" }, "config.toml lists no bot, so it runs this one")),
     liveCell("local"),
+    overviewCell("local"),
     el("td", {}, "—"),
     el("td", {}, "config.toml's connectors"),
     el("td", {}));
@@ -484,6 +487,47 @@ function fillLive(cell) {
 function liveCells() {
   for (const cell of main.querySelectorAll("[data-live]")) fillLive(cell);
 }
+
+// Each bot's conversations active now and messages waiting (/api/overview, page plan 3k), read
+// apart from the settings: without a store (ns-app admin with no ns.sqlite) it answers 503, and the
+// settings still draw. Kept up to date in place, as the live cells are. Null until the first read.
+let overview = null;
+async function readOverview() {
+  try { overview = await api("/api/overview"); }
+  catch (e) { overview = { error: e.message }; }
+  overviewCells();
+}
+function overviewCell(id) {
+  const cell = el("td", { "data-overview": id });
+  fillOverview(cell);
+  return cell;
+}
+function fillOverview(cell) {
+  const id = cell.dataset.overview;
+  cell.removeAttribute("title");
+  if (!overview) { cell.replaceChildren("…"); return; }
+  const row = overview.error ? null : (overview.bots || []).find((b) => b.bot === id);
+  if (!row) {
+    cell.replaceChildren("—");
+    if (overview.error) cell.title = overview.error;
+    return;
+  }
+  const minutes = overview.active_minutes || 30;
+  const list = { place: "bot", bot: id, part: "conversations", query: { active: String(minutes) } };
+  cell.replaceChildren(
+    el("a", { href: hrefOf(list), onclick: (e) => e.stopPropagation(),
+      title: "conversations with a message in the last " + minutes + " min" }, row.active + " active"),
+    row.waiting ? el("div", { class: "msg warn", title: "messages in the inbox not yet answered" },
+      row.waiting + " waiting") : null);
+}
+function overviewCells() {
+  for (const cell of main.querySelectorAll("[data-overview]")) fillOverview(cell);
+}
+// Read again every 10 seconds while the home is on screen.
+setInterval(() => {
+  if (route && route.place === "bots" && document.visibilityState === "visible" &&
+    !document.getElementById("settings-app").hidden) readOverview();
+}, 10000);
 
 // #/bots: the page's home.
 function botsHome() {
@@ -1122,10 +1166,11 @@ window.addEventListener("ns:route", (e) => {
   setRoute(e.detail);
   // A new place opens at its top; a redraw after a save (load) stays where it was.
   if (state && render()) window.scrollTo(0, 0);
+  if (route && route.place === "bots") readOverview();
 });
 window.addEventListener("ns:live", () => { if (state) liveCells(); });
 
-load().catch((e) => {
+load().then(readOverview, (e) => {
   main.replaceChildren(el("section", {},
     el("h2", {}, "Cannot read the settings"),
     el("p", { class: "msg bad" }, e.message),
