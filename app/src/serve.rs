@@ -205,7 +205,6 @@ async fn serve_shard(
         Ok(auth) => Arc::new(auth),
         Err(e) => return Err(Refusal::new(control, e)),
     };
-    let resolver: Arc<dyn nsidentity::IdentityResolver<nsidentity::Hello>> = auth.clone();
     // One store for the whole process (S3): `[store]` is shared, so it is
     // opened once, before the bind, and every engine gets the same handle. The
     // webhook's inbox is in it too (WhatsApp plan D5), so it opens first.
@@ -213,6 +212,11 @@ async fn serve_shard(
         Ok(store) => Arc::new(store),
         Err(e) => e.exit(),
     };
+    // What both listeners decide identity with: `auth`, wrapped so a verified web customer's
+    // hello may name one of their conversations in the store's registry (conversations plan 3d,
+    // K6b). Its loopback rule and words stay `auth`'s; B3's swaps still apply underneath.
+    let conversations: Arc<dyn nscore::Conversations> = sqlite.clone();
+    let resolver = auth::with_conversations(auth.clone(), conversations.clone());
     // The answered ids the old seen file remembers, once, before the webhook can take a message
     // (WhatsApp plan D7): a redelivery of one of them is then a retry and not a new message.
     match seed_from_seen_file(&sqlite, &process.app.http.seen_path).await {
@@ -372,9 +376,7 @@ async fn serve_shard(
     // before `[http]` existed opens the socket alone, exactly as it did.
     let http = if process.app.http.enabled() {
         let cfg = http_config(&process.app.http);
-        match nschannel_http::HttpChannel::bind_on(hub.clone(), cfg, resolver, platforms.clone())
-            .await
-        {
+        match auth::bind_http(hub.clone(), cfg, resolver, platforms.clone(), conversations).await {
             Ok(http) => {
                 eprintln!(
                     "http: chat windows, requests and platform webhooks on {}",
@@ -382,7 +384,7 @@ async fn serve_shard(
                 );
                 Some(http)
             }
-            Err(e) => auth::http_bind_refusal(e, &process.app.http.listen).exit(),
+            Err(e) => e.exit(),
         }
     } else {
         None

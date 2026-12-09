@@ -105,6 +105,20 @@ fn session() -> SessionId {
     adapter().conversation("acme", CUSTOMER_ID).session
 }
 
+/// How a life's `[http]` decides who a caller is.
+enum Login {
+    /// The shared token [`TOKEN`], on a client-named session, with no registry.
+    Shared,
+    /// Acme's JWTs, as serve builds it for them (conversations plan K6b): the verifier wrapped by
+    /// [`auth::with_conversations`] over the store, bound by [`auth::bind_http`].
+    Jwt,
+}
+
+/// The key acme's JWTs are signed with.
+const SIGNING_KEY: &[u8] = b"acme-signing-key";
+/// The verified customer the JWTs are for: acme's default session is `acme/web/u1`.
+const SUB: &str = "u1";
+
 /// What a life is built with.
 enum Engines {
     /// No engine runs: the webhook stores, and nothing takes a message out.
@@ -128,6 +142,17 @@ impl Life {
         engines: Engines,
         seen: Option<&Path>,
     ) -> Life {
+        Self::start_as(db, transport, engines, seen, Login::Shared)
+    }
+
+    /// [`start`](Self::start), with `[http]` deciding who a caller is by `login`.
+    fn start_as(
+        db: &Path,
+        transport: Arc<dyn ReplyTransport>,
+        engines: Engines,
+        seen: Option<&Path>,
+        login: Login,
+    ) -> Life {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -148,18 +173,46 @@ impl Life {
                 PlatformEndpoint::new(nschannel_http::whatsapp::CHANNEL, transport, store.clone());
             endpoint.open_with(Arc::new(adapter()));
             let channel = open_channel(&hub, "acme").expect("an open hub opens acme");
-            let http = HttpChannel::bind_on(
-                hub.clone(),
-                HttpConfig {
-                    listen: "127.0.0.1:0".into(),
-                    reply_timeout: REPLY_TIMEOUT,
-                    ..HttpConfig::default()
-                },
-                Arc::new(nsidentity::SharedTokenResolver::new(TOKEN, "acme")),
-                vec![endpoint.clone()],
-            )
-            .await
-            .expect("bind loopback");
+            let cfg = HttpConfig {
+                listen: "127.0.0.1:0".into(),
+                reply_timeout: REPLY_TIMEOUT,
+                ..HttpConfig::default()
+            };
+            let http = match login {
+                Login::Shared => HttpChannel::bind_on(
+                    hub.clone(),
+                    cfg,
+                    Arc::new(nsidentity::SharedTokenResolver::new(TOKEN, "acme")),
+                    vec![endpoint.clone()],
+                )
+                .await
+                .expect("bind loopback"),
+                Login::Jwt => {
+                    let verifier = nsidentity::Hs256Verifier::new(
+                        nsidentity::SigningKeys {
+                            current: SIGNING_KEY.to_vec(),
+                            previous: None,
+                            iat_floor: 0,
+                        },
+                        ["acme".to_string()].into(),
+                    );
+                    let conversations: Arc<dyn nscore::Conversations> = store.clone();
+                    let resolver =
+                        auth::with_conversations(Arc::new(verifier), conversations.clone());
+                    match auth::bind_http(
+                        hub.clone(),
+                        cfg,
+                        resolver,
+                        vec![endpoint.clone()],
+                        conversations,
+                    )
+                    .await
+                    {
+                        Ok(http) => http,
+                        Err(e) => panic!("bind loopback: {e}"),
+                    }
+                }
+            };
             if let Engines::Running = engines {
                 let engine = engine(store.clone(), channel.clone());
                 tokio::spawn(
@@ -217,6 +270,55 @@ impl Life {
         let json =
             serde_json::from_str(&body).unwrap_or_else(|e| panic!("a JSON body ({e}): {body:?}"));
         (status, json)
+    }
+
+    /// A request to `path` as the verified customer [`SUB`], with a fresh JWT: the status and the
+    /// body as JSON (`null` when empty).
+    fn as_customer(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<serde_json::Value>,
+    ) -> (u16, serde_json::Value) {
+        let token = nsidentity::mint_hs256(SIGNING_KEY, "acme", SUB, nsidentity::now_secs(), 600)
+            .expect("a token");
+        let body = body.map_or(String::new(), |b| b.to_string());
+        let raw = format!(
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\ncontent-type: application/json\r\n\
+             authorization: Bearer {token}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let (status, body) = self
+            .runtime
+            .block_on(post_reading(self.http.local_addr(), &raw));
+        if body.is_empty() {
+            return (status, serde_json::Value::Null);
+        }
+        let json =
+            serde_json::from_str(&body).unwrap_or_else(|e| panic!("a JSON body ({e}): {body:?}"));
+        (status, json)
+    }
+
+    /// `POST /v1/conversations` with `title`: the status and the body.
+    fn start_conversation(&self, title: &str) -> (u16, serde_json::Value) {
+        self.as_customer(
+            "POST",
+            nschannel_http::CONVERSATIONS_PATH,
+            Some(serde_json::json!({ "title": title })),
+        )
+    }
+
+    /// `POST /v1/messages` as the verified customer, in `conversation`, named `message_id`.
+    fn ask_in(&self, conversation: &str, message_id: &str, text: &str) -> (u16, serde_json::Value) {
+        self.as_customer(
+            "POST",
+            nschannel_http::MESSAGES_PATH,
+            Some(serde_json::json!({
+                "text": text,
+                "conversation": conversation,
+                "message_id": message_id,
+            })),
+        )
     }
 
     /// The conversation's log as the store holds it.
@@ -447,6 +549,133 @@ fn a_chat_message_taken_in_before_a_crash_is_answered_after_the_restart() {
         user_said(&second.log_of(&chat)),
         vec!["hello"],
         "the turn ran once, after the restart"
+    );
+    second.crash();
+}
+
+/// Conversations plan K6b: the registry is in the store file, so a restart keeps it. A
+/// conversation started before the crash is listed after it with its title, one closed before it
+/// stays closed (refused at the request, the hub's released set being gone with the process),
+/// and the next one started is not a reused id.
+#[test]
+fn the_conversation_registry_survives_a_restart() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = dir.path().join("ns.sqlite");
+
+    let first = Life::start_as(
+        &db,
+        MockReplyTransport::new(vec![]),
+        Engines::None,
+        None,
+        Login::Jwt,
+    );
+    let (status, kept) = first.start_conversation("my order");
+    assert_eq!(status, 201, "{kept}");
+    assert_eq!(kept["conversation"], "c1", "{kept}");
+    let (status, closed) = first.start_conversation("a return");
+    assert_eq!(status, 201, "{closed}");
+    assert_eq!(closed["conversation"], "c2", "{closed}");
+    let (status, body) = first.as_customer(
+        "POST",
+        &format!("{}/c2/close", nschannel_http::CONVERSATIONS_PATH),
+        None,
+    );
+    assert_eq!(status, 204, "{body}");
+    first.crash();
+
+    let second = Life::start_as(
+        &db,
+        MockReplyTransport::new(vec![]),
+        Engines::None,
+        None,
+        Login::Jwt,
+    );
+    let (status, body) = second.as_customer("GET", nschannel_http::CONVERSATIONS_PATH, None);
+    assert_eq!(status, 200, "{body}");
+    let listed: Vec<(serde_json::Value, serde_json::Value, serde_json::Value)> = body
+        ["conversations"]
+        .as_array()
+        .unwrap_or_else(|| panic!("a list: {body}"))
+        .iter()
+        .map(|c| {
+            (
+                c["conversation"].clone(),
+                c["title"].clone(),
+                c["state"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        listed,
+        vec![
+            (
+                serde_json::Value::Null,
+                serde_json::Value::Null,
+                "open".into()
+            ),
+            ("c1".into(), "my order".into(), "open".into()),
+        ],
+        "the default, then the open one kept; the closed one is not listed"
+    );
+    let (status, body) = second.ask_in("c2", "m1", "still there?");
+    assert_eq!(status, 404, "closed before the restart: {body}");
+    let (status, next) = second.start_conversation("another");
+    assert_eq!(status, 201, "{next}");
+    assert_eq!(next["conversation"], "c3", "never a reused id: {next}");
+    second.crash();
+}
+
+/// Conversations plan K6b: a request in conversation c1, taken in while no engine runs, is
+/// stored before it runs (its 504). The process stops; after the restart the session pump hands
+/// it to the engine, which answers it once in c1's own log and not in the customer's default
+/// conversation, and a retry of the request with its id gets that reply, named for c1.
+#[test]
+fn a_conversation_message_stored_before_a_crash_is_answered_after_it_in_its_own_conversation() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = dir.path().join("ns.sqlite");
+    let default = SessionId("acme/web/u1".into());
+    let c1 = SessionId("acme/web/u1/c1".into());
+    let stored_as = format!("{}:c:m1", c1.0);
+
+    let first = Life::start_as(
+        &db,
+        MockReplyTransport::new(vec![]),
+        Engines::None,
+        None,
+        Login::Jwt,
+    );
+    let (status, body) = first.start_conversation("my order");
+    assert_eq!(status, 201, "{body}");
+    assert_eq!(body["conversation"], "c1", "{body}");
+    let (status, body) = first.ask_in("c1", "m1", "where is it");
+    assert_eq!(status, 504, "taken in, not answered: {body}");
+    assert_eq!(body["session"], c1.0, "{body}");
+    assert_eq!(first.outcome(&stored_as), Some(Outcome::Waiting));
+    first.crash();
+
+    let second = Life::start_as(
+        &db,
+        MockReplyTransport::new(vec![]),
+        Engines::Running,
+        None,
+        Login::Jwt,
+    );
+    second.until("the conversation message's turn to end", || {
+        matches!(second.outcome(&stored_as), Some(Outcome::Answered { .. }))
+    });
+    let (status, body) = second.ask_in("c1", "m1", "where is it");
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["text"], "re: where is it", "{body}");
+    assert_eq!(body["session"], c1.0, "{body}");
+    std::thread::sleep(QUIET);
+    assert_eq!(
+        user_said(&second.log_of(&c1)),
+        vec!["where is it"],
+        "the turn ran once, after the restart, in c1"
+    );
+    assert!(
+        user_said(&second.log_of(&default)).is_empty(),
+        "nothing in the default conversation"
     );
     second.crash();
 }

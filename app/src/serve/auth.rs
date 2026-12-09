@@ -11,6 +11,7 @@ use crate::bots::BotConfig;
 use crate::config::AuthMode;
 use crate::factory::{self, StartupError};
 use arc_swap::ArcSwap;
+use nscore::Conversations;
 use nsidentity::{Denied, Hello, Identity, IdentityResolver};
 use std::sync::Arc;
 
@@ -111,6 +112,33 @@ pub(crate) fn http_bind_refusal(e: nschannel_http::BindError, listen: &str) -> S
         }
         other => StartupError::Serve(other.to_string()),
     }
+}
+
+/// The resolver both listeners hold (conversations plan 3d, K6b): `auth` wrapped so that a
+/// verified web customer's hello may name one of their open conversations in `conversations`.
+/// A hello that names none is `auth`'s alone; `loopback_only()` and `describe()` stay `auth`'s,
+/// and a swap of the [`ServeAuth`] inside still applies underneath.
+pub(crate) fn with_conversations(
+    auth: Arc<dyn IdentityResolver<Hello>>,
+    conversations: Arc<dyn Conversations>,
+) -> Arc<dyn IdentityResolver<Hello>> {
+    Arc::new(nsidentity::ConversationResolver::new(auth, conversations))
+}
+
+/// Binds `[http]` as serve does: `resolver` (the one [`with_conversations`] made) at the door,
+/// and `conversations` behind the `/v1/conversations` routes. A refusal is said as
+/// [`http_bind_refusal`] says it.
+pub(crate) async fn bind_http(
+    hub: Arc<nschannel_hub::Hub>,
+    cfg: nschannel_http::HttpConfig,
+    resolver: Arc<dyn IdentityResolver<Hello>>,
+    platforms: Vec<Arc<nschannel_http::PlatformEndpoint>>,
+    conversations: Arc<dyn Conversations>,
+) -> Result<Arc<nschannel_http::HttpChannel>, StartupError> {
+    let listen = cfg.listen.clone();
+    nschannel_http::HttpChannel::bind_with(hub, cfg, resolver, platforms, Some(conversations))
+        .await
+        .map_err(|e| http_bind_refusal(e, &listen))
 }
 
 #[cfg(test)]
@@ -245,6 +273,41 @@ mod tests {
             Err(e) => http_bind_refusal(e, &set[0].app.http.listen),
             Ok(_) => panic!("shared auth must not bind a public [http] address"),
         };
+        assert!(
+            matches!(refused, StartupError::SharedAuthOffLoopbackHttp { .. }),
+            "{refused}"
+        );
+        let text = refused.to_string();
+        assert!(
+            text.contains("[http] listen") && text.contains("[serve] auth"),
+            "{text}"
+        );
+    }
+
+    /// Conversations plan M3, K6b: the same refusal with the resolver serve hands both listeners,
+    /// [`ServeAuth`] wrapped by [`with_conversations`] over the store, bound by [`bind_http`]. A
+    /// wrapper that did not keep `loopback_only()` would bind here.
+    #[tokio::test]
+    async fn shared_auth_on_a_public_http_address_is_refused_at_bind_with_no_web_bot_through_the_conversation_wrapper(
+    ) {
+        let root = tempfile::tempdir().expect("tempdir");
+        let mut set = bots(root.path(), AuthMode::Shared, &["acme"]);
+        set[0].web = false;
+        set[0].app.http.listen = "0.0.0.0:0".into();
+        set[0].app.http.allow_remote = true;
+        let auth: Arc<dyn IdentityResolver<Hello>> =
+            Arc::new(ServeAuth::new(&set, &keys).expect("the start"));
+        let store: Arc<dyn Conversations> = Arc::new(
+            nsmemory_sqlite::SqliteStore::open(&root.path().join("ns.sqlite")).expect("the store"),
+        );
+        let resolver = with_conversations(auth, store.clone());
+
+        let cfg = super::super::http_config(&set[0].app.http);
+        let refused =
+            match bind_http(nschannel_hub::Hub::new(), cfg, resolver, Vec::new(), store).await {
+                Err(e) => e,
+                Ok(_) => panic!("shared auth must not bind a public [http] address"),
+            };
         assert!(
             matches!(refused, StartupError::SharedAuthOffLoopbackHttp { .. }),
             "{refused}"
