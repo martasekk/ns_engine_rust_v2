@@ -32,7 +32,6 @@ pub struct AppConfig {
     /// Ordered, so the page lists them the same way on every box.
     // Owner, 7 Dec (S5, answer 6): `[groups]` stays a key that parses and nothing reads; the
     // admin's group routes that wrote it are gone. Read only by the test that says it is inert.
-    #[cfg_attr(not(test), expect(dead_code))]
     #[serde(default)]
     pub groups: std::collections::BTreeMap<String, Vec<String>>,
     #[serde(default)]
@@ -845,11 +844,11 @@ pub struct TelegramSection {
     pub api_base: String,
 }
 
-pub(crate) fn default_telegram_api_base() -> String {
+pub fn default_telegram_api_base() -> String {
     nschannel_http::telegram::DEFAULT_API_BASE.into()
 }
 
-pub(crate) fn default_graph_version() -> String {
+pub fn default_graph_version() -> String {
     nschannel_http::whatsapp::DEFAULT_GRAPH_VERSION.into()
 }
 
@@ -2489,7 +2488,7 @@ mod tests {
     /// anyone copies.
     #[test]
     fn config_example_parses_and_resolves_every_role() {
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../config.example.toml");
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../config.example.toml");
         let text = std::fs::read_to_string(path).expect("config.example.toml");
         let cfg = AppConfig::parse(&text).expect("example parses");
         for t in cfg.llm.roles().expect("example resolves") {
@@ -2501,7 +2500,7 @@ mod tests {
     /// never reads it. Uncommented, it must pass the datastore's own checks.
     #[test]
     fn config_example_datastore_section_checks_once_uncommented() {
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../config.example.toml");
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../config.example.toml");
         let text = std::fs::read_to_string(path).expect("config.example.toml");
         let section: String = text
             .lines()

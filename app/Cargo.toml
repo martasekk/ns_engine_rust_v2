@@ -22,6 +22,7 @@ ns-evolution = { path = "../crates/evolution" }
 ns-testkit = { path = "../crates/testkit" }
 ns-pointer = { path = "../crates/pointer" }
 ns-datastore = { path = "../crates/datastore" }
+ns-settings = { path = "../crates/settings" }
 arc-swap = { workspace = true }
 tokio = { workspace = true }
 serde_json = { workspace = true }

@@ -16,6 +16,7 @@ members = [
     "crates/evolution",
     "crates/testkit",
     "crates/datastore",
+    "crates/settings",
     "app",
 ]
 

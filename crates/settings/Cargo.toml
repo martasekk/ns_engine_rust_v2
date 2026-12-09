@@ -1,0 +1,24 @@
+[package]
+name = "ns-settings"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "nssettings"
+
+[dependencies]
+ns-core = { path = "../core" }
+ns-engine = { path = "../engine" }
+ns-llm = { path = "../llm" }
+ns-evolution = { path = "../evolution" }
+ns-channel-http = { path = "../channel-http" }
+ns-components-std = { path = "../components-std" }
+ns-datastore = { path = "../datastore" }
+serde = { workspace = true }
+toml = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

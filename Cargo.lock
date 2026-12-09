@@ -679,6 +679,7 @@ dependencies = [
  "ns-llm",
  "ns-memory-sqlite",
  "ns-pointer",
+ "ns-settings",
  "ns-testkit",
  "serde",
  "serde_json",
@@ -872,6 +873,22 @@ version = "0.1.0"
 dependencies = [
  "ns-core",
  "serde_json",
+]
+
+[[package]]
+name = "ns-settings"
+version = "0.1.0"
+dependencies = [
+ "ns-channel-http",
+ "ns-components-std",
+ "ns-core",
+ "ns-datastore",
+ "ns-engine",
+ "ns-evolution",
+ "ns-llm",
+ "serde",
+ "serde_json",
+ "toml",
 ]
 
 [[package]]

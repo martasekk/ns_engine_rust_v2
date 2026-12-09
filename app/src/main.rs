@@ -4,7 +4,7 @@ mod bots;
 mod budget;
 mod cli;
 mod clients;
-mod config;
+use nssettings::config;
 mod eval;
 mod factory;
 mod flowlib;
