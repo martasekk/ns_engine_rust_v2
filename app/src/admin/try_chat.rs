@@ -71,7 +71,7 @@ use nssettings::schema::JEV_KEY_ENV;
 /// Jev on OpenRouter's Decisions API, when `OPENROUTER_API_KEY` is set (FS-2 measured it). Read per
 /// turn, so a key set in the vault while the editor is open takes effect on the next message.
 fn jev() -> Option<Arc<dyn TurnClassifier>> {
-    let key = std::env::var(JEV_KEY_ENV).ok().filter(|k| !k.is_empty())?;
+    let key = crate::env_value(JEV_KEY_ENV).filter(|k| !k.is_empty())?;
     let transport = Arc::new(nsllm::transport::ReqwestTransport::new());
     Some(Arc::new(nsllm::decide::JevClient::new(transport, key)))
 }

@@ -24,7 +24,7 @@ pub(crate) use nssettings::secrets::{read, write, Reference, SecretStatus, Sourc
 pub(crate) fn load_into_environment(dir: &Path) -> BTreeSet<String> {
     let mut set = BTreeSet::new();
     for (name, value) in read(&dir.join(SECRETS_FILE)) {
-        if std::env::var_os(&name).is_none() {
+        if !crate::env::is_set(&name) {
             std::env::set_var(&name, value);
             set.insert(name);
         }
@@ -42,7 +42,7 @@ pub(crate) fn load_into_environment(dir: &Path) -> BTreeSet<String> {
 /// value, as at start. Nothing is written into the environment.
 pub(crate) fn current(dir: &Path, from_file: &BTreeSet<String>, name: &str) -> Option<String> {
     if is_fixed(from_file, name) {
-        return std::env::var(name).ok();
+        return crate::env_value(name);
     }
     read(&dir.join(SECRETS_FILE)).remove(name)
 }
@@ -50,7 +50,7 @@ pub(crate) fn current(dir: &Path, from_file: &BTreeSet<String>, name: &str) -> O
 /// True when `name` was exported before the process started, so a change
 /// to it in the file is never read by this process.
 pub(crate) fn is_fixed(from_file: &BTreeSet<String>, name: &str) -> bool {
-    !from_file.contains(name) && std::env::var_os(name).is_some()
+    !from_file.contains(name) && crate::env::is_set(name)
 }
 
 /// Sets one variable in the file, and in this process, so a page that just
@@ -143,7 +143,7 @@ fn gather(
 
 /// A variable nothing has claimed yet: known to exist, and nothing more.
 fn blank(in_file: &BTreeMap<String, String>, name: &str) -> SecretStatus {
-    let exported = std::env::var_os(name).is_some();
+    let exported = crate::env::is_set(name);
     let from_file = in_file.contains_key(name);
     SecretStatus {
         name: name.to_string(),

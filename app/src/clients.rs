@@ -7,6 +7,7 @@
 //! one bot's traffic starts pacing or recording another's.
 
 use crate::config::RoleTarget;
+use crate::env_override;
 use std::sync::Arc;
 
 /// One throttle per endpoint *and credential*: roles sharing a base URL and
@@ -128,20 +129,6 @@ pub(crate) fn client_for(
         Some(trace) => c.with_trace(trace, target.role.as_str()),
         None => c,
     }
-}
-
-/// An env var's raw value, `None` when unset (or not unicode). The lookup
-/// `ns-settings` methods take: they do their own trimming and "blank is unset".
-pub(crate) fn env_value(name: &str) -> Option<String> {
-    std::env::var(name).ok()
-}
-
-/// A non-empty env var, trimmed.
-pub(crate) fn env_override(name: &str) -> Option<String> {
-    std::env::var(name)
-        .ok()
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
 }
 
 #[cfg(test)]

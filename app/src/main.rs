@@ -5,6 +5,7 @@ mod bots_tests;
 mod budget;
 mod cli;
 mod clients;
+mod env;
 use nssettings::{bots, config, flowlib};
 mod eval;
 mod factory;
@@ -15,7 +16,8 @@ mod serve;
 
 // The names `factory.rs` knows the client plumbing under: it asks the crate
 // root for both, and a split is not a reason to rewrite its imports.
-pub(crate) use clients::{client_for, env_override, env_value};
+pub(crate) use clients::client_for;
+pub(crate) use env::{env_override, env_value};
 
 use config::AppConfig;
 
