@@ -62,8 +62,9 @@ impl Drop for Page {
     }
 }
 
-/// Starts `ns-app admin 127.0.0.1:0` in `dir` with no token exported: the page, and the link it
-/// printed.
+/// Starts `ns-app admin 127.0.0.1:0` in `dir` with no token exported: the page, and its link: the
+/// address it printed, with the token it keeps in `dir/.env`. (C4, 3e: the page prints its token
+/// only to a terminal, and this output is a pipe.)
 fn start_page(dir: &Path) -> (Page, String) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_ns-app"))
         .args(["admin", "127.0.0.1:0"])
@@ -88,8 +89,9 @@ fn start_page(dir: &Path) -> (Page, String) {
         let line = lines
             .recv_timeout(DEADLINE)
             .expect("ns-app admin printed its link in time");
-        if let Some(link) = line.strip_prefix("Settings: ") {
-            return (page, link.trim().to_string());
+        if let Some(address) = line.strip_prefix("Settings: ") {
+            let token = kept(dir).expect("the page keeps its token in .env");
+            return (page, format!("{}#token={token}", address.trim()));
         }
     }
 }

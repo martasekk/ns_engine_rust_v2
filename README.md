@@ -130,8 +130,37 @@ bind), and export the token. `NS_POINTER_ADDR` overrides the address.
 ## Setting it up
 
 ```sh
-ns-app admin      # a settings page on loopback, with a one-time token
+ns-app serve        # the bots, and the settings page on 127.0.0.1:7777
+ns-app admin-link   # prints the page's link, with its token
+ns-app admin        # the page alone, with no bots behind it
 ```
+
+`ns-app serve` opens the settings page first, on `[admin] listen` (loopback only; default
+`127.0.0.1:7777`), then starts the bots. The page's token is kept in `.env` as
+`NS_ADMIN_TOKEN`, minted the first time it is needed; the same link works for serve's page and
+for `ns-app admin`, and after a restart. The start line prints the link with its token only when
+standard output is a terminal; otherwise it prints the address, and `ns-app admin-link` prints the
+link. To change the token, remove `NS_ADMIN_TOKEN` from `.env` and restart.
+
+A save on the page, or a hand edit of the files, is applied by a running serve without a
+restart: a bot added, changed or removed is rebuilt on its own while the other bots serve, and a
+rebuild that fails leaves the old version serving. The page says what each save did (applied,
+restarting, refused and why, or which shared sections need a restart) and shows what runs now.
+`config.example.toml` lists the sections that need a restart.
+
+When the config does not load at start, or a bot does not build:
+
+- started from a terminal, or with `--keep-up`: serve keeps the page up. With a config that does
+  not load, no bot starts, and a save on the page that fixes it starts them; a fix made in the
+  files by hand needs a restart. A bot that does not build is refused by name and the other bots
+  serve.
+- started without a terminal (a service), or with `--strict`: serve prints the error and exits 1,
+  as it always has, so the supervisor sees it.
+
+When `[admin] listen` is taken (an `ns-app admin` holds it), serve says so in one line and serves
+the bots without the page. At start serve also prints `inbox: N messages were taken but not
+finished before the last stop; they wait again` when the last stop left messages unanswered; they
+are answered after the start.
 
 Provider and models, the listen addresses, and the credentials the process
 needs. It edits `config.toml` in place with its comments intact, and refuses
@@ -146,8 +175,8 @@ The page links to a second one, **Flows**: an editor for the flows kept in
 `bots/<id>/flows/`. A flow narrows which of a bot's tools the model is offered
 and names the details it still has to collect. A bot runs the one it names, its
 default flow — `flow = "<id>"` in its entry, or `[library] flow` — marked in the
-editor, where "make default" changes it. A save is always a new version file, and
-`ns-app` picks it up at its next restart. `docs/flows-spec.md` is the
+editor, where "make default" changes it. A save is always a new version file, and a
+running `ns-app serve` rebuilds the bots that run it. `docs/flows-spec.md` is the
 reference.
 
 Keys are the part worth knowing about. The config never holds one: it names

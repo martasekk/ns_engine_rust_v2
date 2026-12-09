@@ -20,8 +20,9 @@ let clipboardObj = null;     // {kind, data} — internal clipboard
 let lastMouse = { x: 200, y: 200 };  // last cursor position, world coords (paste target)
 
 const $ = id => document.getElementById(id);
-// ns-app admin prints one link per run with the token in the fragment, which is never sent with a
-// request. The shell (index.html) has already moved it into sessionStorage and out of the address bar.
+// The page's link carries its token in the fragment, which is never sent with a request (ns-app
+// admin-link prints it). The shell (index.html) has already moved it into sessionStorage and out of
+// the address bar.
 const TOKEN = sessionStorage.getItem('ns_admin_token') || '';
 const token = () => TOKEN;
 // The bot whose flows these are (bots/<id>/flows/), or null for the shared library. Read once at
@@ -40,10 +41,25 @@ async function api(path, opts = {}) {
     opts.headers || {});
   let res;
   try { res = await fetch(path, opts); }
-  catch (e) { return { status: 0, body: { error: 'ns-app admin did not answer — is it still running?' } }; }
+  catch (e) { return { status: 0, body: { error: 'the page\'s server did not answer — is ns-app still running?' } }; }
   // Returned like any other refusal, not thrown: nothing catches it, and the caller says it where it belongs.
-  if (res.status === 401) return { status: 401, body: { error: 'Not authorised: open the link ns-app admin printed (it carries this run\'s token).' } };
+  if (res.status === 401) return { status: 401, body: { error: 'Not authorised: run ns-app admin-link and open the link it prints.' } };
   return { status: res.status, body: await res.json().catch(() => null) };
+}
+
+// What a save did, from its answer's "applied" field, worded by the shell (one-process plan C4):
+// { text, tone } with tone 'ok', 'warn' or 'bad'; null for an answer without the field.
+async function appliedSaid(body) {
+  try { return window.nsShell && window.nsShell.afterSave ? await window.nsShell.afterSave(body) : null; }
+  catch (e) { return null; }
+}
+
+// A save's report: `okMsg`, then what the save did. Applied, it is part of the ok line; not
+// applied, or only in part, it is a warning, which stays until the next report.
+function reportSaved(said, okMsg, warnings) {
+  const w = (warnings || []).slice();
+  if (said && said.tone !== 'ok') w.push(said.text);
+  report({ errors: [], warnings: w }, okMsg + (said && said.tone === 'ok' ? ' — ' + said.text : ''));
 }
 
 // The server's rule for a name in flows/ (bots.rs, valid_library_name). Said by the page before a
@@ -187,7 +203,10 @@ async function restFlowPicker(ids) {
     const res = await fetch('/api/settings', { method: 'POST', headers,
       body: JSON.stringify({ bot: BOT, values: { rest_flow: pick.value } }) });
     const out = await res.json().catch(() => ({}));
-    said.textContent = res.ok ? 'saved: restart ns-app for it to take effect' : (out.error || 'not saved (' + res.status + ')');
+    const words = res.ok ? await appliedSaid(out) : null;
+    said.style.color = !res.ok || (words && words.tone === 'bad') ? 'var(--err)'
+      : words && words.tone === 'warn' ? 'var(--warn)' : '';
+    said.textContent = res.ok ? (words ? words.text : 'saved') : (out.error || 'not saved (' + res.status + ')');
   };
 }
 
@@ -197,8 +216,8 @@ async function makeDefault(id) {
     headers: { 'authorization': 'Bearer ' + token(), 'content-type': 'application/json' },
     body: JSON.stringify({ bot: BOT, values: { flow: id } }) });
   const out = await res.json().catch(() => ({}));
-  report({ errors: res.ok ? [] : [out.error || ('not saved (' + res.status + ')')], warnings: [] },
-    res.ok ? id + ' is now ' + BOT + '\'s default flow: restart ns-app for it to take effect' : undefined);
+  if (res.ok) reportSaved(await appliedSaid(out), id + ' is now ' + BOT + '\'s default flow');
+  else report({ errors: [out.error || ('not saved (' + res.status + ')')], warnings: [] });
   boot();
 }
 
@@ -260,12 +279,12 @@ function renderHistory(versions, current) {
       x.onclick = async (ev) => {
         ev.stopPropagation();
         // Deleting reloads the flow, so edits that are not saved go with it: say so in the one question.
-        if (!confirm(`Delete ${selectedId} v${v}? Deleting the latest rolls back to the previous version at the next restart.`
+        if (!confirm(`Delete ${selectedId} v${v}? Deleting the latest rolls back to the previous version.`
             + (unsaved() ? ' Your edits that are not saved will be dropped too.' : ''))) return;
         const { status, body } = await api(
           `/api/flows/${selectedId}/versions/${v}`, { method: 'DELETE' });
         if (status !== 200) { report(failure(status, body, `deleting v${v}`)); return; }
-        report({ errors: [], warnings: [] }, `deleted v${v} — latest is now v${body.latest_version}`);
+        reportSaved(await appliedSaid(body), `deleted v${v}; latest is now v${body.latest_version}`);
         open(selectedId);
       };
       s.appendChild(x);
@@ -1784,8 +1803,8 @@ async function save() {
   const { status, body } = await api(`/api/flows/${flow.id}`,
     { method: 'POST', body: JSON.stringify(flow) });
   if (status === 200) {
-    report({ errors: [], warnings: body.warnings },
-      `saved as v${body.saved.version} — restart ns-app to run it` + (body.default ? ' · ' + body.default : ''));
+    reportSaved(await appliedSaid(body),
+      `saved as v${body.saved.version}` + (body.default ? ' · ' + body.default : ''), body.warnings);
     open(flow.id);
   } else if (status === 409) {
     latest = body.latest_version;

@@ -423,3 +423,31 @@ recall_sessions = 3
 # the CLI, so it lives beside a worked client of each kind rather than here:
 # crates/channel-http/examples/serve-config.toml, explained in
 # docs/connecting-clients.md.
+
+# The settings page. `ns-app serve` opens it first, on this loopback address
+# only, and `ns-app admin` (the page with no bots behind it) listens here too
+# when started without an address. The link with its token is printed only to
+# a terminal; `ns-app admin-link` prints it any time. The token is kept in
+# .env as NS_ADMIN_TOKEN: remove that line and restart to change it.
+[admin]
+listen = "127.0.0.1:7777"
+
+# ── What a running serve applies, and what needs a restart ────────────────
+# `ns-app serve` applies a save through its page, and a hand edit of
+# config.toml, .env, bots/, personas/, modules/ or flows/, without a restart:
+#   - a bot added, changed (persona, flow, modules, model, any section its
+#     engine is built from) or removed: that bot alone is rebuilt, after its
+#     turns in flight finish; the other bots keep serving, and no waiting
+#     message is lost. A rebuild that fails leaves the old version serving,
+#     and the page and the log say why.
+#   - WhatsApp and Telegram: the accounts, their keys, a bot's numbers and
+#     token, [http] whatsapp_verify_token_env and public_url.
+# These are read once at start, so a change to one waits for a restart, and
+# the page and the log name it ("needs a restart"):
+#   [serve]  [auth]  [http] (apart from the two keys above)  [store]
+#   [llm] provider, base_url and api_key_env (and a role's own)
+#   [engine] shard_worker_slots
+#   [memory] activation_weight and activation_half_life_days
+#   [recall]  [models]  [admin]
+#   the values in .env of the [llm] keys, the [serve] token and the [auth]
+#   signing keys.

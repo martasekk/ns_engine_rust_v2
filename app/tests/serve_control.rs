@@ -266,6 +266,28 @@ fn a_missing_serve_token_keeps_the_page_up() {
     assert_page_kept_up(&config, "NS_TEST_C2A_UNSET_TOKEN is not set");
 }
 
+/// The token in the link `ns-app admin-link` prints in `dir`: the page's, kept in `dir/.env`.
+fn admin_link_token(dir: &Path) -> String {
+    let out = Command::new(env!("CARGO_BIN_EXE_ns-app"))
+        .arg("admin-link")
+        .current_dir(dir)
+        .output()
+        .expect("run ns-app admin-link");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout)
+        .expect("UTF-8")
+        .trim()
+        .split("#token=")
+        .nth(1)
+        .expect("the link carries the token")
+        .to_string()
+}
+
 /// A call to the page with the token its link carries: the status line and the body.
 fn post_page(address: &str, token: &str, path: &str, body: &str) -> (String, String) {
     let mut stream = TcpStream::connect(address).expect("the page's port answers");
@@ -299,14 +321,10 @@ fn a_fixing_save_with_the_page_alone_starts_the_bots() {
     );
     let dir = tempfile::tempdir().expect("tempdir");
     let mut serve = Serve::start(dir.path(), &config, &["--keep-up"]);
-    let link = serve.wait_for("Settings: http://", PAGE_ONLY);
     let address = serve.page_address();
-    let token = link
-        .split("#token=")
-        .nth(1)
-        .expect("the link carries the token")
-        .trim()
-        .to_string();
+    // C4 (3e): the page prints its token only to a terminal, and this output is a pipe, so the
+    // token is the one `ns-app admin-link` prints for the folder.
+    let token = admin_link_token(dir.path());
     assert!(
         !serve.out.iter().any(|l| l.starts_with("serving ")),
         "a bot was started before the fix: {:?}",

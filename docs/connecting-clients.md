@@ -17,6 +17,17 @@ Everything below the transport is shared: one queue per bot, one engine per
 bot, one store for all of them, one set of windows per session (`ns-channel-hub`). Adding a way
 in does not add an engine, a store, or a second copy of a conversation.
 
+**Every message is stored before it runs.** A chat window's message, a `POST /v1/messages` and a
+socket line are written to the inbox in `ns.sqlite` first, as a platform's message always was,
+and the bot reads them from there in order. A message taken in before a crash or a stop is
+answered after the restart, and a bot that is being rebuilt (a changed persona, flow or model)
+answers its waiting messages with the new version. What this changes for a client:
+
+- a message can be refused before it is stored: a frame on a window or a socket, a status on a
+  request (sections 1 and 4);
+- `POST /v1/messages` takes an optional `message_id`, so a retry is answered once (section 4);
+- a window or a socket that attaches to a session gets the replies nobody saw first (section 1).
+
 ---
 
 ## 0. Setting it up in a page
@@ -24,8 +35,15 @@ in does not add an engine, a store, or a second copy of a conversation.
 Everything below can be done in a form instead:
 
 ```sh
-ns-app admin          # prints a loopback link carrying a one-time token
+ns-app serve          # serves the bots, and the page on 127.0.0.1:7777 ([admin] listen)
+ns-app admin-link     # prints the page's link, with its token
+ns-app admin          # the page alone, with no bots behind it
 ```
+
+The link carries a token kept in `.env` as `NS_ADMIN_TOKEN`, the same for serve's page and
+`ns-app admin` and across restarts. Serve prints the link with its token only to a terminal; in a
+log it prints the address, and `ns-app admin-link` prints the link. To change the token, remove
+`NS_ADMIN_TOKEN` from `.env` and restart.
 
 Five tabs. **Flows** edits the flows, the shared library's or one bot's, with a test chat.
 **Bot** lists the bots (add, rename, remove) and edits config.toml's model and persona and each
@@ -49,9 +67,16 @@ rather than a process that will not start next time. It binds loopback only,
 with no flag to say otherwise: it edits credentials and has no TLS. Forward a
 port if you need it from elsewhere.
 
-Changes land in the files. A running `ns-app serve` picks up a WhatsApp change by itself (the
-account, the three WhatsApp keys, the verification variable, a bot's numbers; section 5), and the
-page says so when you save one. Everything else needs a restart of `ns-app serve`.
+Changes land in the files, and a running `ns-app serve` applies them without a restart: a bot
+added, changed or removed is rebuilt on its own while the others serve, and WhatsApp and
+Telegram are reopened or updated (section 5). After each save the page says what was done:
+"applied", "restarting" for a bot still finishing its turns, "refused" with the reason (a changed
+bot that does not build keeps serving its old version), or "needs a restart: ..." naming the
+shared sections that are read once at start (`[serve]`, `[auth]`, `[http]`, `[store]`, the
+`[llm]` account, and others: `config.example.toml` lists them). Under `ns-app admin` a save says
+"saved", and serve applies it when it runs. The bar at the top shows what runs now: each bot
+running, restarting or refused, the sections waiting for a restart, and, when serve's start
+failed in a way a save can fix, the error that keeps the bots from starting.
 
 The rest of this section is the same setup done by hand, which is also what
 the page writes.
@@ -131,7 +156,8 @@ TOKEN=$(ns-app token acme --subject martin)
 ```
 
 Every bot's engine is built when `ns-app serve` starts, so a config
-mistake stops the start rather than a customer's first message. Its sessions are `acme/web/martin`
+mistake shows at the start rather than at a customer's first message (the README's "Setting it
+up" says when serve then exits and when it keeps the page up). Its sessions are `acme/web/martin`
 and the like — the bot is the first segment, so two bots' sessions cannot
 collide, and a token for one cannot name a session of the other.
 
@@ -174,6 +200,24 @@ so an anonymous client never lands in a verified `web` or `whatsapp` conversatio
 
 A refused hello is closed with nothing explained — a caller that failed it
 learns only that it failed. The log line says which refusal it was.
+
+**A refused message.** A message the server will not take in is answered on that window or
+socket alone, and the connection stays open:
+
+```jsonc
+{"session": "acme/web/u1", "code": 429, "error": "the bot is busy with this session's earlier messages; wait for a reply, then send it again"}
+```
+
+`code` is the status a request would get: `429` when the session already has 32 messages not
+yet answered, `500` when the message could not be stored. The frame has no `text`, so a client
+that draws only `text` never shows it as a reply. The refused message was not stored and will not
+be answered: send it again later.
+
+**Replies nobody saw.** A reply that found no window or socket holding its session is kept.
+When a window or a socket next attaches to that session, it gets those replies first, oldest
+first, before anything new, and each only once: a second window gets nothing, and a reply
+delivered live is never sent again. They come as plain reply frames, text only: buttons, lists
+and forms are not drawn again. `POST /v1/messages` does not replay them.
 
 ### Buttons, lists and forms (with `[chat] elements = true`)
 
@@ -287,8 +331,37 @@ $ curl -s https://chat.example.com/v1/messages \
 
 It is the same conversation as the window's, not a second kind: a reply also
 reaches any chat window holding that session. A turn that outlasts
-`[http] reply_timeout_ms` answers `504` with the session id — the turn is
-still running, and its answer is in the log and on any window that is open.
+`[http] reply_timeout_ms` answers `504` with the session id: the message is
+stored and will be answered, and its answer is in the log and on any window that is open.
+
+**Retries.** The body may name the message with `message_id`, any string of 1 to 128 bytes with
+no control characters, unique among this caller's messages:
+
+```
+$ curl -s https://chat.example.com/v1/messages \
+    -H "authorization: Bearer $TOKEN" \
+    -d '{"text":"when does my order ship?","message_id":"order-42-q1"}'
+```
+
+Sent again with the same id (a retry after a lost response, say), it is stored once and its turn
+runs once:
+
+- while the turn waits or runs, the retry waits with the first request and gets the same reply;
+- once the turn has ended, the retry gets the saved reply at once, `200`, as text only (no
+  `elements`);
+- if the message was given up (its turn failed, or it waited too long), the retry gets `409`
+  with the reason; send it again with a new `message_id` if it is still meant.
+
+An id is kept per session, so equal ids sent on two sessions never meet. Without `message_id`, every
+request is a new message. Other answers:
+
+| status | when |
+|---|---|
+| `400` | a body that does not parse, an empty `text`, an `answer` of the wrong shape, or a `message_id` that is empty, over 128 bytes or holds a control character |
+| `401` | no bearer token, or one the server does not accept |
+| `429` | the session already has 32 messages not yet answered; body `{"session", "error"}`. Nothing was stored: send it again after a reply |
+| `500` | the message could not be stored |
+| `503` | the bot takes no messages now (serve is stopping, or the bot was just removed) |
 
 The body takes an `answer` beside `text`, and the response carries `elements`,
 exactly as on the socket (section 1); an `answer` of any other shape is a
@@ -355,9 +428,10 @@ and then counted once a minute; Meta retries for a limited time and then drops i
 setup promptly. A number two bots claim, or numbers with no `[whatsapp]` section, still stop the
 start. Without `[http] listen` there is no endpoint at all.
 
-**Changes without a restart.** A running `ns-app serve` watches the folder it was started in. When
-`config.toml` or `.env` changes there, it reads them again about a third of a second later and
-opens, closes or updates the webhook to match:
+**Changes without a restart.** A running `ns-app serve` watches the folder it was started in:
+`config.toml`, `.env`, `bots/` and the library. A save through its settings page takes the same
+path. When one changes, it reads them again about a third of a second later, rebuilds any bot
+whose settings changed, and opens, closes or updates the webhook to match:
 
 - a verification token, secret or access token set, changed or removed in `.env`;
 - the `[whatsapp]` account, or `whatsapp_verify_token_env`, changed in `config.toml`;
@@ -365,17 +439,17 @@ opens, closes or updates the webhook to match:
   closes the webhook).
 
 A conversation that is already open sends its next reply with the new access token. Each change
-is logged, without any key's value, followed by "anything else changed in config.toml waits for
-a restart": only the WhatsApp parts, and Telegram's (below), are applied. A file that does not
-load (half saved, or a number claimed twice) is not applied; serve keeps what it has and logs the
-reason once. Two
+is logged, without any key's value. A shared section that is read once at start (`[serve]`,
+`[http]` apart from the two keys above, `[store]`, ...) is not applied: serve logs one line
+naming it, "... needs a restart". A file that does not load (half saved, or a number claimed
+twice) is not applied; serve keeps what it has and logs the reason once. Two
 limits:
 
 - A variable exported before serve started wins over `.env` and is never read again; serve
   names such WhatsApp variables when it starts. Under systemd's `EnvironmentFile=` every
   variable is exported, so a key change there needs a restart.
-- A number listed under a bot this process does not run is left out and logged, until a restart
-  that runs the bot.
+- A number listed under a bot this process does not run (one refused because it does not build)
+  is left out and logged, until the bot runs.
 
 Serve logs `watching <folder>` when it starts. File changes are not reported on some network
 and container mounts; there a change is applied only by a restart, and a restart always
@@ -510,9 +584,12 @@ api_base = "https://api.telegram.org"
 [auth]                        # shared by every [[bots]] entry
 signing_key_envs = ["NS_SIGNING_KEY_ACME"]
 iat_floor = 0
+
+[admin]                       # the settings page inside serve; loopback only
+listen = "127.0.0.1:7777"
 ```
 
-`[serve]`, `[http]` and `[models]` belong to the process, and a `[[bots]]` entry cannot set them
+`[serve]`, `[http]`, `[admin]` and `[models]` belong to the process, and a `[[bots]]` entry cannot set them
 (or any other shared section): an unknown key in a bot is refused by name at startup, because one
 port belongs to the process however many bots arrive on it.
 

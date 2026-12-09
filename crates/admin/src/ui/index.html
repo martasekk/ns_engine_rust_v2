@@ -31,6 +31,30 @@
   #shell-tabs button[aria-selected="true"] { color: #d7dae0; border-bottom-color: #5b9dd9; }
   #shell-notice { margin: 0; padding: calc(var(--top) + 24px) 24px 0;
     font: 15px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  /* What runs behind the page (GET /api/live): a short line at the bar's right end, and the whole of
+     it in a panel under the bar that the line opens. */
+  #shell-live { margin-left: auto; font: 13px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif;
+    color: #8a90a0; background: none; border: 1px solid #2a2e38; border-radius: 99px;
+    padding: 2px 10px; cursor: pointer; white-space: nowrap; }
+  #shell-live:hover { color: #d7dae0; }
+  #shell-live.ok { color: #4caf7d; border-color: #4caf7d; }
+  #shell-live.warn { color: #d9a441; border-color: #d9a441; }
+  #shell-live.bad { color: #d95b5b; border-color: #d95b5b; }
+  #shell-live-panel { position: fixed; top: calc(var(--top) + 6px); right: 14px; z-index: 30;
+    width: min(420px, calc(100vw - 28px)); max-height: calc(100vh - var(--top) - 20px); overflow-y: auto;
+    background: #1c1f26; border: 1px solid #2a2e38; border-radius: 10px; padding: 12px 14px;
+    color: #d7dae0; font: 13px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, .4); }
+  #shell-live-panel h3 { font-size: 14px; margin: 0 0 8px; }
+  #shell-live-panel p { margin: 0 0 8px; }
+  #shell-live-panel .dim { color: #8a90a0; }
+  #shell-live-panel .bad { color: #d95b5b; }
+  #shell-live-panel .warn { color: #d9a441; }
+  #shell-live-panel .ok { color: #4caf7d; }
+  #shell-live-panel .bots { list-style: none; margin: 0 0 8px; padding: 0; }
+  #shell-live-panel .bots li { padding: 5px 0; border-bottom: 1px solid #2a2e38; }
+  #shell-live-panel .bots li:last-child { border-bottom: none; }
+  #shell-live-panel .mono { font-family: ui-monospace, Menlo, Consolas, monospace; }
 </style>
 </head>
 <body>
@@ -44,8 +68,11 @@
     <button data-tab="keys" aria-selected="false">Keys</button>
     <button data-tab="advanced" aria-selected="false">Advanced</button>
   </nav>
+  <button id="shell-live" type="button" aria-expanded="false" aria-controls="shell-live-panel"
+    title="what runs behind this page now" hidden></button>
 </header>
-<p id="shell-notice" hidden>No token for this run: open the link <code>ns-app admin</code> printed.</p>
+<div id="shell-live-panel" role="region" aria-label="What runs now" hidden></div>
+<p id="shell-notice" hidden>No token: run <code>ns-app admin-link</code> and open the link it prints.</p>
 
 <div id="settings-app" hidden>
   <div class="where" id="settings-root"></div>
@@ -78,7 +105,7 @@
     title="type as a customer and watch this flow drive the engine, against a made-up shop">Test chat</button>
   <button onclick="runValidate()">Validate</button>
   <button class="primary" onclick="save()"
-    title="saves a new version; restart ns-app for bots running this flow to pick it up">Save</button>
+    title="saves a new version; a running ns-app serve rebuilds the bots that run this flow">Save</button>
 </div>
 <div id="report"></div>
 
@@ -216,19 +243,190 @@
     }
   }
 
-  window.nsShell = { showTab, switchBot };
+  // ---- what runs behind the page (one-process plan C4) ----
+  // GET /api/live: read when the page opens, every 5 s while it is visible, and after each save.
+  // Everything the server says is set as text, never as markup.
+  const liveButton = document.getElementById("shell-live");
+  const livePanel = document.getElementById("shell-live-panel");
+  const LIVE_EVERY_MS = 5000;
+  let live = null;          // the last answer, or null before the first
+  let liveFailed = false;   // the last read got no answer
+
+  function node(tag, cls, text) {
+    const n = document.createElement(tag);
+    if (cls) n.className = cls;
+    if (text !== undefined && text !== null) n.textContent = text;
+    return n;
+  }
+
+  // A server's reason, without the full stop a sentence around it adds again.
+  function reason(text) {
+    return String(text || "no reason given").replace(/[.\s]+$/, "");
+  }
+
+  // The line in the bar, and how it is coloured: "", "ok", "warn" or "bad".
+  function liveSummary() {
+    if (liveFailed) return ["no answer", "bad"];
+    if (!live) return ["", ""];
+    if (live.kind === "standalone") return ["settings only", ""];
+    if (live.kind === "page_only") return ["bots not started", "bad"];
+    if (live.kind === "starting") return ["starting the bots", "warn"];
+    const bots = Array.isArray(live.bots) ? live.bots : [];
+    const count = (state) => bots.filter((b) => b.state === state).length;
+    const parts = [count("running") + " running"];
+    if (count("restarting")) parts.push(count("restarting") + " restarting");
+    if (count("refused")) parts.push(count("refused") + " refused");
+    const waiting = (live.needs_restart || []).length;
+    if (waiting) parts.push("needs a restart");
+    const tone = count("refused") ? "bad" : count("restarting") || waiting ? "warn" : "ok";
+    return [parts.join(" · "), tone];
+  }
+
+  function drawLive() {
+    const [summary, tone] = liveSummary();
+    liveButton.textContent = summary;
+    liveButton.className = tone;
+    liveButton.hidden = !summary;
+    if (!summary) openLive(false);
+    const parts = [node("h3", null, "What runs now")];
+    if (liveFailed) {
+      parts.push(node("p", "bad", "The page's server did not answer. Is ns-app still running?"));
+    } else if (live && live.kind === "standalone") {
+      parts.push(node("p", null, "This is ns-app admin: no bots run behind this page. A save is " +
+        "written to the files, and ns-app serve applies it when it runs."));
+    } else if (live && live.kind === "page_only") {
+      parts.push(node("p", null, "ns-app serve runs, but no bot is started, because:"));
+      parts.push(node("p", "bad mono", reason(live.error)));
+      parts.push(node("p", "dim", "A save on this page that fixes it starts the bots. A fix made " +
+        "in the files by hand needs a restart of ns-app serve."));
+    } else if (live && live.kind === "starting") {
+      parts.push(node("p", null, "ns-app serve is starting the bots."));
+    } else if (live && live.kind === "serving") {
+      const bots = Array.isArray(live.bots) ? live.bots : [];
+      if (!bots.length) parts.push(node("p", "dim", "No bot is running."));
+      const list = node("ul", "bots");
+      for (const row of bots) {
+        const item = node("li");
+        item.append(node("span", "mono", row.bot), " ");
+        if (row.state === "running") {
+          item.append(node("span", "ok", "running"));
+        } else if (row.state === "restarting") {
+          item.append(node("span", "warn", "restarting: finishing its turns, or building"));
+        } else {
+          item.append(node("span", "bad", row.serving
+            ? "refused; the old version keeps serving" : "refused; not running"));
+          item.append(node("div", "dim", reason(row.error)));
+        }
+        list.append(item);
+      }
+      if (bots.length) parts.push(list);
+      const waiting = live.needs_restart || [];
+      if (waiting.length) {
+        parts.push(node("p", "warn", "Needs a restart of ns-app serve: " + waiting.join(", ") + "."));
+      }
+    } else {
+      parts.push(node("p", "dim", "Not read yet."));
+    }
+    parts.push(node("p", "dim", "Read every 5 seconds while this page is open, and after each save."));
+    livePanel.replaceChildren(...parts);
+  }
+
+  function openLive(open) {
+    livePanel.hidden = !open;
+    liveButton.setAttribute("aria-expanded", String(open));
+  }
+
+  // Reads the live state and redraws it. The answer, or null when there is none.
+  async function readLive() {
+    try {
+      const res = await fetch("/api/live", { headers: { "authorization": "Bearer " + token } });
+      // A refused token is the shell's notice to give (from /api/state): nothing to draw here.
+      if (res.status === 401) { live = null; liveFailed = false; drawLive(); return null; }
+      if (!res.ok) throw new Error("the server answered " + res.status);
+      live = await res.json();
+      liveFailed = false;
+    } catch (e) {
+      liveFailed = true;
+    }
+    drawLive();
+    return liveFailed ? null : live;
+  }
+
+  // What a save did, from its answer's "applied" field and the live state read just after it:
+  // { text, tone }, tone "ok", "warn" or "bad". Null for an answer without the field, and the
+  // caller says what it said before.
+  function appliedSaid(applied, now) {
+    if (!applied || typeof applied !== "object") return null;
+    if (applied.kind === "saved") {
+      return { text: "Saved. ns-app serve applies it when it runs.", tone: "ok" };
+    }
+    if (applied.kind === "starting") return { text: "Saved. The bots are starting.", tone: "warn" };
+    if (applied.kind === "kept") {
+      const after = now && now.kind === "page_only" ? " No bot is started yet."
+        : now && now.kind === "serving" ? " The bots run as they were." : "";
+      return { text: "Saved, not applied: " + reason(applied.error) + "." + after, tone: "bad" };
+    }
+    if (applied.kind !== "serve") return null;
+    const bots = Array.isArray(applied.bots) ? applied.bots : [];
+    const running = now && now.kind === "serving" && Array.isArray(now.bots) ? now.bots : [];
+    // A refused bot: its error, and from the live state whether its old version still serves.
+    const refused = (row) => {
+      const was = running.find((b) => b.bot === row.bot && b.state === "refused");
+      return reason(row.error) +
+        (!was ? "" : was.serving ? "; the old version keeps serving" : "; it is not running");
+    };
+    const said = (row) => row.outcome === "applied" ? "applied"
+      : row.outcome === "restarting" ? "restarting (finishing its turns)"
+      : "refused: " + refused(row);
+    const changed = bots.filter((b) => b.outcome !== "unchanged");
+    let text;
+    if (!changed.length) text = "Saved. No bot needed a change.";
+    else if (bots.length === 1 && changed[0].outcome === "applied") text = "Saved and applied.";
+    else if (bots.length === 1 && changed[0].outcome === "restarting") {
+      text = "Saved. Restarting: the bot is finishing its turns.";
+    } else if (bots.length === 1) text = "Saved, but refused: " + refused(changed[0]) + ".";
+    else text = "Saved. " + changed.map((b) => b.bot + ": " + said(b)).join("; ") + ".";
+    const waiting = Array.isArray(applied.needs_restart) ? applied.needs_restart : [];
+    if (waiting.length) text += " Needs a restart: " + waiting.join(", ") + ".";
+    const tone = changed.some((b) => b.outcome === "refused") ? "bad"
+      : waiting.length || changed.some((b) => b.outcome === "restarting") ? "warn" : "ok";
+    return { text, tone };
+  }
+
+  // Called by both scripts with a save's answer: reads the live state again, then says what the
+  // save did (appliedSaid).
+  async function afterSave(answer) {
+    const now = await readLive();
+    return appliedSaid(answer && answer.applied, now);
+  }
+
+  liveButton.addEventListener("click", (e) => { e.stopPropagation(); openLive(livePanel.hidden); });
+  document.addEventListener("click", (e) => {
+    if (!livePanel.hidden && !livePanel.contains(e.target)) openLive(false);
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && !livePanel.hidden) openLive(false);
+  });
+
+  window.nsShell = { showTab, switchBot, afterSave };
   for (const b of buttons) b.addEventListener("click", () => showTab(b.dataset.tab));
   picker.addEventListener("change", () => switchBot(picker.value));
   window.addEventListener("hashchange", () => {
     const h = location.hash.slice(1);
     const again = new URLSearchParams(h).get("token");
-    // A new link pasted into this browser tab: a new run's token.
+    // A new link pasted into this browser tab: its token replaces the one kept.
     if (again) { sessionStorage.setItem(KEY, again); location.reload(); return; }
     if (TABS.includes(h)) showTab(h);
   });
 
   if (!token) { noToken(notice.textContent); return; }
   showTab(tab);
+  drawLive();
+  readLive();
+  setInterval(() => { if (document.visibilityState === "visible") readLive(); }, LIVE_EVERY_MS);
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") readLive();
+  });
 
   // The bots config.toml lists decide the picker: "Shared library" and every bot. Nothing is
   // chosen for the user: with no ?bot= the editor edits the shared flows/. The picker shows once
@@ -236,7 +434,8 @@
   fetch("/api/state", { headers: { "authorization": "Bearer " + token } })
     .then(async (res) => {
       if (res.status === 401) {
-        noToken("This token is not this run's: open the link ns-app admin printed.");
+        noToken("This link's token is not the page's: run ns-app admin-link and open the link " +
+          "it prints.");
         return;
       }
       const state = await res.json().catch(() => ({}));

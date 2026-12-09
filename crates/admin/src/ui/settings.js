@@ -31,13 +31,15 @@ async function api(path, body) {
 
 // A save reloads the state and redraws the page, which takes the form's own
 // "saved" line with it. The line waits here, keyed by the form it belongs
-// to, and that form's next drawing shows it once.
+// to, and that form's next drawing shows it once. A line is its text, or
+// { text, tone } where tone is "ok", "warn" or "bad" (what a save did, C4).
 const savedLines = {};
 
 function savedLine(key) {
-  const text = savedLines[key];
+  const line = savedLines[key];
   delete savedLines[key];
-  return el("span", { class: text ? "msg ok" : "msg" }, text || null);
+  const { text, tone } = typeof line === "string" ? { text: line, tone: "ok" } : (line || {});
+  return el("span", { class: text ? "msg " + (tone || "ok") : "msg" }, text || null);
 }
 
 async function reloadSaying(key, text) {
@@ -233,65 +235,31 @@ function fieldShown(field) {
   return true;
 }
 
-// What a running `ns-app serve` reads again by itself when config.toml changes (WhatsApp plan W4,
-// Telegram plan T4): the WhatsApp account, the verification variable and a bot's numbers; the
-// Telegram tokens, the public address and the Bot API. Everything else waits for a restart. The
-// same paths name the platform keys in the vault's references, a bot's token as
-// `bots.<id>.telegram_token_env`.
-const LIVE = new Set(["whatsapp.phone_number_id", "whatsapp.access_token_env",
-  "whatsapp.app_secret_env", "http.whatsapp_verify_token_env", "whatsapp_numbers",
-  "telegram_token_env", "telegram.token_env", "telegram.api_base", "http.public_url"]);
-
-function isLive(path) {
-  return LIVE.has(path) || /^bots\.[^.]+\.telegram_token_env$/.test(path);
-}
-const PICKED_UP = "a running ns-app serve picks this up at once";
-
-// A value as the form draws it, so a saved value and a collected one compare: a list as its
-// lines, an unset flag as its default.
-function asDrawn(field, value) {
-  if (field.kind === "flag") {
-    return String(value === true || ((value === null || value === undefined) && field.default === "on"));
-  }
-  if (Array.isArray(value)) return value.join("\n");
-  return value === null || value === undefined ? "" : String(value).trim();
+// What a save did, from its answer's "applied" field (one-process plan C4): the shell reads the
+// live state again and words it, the same for both scripts. { text, tone }, tone "ok", "warn" or
+// "bad"; `fallback` for an answer without the field.
+async function whatSaveDid(out, fallback) {
+  const words = window.nsShell && window.nsShell.afterSave
+    ? await window.nsShell.afterSave(out).catch(() => null) : null;
+  return words || { text: fallback, tone: "ok" };
 }
 
-// What a save says about when it takes effect, from the fields it changed.
-function takesEffect(section, values) {
-  const saved = valuesFor(section);
-  const changed = section.fields
-    .filter((f) => f.path in values && asDrawn(f, values[f.path]) !== asDrawn(f, saved[f.path]))
-    .map((f) => f.path);
-  const live = changed.filter(isLive);
-  if (live.length && live.length === changed.length) return PICKED_UP + ".";
-  if (live.length) {
-    return "a running ns-app serve picks up the WhatsApp or Telegram change at once; restart " +
-      "ns-app for the rest.";
-  }
-  return "restart ns-app for it to take effect.";
-}
-
-// True for a variable config.toml names as a WhatsApp key or a Telegram token.
-function isPlatformKey(name) {
+// A saved key: what the save did, and a key exported into the process says so, since the
+// exported value is the one in force, not the file's.
+async function keySaved(name, out) {
+  const words = await whatSaveDid(out, "Saved to the vault.");
   const known = vaultEntry(name);
-  return !!known && (known.referenced_by || []).some((r) => isLive(r.path));
-}
-
-// What a saved key says: a platform key is read again by a running serve, unless it was exported
-// before serve started (serve names those when it starts).
-function keySaved(name) {
-  return isPlatformKey(name)
-    ? "Saved to the vault — " + PICKED_UP + ", unless it was exported before serve started."
-    : "Saved to the vault.";
+  return known && known.source === "environment"
+    ? { text: words.text + " " + name + " is exported into this process, so its exported value " +
+        "is the one in force.", tone: "warn" }
+    : words;
 }
 
 async function saveValues(section, values, key) {
-  const when = takesEffect(section, values);
   const out = isBotSection(section)
     ? await api("/api/settings", { bot: chosenBot, values })
     : await api("/api/settings", { values });
-  await reloadSaying(key, "Saved to " + out.saved + " — " + when);
+  await reloadSaying(key, await whatSaveDid(out, "Saved to " + out.saved + "."));
 }
 
 // One section with its own Save, into config.toml. Inside a connector card it is a part of the
@@ -403,12 +371,16 @@ function botsSection() {
           (own.length ? ", and with it its own settings (" + own.join(", ") + "), which adding " +
             b.id + " again does not bring back" : "") + ". Its learned " +
           "rules, its ledger, bots/" + b.id + "/ and its conversations stay on disk, and adding " +
-          b.id + " again picks them up. Restart ns-app serve afterwards.");
+          b.id + " again picks them up. A running ns-app serve stops it once its turns in " +
+          "flight finish; messages for it after that wait in the inbox.");
         if (!ok) return;
         try {
           const out = await api("/api/bot/remove", { id: b.id });
-          savedLines["bots"] = "Removed " + b.id + "; left on disk: " + out.left_on_disk.join("; ") +
-            ((out.settings_gone || []).length ? ". Gone with its entry: " + out.settings_gone.join(", ") : "");
+          const words = await whatSaveDid(out, "");
+          savedLines["bots"] = { tone: words.tone, text: "Removed " + b.id + "; left on disk: " +
+            out.left_on_disk.join("; ") +
+            ((out.settings_gone || []).length ? ". Gone with its entry: " + out.settings_gone.join(", ") : "") +
+            (words.text ? ". " + words.text : "") };
           if (b.id === chosenBot) window.nsShell.switchBot(""); else await load();
         } catch (err) { fail(err); }
       } }, "Remove")))));
@@ -493,9 +465,9 @@ function keySetter(name, what) {
     if (!input.value) return;
     msg.className = "msg"; msg.textContent = "Saving…";
     try {
-      await api("/api/secret", { name, value: input.value });
+      const out = await api("/api/secret", { name, value: input.value });
       input.value = "";
-      await reloadSaying(key, keySaved(name));
+      await reloadSaying(key, await keySaved(name, out));
     } catch (e) { msg.className = "msg bad"; msg.textContent = e.message; }
   };
   input.addEventListener("keydown", (e) => { if (e.key === "Enter") save(); });
@@ -688,9 +660,9 @@ function keysTab() {
       if (!input.value) return;
       msg.className = "msg"; msg.textContent = "Saving…";
       try {
-        await api("/api/secret", { name: s.name, value: input.value });
+        const out = await api("/api/secret", { name: s.name, value: input.value });
         input.value = "";
-        await reloadSaying(key, keySaved(s.name));
+        await reloadSaying(key, await keySaved(s.name, out));
       } catch (e) { msg.className = "msg bad"; msg.textContent = e.message; }
     };
     input.addEventListener("keydown", (e) => { if (e.key === "Enter") save(); });
@@ -778,8 +750,8 @@ function libraryEntry(entry) {
     }
     msg.className = "msg"; msg.textContent = "Saving…";
     try {
-      await api("/api/library", { kind: entry.kind, name: entry.name, text: area.value });
-      await reloadSaying(key, "Saved — restart ns-app for it to take effect.");
+      const out = await api("/api/library", { kind: entry.kind, name: entry.name, text: area.value });
+      await reloadSaying(key, await whatSaveDid(out, "Saved."));
     } catch (e) { msg.className = "msg bad"; msg.textContent = e.message; }
   };
 
@@ -870,6 +842,7 @@ load().catch((e) => {
     el("h2", {}, "Cannot read the settings"),
     el("p", { class: "msg bad" }, e.message),
     el("p", { class: "help" },
-      "If this says 401, open the link ns-app printed — it carries the token for this run.")));
+      "If this says 401, the link's token is not the page's: run ns-app admin-link and open " +
+      "the link it prints.")));
 });
 })();

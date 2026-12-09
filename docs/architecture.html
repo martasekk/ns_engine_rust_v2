@@ -66,6 +66,14 @@
 <h1>ns_engine_rust_v2: architecture overview</h1>
 <p class="sub">As of 9 Dec 2026, branch <code>telegram</code> at T3. It describes what the code does today and, in the
 last section, what I propose to change. Line counts are <code>src/</code> only.</p>
+<div class="card good"><b>Since then</b> (one-process plan, <code>docs/plans/2026-12-09-one-process.md</code>,
+  branch <code>one-process</code>): the settings page runs inside <code>ns-app serve</code> on
+  <code>[admin] listen</code>, and <code>ns-app admin</code> is the page alone for a machine where serve is not
+  running. A save or a hand edit rebuilds only the bot it changes; the shared sections still need a restart. Every
+  way in (chat window, <code>POST /v1/messages</code>, socket) stores its message in the inbox before it runs. The
+  page's token is kept in <code>.env</code> as <code>NS_ADMIN_TOKEN</code>, and <code>ns-app admin-link</code>
+  prints the link. Lines below that this made false are marked <i>Now:</i>; the diagrams are as drawn on 9 Dec. The
+  single-SQLite ceiling (R4) is recorded in <code>docs/decisions/0001-one-sqlite-store.md</code>.</div>
 <nav>
   <a href="#tldr">Summary</a><a href="#context">Context</a><a href="#processes">Processes</a>
   <a href="#crates">Crates</a><a href="#path">Message path</a><a href="#state">State</a>
@@ -92,8 +100,10 @@ last section, what I propose to change. Line counts are <code>src/</code> only.<
     <ul>
       <li><code>app</code> is a 30k-line god-crate holding business logic. The cleanup to fix this is planned
         (phases 2–5) but not started.</li>
-      <li>Settings are a separate program (<code>ns-app admin</code>) that talks to the server only by writing files.</li>
-      <li>Only WhatsApp (and soon Telegram) can be changed without a restart.</li>
+      <li>Settings are a separate program (<code>ns-app admin</code>) that talks to the server only by writing files.
+        <i>Now:</i> the page runs inside serve.</li>
+      <li>Only WhatsApp (and soon Telegram) can be changed without a restart. <i>Now:</i> bots are added, changed and
+        removed without one too.</li>
     </ul></li>
   <li><b>Proposal.</b> Make it one process with two listeners: a public data plane and a loopback control plane. The
     settings page applies a save directly, through one apply path per subsystem. That path is the one the file watcher
@@ -138,7 +148,9 @@ last section, what I propose to change. Line counts are <code>src/</code> only.<
   <path class="edge dash" d="M700 230 H660 V242 H604"/>
 </svg>
 <figcaption>Solid lines are runtime calls. Dashed lines go through files: admin writes, and serve's watcher reads.
-That file hop is the only link between the two processes.</figcaption>
+That file hop is the only link between the two processes. <i>Now:</i> the page is inside serve, and a save is applied
+through the same path as the watcher's; a standalone <code>ns-app admin</code> still links only through the
+files.</figcaption>
 </figure>
 
 <h2 id="processes">3. Processes and commands</h2>
@@ -148,10 +160,13 @@ win) and parses <code>config.toml</code>, then picks a mode.</p>
   <tr><th>Command</th><th>What it runs</th><th>Lives</th></tr>
   <tr><td><code>ns-app serve</code></td><td>Every bot's engine, the TCP listener, and the HTTP listener when
     <code>[http] listen</code> is set (chat windows, <code>POST /v1/messages</code>, <code>/hooks/&lt;platform&gt;</code>),
-    plus the file watcher.</td><td>Long-running: the production process.</td></tr>
+    plus the file watcher. <i>Now:</i> also the settings page, on <code>[admin] listen</code>, bound first.</td><td>Long-running: the production process.</td></tr>
   <tr><td><code>ns-app admin [addr]</code></td><td>The settings page: config sections, bots, keys (written to
-    <code>.env</code>), flows, the library, a test chat. Loopback only, no TLS, and the link is valid for the
-    process's lifetime.</td><td>Started on demand.</td></tr>
+    <code>.env</code>), flows, the library, a test chat. Loopback only, no TLS. <i>Now:</i> the page alone, with no
+    bots behind it; its token is kept in <code>.env</code> (<code>NS_ADMIN_TOKEN</code>) and outlives the
+    process.</td><td>Started on demand.</td></tr>
+  <tr><td><code>ns-app admin-link</code></td><td>Prints the settings page's link with its token (added with the
+    one-process plan).</td><td>One-shot.</td></tr>
   <tr><td><code>ns-app</code></td><td>One terminal chat session with the first bot (or <code>--bot</code>).</td><td>Interactive.</td></tr>
   <tr><td><code>ns-app evolve</code></td><td>The evolution pass for one bot: mine → propose → gate → apply → ledger.
     Writes <code>learned.toml</code>.</td><td>One-shot or idle-time.</td></tr>
@@ -237,7 +252,7 @@ the binary. <code>engine</code> never depends on <code>llm</code>, <code>memory-
   <text x="26" y="208" class="small">anything marked it</text>
   <path class="edge" d="M310 176 H290"/>
 
-  <text x="10" y="258" class="small">Web / TCP: listener → identity resolver (JWT or shared token) → Hub. No inbox: the caller holds the connection.</text>
+  <text x="10" y="258" class="small">Web / TCP: listener → identity resolver (JWT or shared token) → Inbox → session pump → Hub (now; on 9 Dec: no inbox).</text>
   <text x="10" y="280" class="small">Crash between 200 and reply: on restart, requeue_inbox() puts taken-but-unanswered rows back, and the pumps run them again.</text>
 </svg>
 <figcaption>The durability guarantee is that the message is stored before the platform gets its <code>200</code>. A
@@ -250,7 +265,7 @@ crash after that loses nothing; a redelivery is deduped by message id.</figcapti
   <tr><td>Conversation event log, per session</td><td><code>ns.sqlite</code></td><td>engine via <code>MemoryStore</code></td>
     <td>Append-only. Session state is a fold over it, and <code>replay</code> reproduces a turn.</td></tr>
   <tr><td>Facts per customer</td><td><code>ns.sqlite</code></td><td>engine</td><td>Scoped by platform user id and shared across bots.</td></tr>
-  <tr><td>Inbox (platform messages)</td><td><code>ns.sqlite</code></td><td>channel-http, pumps</td><td>Durable until answered. Gives up after 24 h.</td></tr>
+  <tr><td>Inbox (every message; <i>now</i> web and TCP too)</td><td><code>ns.sqlite</code></td><td>channel-http, channel-hub, pumps</td><td>Durable until answered. Gives up after 24 h.</td></tr>
   <tr><td>Settings</td><td><code>config.toml</code></td><td>admin page or hand edits</td><td>Shared sections plus <code>[[bots]]</code>.</td></tr>
   <tr><td>Secrets</td><td><code>.env</code> (exported vars win)</td><td>admin page or hand edits</td><td>Never logged or shown back on the page.</td></tr>
   <tr><td>Flows, personas, modules</td><td><code>flows/</code>, <code>personas/</code></td><td>admin page</td><td>The shared library; each bot picks from it.</td></tr>
@@ -266,6 +281,7 @@ crash after that loses nothing; a redelivery is deduped by message id.</figcapti
     <li>WhatsApp: numbers per bot, the three keys, the Graph version.</li>
     <li>Telegram (being built, T4): tokens per bot, <code>public_url</code>, <code>api_base</code>. Serve calls
       <code>setWebhook</code> and <code>deleteWebhook</code> itself.</li>
+    <li><i>Now:</i> a bot added, changed (persona, flow, modules, model, prompts) or removed, rebuilt on its own.</li>
   </ul>
   How it works:
   <ul>
@@ -277,14 +293,15 @@ crash after that loses nothing; a redelivery is deduped by message id.</figcapti
   </ul></div>
 <div class="card risk"><b>Needs a restart</b>
   <ul>
-    <li>A new or removed bot (until the bot reconciler, §11).</li>
-    <li>Persona, flow, modules, model, prompts.</li>
+    <li>A new or removed bot (until the bot reconciler, §11). <i>Now:</i> applied live.</li>
+    <li>Persona, flow, modules, model, prompts. <i>Now:</i> applied live.</li>
     <li>LLM provider and keys, store path, listeners, auth keys.</li>
     <li>Learned rules after an <code>evolve</code>.</li>
   </ul>
   Engines are built once at start, with their config baked in. Nothing rebuilds them, so every change outside the
   platform adapters waits for a restart. The admin page says which changes take effect at once and which need a
-  restart.</div>
+  restart. <i>Now:</i> only the shared sections wait for one, and the page says after each save what was applied
+  and which sections need a restart.</div>
 </div>
 
 <h2 id="concurrency">8. Concurrency model</h2>
@@ -351,16 +368,20 @@ one module. Each step is one commit with a green verify.</p>
   A finding while writing this: <code>admin</code> does <i>not</i> open when <code>config.toml</code> has a TOML syntax
   error. <code>main</code> parses the config before it dispatches to <code>admin</code>
   (<code>app/src/main.rs:37</code>). The page's reason for being a separate program (repairing a broken config) only
-  holds for semantic errors.</div>
+  holds for semantic errors. <i>Now:</i> one process; the page shows each bot running, restarting or refused, and the sections waiting for a
+  restart (not yet the platforms or the inbox backlog); and
+  <code>ns-app admin</code> opens on a syntax error.</div>
 <div class="card risk"><b>R3. Hot reload is a per-platform special case.</b> WhatsApp and Telegram each have their
   own <code>*_wanted</code>, <code>State</code> and <code>apply</code>. Everything else needs a restart, because engines
   are built once. The design note says: "a third platform is when to add a shared trait".</div>
 <div class="card risk"><b>R4. Single process, single SQLite file.</b> This is fine for one company and low thousands
   of conversations a day. It is a hard ceiling on horizontal scale and on high availability: two replicas cannot share
-  the inbox. That's acceptable now, but it should be a recorded decision rather than an accident.</div>
+  the inbox. That's acceptable now, but it should be a recorded decision rather than an accident. <i>Now:</i>
+  recorded in <code>docs/decisions/0001-one-sqlite-store.md</code>.</div>
 <div class="card risk"><b>R5. The admin page's security model is "loopback plus a per-process link".</b> It is fine on
   a single box. Once the page moves into the always-on server it needs real auth: a persistent operator credential,
-  CSRF protection, and a guarantee that it is never on the public listener.</div>
+  CSRF protection, and a guarantee that it is never on the public listener. <i>Now:</i> a persistent bearer token
+  (no cookie, so no CSRF), on its own loopback-only socket.</div>
 <div class="card"><b>Smaller items:</b>
   <ul>
     <li>Lint debt in 12 crates (about 135 call sites).</li>
@@ -454,12 +475,14 @@ and the watcher are two triggers for one apply path.</figcaption>
   <tr><td>2</td><td>Do the merge inside <code>app</code> first, or extract <code>ns-settings</code> / <code>ns-admin</code> first (phases 4–5)?</td>
     <td>Extract first. The merge then lands in the right crates and <code>app</code> shrinks instead of growing.</td></tr>
   <tr><td>3</td><td>Operator authentication for an always-on page.</td><td>A password hash in <code>.env</code>, a session
-    cookie and CSRF tokens. Still loopback only, reached through an SSH tunnel or the proxy's own auth.</td></tr>
+    cookie and CSRF tokens. Still loopback only, reached through an SSH tunnel or the proxy's own auth.
+    <i>Decided otherwise:</i> a persistent bearer token in <code>.env</code> and <code>ns-app admin-link</code>
+    (one-process plan, Q3).</td></tr>
   <tr><td>4</td><td>Restart one bot, not the server, when a bot is added, changed or removed.</td><td>Yes (asked
     for 9 Dec). It belongs in the merge plan as its second half: the control plane first, then the bot reconciler.
     That reconciler can also be triggered by the file watcher, so it is useful even before the page moves.</td></tr>
   <tr><td>5</td><td>Single-process, single-SQLite ceiling (R4).</td><td>Accept and record it as an ADR. Revisit only when
-    one company needs high availability.</td></tr>
+    one company needs high availability. <i>Recorded:</i> <code>docs/decisions/0001-one-sqlite-store.md</code>.</td></tr>
 </table>
 
 </main>

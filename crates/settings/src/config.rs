@@ -2543,6 +2543,18 @@ mod tests {
         }
     }
 
+    /// One-process plan C4: the example's `[admin]` parses, and says the address the page has
+    /// without it, read whole or on its own.
+    #[test]
+    fn config_example_admin_section_is_the_default_address() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../config.example.toml");
+        let text = std::fs::read_to_string(path).expect("config.example.toml");
+        let cfg = AppConfig::parse(&text).expect("example parses");
+        assert!(text.contains("\n[admin]"), "the example has [admin]");
+        assert_eq!(cfg.admin.listen, DEFAULT_ADMIN_LISTEN);
+        assert_eq!(AdminSection::listen_of(&text), DEFAULT_ADMIN_LISTEN);
+    }
+
     /// DS-7: the example's `[datastore]` is commented out, so the test above
     /// never reads it. Uncommented, it must pass the datastore's own checks.
     #[test]

@@ -230,12 +230,11 @@ impl Bound {
         } = self;
         // The token is in the fragment, which is never sent with a request and
         // so reaches no request log; the page reads it there and presents it as a
-        // bearer credential on each call.
-        println!("Settings: {}", admin_link(addr, &token));
-        println!(
-            "(loopback only; the same link works after a restart, and `ns-app admin-link` prints \
-             it again)"
-        );
+        // bearer credential on each call. It is printed only to a terminal (C4, 3e).
+        use std::io::IsTerminal as _;
+        for line in start_lines(addr, &token, std::io::stdout().is_terminal()) {
+            println!("{line}");
+        }
 
         let admin = Arc::new(Admin {
             root,
@@ -256,6 +255,27 @@ impl Bound {
                 connection(&admin, stream, peer).await;
             });
         }
+    }
+}
+
+/// What the page prints when it starts (one-process plan C4; 3e: the token is never printed into
+/// a log). To a terminal: the link with its token, for the operator to open. Anywhere else (a
+/// service, output piped into a log file): the address alone, and where to get the link.
+fn start_lines(addr: SocketAddr, token: &str, terminal: bool) -> [String; 2] {
+    if terminal {
+        [
+            format!("Settings: {}", admin_link(addr, token)),
+            "(loopback only; the same link works after a restart, and `ns-app admin-link` prints \
+             it again)"
+                .to_string(),
+        ]
+    } else {
+        [
+            format!("Settings: http://{addr}/"),
+            "(loopback only; the link with its token is printed only to a terminal: \
+             `ns-app admin-link` prints it)"
+                .to_string(),
+        ]
     }
 }
 
@@ -3439,5 +3459,27 @@ page_url = "https://www.shop.example"
         }
         let kept = secrets::read(&dir.path().join(secrets::SECRETS_FILE));
         assert_eq!(kept.get(ADMIN_TOKEN_VAR), Some(&token));
+    }
+
+    /// C4 (3e): printed to a terminal, the start line is the link with the token.
+    #[test]
+    fn the_start_line_on_a_terminal_is_the_link_with_its_token() {
+        let addr: SocketAddr = "127.0.0.1:7777".parse().expect("an address");
+        let [link, _] = start_lines(addr, "a-kept-token", true);
+        assert_eq!(link, "Settings: http://127.0.0.1:7777/#token=a-kept-token");
+    }
+
+    /// C4 (3e): printed anywhere else (a log), the start lines carry the address and not the
+    /// token, and name `ns-app admin-link` as where the link is.
+    #[test]
+    fn the_start_line_off_a_terminal_leaves_the_token_out() {
+        let addr: SocketAddr = "127.0.0.1:7777".parse().expect("an address");
+        let lines = start_lines(addr, "a-kept-token", false);
+        assert_eq!(lines[0], "Settings: http://127.0.0.1:7777/");
+        assert!(
+            lines.iter().all(|l| !l.contains("a-kept-token")),
+            "{lines:?}"
+        );
+        assert!(lines[1].contains("ns-app admin-link"), "{lines:?}");
     }
 }
