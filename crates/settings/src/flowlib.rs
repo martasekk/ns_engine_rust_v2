@@ -6,7 +6,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// The library directory flows live in, beside personas/ and modules/.
-pub(crate) const FLOW_DIR: &str = "flows";
+pub const FLOW_DIR: &str = "flows";
 
 /// One row of the flow list.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]

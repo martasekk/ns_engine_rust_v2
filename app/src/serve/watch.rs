@@ -11,18 +11,34 @@
 //! [`Webhooks`] task that tells Telegram): this module is wiring. A file that does not load is
 //! not applied, and said once (hazard 4c.4).
 //!
+//! One-process plan B5 (3c): the watch also applies what the files want of the bots. It watches
+//! `bots/` and the shared library folders recursively, and on any change loads the bots,
+//! normalises them as serve's start does and hands them to the runtimes' [`Reconciler`]: a bot
+//! whose files changed is rebuilt, and only that bot. A shared section that changed is said once,
+//! by name, as needing a restart. The evolution pass's files (each bot's learned rules and
+//! ledger, the temporary files their writer renames into place) and the store's are ignored, so
+//! a pass never rebuilds its own bot (hazard 2). The folders are watched again at every read, so
+//! one that appears or is replaced is watched from the next change on.
+//!
 //! shortcut: two platforms are two fields and two `apply`s, not a trait; a third platform, or the
 //! settings page applying a save itself, is when to make "a part the watch applies" one trait.
 
+use super::runtimes::{BotOutcome, Reconciler};
 use super::webhooks::{self, Webhooks};
 use crate::admin::secrets::{self, SECRETS_FILE};
+use crate::bots::BotConfig;
+use crate::config::AppConfig;
 use crate::factory::{self, Reload, Reloads, TelegramClosed, TelegramWanted, Wanted, WhyClosed};
 use notify::Watcher as _;
 use nschannel_http::whatsapp::Number;
 use nschannel_http::PlatformEndpoint;
-use std::collections::BTreeSet;
-use std::path::PathBuf;
-use std::sync::Arc;
+use nssettings::bots::{BOT_DIR, MODULE_DIR, PERSONA_DIR};
+use nssettings::diff::{needs_restart, normalise, BotId, SharedPart};
+use nssettings::flowlib::FLOW_DIR;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 /// The file the bots and the WhatsApp numbers are read from, in the watched folder.
@@ -31,6 +47,21 @@ const CONFIG_FILE: &str = "config.toml";
 /// How long the files are left alone before they are read: an editor's save is often several
 /// events (hazard 4c.5).
 const SETTLE: Duration = Duration::from_millis(300);
+
+/// The folders a bot is built from besides `config.toml`, in the watched folder: each bot's own
+/// (`bots/<id>/`) and the shared library. Each is watched recursively while it exists.
+const BOT_FOLDERS: [&str; 4] = [BOT_DIR, PERSONA_DIR, MODULE_DIR, FLOW_DIR];
+
+/// How long a pass waits for the bots' changes before it says a bot still under way is
+/// restarting; the change goes on in that bot's own task.
+const PATIENCE: Duration = Duration::from_secs(5);
+
+/// The start of the name the evolution pass's atomic writer gives its temporary file, next to the
+/// file it replaces (`tempfile`'s default prefix, `nsevolution::files::write_atomic`).
+const TEMPORARY: &str = ".tmp";
+
+/// Where the watch's lines go: stderr under serve, a list in tests.
+pub(super) type Say = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// What a reload reads: the folder holding `config.toml` and `.env`, the names `.env` gave the
 /// process at start (a name exported before start keeps its value, W2), and the bots this
@@ -42,21 +73,52 @@ pub(super) struct Files {
 }
 
 impl Files {
-    /// What the files want of the two webhooks now. Blocking: it reads the files.
-    fn read(&self) -> Reloads {
-        let text = match std::fs::read_to_string(self.dir.join(CONFIG_FILE)) {
-            Ok(text) => text,
-            // Gone or unreadable is most often a save half done: keep what serve has.
-            Err(e) => {
-                let why = format!("{CONFIG_FILE}: {e}");
+    /// `config.toml` as it is now; gone or unreadable is most often a save half done, so it is
+    /// kept. Blocking.
+    fn config_text(&self) -> Reload<String> {
+        match std::fs::read_to_string(self.dir.join(CONFIG_FILE)) {
+            Ok(text) => Reload::Apply(text),
+            Err(e) => Reload::Keep {
+                why: format!("{CONFIG_FILE}: {e}"),
+            },
+        }
+    }
+
+    /// What the files want of the two webhooks now, for a process that runs `running`.
+    /// Blocking: it reads `.env`.
+    fn platforms(&self, text: &Reload<String>, running: &[String]) -> Reloads {
+        let text = match text {
+            Reload::Apply(text) => text,
+            Reload::Keep { why } => {
                 return Reloads {
                     whatsapp: Reload::Keep { why: why.clone() },
-                    telegram: Reload::Keep { why },
-                };
+                    telegram: Reload::Keep { why: why.clone() },
+                }
             }
         };
         let lookup = |name: &str| secrets::current(&self.dir, &self.from_env_file, name);
-        factory::platforms_on_reload(&text, &self.dir, &self.running, &lookup)
+        factory::platforms_on_reload(text, &self.dir, running, &lookup)
+    }
+
+    /// The bots the files want now, normalised as serve's start set is. Blocking: it reads the
+    /// bots' files.
+    fn bots(
+        &self,
+        text: &Reload<String>,
+        provider: Option<String>,
+        model: Option<String>,
+    ) -> Reload<Vec<BotConfig>> {
+        let text = match text {
+            Reload::Apply(text) => text,
+            Reload::Keep { why } => return Reload::Keep { why: why.clone() },
+        };
+        match crate::bots::load_bots(text, &self.dir) {
+            Ok(mut set) => {
+                normalise(&mut set, provider, model);
+                Reload::Apply(set)
+            }
+            Err(e) => Reload::Keep { why: e.to_string() },
+        }
     }
 }
 
@@ -372,9 +434,6 @@ fn changes(before: &State, after: &State) -> Vec<String> {
             ));
         }
     }
-    lines.push(format!(
-        "whatsapp: anything else changed in {CONFIG_FILE} waits for a restart"
-    ));
     lines
 }
 
@@ -409,90 +468,516 @@ fn touches(event: &notify::Result<notify::Event>) -> bool {
     })
 }
 
-/// Starts watching `files.dir`, and a task that applies every change to `endpoint` (WhatsApp's)
-/// and to `telegram`'s. `at_start` is what serve set WhatsApp's webhook to, so the first reload
-/// logs only a real change.
-///
-/// The files are read once at once too: a change made between serve's own read and the watch's
-/// start is not missed. An `Err` is a watch that cannot start; serve says so and runs on.
+/// What the watch applies to the bots (one-process plan B5): the runtimes' reconciler, and what
+/// serve started with, so a pass compares the same things serve's start did.
+pub(super) struct BotsWatch {
+    /// Where each pass sends the wanted set.
+    pub(super) reconciler: Reconciler,
+    /// Serve's start set, normalised: its shared sections are what a restart would change, and
+    /// its evolution and store files are ignored from the first change on.
+    pub(super) started: Vec<BotConfig>,
+    /// `NS_PROVIDER` and `NS_MODEL` as serve read them at start, for [`normalise`].
+    pub(super) provider: Option<String>,
+    pub(super) model: Option<String>,
+    /// The bots refused at start, each with the error serve said, so a pass that refuses one
+    /// again for the same reason does not say it twice.
+    pub(super) refused_at_start: Vec<(BotId, String)>,
+    /// How many times the watch has read the files and applied them: each pass adds one once
+    /// it has said its lines.
+    pub(super) passes: Arc<AtomicUsize>,
+}
+
+/// The parts the watch applies to besides the bots: WhatsApp's endpoint with what serve set it
+/// to at start, so the first reload logs only a real change, and Telegram's.
+pub(super) struct Platforms {
+    pub(super) endpoint: Arc<PlatformEndpoint>,
+    pub(super) at_start: State,
+    pub(super) telegram: Option<TelegramWatch>,
+}
+
+/// What the watcher's callback looks at besides `config.toml` and `.env`, shared with it: it runs
+/// on notify's thread. A std lock, held only to read or replace it, never across `.await`.
+#[derive(Default)]
+struct Filter {
+    /// The folders a change in which counts (`bots/` and the library, joined onto the watched
+    /// folder); none when the watch does not apply the bots.
+    folders: Vec<PathBuf>,
+    /// The files whose changes do not count (hazard 2): each bot's learned rules and ledger, and
+    /// the store. So do their temporary files next to them.
+    ignored: Vec<PathBuf>,
+}
+
+impl Filter {
+    /// Whether `event` may have changed a file a bot is built from.
+    fn wakes(&self, event: &notify::Event) -> bool {
+        if event.kind.is_access() {
+            return false;
+        }
+        // Windows also reports a folder as modified when a file in it changes, and that change
+        // is reported for the file itself: a folder's own modification is no change. A folder
+        // made, removed or renamed is one.
+        let modified = matches!(
+            event.kind,
+            notify::EventKind::Modify(kind) if !matches!(kind, notify::event::ModifyKind::Name(_))
+        );
+        event.paths.iter().any(|path| self.counts(path, modified))
+    }
+
+    fn counts(&self, path: &Path, modified: bool) -> bool {
+        self.folders.iter().any(|folder| path.starts_with(folder))
+            && !self.ignores(path)
+            && !(modified && path.is_dir())
+    }
+
+    /// Whether `path` is an ignored file, the store's `-wal`, `-shm` or `-journal` beside it, or
+    /// a temporary file in its folder.
+    fn ignores(&self, path: &Path) -> bool {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            return false;
+        };
+        self.ignored.iter().any(|file| {
+            if path == file {
+                return true;
+            }
+            let (Some(folder), Some(own)) = (file.parent(), file.file_name()) else {
+                return false;
+            };
+            path.parent() == Some(folder)
+                && (name.starts_with(TEMPORARY)
+                    || own
+                        .to_str()
+                        .is_some_and(|own| name.starts_with(&format!("{own}-"))))
+        })
+    }
+}
+
+/// The files `set` names that its own running writes (hazard 2), joined onto `dir`: each bot's
+/// learned rules and ledger, and the store.
+fn written_by_serve(dir: &Path, set: &[BotConfig]) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = set
+        .iter()
+        .flat_map(|bot| {
+            let evolution = &bot.app.evolution;
+            [&evolution.learned_path, &evolution.ledger_path]
+        })
+        .chain(set.first().map(|bot| &bot.app.store.path))
+        .map(|path| dir.join(path.trim()))
+        .collect();
+    files.dedup();
+    files
+}
+
+fn lock(filter: &Mutex<Filter>) -> MutexGuard<'_, Filter> {
+    filter.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Watches the folders a bot is built from again: each of [`BOT_FOLDERS`] that exists, after
+/// letting go of it, so one that was removed and made again is watched as it is now. A change
+/// made meanwhile is not missed: the files are read after this. Blocking. The folders that could
+/// not be watched, each with why.
+fn arm(watcher: &Mutex<notify::RecommendedWatcher>, dir: &Path) -> Vec<String> {
+    let mut watcher = watcher.lock().unwrap_or_else(|p| p.into_inner());
+    let mut failed = Vec::new();
+    for name in BOT_FOLDERS {
+        let folder = dir.join(name);
+        // Not watched yet, or gone: either way nothing to let go of.
+        let _ = watcher.unwatch(&folder);
+        if folder.is_dir() {
+            if let Err(e) = watcher.watch(&folder, notify::RecursiveMode::Recursive) {
+                failed.push(format!("{name}/ ({e})"));
+            }
+        }
+    }
+    failed
+}
+
+/// Starts watching `files.dir` and applying to WhatsApp and Telegram alone, as W4's and T4's
+/// tests start it.
+#[cfg(test)]
 pub(super) fn start(
     files: Files,
     endpoint: Arc<PlatformEndpoint>,
     at_start: State,
     telegram: Option<TelegramWatch>,
 ) -> notify::Result<()> {
+    let platforms = Platforms {
+        endpoint,
+        at_start,
+        telegram,
+    };
+    watch(
+        files,
+        Some(platforms),
+        None,
+        Arc::new(|line| eprintln!("{line}")),
+    )
+}
+
+/// Starts watching `files.dir`, and with `bots` the folders a bot is built from, and a task that
+/// applies every change to the bots and to the platforms, saying each line through `say`.
+///
+/// The files are read once at once too: a change made between serve's own read and the watch's
+/// start is not missed. An `Err` is a watch that cannot start; serve says so and runs on.
+pub(super) fn watch(
+    files: Files,
+    platforms: Option<Platforms>,
+    bots: Option<BotsWatch>,
+    say: Say,
+) -> notify::Result<()> {
+    let filter = Arc::new(Mutex::new(Filter::default()));
+    if let Some(bots) = &bots {
+        let mut filter = lock(&filter);
+        filter.folders = BOT_FOLDERS
+            .iter()
+            .map(|name| files.dir.join(name))
+            .collect();
+        filter.ignored = written_by_serve(&files.dir, &bots.started);
+    }
     // One wake is enough: a wake already waiting reads the files after this change too.
     let (wake, woken) = tokio::sync::mpsc::channel::<()>(1);
+    let seen = filter.clone();
     let mut watcher = notify::RecommendedWatcher::new(
         move |event: notify::Result<notify::Event>| {
-            if touches(&event) {
+            let wakes =
+                touches(&event) || event.as_ref().is_ok_and(|event| lock(&seen).wakes(event));
+            if wakes {
                 // Full means a read is already due; closed means serve is stopping.
                 let _ = wake.try_send(());
             }
         },
-        // Changes only: the reload's own reads of the two files must not wake it again.
+        // Changes only: the reload's own reads of the files must not wake it again.
         notify::Config::default().with_event_kinds(notify::EventKindMask::CORE),
     )?;
     watcher.watch(&files.dir, notify::RecursiveMode::NonRecursive)?;
-    tokio::spawn(run(
-        watcher,
-        woken,
-        Arc::new(files),
-        endpoint,
-        at_start,
-        telegram,
-    ));
+    let task = Task {
+        watcher: Arc::new(Mutex::new(watcher)),
+        files: Arc::new(files),
+        filter,
+        say,
+    };
+    tokio::spawn(task.run(woken, platforms, bots));
     Ok(())
 }
 
-/// The watch task: read, apply, log, then wait for the next change to settle.
-async fn run(
-    watcher: notify::RecommendedWatcher,
-    mut woken: tokio::sync::mpsc::Receiver<()>,
+/// What the watch task holds.
+struct Task {
+    /// Dropping the watcher ends the watch, so the task holds it for as long as it runs. A std
+    /// lock: taken only on a blocking thread, to watch the folders again.
+    watcher: Arc<Mutex<notify::RecommendedWatcher>>,
     files: Arc<Files>,
+    filter: Arc<Mutex<Filter>>,
+    say: Say,
+}
+
+/// The platforms as last applied.
+struct PlatformsLast {
     endpoint: Arc<PlatformEndpoint>,
-    at_start: State,
-    telegram: Option<TelegramWatch>,
-) {
-    // Dropping the watcher ends the watch, so the task holds it for as long as it runs.
-    let _watching = watcher;
-    let mut last = Last {
-        state: at_start,
-        kept: None,
-    };
-    let mut telegram = telegram.map(|watch| {
-        let last = Last {
-            state: watch.at_start.clone(),
+    last: Last,
+    telegram: Option<(TelegramWatch, Last<TelegramState>)>,
+}
+
+/// The bots as last applied: what was said, so each thing is said once.
+struct BotsLast {
+    watch: BotsWatch,
+    /// Why the files last did not load.
+    kept: Option<String>,
+    /// The shared sections said to need a restart, while they still differ.
+    restarts: BTreeSet<SharedPart>,
+    /// The bots last said to be refused, each with why.
+    refused: BTreeMap<BotId, String>,
+    /// Whether serve stopping was said.
+    stopping: bool,
+}
+
+impl Task {
+    /// Read, apply, log, then wait for the next change to settle.
+    async fn run(
+        self,
+        mut woken: tokio::sync::mpsc::Receiver<()>,
+        platforms: Option<Platforms>,
+        bots: Option<BotsWatch>,
+    ) {
+        let mut platforms = platforms.map(|p| PlatformsLast {
+            endpoint: p.endpoint,
+            last: Last {
+                state: p.at_start,
+                kept: None,
+            },
+            telegram: p.telegram.map(|watch| {
+                let last = Last {
+                    state: watch.at_start.clone(),
+                    kept: None,
+                };
+                (watch, last)
+            }),
+        });
+        let mut bots = bots.map(|watch| BotsLast {
+            refused: watch.refused_at_start.iter().cloned().collect(),
+            watch,
             kept: None,
-        };
-        (watch, last)
-    });
-    loop {
-        let reading = files.clone();
-        match tokio::task::spawn_blocking(move || reading.read()).await {
-            Ok(reloads) => {
-                let mut lines = apply(&endpoint, reloads.whatsapp, &mut last);
-                if let Some((watch, last)) = telegram.as_mut() {
-                    lines.extend(apply_telegram(watch, reloads.telegram, last));
+            restarts: BTreeSet::new(),
+            stopping: false,
+        });
+        // The bots this process runs, as the platforms route to them.
+        let mut running = self.files.running.clone();
+        let mut unwatched: Vec<String> = Vec::new();
+        loop {
+            let read = self.read(bots.as_ref()).await;
+            if let Some((failed, text, wanted)) = read {
+                if failed != unwatched {
+                    if !failed.is_empty() {
+                        (self.say)(&format!(
+                            "ns-app serve: cannot watch {}: a change there waits for the next \
+                             change to {CONFIG_FILE}",
+                            failed.join(", ")
+                        ));
+                    }
+                    unwatched = failed;
                 }
-                for line in lines {
-                    eprintln!("{line}");
+                if let (Some(bots), Some(wanted)) = (bots.as_mut(), wanted) {
+                    self.apply_bots(bots, wanted, &mut running).await;
+                }
+                if let Some(platforms) = platforms.as_mut() {
+                    self.apply_platforms(platforms, text, &running).await;
                 }
             }
-            Err(e) => eprintln!("serve: reading {CONFIG_FILE} and .env again failed: {e}"),
-        }
-        if woken.recv().await.is_none() {
-            return;
-        }
-        // Read once the files have been quiet for `SETTLE`.
-        loop {
-            match tokio::time::timeout(SETTLE, woken.recv()).await {
-                Ok(Some(())) => {}
-                Ok(None) => return,
-                Err(_quiet) => break,
+            if let Some(bots) = &bots {
+                bots.watch.passes.fetch_add(1, Ordering::SeqCst);
+            }
+            if woken.recv().await.is_none() {
+                return;
+            }
+            // Read once the files have been quiet for `SETTLE`.
+            loop {
+                match tokio::time::timeout(SETTLE, woken.recv()).await {
+                    Ok(Some(())) => {}
+                    Ok(None) => return,
+                    Err(_quiet) => break,
+                }
             }
         }
     }
+
+    /// Off the async threads: the bots' folders watched again (only when the bots are applied),
+    /// `config.toml` read, and the bots loaded from it. The folders that could not be watched,
+    /// the text, and the bots; `None` when the read itself failed, said here.
+    async fn read(
+        &self,
+        bots: Option<&BotsLast>,
+    ) -> Option<(Vec<String>, Reload<String>, Option<Reload<Vec<BotConfig>>>)> {
+        let files = self.files.clone();
+        let watcher = self.watcher.clone();
+        let overrides = bots.map(|b| (b.watch.provider.clone(), b.watch.model.clone()));
+        let reading = tokio::task::spawn_blocking(move || {
+            let failed = match overrides {
+                Some(_) => arm(&watcher, &files.dir),
+                None => Vec::new(),
+            };
+            let text = files.config_text();
+            let wanted = overrides.map(|(provider, model)| files.bots(&text, provider, model));
+            (failed, text, wanted)
+        });
+        match reading.await {
+            Ok(read) => Some(read),
+            Err(e) => {
+                (self.say)(&format!(
+                    "serve: reading {CONFIG_FILE} and .env again failed: {e}"
+                ));
+                None
+            }
+        }
+    }
+
+    /// Sends what the files want of the bots to the reconciler and says what came of it, and of
+    /// the shared sections. A set that does not load changes nothing and is said once.
+    async fn apply_bots(
+        &self,
+        bots: &mut BotsLast,
+        wanted: Reload<Vec<BotConfig>>,
+        running: &mut Vec<String>,
+    ) {
+        let wanted = match wanted {
+            Reload::Keep { why } => {
+                if bots.kept.as_deref() != Some(why.as_str()) {
+                    (self.say)(&format!(
+                        "ns-app serve: the bots' files do not load as they are now, so every \
+                         bot runs as it was: {why}"
+                    ));
+                    bots.kept = Some(why);
+                }
+                return;
+            }
+            Reload::Apply(wanted) => wanted,
+        };
+        bots.kept = None;
+        {
+            let mut filter = lock(&self.filter);
+            let mut ignored = written_by_serve(&self.files.dir, &bots.watch.started);
+            ignored.extend(written_by_serve(&self.files.dir, &wanted));
+            filter.ignored = ignored;
+        }
+        if let (Some(started), Some(now)) = (bots.watch.started.first(), wanted.first()) {
+            for line in restart_lines(&mut bots.restarts, &started.app, &now.app) {
+                (self.say)(&line);
+            }
+        }
+        let ids: Vec<String> = wanted.iter().map(|bot| bot.id.clone()).collect();
+        match bots.watch.reconciler.reconcile(wanted, PATIENCE).await {
+            Ok(report) => {
+                for line in outcome_lines(&report, &ids, running, &mut bots.refused) {
+                    (self.say)(&line);
+                }
+                *running = still_running(&report, &ids, running);
+            }
+            Err(e) => {
+                if !bots.stopping {
+                    (self.say)(&format!("ns-app serve: {e}"));
+                    bots.stopping = true;
+                }
+            }
+        }
+    }
+
+    /// Applies what the files want of the two webhooks, for the bots in `running`.
+    async fn apply_platforms(
+        &self,
+        platforms: &mut PlatformsLast,
+        text: Reload<String>,
+        running: &[String],
+    ) {
+        let files = self.files.clone();
+        let running = running.to_vec();
+        match tokio::task::spawn_blocking(move || files.platforms(&text, &running)).await {
+            Ok(reloads) => {
+                let mut lines = apply(&platforms.endpoint, reloads.whatsapp, &mut platforms.last);
+                if let Some((watch, last)) = platforms.telegram.as_mut() {
+                    lines.extend(apply_telegram(watch, reloads.telegram, last));
+                }
+                for line in lines {
+                    (self.say)(&line);
+                }
+            }
+            Err(e) => (self.say)(&format!(
+                "serve: reading {CONFIG_FILE} and .env again failed: {e}"
+            )),
+        }
+    }
+}
+
+/// One line per shared section that differs from what serve `started` with and was not said yet;
+/// one that no longer differs is forgotten, so a later change to it is said again.
+fn restart_lines(
+    said: &mut BTreeSet<SharedPart>,
+    started: &AppConfig,
+    wanted: &AppConfig,
+) -> Vec<String> {
+    let now: BTreeSet<SharedPart> = needs_restart(started, wanted).into_iter().collect();
+    let lines = now
+        .difference(said)
+        .map(|part| {
+            format!(
+                "ns-app serve: {part} changed in {CONFIG_FILE} and needs a restart; until then \
+                 serve keeps what it started with"
+            )
+        })
+        .collect();
+    *said = now;
+    lines
+}
+
+/// One line per bot in `report` that is not unchanged. `wanted` are the ids the files want,
+/// `running` those that ran before. A refusal is said once while its reason stays the same.
+fn outcome_lines(
+    report: &[(BotId, BotOutcome)],
+    wanted: &[String],
+    running: &[String],
+    refused: &mut BTreeMap<BotId, String>,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    for (bot, outcome) in report {
+        let wants = wanted.iter().any(|id| id == bot.as_str());
+        let ran = running.iter().any(|id| id == bot.as_str());
+        let line = match outcome {
+            BotOutcome::Unchanged => {
+                refused.remove(bot);
+                None
+            }
+            BotOutcome::Applied => {
+                refused.remove(bot);
+                Some(match (wants, ran) {
+                    (false, _) => format!(
+                        "ns-app serve: bot {bot} is removed: what was in its queue is answered, \
+                         and its later platform messages wait in the inbox"
+                    ),
+                    (true, true) => format!("ns-app serve: bot {bot} runs its change"),
+                    (true, false) => format!("ns-app serve: bot {bot} is added and serves"),
+                })
+            }
+            BotOutcome::Restarting => {
+                refused.remove(bot);
+                Some(match (wants, ran) {
+                    (false, _) => format!(
+                        "ns-app serve: bot {bot} is being removed: it answers what is in its \
+                         queue first"
+                    ),
+                    (true, true) => format!(
+                        "ns-app serve: bot {bot} is restarting: its turns in flight finish \
+                         first, then it runs its change"
+                    ),
+                    (true, false) => format!("ns-app serve: bot {bot} is being added"),
+                })
+            }
+            BotOutcome::Refused(why) => {
+                let why = why.to_string();
+                if refused.get(bot) == Some(&why) {
+                    None
+                } else {
+                    let line = if ran {
+                        format!(
+                            "ns-app serve: bot {bot} runs as it was; its change is refused: {why}"
+                        )
+                    } else {
+                        format!("ns-app serve: bot {bot} is refused and not served: {why}")
+                    };
+                    refused.insert(bot.clone(), why);
+                    Some(line)
+                }
+            }
+            BotOutcome::Stopped => Some(format!(
+                "ns-app serve: serve is stopping, so bot {bot} is left as it was"
+            )),
+        };
+        lines.extend(line);
+    }
+    lines
+}
+
+/// The bots that run after `report`: a bot applied, under way or unchanged runs if the files
+/// want it; a refused or stopped one runs as it did. In `wanted`'s order, then the others.
+fn still_running(
+    report: &[(BotId, BotOutcome)],
+    wanted: &[String],
+    running: &[String],
+) -> Vec<String> {
+    let runs = |bot: &String| -> bool {
+        let outcome = report
+            .iter()
+            .find(|(id, _)| id.as_str() == bot)
+            .map(|(_, outcome)| outcome);
+        match outcome {
+            Some(BotOutcome::Applied | BotOutcome::Restarting | BotOutcome::Unchanged) => {
+                wanted.contains(bot)
+            }
+            Some(BotOutcome::Refused(_) | BotOutcome::Stopped) | None => running.contains(bot),
+        }
+    };
+    let others = running.iter().filter(|bot| !wanted.contains(bot));
+    wanted
+        .iter()
+        .chain(others)
+        .filter(|bot| runs(bot))
+        .cloned()
+        .collect()
 }
 
 #[cfg(test)]

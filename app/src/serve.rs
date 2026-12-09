@@ -78,11 +78,9 @@ pub(crate) async fn serve_shard(
     }
     // The same swap the base config gets: NS_PROVIDER=ollama ns-app (one-process plan A4: one
     // function, so a reload can normalise the wanted set the same way).
-    nssettings::diff::normalise(
-        &mut set,
-        env_override("NS_PROVIDER"),
-        env_override("NS_MODEL"),
-    );
+    // Read once: the watch normalises every set it loads with the same values (B5).
+    let (provider, model) = (env_override("NS_PROVIDER"), env_override("NS_MODEL"));
+    nssettings::diff::normalise(&mut set, provider.clone(), model.clone());
     // `[serve]` and the shard ceiling are read from the one `config.toml`
     // every bot parses, and a `[[bots]]` entry cannot set them, so any
     // member's copy is the process's.
@@ -307,6 +305,7 @@ pub(crate) async fn serve_shard(
         keys: Arc::new(crate::env_value),
         max_requests,
     });
+    let reconciler = runtimes.reconciler();
     let started = match runtimes.start(&set, opened, on_refusal).await {
         Ok(started) => started,
         Err(e) => e.into_startup().exit(),
@@ -350,9 +349,24 @@ pub(crate) async fn serve_shard(
     } else {
         running.join(", ")
     };
-    if let Some((endpoint, at_start)) = whatsapp {
-        watch_files(endpoint, at_start, telegram, from_env_file, running);
-    }
+    let platforms = whatsapp.map(|(endpoint, at_start)| watch::Platforms {
+        endpoint,
+        at_start,
+        telegram,
+    });
+    let bots_watch = watch::BotsWatch {
+        reconciler,
+        refused_at_start: started
+            .refused
+            .iter()
+            .map(|(bot, e)| (bot.clone(), e.to_string()))
+            .collect(),
+        started: set,
+        provider,
+        model,
+        passes: Arc::default(),
+    };
+    watch_files(platforms, bots_watch, from_env_file, running);
     println!(
         "serving {ids} on {addr} — one session per connection, facts kept per customer and shared by the bots  ·  \
          `ns-app providers` lists the backends",
@@ -379,14 +393,14 @@ fn open_channel(hub: &nschannel_hub::Hub, bot: &str) -> Option<Arc<dyn nscore::C
     Some(channel as Arc<dyn nscore::Channel>)
 }
 
-/// Watches the working directory, where `main` read `config.toml` and `.env` from, and applies
-/// what they want of the WhatsApp and Telegram webhooks while serve runs (WhatsApp plan W4,
-/// Telegram plan T4). A watch that cannot start is one line, and then a platform change needs a
-/// restart; Telegram is still told at start.
+/// Watches the working directory, where `main` read `config.toml` and `.env` from, with `bots/`
+/// and the library folders in it, and applies what they want of the bots (one-process plan B5)
+/// and of the WhatsApp and Telegram webhooks (WhatsApp plan W4, Telegram plan T4) while serve
+/// runs. A watch that cannot start is one line, and then a change needs a restart; Telegram is
+/// still told at start.
 fn watch_files(
-    endpoint: Arc<nschannel_http::PlatformEndpoint>,
-    at_start: watch::State,
-    telegram: Option<watch::TelegramWatch>,
+    platforms: Option<watch::Platforms>,
+    bots: watch::BotsWatch,
     from_env_file: std::collections::BTreeSet<String>,
     running: Vec<String>,
 ) {
@@ -397,14 +411,16 @@ fn watch_files(
         from_env_file,
         running,
     };
-    match watch::start(files, endpoint, at_start, telegram) {
+    let say: watch::Say = Arc::new(|line| eprintln!("{line}"));
+    match watch::watch(files, platforms, Some(bots), say) {
         Ok(()) => eprintln!(
-            "ns-app serve: watching {shown}: a WhatsApp or Telegram change to config.toml or \
-             .env is applied without a restart"
+            "ns-app serve: watching {shown}: a change to config.toml, .env, bots/ or the \
+             library is applied without a restart, one bot at a time; a changed shared section \
+             is named as needing one"
         ),
         Err(e) => eprintln!(
-            "ns-app serve: cannot watch {shown} ({e}): a WhatsApp or Telegram change to \
-             config.toml or .env needs a restart"
+            "ns-app serve: cannot watch {shown} ({e}): a change to config.toml, .env, bots/ or \
+             the library needs a restart"
         ),
     }
 }

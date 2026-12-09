@@ -185,10 +185,6 @@ pub(super) struct Started {
 
 /// What a reconcile did to one bot (3b "Applied").
 #[derive(Debug, Clone)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "B5's watch and C2b's after_save read it")
-)]
 pub(super) enum BotOutcome {
     /// It runs as wanted already: nothing was done.
     Unchanged,
@@ -205,10 +201,6 @@ pub(super) enum BotOutcome {
 
 /// Why a reconcile could not be sent.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "B5's watch and C2b's after_save read it")
-)]
 pub(super) enum ReconcileError {
     /// The reconcile task has ended: serve is stopping.
     #[error("serve is stopping, so no bot can be added, changed or removed")]
@@ -219,10 +211,6 @@ pub(super) enum ReconcileError {
 /// of it: B5's watch and C2b's `after_save` hold one. Cheap to clone.
 #[derive(Clone)]
 pub(super) struct Reconciler {
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "B5's watch and C2b's after_save send through it")
-    )]
     requests: mpsc::Sender<Request>,
 }
 
@@ -234,10 +222,6 @@ impl Reconciler {
     /// it: every wanted bot, in `wanted`'s order, then every running bot it removes. Returns
     /// once each is applied or refused, or once `patience` has passed: a bot still under way is
     /// then [`BotOutcome::Restarting`] and goes on in its own task.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "B5's watch and C2b's after_save call it")
-    )]
     pub(super) async fn reconcile(
         &self,
         wanted: Vec<BotConfig>,
@@ -333,10 +317,6 @@ impl Runtimes {
     }
 
     /// Where a wanted set is sent once [`run`](Self::run) runs.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "B5's watch and C2b's after_save send through it")
-    )]
     pub(super) fn reconciler(&self) -> Reconciler {
         Reconciler {
             requests: self.requests_tx.clone(),
