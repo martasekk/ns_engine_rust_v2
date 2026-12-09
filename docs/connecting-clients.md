@@ -28,6 +28,11 @@ answers its waiting messages with the new version. What this changes for a clien
 - `POST /v1/messages` takes an optional `message_id`, so a retry is answered once (section 4);
 - a window or a socket that attaches to a session gets the replies nobody saw first (section 1).
 
+**A verified web customer can have several conversations with one bot** (section 4.1): each
+with its own log, flow and replies, started, listed and closed over `/v1/conversations`, and
+named by an optional `conversation` field in the hello or the request. A client that leaves the
+field out talks in the customer's default conversation, exactly as before.
+
 ---
 
 ## 0. Setting it up in a page
@@ -128,7 +133,9 @@ customer, the other bots no longer see it either. The model's `forget_fact` soft
 every bot, while each bot's own conversation log still holds what it was told. A flow hand-off's
 `forget` does not run under `serve` yet: serve runs one flow per bot, and a hand-off needs a set of
 two or more. Session digests are still written under `global`, which serve never
-reads, so serve has no recall of earlier conversations yet.
+reads, so serve has no recall of earlier conversations yet. A web customer's second and later
+conversations with one bot share the customer's facts but keep the details a flow collects to
+themselves (section 4.1, "Which facts carry over").
 
 One `[auth]` is one key set: under `auth = "jwt"` every bot is verified against the same keys, and a
 token's `bot` claim names the bot it talks to. A bot with `web = false` is not in serve's web list, so no
@@ -181,8 +188,8 @@ The socket and the WebSocket speak the same three objects, so one client
 library serves both and changing transport is changing how you connect.
 
 ```jsonc
-// first, from the client — the hello
-{"token": "<credential>", "session": "<ignored unless auth = shared>"}
+// first, from the client — the hello ("conversation" is optional, section 4.1)
+{"token": "<credential>", "session": "<ignored unless auth = shared>", "conversation": "c3"}
 // then, from the client, one per message
 {"text": "when does my order ship?"}
 // from the server, one per reply
@@ -199,7 +206,14 @@ displacing the first. Under `auth = "shared"`, which proves nothing, the client'
 so an anonymous client never lands in a verified `web` or `whatsapp` conversation.
 
 A refused hello is closed with nothing explained — a caller that failed it
-learns only that it failed. The log line says which refusal it was.
+learns only that it failed. The log line says which refusal it was. The one exception is a
+hello whose token was verified and whose `conversation` is not an open one of that customer:
+that is told apart (section 4.1).
+
+**A conversation.** Under `auth = "jwt"` the hello may add `"conversation": "c3"`, one of the
+customer's own open conversations with that bot, and the window then holds the session
+`<bot>/web/<subject>/c3`. Left out, or `""`, it is the customer's default conversation,
+`<bot>/web/<subject>`. Starting, listing and closing conversations is HTTP only (section 4.1).
 
 **A refused message.** A message the server will not take in is answered on that window or
 socket alone, and the connection stays open:
@@ -209,14 +223,16 @@ socket alone, and the connection stays open:
 ```
 
 `code` is the status a request would get: `429` when the session already has 32 messages not
-yet answered, `500` when the message could not be stored. The frame has no `text`, so a client
+yet answered, or its web customer 64 over all their conversations with the bot (the `error`
+says which), `500` when the message could not be stored. The frame has no `text`, so a client
 that draws only `text` never shows it as a reply. The refused message was not stored and will not
 be answered: send it again later.
 
 **Replies nobody saw.** A reply that found no window or socket holding its session is kept.
 When a window or a socket next attaches to that session, it gets those replies first, oldest
 first, before anything new, and each only once: a second window gets nothing, and a reply
-delivered live is never sent again. They come as plain reply frames, text only: buttons, lists
+delivered live is never sent again. They are kept per conversation: attaching to `c2` replays
+only `c2`'s. They come as plain reply frames, text only: buttons, lists
 and forms are not drawn again. `POST /v1/messages` does not replay them.
 
 ### Buttons, lists and forms (with `[chat] elements = true`)
@@ -263,7 +279,10 @@ One JSON object per line, UTF-8, `\n`-terminated, both ways. EOF ends the
 connection. A line that is not one of those objects is ignored with a log
 line, so one bad frame does not cost a conversation.
 
-This is the oldest way in and it needs no HTTP endpoint: `[serve]` alone.
+This is the oldest way in and it needs no HTTP endpoint: `[serve]` alone. The hello may name a
+conversation (`{"token":"…","conversation":"c3"}`); one that is not open gets the line
+`{"code":404,"error":"no such conversation"}` and then the connection closes. Starting one
+needs `[http]` (section 4.1).
 
 ## 3. A custom web chat window
 
@@ -279,16 +298,17 @@ send.onclick = () => ws.send(JSON.stringify({ text: input.value }));
 ```
 
 A complete page, with the reconnect and the close codes handled, is
-`crates/channel-http/examples/web-chat.html` — about two hundred lines, elements included, meant
-to be read and thrown away rather than served from here.
+`crates/channel-http/examples/web-chat.html` — under five hundred lines, elements and a
+conversation picker included, meant to be read and thrown away rather than served from here.
 
 **Where the token comes from.** Your own back end mints it: an
 HS256 JWT signed with the key `[auth] signing_key_envs` names (one key set for every bot), `bot`
 the id of the bot it talks to, `sub`
 an opaque per-user subject (never an email address or a phone number), with
 `iat` and `exp` set. An `iss` claim is ignored, and a token without `bot` is refused. The browser never holds the signing key. Close codes:
-`4001` the hello was not accepted, `1009` a frame or message past its bound,
-`1001` the shard is shutting down.
+`4001` the hello was not accepted, `4004` the token was accepted but the conversation the
+hello names is not an open one of that customer (section 4.1), `1009` a frame or message past
+its bound, `1001` the shard is shutting down.
 
 Before that back end exists — a test bot, a staging box, someone wanting
 to see whether any of this works — `ns-app` will mint one:
@@ -352,20 +372,151 @@ runs once:
 - if the message was given up (its turn failed, or it waited too long), the retry gets `409`
   with the reason; send it again with a new `message_id` if it is still meant.
 
-An id is kept per session, so equal ids sent on two sessions never meet. Without `message_id`, every
-request is a new message. Other answers:
+An id is kept per session, so equal ids sent on two sessions never meet, nor in two
+conversations of one customer. Without `message_id`, every request is a new message.
+
+The body may name one of the customer's conversations with `conversation` (`"c3"`), as a hello
+may; left out or `""`, it is the default one (section 4.1). Other answers:
 
 | status | when |
 |---|---|
 | `400` | a body that does not parse, an empty `text`, an `answer` of the wrong shape, or a `message_id` that is empty, over 128 bytes or holds a control character |
-| `401` | no bearer token, or one the server does not accept |
-| `429` | the session already has 32 messages not yet answered; body `{"session", "error"}`. Nothing was stored: send it again after a reply |
+| `401` | no bearer token, or one the server does not accept; also a `conversation` named under the shared token |
+| `404` | the token was accepted, and the `conversation` it names is not an open one of that customer (unknown, closed, another bot's, or not shaped like `c3`); body `{"error":"no such conversation"}`. Nothing was stored |
+| `409` | the conversation was closed while the request waited; body `{"message_id", "error":"the conversation was closed; the message is stored and answered into its log"}`. Do not send it again |
+| `429` | the session already has 32 messages not yet answered, or its web customer 64 over all their conversations with the bot; body `{"session", "error"}`, the `error` saying which. Nothing was stored: send it again after a reply |
 | `500` | the message could not be stored |
 | `503` | the bot takes no messages now (serve is stopping, or the bot was just removed) |
 
 The body takes an `answer` beside `text`, and the response carries `elements`,
 exactly as on the socket (section 1); an `answer` of any other shape is a
 `400`.
+
+## 4.1 Several conversations with one bot
+
+A verified web customer (a JWT under `[serve] auth = "jwt"`) can talk to one bot in several
+conversations at once: an order question in one, a return in another. Each has its own log,
+rolling summary, flow position, waiting messages and missed replies. The token says who the
+customer is; the server mints each conversation's id and keeps, in `ns.sqlite`, which customer
+owns which, so a token reaches only its own customer's conversations with its own bot. A token
+for `sales` never sees `returns`'s list.
+
+- **The default conversation** is the one every customer always has, the session
+  `<bot>/web/<subject>`. It has no id, is listed first, and cannot be closed. Leaving
+  `conversation` out, or sending `""`, means it, so a client written before conversations
+  existed talks in it unchanged.
+- **Every other conversation** is `c1`, `c2`, … per customer and bot, in the order they were
+  started, never reused (a closed one keeps its number). Its session is
+  `<bot>/web/<subject>/c3`, and that is the `session` its replies carry.
+- **The shared token has no conversations.** Under `auth = "shared"` the routes below answer
+  `403`, and a hello or a request naming a conversation is the flat refusal (`4001`, `401`, a
+  closed socket). To try conversations on a development box, mint a token with `ns-app token`.
+
+### Listing, starting and closing
+
+The three routes are on `[http] listen`, with the token as `authorization: Bearer <token>`, and
+are served by `ns-app serve` whenever `[http]` is open. A socket-only client (no `[http]`) can
+attach to a conversation but not start one.
+
+| request | answer |
+|---|---|
+| `GET /v1/conversations` | `200 {"conversations": [...]}`: the default first, then the open ones, the most recently active first. Closed ones are not listed |
+| `POST /v1/conversations`, body `{"title": "Order 1001"}` or `{}` | `201` the new conversation; `409 {"error", "cap"}` at a cap; `400 {"error"}` for a bad title or body |
+| `POST /v1/conversations/<id>/close` | `204`; `404` for an id that is unknown, already closed, or the default |
+
+Every route answers `401` with no token or one the server does not accept, `403` to any token
+but a verified web customer's (the shared token included), and `503` when the bot takes no
+messages now (serve is stopping, or the bot was just removed). A server bound without the
+registry answers `404`.
+
+```
+$ curl -s https://chat.example.com/v1/conversations -H "authorization: Bearer $TOKEN" \
+    -d '{"title":"Return of order 1001"}'
+{"conversation":"c2","session":"acme/web/martin/c2","title":"Return of order 1001",
+ "created":1765300000000,"last_activity":1765300000000,"state":"open"}
+
+$ curl -s https://chat.example.com/v1/conversations -H "authorization: Bearer $TOKEN"
+{"conversations":[
+  {"conversation":null,"session":"acme/web/martin","title":null,"created":null,"last_activity":1765299000000,"state":"open"},
+  {"conversation":"c2","session":"acme/web/martin/c2","title":"Return of order 1001","created":1765300000000,"last_activity":1765300000000,"state":"open"}]}
+```
+
+A conversation's fields: `conversation` its id (`null` for the default), `session` the session
+its replies carry, `title` (`null` when none was given), `created` when it was started (unix
+milliseconds; `null` for the default), `last_activity` the time of its last logged event, else
+`created` (`null` for a default conversation with nothing logged yet), and `state`, `"open"`.
+
+**Titles** are optional and given at the start only; there is no rename. A title is trimmed and
+may have at most 100 characters; one that holds a control character, a newline included, is a
+`400`. An empty or blank title is no title. A title is the client's own text: draw it with
+`textContent`, never as HTML.
+
+### Attaching to one
+
+The window's hello, the socket's hello and the body of `POST /v1/messages` take
+`"conversation": "c3"`. A conversation that is not an open one of the token's customer with
+the token's bot (unknown, closed, another bot's, or not shaped like `c3`) is refused apart from
+every other refusal, and only once the token was verified:
+
+| way in | answer |
+|---|---|
+| window | closed with code `4004` |
+| socket | the line `{"code":404,"error":"no such conversation"}`, then the close |
+| `POST /v1/messages` | `404 {"error":"no such conversation"}` |
+
+A token that is not accepted still gets the flat refusal (`4001`, `401`, a closed socket), so
+a client can tell a closed conversation from a dead token, and nobody without a genuine token
+learns anything.
+
+### Closing one
+
+Closing keeps the conversation's log, facts and number; it only ends it:
+
+- Every window and socket holding it ends at once. A window's connection simply ends, with no
+  close frame (a browser reports `1006`); a client that reconnects to the same conversation
+  then gets `4004`, and should go back to the list or the default conversation.
+- A message sent on such a window in the moment before it ended closes it with `4004` (a socket:
+  the 404 line, then the close), and a request taken in after the close answers `404`; neither
+  was stored.
+- Messages already taken in still run, and their replies go into the conversation's log, to no
+  window. A `POST /v1/messages` whose message was stored and whose conversation is closed while
+  it waits answers `409` with its `message_id` (section 4): it is answered into the log, so do
+  not send it again.
+- A closed conversation cannot be opened again; start a new one.
+
+### Limits
+
+| limit | when it is reached |
+|---|---|
+| 20 open conversations per customer per bot (the default one not counted, closed ones not counted) | `POST /v1/conversations` answers `409 {"error":"20 conversations are open already; close one first","cap":20}` |
+| 10 000 conversations ever started per customer per bot, a sanity bound | `409`, with the same shape |
+| 32 unanswered messages per conversation | `429`, the session's sentence (sections 1 and 4) |
+| 64 unanswered messages per customer over all their conversations with the bot, the default included | `429`, the customer's sentence |
+| one running turn per customer per bot | nothing is refused: the customer's other conversations wait their turn, so one customer never holds more than one of the bot's turn slots |
+
+### Which facts carry over
+
+A new conversation knows the customer but not the topic of the last one:
+
+- **The customer's facts are shared** by all their conversations, and, as before, by every
+  bot: who they are, their name, email and phone, their preferences, anything they told the bot
+  about themselves. These are the keys under `customer.` or `user.`, and every key no flow of
+  this bot asks for as a detail. They are filed under `web/<subject>`.
+- **The details a flow collects stay in their conversation**: a key a flow of this bot asks for
+  as a detail, unless it is under `customer.` or `user.` (in the sample flows `order.number`,
+  `pickup.date`, `return.reason`, `return.resolution`). In conversation `c3` of bot `sales` they
+  are filed under `web/<subject>/sales/c3`; in the default conversation under `web/<subject>`,
+  as before. So a new conversation asks for the order number again, and offers the details form
+  for it, while the email it already knows; going back to the first conversation, its order
+  number is still there.
+- "Forget everything about me" (`forget_all`) in a conversation deletes both: that
+  conversation's details and the customer's facts. The details held by the customer's other
+  conversations stay in them (forgetting from the default conversation deletes the customer's
+  facts and the default's details, which share one scope).
+
+Two limits: which keys are details is read from this bot's own flows, so a key only another
+bot's flow collects is a customer fact here; and a flow edit that turns a key into a detail, or
+back, leaves the values already stored where they were written.
 
 ## 5. A platform, over webhooks
 

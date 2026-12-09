@@ -202,10 +202,14 @@ They are four envelopes, not four conversations. A customer with a tab open,
 that customer's desktop app and that customer on WhatsApp share one session,
 one engine and one log; the engine has no field with which to ask which is
 which. The socket and the WebSocket speak the same three JSON objects, so one
-client library serves both.
+client library serves both. A verified web customer can also hold several
+conversations with one bot, started, listed and closed over `/v1/conversations`
+and named by an optional `conversation` in the hello; the customer's facts carry
+over between them, the details a flow collects do not.
 
 `docs/connecting-clients.md` is the guide, with a worked client of each kind in
-`crates/channel-http/examples/` — a complete chat page, a desktop client, and
+`crates/channel-http/examples/` — a complete chat page with a conversation
+picker, a desktop client, and
 the `[serve]`/`[http]`/`[whatsapp]` config they need.
 
 ## Docs
