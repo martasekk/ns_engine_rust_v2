@@ -107,6 +107,9 @@ pub struct BotConfig {
     pub telegram_token_env: Option<String>,
     /// Whether serve's web list holds this bot, so a web or TCP token may name it.
     pub web: bool,
+    /// A hash of the values of this bot's own key variables (page plan 3d), never stored or
+    /// shown: `app` stamps it where it loads the set; `load_bots` leaves it 0.
+    pub own_keys: crate::diff::KeyStamp,
 }
 
 /// A bot set that refused itself, with the bot and the file named.
@@ -283,6 +286,7 @@ pub fn load_bots(base_text: &str, root: &Path) -> Result<Vec<BotConfig>, BotErro
             telegram_token_env,
             web: true,
             app: base,
+            own_keys: crate::diff::KeyStamp::default(),
         }]);
     }
     check_bot_numbers(&base, &bots)?;
@@ -345,6 +349,7 @@ pub fn load_bots(base_text: &str, root: &Path) -> Result<Vec<BotConfig>, BotErro
                 .collect(),
             telegram_token_env: named(bot.telegram_token_env.as_deref()),
             web: bot.web,
+            own_keys: crate::diff::KeyStamp::default(),
         });
     }
     check_intervals(&base.llm, &set)?;
@@ -644,7 +649,7 @@ fn at_path<'a>(table: &'a toml::Table, path: &str) -> Option<&'a toml::Value> {
 }
 
 /// A base URL as `for_base_url` compares it.
-fn endpoint(url: &str) -> String {
+pub(crate) fn endpoint(url: &str) -> String {
     url.trim().trim_end_matches('/').to_string()
 }
 

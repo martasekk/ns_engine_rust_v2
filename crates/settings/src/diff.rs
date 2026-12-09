@@ -11,7 +11,8 @@
 
 use crate::bots::BotConfig;
 use crate::config::{AppConfig, EngineSection, HttpSection, LibrarySection, LlmConfig};
-use crate::config::{MemorySection, RoleSection};
+use crate::config::{AuthMode, MemorySection, Role, RoleSection};
+use std::hash::{Hash, Hasher};
 
 /// A bot's id at the new boundaries (Q7): the rest of the code keeps `String` ids for now.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -64,6 +65,11 @@ pub enum ChangedPart {
     Modules,
     /// The bot's `[llm]` (with its own `model`), apart from the shared account parts.
     Model,
+    /// The bot's own provider account: its resolved roles' endpoint and key variable where they
+    /// are not Shared's (page plan 3d). A key-only bot's follows Shared's provider.
+    Account,
+    /// The values of the bot's own key variables, by their [`KeyStamp`].
+    Keys,
     /// Whether a web or TCP token may name the bot.
     Web,
     /// Its WhatsApp numbers or its Telegram token variable.
@@ -115,6 +121,97 @@ impl std::fmt::Display for SharedPart {
             Self::Admin => "[admin]",
         })
     }
+}
+
+/// A hash of the values of one bot's own key variables (page plan 3d), so a changed value in
+/// `.env` rebuilds that bot. Never stored or shown, and compared within one process only.
+/// `load_bots` leaves every bot's at the default, 0; `app` stamps it.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Hash)]
+pub struct KeyStamp(u64);
+
+impl KeyStamp {
+    /// The stamp of `names` with the values `value` reads for them, in the order given. No name
+    /// at all is the default stamp, as `load_bots` gives.
+    pub fn of(names: &[String], value: &dyn Fn(&str) -> Option<String>) -> Self {
+        if names.is_empty() {
+            return Self::default();
+        }
+        let mut hasher = std::hash::DefaultHasher::new();
+        for name in names {
+            name.hash(&mut hasher);
+            value(name).hash(&mut hasher);
+        }
+        Self(hasher.finish())
+    }
+}
+
+impl std::fmt::Debug for KeyStamp {
+    /// Opaque: a stamp is derived from secrets and is never shown.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("KeyStamp(..)")
+    }
+}
+
+/// The key variables a set of bots reads, split (page plan 3d): first the shared ones, with the
+/// section that takes a restart when one changes (Shared's resolved role keys as
+/// [`SharedPart::Llm`], the `[serve]` token or the `[auth]` signing keys); then each bot's own,
+/// in the set's order (its resolved role keys that are not shared, empty when it has none).
+/// Names are trimmed, blank ones skipped, each listed once; a role that does not resolve names
+/// no key.
+pub fn key_names(set: &[BotConfig]) -> (SharedKeyNames, OwnKeyNames) {
+    let mut shared: Vec<(SharedPart, String)> = Vec::new();
+    let mut push = |part: SharedPart, name: &str| {
+        let name = name.trim();
+        if !name.is_empty() && !shared.iter().any(|(_, known)| known == name) {
+            shared.push((part, name.to_string()));
+        }
+    };
+    // Shared's `[llm]`, `[serve]` and `[auth]` are config.toml's, the same in every bot.
+    if let Some(first) = set.first() {
+        for name in role_keys(file_llm(&first.app)) {
+            push(SharedPart::Llm, &name);
+        }
+        match first.app.serve.auth {
+            AuthMode::Shared => push(SharedPart::Serve, &first.app.serve.token_env),
+            AuthMode::Jwt => {
+                for name in &first.app.auth.signing_key_envs {
+                    push(SharedPart::Auth, name);
+                }
+            }
+        }
+    }
+    let own = set
+        .iter()
+        .map(|bot| {
+            let mut names: Vec<String> = Vec::new();
+            for name in role_keys(&bot.app.llm) {
+                let name = name.trim();
+                if !name.is_empty()
+                    && !shared.iter().any(|(_, known)| known == name)
+                    && !names.iter().any(|known| known == name)
+                {
+                    names.push(name.to_string());
+                }
+            }
+            (BotId::new(bot.id.clone()), names)
+        })
+        .collect();
+    (shared, own)
+}
+
+/// The shared key variables, each with the section a change of its value restarts.
+type SharedKeyNames = Vec<(SharedPart, String)>;
+
+/// Each bot's own key variables, in the set's order.
+type OwnKeyNames = Vec<(BotId, Vec<String>)>;
+
+/// The key variables an `[llm]`'s roles resolve to, the ones that resolve.
+fn role_keys(llm: &LlmConfig) -> Vec<String> {
+    [Role::Emitter, Role::Summarizer]
+        .into_iter()
+        .filter_map(|role| llm.role(role).ok())
+        .map(|target| target.api_key_env)
+        .collect()
 }
 
 /// What serve does to each bot before it builds, as one function: the `NS_PROVIDER` and
@@ -191,6 +288,7 @@ fn changed_parts(old: &BotConfig, new: &BotConfig) -> Vec<ChangedPart> {
         whatsapp_numbers,
         telegram_token_env,
         web,
+        own_keys,
     } = old;
     let mut parts = Parts::default();
     app_parts(app, &new.app, &mut parts);
@@ -199,6 +297,7 @@ fn changed_parts(old: &BotConfig, new: &BotConfig) -> Vec<ChangedPart> {
         ChangedPart::Platforms,
         *whatsapp_numbers != new.whatsapp_numbers || *telegram_token_env != new.telegram_token_env,
     );
+    parts.add(ChangedPart::Keys, *own_keys != new.own_keys);
     parts.0
 }
 
@@ -262,6 +361,7 @@ fn app_parts(old: &AppConfig, new: &AppConfig, parts: &mut Parts) {
         bot_llm(llm) != bot_llm(&new.llm)
             || shared_llm.as_ref().map(bot_llm) != new.shared_llm.as_ref().map(bot_llm),
     );
+    parts.add(ChangedPart::Account, own_account(old) != own_account(new));
     let other = |name: &str, differ: bool| (ChangedPart::Other(name.to_string()), differ);
     for (part, differ) in [
         other("engine", bot_engine(engine) != bot_engine(&new.engine)),
@@ -294,6 +394,29 @@ impl Parts {
 /// bot's own `model` replaced the emitter's.
 fn file_llm(app: &AppConfig) -> &LlmConfig {
     app.shared_llm.as_ref().unwrap_or(&app.llm)
+}
+
+/// The bot's own account: per role, the endpoint and key variable it resolves to, where they are
+/// not those of Shared's same role. A bot without `shared_llm` is on Shared's `[llm]` and has
+/// none, so a Shared account change rebuilds only a bot that keeps part of it (a key-only bot
+/// follows Shared's provider).
+fn own_account(app: &AppConfig) -> Vec<(Role, Option<(String, String)>)> {
+    let Some(shared) = &app.shared_llm else {
+        return Vec::new();
+    };
+    let account = |llm: &LlmConfig, role: Role| {
+        llm.role(role).ok().map(|target| {
+            (
+                crate::bots::endpoint(target.base_url_or_default()),
+                target.api_key_env,
+            )
+        })
+    };
+    [Role::Emitter, Role::Summarizer]
+        .into_iter()
+        .map(|role| (role, account(&app.llm, role)))
+        .filter(|(role, own)| *own != account(shared, *role))
+        .collect()
 }
 
 /// The account parts of an `[llm]`: the provider, and each base URL and key variable.
@@ -591,6 +714,155 @@ modules = ["track"]
         );
         assert_eq!(SharedPart::Admin.to_string(), "[admin]");
         assert!(bot_diff(&running, &wanted).is_empty());
+    }
+
+    // ---- page plan O2: a bot's own settings, account and keys in the diff ----
+
+    /// Shared on OpenRouter with its emitter's key `SHOP_KEY`, a `[memory]` and an `[engine]`.
+    const SHARED: &str = "[store]\npath = \"ns.sqlite\"\n\
+        [engine]\nmax_iterations = 5\nmax_emit_retries = 3\n\
+        [memory]\nwindow_turns = 7\n\
+        [llm]\nprovider = \"openrouter\"\n\
+        [llm.emitter]\nmodel = \"shop/default\"\napi_key_env = \"SHOP_KEY\"\n";
+
+    /// `SHARED` with these bots, each an id and the rest of its entry.
+    fn shared_with(bots: &[(&str, &str)]) -> String {
+        let mut text = SHARED.to_string();
+        for (id, rest) in bots {
+            text.push_str(&format!("\n[[bots]]\nid = \"{id}\"\n{rest}\n"));
+        }
+        text
+    }
+
+    /// O2: a bot's own `[memory]` value changed is that bot's `Other("memory")` alone.
+    #[test]
+    fn a_bot_s_own_memory_value_is_that_bot_s_memory_only() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let text = shared_with(&[("sales", "memory.window_turns = 10"), ("returns", "")]);
+        let running = load(root.path(), &text);
+        let wanted = load(
+            root.path(),
+            &text.replace("window_turns = 10", "window_turns = 11"),
+        );
+        assert_eq!(
+            changed(&bot_diff(&running, &wanted)),
+            only("sales", ChangedPart::Other("memory".to_string()))
+        );
+        assert!(needs_restart(&running[0].app, &wanted[0].app).is_empty());
+    }
+
+    /// O2: a bot's own provider or key variable changed is its `Account` alone, and no restart.
+    #[test]
+    fn a_bot_s_own_provider_or_key_variable_is_account_and_needs_no_restart() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let text = shared_with(&[
+            (
+                "sales",
+                "model = \"m-1\"\nllm.provider = \"mistral\"\nllm.api_key_env = \"NS_A\"",
+            ),
+            ("returns", ""),
+        ]);
+        let running = load(root.path(), &text);
+        for edit in [
+            text.replace("\"NS_A\"", "\"NS_B\""),
+            text.replace("\"mistral\"", "\"openai\""),
+        ] {
+            let wanted = load(root.path(), &edit);
+            assert_eq!(
+                changed(&bot_diff(&running, &wanted)),
+                only("sales", ChangedPart::Account),
+                "{edit}"
+            );
+            assert!(needs_restart(&running[0].app, &wanted[0].app).is_empty());
+            assert!(needs_restart(&running[1].app, &wanted[1].app).is_empty());
+        }
+    }
+
+    /// O2 (3d): Shared's provider changed is `SharedPart::Llm`, and rebuilds only the bot that
+    /// keeps Shared's provider on a key of its own; a bot on its own provider, one with its own
+    /// model and one with nothing of its own are not rebuilt.
+    #[test]
+    fn shared_s_provider_is_llm_and_rebuilds_only_key_only_bots() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let text = shared_with(&[
+            ("plain", ""),
+            ("keyonly", "llm.api_key_env = \"NS_K\""),
+            (
+                "own",
+                "model = \"m-1\"\nllm.provider = \"mistral\"\nllm.api_key_env = \"NS_M\"",
+            ),
+            ("modelled", "model = \"shop/other\""),
+        ]);
+        let running = load(root.path(), &text);
+        let wanted = load(
+            root.path(),
+            &text.replace("provider = \"openrouter\"", "provider = \"openai\""),
+        );
+        for (old, new) in running.iter().zip(&wanted) {
+            assert_eq!(
+                needs_restart(&old.app, &new.app),
+                [SharedPart::Llm],
+                "{}",
+                old.id
+            );
+        }
+        assert_eq!(
+            changed(&bot_diff(&running, &wanted)),
+            only("keyonly", ChangedPart::Account)
+        );
+    }
+
+    /// O2: a different stamp of a bot's own keys is that bot's `Keys` alone.
+    #[test]
+    fn a_different_key_stamp_is_keys_for_that_bot_only() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let text = shared_with(&[
+            ("sales", "llm.api_key_env = \"NS_K\""),
+            ("returns", "llm.api_key_env = \"NS_R\""),
+        ]);
+        let names = |id: &str| vec![format!("NS_{id}")];
+        let stamp = |names: &[String], value: &str| {
+            let value = value.to_string();
+            KeyStamp::of(names, &move |_| Some(value.clone()))
+        };
+        let mut running = load(root.path(), &text);
+        let mut wanted = load(root.path(), &text);
+        running[0].own_keys = stamp(&names("K"), "old");
+        wanted[0].own_keys = stamp(&names("K"), "new");
+        running[1].own_keys = stamp(&names("R"), "same");
+        wanted[1].own_keys = stamp(&names("R"), "same");
+        assert_eq!(
+            changed(&bot_diff(&running, &wanted)),
+            only("sales", ChangedPart::Keys)
+        );
+    }
+
+    /// O2: `key_names` puts a bot's `provider:` model key in that bot's own and Shared's key in
+    /// the shared ones, beside the serve token.
+    #[test]
+    fn key_names_puts_a_prefix_model_key_in_the_bot_s_own_and_shared_s_key_in_shared() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let text = shared_with(&[
+            ("sales", "model = \"mistral:mistral-small-latest\""),
+            ("plain", ""),
+        ]);
+        let (shared, own) = key_names(&load(root.path(), &text));
+        assert_eq!(
+            shared,
+            [
+                (SharedPart::Llm, "SHOP_KEY".to_string()),
+                // Shared's summarizer: the emitter's own key is not inherited.
+                (SharedPart::Llm, "OPENROUTER_API_KEY".to_string()),
+                (SharedPart::Serve, "NS_SERVE_TOKEN".to_string()),
+            ]
+        );
+        assert_eq!(
+            own,
+            [
+                (BotId::new("sales"), vec!["MISTRAL_API_KEY".to_string()]),
+                (BotId::new("plain"), Vec::new()),
+            ]
+        );
     }
 
     /// A persona edit is a bot's change, and a `[whatsapp]` key is applied live: neither takes a
