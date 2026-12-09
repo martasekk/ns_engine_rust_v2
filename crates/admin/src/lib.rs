@@ -114,17 +114,22 @@ pub(crate) struct Admin {
 /// The binary's presence check on the process environment.
 type IsSet = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
-/// Serves until the process is stopped. Prints the one URL that works.
+/// The settings page's socket, bound and not yet served (one-process plan C2a). Binding is apart
+/// from serving so that `ns-app serve` can take the page's port before anything else can fail,
+/// and decide only later whether the page serves beside the bots or alone.
+pub struct Bound {
+    listener: TcpListener,
+    addr: SocketAddr,
+    token: String,
+}
+
+/// Binds the page's socket on `listen`, which must be a loopback `host:port`, and mints the
+/// run's token. Nothing is printed and nothing is served until [`Bound::serve`].
 ///
-/// `engines` builds the test chat's engines; `is_set` says whether a variable is in the process
-/// environment at all (blank or not unicode still counts). The error's text is what `ns-app admin`
-/// prints before it exits 1.
-pub async fn run(
-    root: PathBuf,
-    listen: &str,
-    engines: Arc<dyn TryChatEngines>,
-    is_set: Arc<dyn Fn(&str) -> bool + Send + Sync>,
-) -> Result<(), std::io::Error> {
+/// The error's text is what `ns-app admin` prints before it exits 1: a `listen` that is not a
+/// `host:port` (`InvalidInput`), one off loopback (`PermissionDenied`), or the bind's own error
+/// with the address in front.
+pub async fn bind(listen: &str) -> Result<Bound, std::io::Error> {
     use std::io::{Error, ErrorKind};
     let addr: SocketAddr = listen.parse().map_err(|_| {
         Error::new(
@@ -148,28 +153,61 @@ pub async fn run(
     let listener = TcpListener::bind(addr)
         .await
         .map_err(|e| Error::new(e.kind(), format!("{addr}: {e}")))?;
-    let bound = listener.local_addr()?;
-    // The token is in the fragment, which is never sent with a request and
-    // so reaches no log; the page reads it there and presents it as a bearer
-    // credential on each call.
-    println!("Settings: http://{bound}/#token={token}");
-    println!("(loopback only, and this link ends when this process does)");
-
-    let admin = Arc::new(Admin {
-        root,
+    let addr = listener.local_addr()?;
+    Ok(Bound {
+        listener,
+        addr,
         token,
-        saving: Default::default(),
-        chats: try_chat::Chats::new(engines),
-        is_set,
-    });
-    loop {
-        let Ok((stream, peer)) = listener.accept().await else {
-            return Err(Error::other("the settings listener stopped accepting"));
-        };
-        let admin = admin.clone();
-        tokio::spawn(async move {
-            connection(&admin, stream, peer).await;
+    })
+}
+
+impl Bound {
+    /// The address the page answers on: the one asked for, with the port the system chose for
+    /// port 0.
+    pub fn local_addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// Serves until the process is stopped. Prints the one URL that works first.
+    ///
+    /// `engines` builds the test chat's engines; `is_set` says whether a variable is in the
+    /// process environment at all (blank or not unicode still counts). Returns only when the
+    /// listener stops accepting.
+    pub async fn serve(
+        self,
+        root: PathBuf,
+        engines: Arc<dyn TryChatEngines>,
+        is_set: Arc<dyn Fn(&str) -> bool + Send + Sync>,
+    ) -> Result<(), std::io::Error> {
+        let Bound {
+            listener,
+            addr,
+            token,
+        } = self;
+        // The token is in the fragment, which is never sent with a request and
+        // so reaches no log; the page reads it there and presents it as a bearer
+        // credential on each call.
+        println!("Settings: http://{addr}/#token={token}");
+        println!("(loopback only, and this link ends when this process does)");
+
+        let admin = Arc::new(Admin {
+            root,
+            token,
+            saving: Default::default(),
+            chats: try_chat::Chats::new(engines),
+            is_set,
         });
+        loop {
+            let Ok((stream, peer)) = listener.accept().await else {
+                return Err(std::io::Error::other(
+                    "the settings listener stopped accepting",
+                ));
+            };
+            let admin = admin.clone();
+            tokio::spawn(async move {
+                connection(&admin, stream, peer).await;
+            });
+        }
     }
 }
 
@@ -1171,6 +1209,26 @@ mod tests {
             body: body.as_bytes().to_vec(),
             keep_alive: false,
         }
+    }
+
+    /// C2a, hazard 5: the page's socket is loopback only, refused by address before any bind,
+    /// and a port another process holds is refused with the address in front; port 0 reports the
+    /// port it got.
+    #[tokio::test]
+    async fn bind_refuses_off_loopback_and_a_taken_port_and_reports_its_address() {
+        let Err(remote) = bind("0.0.0.0:0").await else {
+            panic!("a page off loopback was bound");
+        };
+        assert_eq!(remote.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(remote.to_string().contains("loopback only"), "{remote}");
+
+        let bound = bind("127.0.0.1:0").await.expect("a free loopback port");
+        let addr = bound.local_addr();
+        assert_ne!(addr.port(), 0, "the port the system chose");
+        let Err(taken) = bind(&addr.to_string()).await else {
+            panic!("a taken port was bound twice");
+        };
+        assert!(taken.to_string().starts_with(&addr.to_string()), "{taken}");
     }
 
     #[tokio::test]

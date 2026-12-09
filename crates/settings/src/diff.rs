@@ -96,6 +96,8 @@ pub enum SharedPart {
     Recall,
     /// `[models]`, the local model service the store's encoder uses.
     Models,
+    /// `[admin]`: the settings page's socket, bound once at start.
+    Admin,
 }
 
 impl std::fmt::Display for SharedPart {
@@ -110,6 +112,7 @@ impl std::fmt::Display for SharedPart {
             Self::MemoryActivation => "[memory] activation_weight and activation_half_life_days",
             Self::Recall => "[recall]",
             Self::Models => "[models]",
+            Self::Admin => "[admin]",
         })
     }
 }
@@ -175,6 +178,7 @@ pub fn needs_restart(running: &AppConfig, wanted: &AppConfig) -> Vec<SharedPart>
     );
     differs(SharedPart::Recall, running.recall != wanted.recall);
     differs(SharedPart::Models, running.models != wanted.models);
+    differs(SharedPart::Admin, running.admin != wanted.admin);
     parts
 }
 
@@ -219,6 +223,7 @@ fn app_parts(old: &AppConfig, new: &AppConfig, parts: &mut Parts) {
         pointer,
         // Bound once: `needs_restart`.
         serve: _,
+        admin: _,
         auth: _,
         http: _,
         // Applied live by serve's watch, from the bot's numbers and token (`Platforms`).
@@ -571,6 +576,21 @@ modules = ["track"]
             assert_eq!(needs_restart(&running[0].app, &wanted[0].app), [part]);
             assert!(bot_diff(&running, &wanted).is_empty(), "{part}");
         }
+    }
+
+    /// `[admin] listen` is the page's socket, bound once: named, and no bot's change (C2a).
+    #[test]
+    fn a_changed_admin_listen_needs_a_restart_and_changes_no_bot() {
+        let root = folder();
+        let running = load(root.path(), TWO_BOTS);
+        let edit = format!("[admin]\nlisten = \"127.0.0.1:7801\"\n{TWO_BOTS}");
+        let wanted = load(root.path(), &edit);
+        assert_eq!(
+            needs_restart(&running[0].app, &wanted[0].app),
+            [SharedPart::Admin]
+        );
+        assert_eq!(SharedPart::Admin.to_string(), "[admin]");
+        assert!(bot_diff(&running, &wanted).is_empty());
     }
 
     /// A persona edit is a bot's change, and a `[whatsapp]` key is applied live: neither takes a

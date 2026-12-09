@@ -54,13 +54,32 @@ async fn main() {
         return;
     }
 
+    // `ns-app serve`: the chat assembly below, on the TCP channel instead of
+    // stdin (multi-conversation plan Phase 3). Not a separate path — the
+    // harness is built exactly as for the chat, and the flag is consulted
+    // at the points that differ: the channel, the fact scope, the banner.
+    let serve = args.get(1).map(String::as_str) == Some("serve");
+
     let cfg_text = std::fs::read_to_string("config.toml").unwrap_or_default();
+    // One-process plan C2a (3d): serve binds its settings page before anything below can fail,
+    // so a config that does not load can be fixed in the page. Whether such a failure keeps the
+    // page up is Q4's rule, from the same flags as a bot that does not build (Q17); a flag error
+    // is reported below as it always was, and until then stops rather than keeps up.
+    let on_refusal = serve.then(|| {
+        use std::io::IsTerminal as _;
+        let rest = args.get(2..).map(<[String]>::to_vec).unwrap_or_default();
+        match serve::take_start_flag(rest) {
+            Ok((flag, _)) => serve::on_refusal(std::io::stdin().is_terminal(), flag),
+            Err(_) => serve::OnRefusal::Exit,
+        }
+    });
+    let mut control = match on_refusal {
+        Some(on_refusal) => Some(serve::ControlPlane::bind(&cfg_text, on_refusal).await),
+        None => None,
+    };
     let mut cfg = match AppConfig::parse(&cfg_text) {
         Ok(c) => c,
-        Err(e) => {
-            eprintln!("config.toml: {e}");
-            std::process::exit(1);
-        }
+        Err(e) => match refused(&mut control, format!("config.toml: {e}")).await {},
     };
     // A swap without editing config: NS_PROVIDER=ollama ns-app.
     cfg.llm
@@ -70,16 +89,12 @@ async fn main() {
     // sends a tool array has to price or send the same one.
     let schema_profile = match cfg.llm.schema_profile() {
         Ok(p) => p,
-        Err(e) => {
-            eprintln!("{e}");
-            std::process::exit(1);
-        }
+        Err(e) => match refused(&mut control, e).await {},
     };
     // M10 T2.3, resolved here for the same reason: an unreadable depth is a
     // startup error, not a turn that silently runs at the default.
     if let Err(e) = cfg.router.depth() {
-        eprintln!("{e}");
-        std::process::exit(1);
+        match refused(&mut control, e).await {}
     }
     // Every subcommand that answers out of a local log or a local config
     // and then stops. The live session below is what is left when none of
@@ -87,12 +102,6 @@ async fn main() {
     if cli::run_oneshot(&args, &cfg, schema_profile).await {
         return;
     }
-
-    // `ns-app serve`: the chat assembly below, on the TCP channel instead of
-    // stdin (multi-conversation plan Phase 3). Not a separate path — the
-    // harness is built exactly as for the chat, and the flag is consulted
-    // at the points that differ: the channel, the fact scope, the banner.
-    let serve = args.get(1).map(String::as_str) == Some("serve");
 
     // The bots `config.toml` configures (S3). With no
     // `[[bots]]` that is one bot called `local` built from `config.toml`
@@ -102,10 +111,10 @@ async fn main() {
     // Read before the flags because `token` is a subcommand of the *set*
     // rather than of a session, and flag parsing would otherwise refuse its
     // arguments before the set had been looked at.
-    let set = bots::load_bots(&cfg_text, std::path::Path::new(".")).unwrap_or_else(|e| {
-        eprintln!("{e}");
-        std::process::exit(1);
-    });
+    let set = match bots::load_bots(&cfg_text, std::path::Path::new(".")) {
+        Ok(set) => set,
+        Err(e) => match refused(&mut control, e).await {},
+    };
 
     // `ns-app evolve [--bot ID] [--dry-run] [--spend]`: the idle pass by hand, for one bot (S3):
     // the one `--bot` names, or the first, picked as the terminal picks it.
@@ -155,13 +164,16 @@ async fn main() {
         std::process::exit(2);
     }
     // One-process plan Q17: what serve does with a bot that does not build at start.
-    let (start_flag, flags) = if serve {
-        serve::take_start_flag(flags).unwrap_or_else(|e| {
-            eprintln!("{e}");
-            std::process::exit(2);
-        })
+    // Taken out of the flags here; what they decide was read before the config parse (C2a).
+    let flags = if serve {
+        serve::take_start_flag(flags)
+            .map(|(_, rest)| rest)
+            .unwrap_or_else(|e| {
+                eprintln!("{e}");
+                std::process::exit(2);
+            })
     } else {
-        (None, flags)
+        flags
     };
     let (max_requests, cli_session) = match cli::parse_repl_args(
         &flags,
@@ -178,10 +190,10 @@ async fn main() {
     // `serve` is the whole set: one socket, and every bot's engine built
     // at startup (S1). The terminal below runs one bot, one
     // dispatcher: the one `--bot` names, or the first (S3).
-    if serve {
-        use std::io::IsTerminal as _;
-        let on_refusal = serve::on_refusal(std::io::stdin().is_terminal(), start_flag);
-        serve::serve_shard(set, max_requests, from_env_file, on_refusal).await;
+    if let (Some(control), Some(on_refusal)) = (control, on_refusal) {
+        // The decision taken above, before the config parse, from the same flags: one decision
+        // for the page and for a bot that does not build.
+        serve::serve_shard(set, max_requests, from_env_file, on_refusal, control).await;
         return;
     }
     let mut bot = serve::pick_bot(set, bot.as_deref()).unwrap_or_else(|e| {
@@ -216,5 +228,21 @@ async fn main() {
             std::process::exit(3);
         }
         Err(e) => eprintln!("engine stopped: {e}"),
+    }
+}
+
+/// A start that cannot go on in a way a save can fix: under `serve`, the settings page decides
+/// (alone, or the exit; one-process plan C2a); for every other command, the message and exit 1,
+/// as it always was.
+async fn refused(
+    control: &mut Option<serve::ControlPlane>,
+    error: impl std::fmt::Display,
+) -> std::convert::Infallible {
+    match control.take() {
+        Some(control) => control.refuse(error).await,
+        None => {
+            eprintln!("{error}");
+            std::process::exit(1)
+        }
     }
 }

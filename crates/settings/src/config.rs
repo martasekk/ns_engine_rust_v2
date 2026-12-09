@@ -56,6 +56,9 @@ pub struct AppConfig {
     /// var holds its token.
     #[serde(default)]
     pub serve: ServeSection,
+    /// [admin] — where `ns-app serve` hosts the settings page (one-process plan C2a).
+    #[serde(default)]
+    pub admin: AdminSection,
     /// [auth] — the signing material for `auth = "jwt"` (plan A6): one key set for every web
     /// bot, a token's `bot` claim naming the bot (S4b).
     #[serde(default)]
@@ -686,6 +689,49 @@ impl PointerSection {
         let (host, port) = self.addr.rsplit_once(':')?;
         let port: u16 = port.parse().ok()?;
         Some(format!("{host}:{}", port.checked_add(1)?))
+    }
+}
+
+/// Where the settings page listens when `config.toml` does not say, or cannot be read: the address
+/// `ns-app admin` has always defaulted to (one-process plan 3d).
+pub const DEFAULT_ADMIN_LISTEN: &str = "127.0.0.1:7777";
+
+/// [admin] — the settings page `ns-app serve` hosts on its own socket (one-process plan C2a).
+/// Loopback only, with no `allow_remote`: the page edits credentials and has no TLS.
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+pub struct AdminSection {
+    /// `host:port` the page listens on. Bound once at start, so a change takes a restart.
+    #[serde(default = "default_admin_listen")]
+    pub listen: String,
+}
+
+fn default_admin_listen() -> String {
+    DEFAULT_ADMIN_LISTEN.into()
+}
+
+impl Default for AdminSection {
+    fn default() -> Self {
+        Self {
+            listen: default_admin_listen(),
+        }
+    }
+}
+
+impl AdminSection {
+    /// The page's address as `config.toml`'s text says it, read on its own so that a mistake
+    /// elsewhere in the file does not move the page: `[admin] listen` when the text is TOML and
+    /// that key is a string, [`DEFAULT_ADMIN_LISTEN`] otherwise (a syntax error, no such key).
+    pub fn listen_of(toml_text: &str) -> String {
+        toml::from_str::<toml::Table>(toml_text)
+            .ok()
+            .and_then(|table| {
+                table
+                    .get("admin")?
+                    .get("listen")?
+                    .as_str()
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(default_admin_listen)
     }
 }
 
@@ -2950,6 +2996,36 @@ mod tests {
     /// connections and no remote bind; each field parses on its own, and
     /// the token is read from the named variable, trimmed, blank meaning
     /// unset.
+    /// `[admin] listen` defaults to `127.0.0.1:7777`, the address `ns-app admin` always took, and
+    /// parses when given (one-process plan C2a).
+    #[test]
+    fn admin_listen_defaults_and_parses() {
+        let cfg = AppConfig::parse("").unwrap();
+        assert_eq!(cfg.admin, AdminSection::default());
+        assert_eq!(cfg.admin.listen, "127.0.0.1:7777");
+        let cfg = AppConfig::parse("[admin]\nlisten = \"127.0.0.1:7800\"\n").unwrap();
+        assert_eq!(cfg.admin.listen, "127.0.0.1:7800");
+    }
+
+    /// Serve reads the page's address before it knows whether the config loads: a key given is
+    /// read even when another section would not load, and a file that is not TOML, or has no such
+    /// key, gives the fallback (3d).
+    #[test]
+    fn admin_listen_of_reads_the_key_alone_and_falls_back() {
+        let given = "[admin]\nlisten = \"127.0.0.1:7801\"\n[llm]\nprovider = 5\n";
+        assert!(AppConfig::parse(given).is_err(), "the rest does not load");
+        assert_eq!(AdminSection::listen_of(given), "127.0.0.1:7801");
+        assert_eq!(
+            AdminSection::listen_of("[llm\nprovider = "),
+            DEFAULT_ADMIN_LISTEN
+        );
+        assert_eq!(AdminSection::listen_of("[serve]\n"), DEFAULT_ADMIN_LISTEN);
+        assert_eq!(
+            AdminSection::listen_of("[admin]\nlisten = 7\n"),
+            DEFAULT_ADMIN_LISTEN
+        );
+    }
+
     #[test]
     fn serve_section_defaults_and_parses() {
         let cfg = AppConfig::parse("").unwrap();

@@ -54,17 +54,22 @@ pub(crate) fn pick_bot(
 /// table - and the socket itself, which is one for the whole process.
 /// `from_env_file` names the variables `.env` gave the process at start
 /// (`secrets::load_into_environment`).
+///
+/// `control` is the settings page, bound before the config was loaded (one-process plan C2a): a
+/// failure below that a save can fix goes to [`ControlPlane::refuse`] (the page alone, or the exit
+/// serve always made); once they are all passed the page serves beside the bots. A failure of
+/// the shared runtime (the trace directory, the store, the hub, a listener) exits as before.
 pub(crate) async fn serve_shard(
     mut set: Vec<bots::BotConfig>,
     max_requests: Option<u32>,
     from_env_file: std::collections::BTreeSet<String>,
     on_refusal: OnRefusal,
+    control: ControlPlane,
 ) {
     if set.is_empty() {
         // `bots::load_bots` always yields at least the bot `local`; refused
         // rather than indexed into.
-        eprintln!("no bot is configured");
-        std::process::exit(1);
+        match control.refuse("no bot is configured").await {}
     }
     for bot in &set {
         // Serving is the many-bot shape even at one bot, so the wire
@@ -88,19 +93,16 @@ pub(crate) async fn serve_shard(
     // Plan B6: the ceiling on turns running at once across every bot this
     // process runs - the shard's, not a bot's. Read before the bind, so
     // a typo is refused while the port is still free.
-    let shard = nsengine::dispatch::ShardSlots::new(
-        process
-            .app
-            .engine
-            .shard_worker_slots()
-            .unwrap_or_else(|e| factory::StartupError::Config(e).exit()),
-    );
+    let shard = match process.app.engine.shard_worker_slots() {
+        Ok(slots) => nsengine::dispatch::ShardSlots::new(slots),
+        Err(e) => match control.refuse(factory::StartupError::Config(e)).await {},
+    };
     let serve_cfg = &process.app.serve;
     // Shared auth off loopback is refused here rather than at the bind
     // (plan A6): the port is still free, and the message names the config
     // key instead of the socket.
     if let Err(e) = factory::check_serve_address(serve_cfg).await {
-        e.exit()
+        match control.refuse(e).await {}
     }
     // Which resolver the listener decides identity with is the whole of
     // `[serve] auth`, over every web bot: one key set, and a token's `bot`
@@ -111,7 +113,7 @@ pub(crate) async fn serve_shard(
     // here, whatever web bots it is later swapped to (one-process plan B3).
     let auth = match auth::ServeAuth::new(&set, &crate::env_value) {
         Ok(auth) => Arc::new(auth),
-        Err(e) => e.exit(),
+        Err(e) => match control.refuse(e).await {},
     };
     let resolver: Arc<dyn nsidentity::IdentityResolver<nsidentity::Hello>> = auth.clone();
     // One store for the whole process (S3): `[store]` is shared, so it is
@@ -184,7 +186,7 @@ pub(crate) async fn serve_shard(
                 let closed = platforms.whatsapp_closed.is_some();
                 (platforms.endpoints, closed)
             }
-            Err(e) => e.exit(),
+            Err(e) => match control.refuse(e).await {},
         };
     // One WhatsApp endpoint for the process even while it is closed, so the watch below can
     // open it without a restart (WhatsApp plan W4, hazard 4c.1). Without `[http] listen` there is
@@ -205,7 +207,7 @@ pub(crate) async fn serve_shard(
         // `shard_platforms` made, over the same files.
         let at_start = match factory::whatsapp_wanted(&set, &process.app.http, &bots, &lookup) {
             Ok(wanted) => watch::State::of(&wanted),
-            Err(e) => factory::StartupError::from(e).exit(),
+            Err(e) => match control.refuse(factory::StartupError::from(e)).await {},
         };
         Some((endpoint, at_start))
     } else {
@@ -217,7 +219,7 @@ pub(crate) async fn serve_shard(
     let telegram = if process.app.http.enabled() {
         let wanted = match factory::telegram_wanted(&set, &process.app.http, &bots, &lookup) {
             Ok(wanted) => wanted,
-            Err(e) => factory::StartupError::from(e).exit(),
+            Err(e) => match control.refuse(factory::StartupError::from(e)).await {},
         };
         let endpoint = factory::telegram_endpoint(inbox);
         if let factory::TelegramWanted::Open(open) = &wanted {
@@ -241,8 +243,11 @@ pub(crate) async fn serve_shard(
     if let Err(e) = factory::datastore_secrets()
         .and_then(|secrets| factory::check_datastore_keys(&process.app, &secrets))
     {
-        e.exit()
+        match control.refuse(e).await {}
     }
+    // Every failure a save could fix is behind us: the page serves beside the bots from here,
+    // or one line says why it cannot (one-process plan C2a).
+    control.serve_beside();
     // Every bot's queue before either way in serves: an ingress refuses
     // a message for a bot with no queue, so a queue opened after the
     // bind would turn away whoever spoke first.
@@ -579,6 +584,8 @@ fn http_config(cfg: &crate::config::HttpSection) -> nschannel_http::HttpConfig {
 }
 
 mod auth;
+mod control;
+pub(crate) use control::ControlPlane;
 #[cfg(test)]
 mod restart;
 mod runtimes;
