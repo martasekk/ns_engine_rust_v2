@@ -6,7 +6,8 @@ use nscore::flow::{FlowDef, FlowError, FlowSet, Guard, CLOSING, GENERAL, REST};
 
 use crate::flowlib;
 
-/// The flow endpoints, or None when the request is not one of them. Called after the token check.
+/// The flow endpoints, or None when the request is not one of them. Called after the token check,
+/// on the blocking pool (C1b): it reads and writes flow files with `std::fs`.
 pub(super) fn route(admin: &super::Admin, request: &Request) -> Option<Response> {
     let path = request.path();
     let method = request.method.as_str();
@@ -99,13 +100,18 @@ pub(super) fn route(admin: &super::Admin, request: &Request) -> Option<Response>
             // S5o (owner's answer c): the first flow saved into an empty bot folder becomes the
             // bot's default, when it has none, own or inherited, and is not switched off.
             let was_empty = flowlib::list(root).is_ok_and(|flows| flows.is_empty());
-            let mut saved = save_flow(
-                root,
-                id,
-                bot.as_deref().map(|b| (b, admin.root.as_path())),
-                super::try_chat::rest_flow(&admin.root, bot.as_deref()),
-                &request.body,
-            );
+            // C1b: the version check and the write under the save lock, so two saves of one flow
+            // cannot both pass the check. Released before `make_default`, which takes it itself.
+            let mut saved = {
+                let _saving = admin.save_lock();
+                save_flow(
+                    root,
+                    id,
+                    bot.as_deref().map(|b| (b, admin.root.as_path())),
+                    super::try_chat::rest_flow(&admin.root, bot.as_deref()),
+                    &request.body,
+                )
+            };
             if let (Some(bot), true, 200) = (bot.as_deref(), was_empty, saved.status) {
                 let config = super::config_toml(&admin.root);
                 let off =
@@ -135,7 +141,10 @@ pub(super) fn route(admin: &super::Admin, request: &Request) -> Option<Response>
             Ok(versions) => Response::json(200, &serde_json::json!({ "versions": versions })),
             Err(e) => server_error(e),
         },
-        ("DELETE", [_, _, n]) => delete_version(root, id, n),
+        ("DELETE", [_, _, n]) => {
+            let _saving = admin.save_lock();
+            delete_version(root, id, n)
+        }
         _ => Response::refused(404),
     })
 }
@@ -692,6 +701,28 @@ mod tests {
     }
 
     const GHOST: &str = r#"{"id":"trip","version":1,"roles":{},"required_roles":["ghost"],"actions":[],"fast_path":[],"reply_template":null}"#;
+
+    /// C1b: saves of one flow version at once are serialised by the save lock, so exactly one
+    /// writes it and every other is told to bump the version (409), not failed by the store.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn one_version_saved_at_once_lands_once_and_the_rest_must_bump() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let a = admin(dir.path());
+        let saves: Vec<_> = (0..4)
+            .map(|_| {
+                let a = a.clone();
+                tokio::spawn(
+                    async move { call(&a, "POST", "/api/flows/trip", &flow("trip", 1)).await },
+                )
+            })
+            .collect();
+        let mut statuses = Vec::new();
+        for save in saves {
+            statuses.push(save.await.expect("the save ran").status);
+        }
+        statuses.sort_unstable();
+        assert_eq!(statuses, vec![200, 409, 409, 409]);
+    }
 
     #[tokio::test]
     async fn listing_is_empty_then_shows_a_saved_flow() {

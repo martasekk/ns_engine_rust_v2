@@ -103,7 +103,8 @@ pub(crate) struct Admin {
     /// The Flows page's test chats, kept in memory only and gone when the process ends.
     chats: try_chat::Chats,
     /// Held from a file's read to its write by every save, so two saves at once cannot each
-    /// read the old file and have the second write drop the first's change (S5g).
+    /// read the old file and have the second write drop the first's change (S5g). Taken only on
+    /// tokio's blocking pool, never across an `.await` (C1b, S8).
     saving: std::sync::Mutex<()>,
     /// Whether a variable is in the process environment, whatever its value: the binary's
     /// answer, since this crate does not read the environment (one-process plan, C1).
@@ -251,24 +252,60 @@ async fn route(admin: &Arc<Admin>, request: &Request) -> Response {
     if !authorised(admin, request) {
         return Response::refused(401);
     }
-    if let Some(response) = flows::route(admin, request) {
-        return response;
-    }
+    // The test chat is async and answers only `POST /api/try/...`, which no route below takes, so
+    // asking it first changes no answer.
     if let Some(response) = try_chat::route(admin, request).await {
         return response;
     }
-    match (request.method.as_str(), request.path()) {
-        ("GET", "/api/state") => admin.state(),
-        ("GET", "/api/vault") => admin.vault(),
-        ("GET", "/api/library") => admin.library(),
-        ("POST", "/api/library") => admin.save_library(&request.body),
-        ("POST", "/api/settings") => admin.save_settings(&request.body),
-        ("POST", "/api/bot") => admin.add_bot(&request.body),
-        ("POST", "/api/bot/remove") => admin.remove_bot(&request.body),
-        ("POST", "/api/bot/rename") => refuse_rename(),
-        ("POST", "/api/secret") => admin.save_secret(&request.body),
-        ("POST", "/api/secret/remove") => admin.remove_secret(&request.body),
-        _ => Response::refused(404),
+    // C1b (S8): everything below reads and writes files with `std::fs`, and the saves take the
+    // save lock, so it runs on tokio's blocking pool. The lock is taken inside this closure and
+    // released when it returns: no guard is ever held across an `.await`.
+    let (admin, request) = (Arc::clone(admin), copy_of(request));
+    tokio::task::spawn_blocking(move || {
+        flows::route(&admin, &request).unwrap_or_else(|| admin.answer(&request))
+    })
+    .await
+    .unwrap_or_else(|e| unfinished(&e))
+}
+
+/// The request as an owned value, for a closure that must own what it reads. `Request` is not
+/// `Clone`; its fields are public.
+fn copy_of(request: &Request) -> Request {
+    Request {
+        method: request.method.clone(),
+        target: request.target.clone(),
+        headers: request.headers.clone(),
+        body: request.body.clone(),
+        keep_alive: request.keep_alive,
+    }
+}
+
+/// The answer when the blocking work of a request panicked or was cancelled: the page's internal
+/// error, a 500 with the reason, as the Flows endpoints answer a store failure.
+fn unfinished(e: &tokio::task::JoinError) -> Response {
+    Response::json(
+        500,
+        &serde_json::json!({ "error": format!("the request did not finish: {e}") }),
+    )
+}
+
+impl Admin {
+    /// The settings, library, bot and secret routes: synchronous, run on the blocking pool by
+    /// [`route`].
+    fn answer(&self, request: &Request) -> Response {
+        match (request.method.as_str(), request.path()) {
+            ("GET", "/api/state") => self.state(),
+            ("GET", "/api/vault") => self.vault(),
+            ("GET", "/api/library") => self.library(),
+            ("POST", "/api/library") => self.save_library(&request.body),
+            ("POST", "/api/settings") => self.save_settings(&request.body),
+            ("POST", "/api/bot") => self.add_bot(&request.body),
+            ("POST", "/api/bot/remove") => self.remove_bot(&request.body),
+            ("POST", "/api/bot/rename") => refuse_rename(),
+            ("POST", "/api/secret") => self.save_secret(&request.body),
+            ("POST", "/api/secret/remove") => self.remove_secret(&request.body),
+            _ => Response::refused(404),
+        }
     }
 }
 
@@ -595,7 +632,8 @@ impl Admin {
 
     /// The save lock (S5g), held by every save from its read to its write. Each write is a rename,
     /// so a save that panicked while holding it left no half-written file: a poisoned lock is
-    /// taken as it is.
+    /// taken as it is. Called only from synchronous code that [`route`] runs on the blocking pool
+    /// (C1b, S8), so the guard can never be held across an `.await`.
     fn save_lock(&self) -> std::sync::MutexGuard<'_, ()> {
         self.saving
             .lock()
@@ -2699,6 +2737,38 @@ provider = \"ollama\"
         let text = std::fs::read_to_string(dir.path().join("config.toml")).expect("config.toml");
         for (_, value) in fields {
             assert!(text.contains(value), "{value} was lost: {text}");
+        }
+    }
+
+    /// C1b: secrets saved at once each read the `.env` the last one wrote, so every key lands.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn two_secrets_saved_at_once_both_land() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let admin = admin(dir.path());
+        let keys = [
+            ("NS_TEST_C1B_FIRST", "one"),
+            ("NS_TEST_C1B_SECOND", "two"),
+            ("NS_TEST_C1B_THIRD", "three"),
+            ("NS_TEST_C1B_FOURTH", "four"),
+        ];
+        let saves: Vec<_> = keys
+            .iter()
+            .map(|(name, value)| {
+                let admin = admin.clone();
+                let body = serde_json::json!({ "name": name, "value": value }).to_string();
+                tokio::spawn(async move { post(&admin, "/api/secret", &body).await })
+            })
+            .collect();
+        for save in saves {
+            let saved = save.await.expect("the save ran");
+            assert_eq!(saved.status, 200, "{}", body_text(&saved));
+        }
+        let text = std::fs::read_to_string(dir.path().join(".env")).expect(".env");
+        for (name, value) in keys {
+            assert!(
+                text.contains(&format!("{name}=\"{value}\"")),
+                "{name} was lost: {text}"
+            );
         }
     }
 

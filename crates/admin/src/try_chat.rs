@@ -328,7 +328,7 @@ fn model_config(root: &Path, bot: Option<&str>) -> Result<AppConfig, TryError> {
 }
 
 /// The test chat's endpoints, or None when the request is not one of them. Called after the token check.
-pub(super) async fn route(admin: &super::Admin, request: &Request) -> Option<Response> {
+pub(super) async fn route(admin: &Arc<super::Admin>, request: &Request) -> Option<Response> {
     if request.method != "POST" || !request.path().starts_with("/api/try/") {
         return None;
     }
@@ -350,7 +350,16 @@ pub(super) async fn route(admin: &super::Admin, request: &Request) -> Option<Res
         }
         "/api/try/reset" => reset(admin, &request.body).await,
         "/api/try/shop" => shop(admin, &request.body).await,
-        "/api/try/seed" => seed(&flow_root),
+        // C1b (S8): the flow writes run on the blocking pool, under the save lock taken there.
+        "/api/try/seed" => {
+            let (admin, root) = (Arc::clone(admin), flow_root.clone());
+            tokio::task::spawn_blocking(move || {
+                let _saving = admin.save_lock();
+                seed(&root)
+            })
+            .await
+            .unwrap_or_else(|e| Err(TryError::Store(format!("the request did not finish: {e}"))))
+        }
         "/api/try/setup" => Ok(setup(admin, bot.as_deref())),
         _ => return None,
     };
