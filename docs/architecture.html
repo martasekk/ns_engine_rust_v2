@@ -1,0 +1,467 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>ns_engine_rust_v2 — architecture overview</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root {
+    --bg: #ffffff; --fg: #1d1f23; --muted: #5d6470; --line: #c9ced6; --soft: #f4f6f9;
+    --core: #e8f0fe; --core-b: #3b6fd8; --app: #fdf1e3; --app-b: #c47a1c;
+    --infra: #e9f6ee; --infra-b: #2f8a55; --ext: #f3eefb; --ext-b: #7a55c2;
+    --warn: #fff4f2; --warn-b: #c4432b; --ok: #eef8f1; --code: #f1f3f6;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #16181c; --fg: #e4e6ea; --muted: #9aa1ad; --line: #3a3f48; --soft: #1e2127;
+      --core: #1c2a44; --core-b: #6d9bf5; --app: #3a2a16; --app-b: #e2a457;
+      --infra: #183026; --infra-b: #5cc48a; --ext: #2a2240; --ext-b: #a88be6;
+      --warn: #3a1f1a; --warn-b: #ee7a62; --ok: #1a2e22; --code: #22262d;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg);
+         font: 15px/1.55 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  main { max-width: 1040px; margin: 0 auto; padding: 32px 28px 80px; }
+  h1 { font-size: 28px; margin: 0 0 4px; }
+  h2 { font-size: 20px; margin: 44px 0 10px; padding-top: 12px; border-top: 1px solid var(--line); }
+  h3 { font-size: 16px; margin: 22px 0 6px; }
+  p, li { max-width: 78ch; }
+  .sub { color: var(--muted); margin: 0 0 18px; }
+  code { background: var(--code); padding: 1px 5px; border-radius: 4px; font-size: 13px; }
+  table { border-collapse: collapse; width: 100%; margin: 10px 0 6px; font-size: 14px; }
+  th, td { border: 1px solid var(--line); padding: 6px 9px; text-align: left; vertical-align: top; }
+  th { background: var(--soft); font-weight: 600; }
+  .tldr { background: var(--soft); border: 1px solid var(--line); padding: 12px 18px; border-radius: 8px; }
+  .tldr li { margin: 4px 0; }
+  .card { border: 1px solid var(--line); border-radius: 8px; padding: 12px 16px; margin: 10px 0; }
+  .risk { background: var(--warn); border-color: var(--warn-b); }
+  .good { background: var(--ok); border-color: var(--infra-b); }
+  .tag { display: inline-block; font-size: 12px; padding: 0 7px; border-radius: 10px; border: 1px solid var(--line); color: var(--muted); margin-left: 6px; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  @media (max-width: 760px) { .grid2 { grid-template-columns: 1fr; } }
+  figure { margin: 14px 0 6px; }
+  figcaption { color: var(--muted); font-size: 13px; margin-top: 4px; }
+  svg { width: 100%; height: auto; display: block; }
+  svg text { fill: var(--fg); font: 13px system-ui, -apple-system, "Segoe UI", sans-serif; }
+  svg .small { font-size: 12px; fill: var(--muted); }
+  svg .title { font-weight: 600; }
+  svg .box { stroke-width: 1.4; rx: 7; }
+  svg .core { fill: var(--core); stroke: var(--core-b); }
+  svg .app { fill: var(--app); stroke: var(--app-b); }
+  svg .infra { fill: var(--infra); stroke: var(--infra-b); }
+  svg .ext { fill: var(--ext); stroke: var(--ext-b); }
+  svg .warnbox { fill: var(--warn); stroke: var(--warn-b); }
+  svg .plain { fill: var(--soft); stroke: var(--line); }
+  svg .edge { stroke: var(--muted); stroke-width: 1.4; fill: none; }
+  svg .dash { stroke-dasharray: 5 4; }
+  svg .zone { fill: none; stroke: var(--line); stroke-dasharray: 6 5; rx: 10; }
+  nav { font-size: 14px; color: var(--muted); margin: 10px 0 0; }
+  nav a { color: var(--muted); margin-right: 12px; }
+</style>
+</head>
+<body>
+<main>
+
+<h1>ns_engine_rust_v2: architecture overview</h1>
+<p class="sub">As of 9 Dec 2026, branch <code>telegram</code> at T3. It describes what the code does today and, in the
+last section, what I propose to change. Line counts are <code>src/</code> only.</p>
+<nav>
+  <a href="#tldr">Summary</a><a href="#context">Context</a><a href="#processes">Processes</a>
+  <a href="#crates">Crates</a><a href="#path">Message path</a><a href="#state">State</a>
+  <a href="#reload">Config &amp; reload</a><a href="#concurrency">Concurrency</a><a href="#gates">Quality gates</a>
+  <a href="#assessment">Assessment</a><a href="#target">Proposal</a><a href="#decisions">Decisions</a>
+</nav>
+
+<h2 id="tldr">1. Summary</h2>
+<div class="tldr">
+<ul>
+  <li><b>What it is.</b> One Rust binary, <code>ns-app</code>, runs several chatbots ("bots") for one company. A
+    customer reaches them through WhatsApp, Telegram (being added), a browser chat window, or a TCP socket. Each bot is
+    a persona and a flow on top of shared settings. Facts about a customer are shared across the bots.</li>
+  <li><b>Shape.</b> A hexagonal (ports and adapters) workspace of 16 crates, about 94k lines.
+    <code>core</code> holds the domain types and every port trait. <code>engine</code> runs the turn loop and reaches
+    models, stores and channels only through those ports. The adapters (LLM, SQLite, HTTP/TCP channels, identity) plug
+    in at the edges. <code>app</code> is the composition root. A script enforces the dependency rules on every
+    <code>verify</code> run.</li>
+  <li><b>Runtime.</b> One tokio process per deployment. A message from a webhook is stored durably before its
+    <code>200</code> is sent. A pump per bot moves it to the bot's queue. A dispatcher runs at most one turn per
+    conversation at a time, with a cap on turns across the process. All state lives in one SQLite file and a handful
+    of text files.</li>
+  <li><b>What's wrong.</b>
+    <ul>
+      <li><code>app</code> is a 30k-line god-crate holding business logic. The cleanup to fix this is planned
+        (phases 2–5) but not started.</li>
+      <li>Settings are a separate program (<code>ns-app admin</code>) that talks to the server only by writing files.</li>
+      <li>Only WhatsApp (and soon Telegram) can be changed without a restart.</li>
+    </ul></li>
+  <li><b>Proposal.</b> Make it one process with two listeners: a public data plane and a loopback control plane. The
+    settings page applies a save directly, through one apply path per subsystem. That path is the one the file watcher
+    already uses, generalised. Details in <a href="#target">§11</a>.</li>
+</ul>
+</div>
+
+<h2 id="context">2. System context</h2>
+<figure>
+<svg viewBox="0 0 1000 430" role="img" aria-label="System context diagram">
+  <!-- left: customers -->
+  <rect class="box ext" x="20" y="40" width="190" height="56"/><text x="34" y="63" class="title">WhatsApp (Meta Cloud API)</text><text x="34" y="82" class="small">signed webhook · Graph replies</text>
+  <rect class="box ext" x="20" y="112" width="190" height="56"/><text x="34" y="135" class="title">Telegram Bot API</text><text x="34" y="154" class="small">secret header · sendMessage</text>
+  <rect class="box ext" x="20" y="184" width="190" height="56"/><text x="34" y="207" class="title">Browser / script</text><text x="34" y="226" class="small">WebSocket or POST · JWT</text>
+  <rect class="box ext" x="20" y="256" width="190" height="56"/><text x="34" y="279" class="title">TCP client / desktop</text><text x="34" y="298" class="small">JSON lines · token</text>
+  <text x="20" y="28" class="small">customers (through a TLS proxy in front)</text>
+
+  <!-- center: serve -->
+  <rect class="box app" x="290" y="40" width="330" height="272"/>
+  <text x="306" y="64" class="title">ns-app serve  (one tokio process)</text>
+  <rect class="box infra" x="306" y="78" width="298" height="40"/><text x="318" y="102">HTTP listener  ·  TCP listener</text>
+  <rect class="box infra" x="306" y="126" width="298" height="40"/><text x="318" y="150">Inbox (durable) → pumps → Hub queues</text>
+  <rect class="box core" x="306" y="174" width="298" height="40"/><text x="318" y="198">Dispatcher → Engine per bot (turn loop)</text>
+  <rect class="box plain" x="306" y="222" width="298" height="40"/><text x="318" y="246">File watcher → reload WhatsApp / Telegram</text>
+  <text x="306" y="290" class="small">bots: sales, returns, … (one engine each)</text>
+
+  <!-- right: dependencies -->
+  <rect class="box ext" x="700" y="40" width="280" height="56"/><text x="714" y="63" class="title">LLM providers</text><text x="714" y="82" class="small">OpenRouter, Ollama, … (llm crate)</text>
+  <rect class="box infra" x="700" y="112" width="280" height="56"/><text x="714" y="135" class="title">ns.sqlite</text><text x="714" y="154" class="small">event logs, facts, inbox, full-text search</text>
+  <rect class="box plain" x="700" y="184" width="280" height="56"/><text x="714" y="207" class="title">Working-directory files</text><text x="714" y="226" class="small">config.toml · .env · flows/ · personas/ · learned.toml</text>
+  <rect class="box ext" x="700" y="256" width="280" height="56"/><text x="714" y="279" class="title">Optional: pointer desktop, models svc</text><text x="714" y="298" class="small">tools over the network, local encoders</text>
+
+  <!-- bottom: admin -->
+  <rect class="box warnbox" x="290" y="350" width="330" height="56"/><text x="306" y="373" class="title">ns-app admin  (separate process)</text><text x="306" y="392" class="small">settings page on 127.0.0.1:7777 · operator only</text>
+  <rect class="box ext" x="20" y="350" width="190" height="56"/><text x="34" y="373" class="title">Operator</text><text x="34" y="392" class="small">browser on the server / SSH tunnel</text>
+
+  <!-- edges -->
+  <path class="edge" d="M210 68 H290"/><path class="edge" d="M210 140 H290"/><path class="edge" d="M210 212 H290"/><path class="edge" d="M210 284 H290"/>
+  <path class="edge" d="M620 68 H700"/><path class="edge" d="M620 140 H700"/><path class="edge" d="M620 212 H700"/><path class="edge" d="M620 284 H700"/>
+  <path class="edge" d="M210 378 H290"/>
+  <path class="edge dash" d="M620 378 H840 V240"/><text x="640" y="370" class="small">writes config.toml / .env</text>
+  <path class="edge dash" d="M700 230 H660 V242 H604"/>
+</svg>
+<figcaption>Solid lines are runtime calls. Dashed lines go through files: admin writes, and serve's watcher reads.
+That file hop is the only link between the two processes.</figcaption>
+</figure>
+
+<h2 id="processes">3. Processes and commands</h2>
+<p>All of these are the same binary. <code>main</code> loads <code>.env</code> into the environment (exported values
+win) and parses <code>config.toml</code>, then picks a mode.</p>
+<table>
+  <tr><th>Command</th><th>What it runs</th><th>Lives</th></tr>
+  <tr><td><code>ns-app serve</code></td><td>Every bot's engine, the TCP listener, and the HTTP listener when
+    <code>[http] listen</code> is set (chat windows, <code>POST /v1/messages</code>, <code>/hooks/&lt;platform&gt;</code>),
+    plus the file watcher.</td><td>Long-running: the production process.</td></tr>
+  <tr><td><code>ns-app admin [addr]</code></td><td>The settings page: config sections, bots, keys (written to
+    <code>.env</code>), flows, the library, a test chat. Loopback only, no TLS, and the link is valid for the
+    process's lifetime.</td><td>Started on demand.</td></tr>
+  <tr><td><code>ns-app</code></td><td>One terminal chat session with the first bot (or <code>--bot</code>).</td><td>Interactive.</td></tr>
+  <tr><td><code>ns-app evolve</code></td><td>The evolution pass for one bot: mine → propose → gate → apply → ledger.
+    Writes <code>learned.toml</code>.</td><td>One-shot or idle-time.</td></tr>
+  <tr><td><code>ns-app token</code>, <code>eval</code>, <code>providers</code>, …</td><td>One-shot tools: mint a
+    channel token, evaluation harnesses (testkit), listings.</td><td>One-shot.</td></tr>
+</table>
+
+<h2 id="crates">4. Crates and layers</h2>
+<figure>
+<svg viewBox="0 0 1000 400" role="img" aria-label="Crate layer diagram">
+  <rect class="zone" x="10" y="10" width="980" height="380"/>
+  <!-- app -->
+  <rect class="box app" x="300" y="24" width="400" height="58"/>
+  <text x="316" y="47" class="title">app  (ns-app binary, composition root)  ~30k</text>
+  <text x="316" y="68" class="small">serve · admin · factory · config · bots · cli · eval* · budget</text>
+  <!-- application -->
+  <rect class="box core" x="120" y="122" width="250" height="58"/><text x="136" y="145" class="title">engine  ~11.7k</text><text x="136" y="166" class="small">turn loop, dispatch, guards, router, replay</text>
+  <rect class="box core" x="390" y="122" width="220" height="58"/><text x="406" y="145" class="title">evolution  ~9.9k</text><text x="406" y="166" class="small">learn rules from logs (uses llm ⚠)</text>
+  <rect class="box core" x="630" y="122" width="250" height="58"/><text x="646" y="145" class="title">testkit  ~8.7k</text><text x="646" y="166" class="small">eval harnesses (dev / eval only)</text>
+  <!-- infra -->
+  <rect class="box infra" x="24" y="222" width="140" height="58"/><text x="36" y="245" class="title">llm  6.2k</text><text x="36" y="266" class="small">Emitter, Summarizer…</text>
+  <rect class="box infra" x="172" y="222" width="150" height="58"/><text x="184" y="245" class="title">memory-sqlite 4.8k</text><text x="184" y="266" class="small">MemoryStore, Inbox</text>
+  <rect class="box infra" x="330" y="222" width="150" height="58"/><text x="342" y="245" class="title">channel-http 4.4k</text><text x="342" y="266" class="small">web, webhooks, WA, TG</text>
+  <rect class="box infra" x="488" y="222" width="120" height="58"/><text x="500" y="245" class="title">channel-tcp</text><text x="500" y="266" class="small">JSON lines</text>
+  <rect class="box infra" x="616" y="222" width="120" height="58"/><text x="628" y="245" class="title">channel-hub</text><text x="628" y="266" class="small">queues, windows</text>
+  <rect class="box infra" x="744" y="222" width="110" height="58"/><text x="756" y="245" class="title">identity</text><text x="756" y="266" class="small">JWT, tokens</text>
+  <rect class="box infra" x="862" y="222" width="120" height="58"/><text x="874" y="245" class="title">datastore</text><text x="874" y="266" class="small">catalogue 11k</text>
+  <!-- core -->
+  <rect class="box core" x="250" y="320" width="330" height="58"/><text x="266" y="343" class="title">core  ~7k  — domain types + every port trait</text><text x="266" y="364" class="small">Channel · Emitter · MemoryStore · Inbox · Tool · Guard · …</text>
+  <rect class="box core" x="600" y="320" width="150" height="58"/><text x="612" y="343" class="title">provenance</text><text x="612" y="364" class="small">pure logic</text>
+  <rect class="box infra" x="770" y="320" width="210" height="58"/><text x="782" y="343" class="title">components-std · pointer</text><text x="782" y="364" class="small">tools; desktop automation</text>
+  <rect class="box infra" x="24" y="320" width="200" height="58"/><text x="36" y="343" class="title">channel-cli</text><text x="36" y="364" class="small">terminal</text>
+  <!-- edges -->
+  <path class="edge" d="M500 82 V100 H245 V122"/><path class="edge" d="M500 82 V122"/><path class="edge" d="M500 100 H755 V122"/>
+  <path class="edge dash" d="M500 100 H94 V222"/><text x="104" y="112" class="small">app wires every adapter in</text>
+  <path class="edge" d="M245 180 V320"/><path class="edge" d="M415 280 V320"/><path class="edge" d="M676 280 V300 H560 V320"/>
+</svg>
+<figcaption>Arrows point at what a crate depends on. Blue is domain/application, green is infrastructure, orange is
+the binary. <code>engine</code> never depends on <code>llm</code>, <code>memory-sqlite</code> or <code>channel-*</code>.
+<code>scripts/check-deps.mjs</code> enforces this.</figcaption>
+</figure>
+
+<table>
+  <tr><th>Rule</th><th>Status</th></tr>
+  <tr><td><code>core</code> has no tokio, reqwest, rusqlite or workspace deps (serde is allowed)</td><td>Enforced</td></tr>
+  <tr><td><code>engine</code> reaches models, stores and channels only through <code>core</code> ports</td><td>Enforced</td></tr>
+  <tr><td>Infrastructure never depends on <code>engine</code> or <code>evolution</code></td><td>Enforced</td></tr>
+  <tr><td><code>evolution</code> is application-only</td><td><b>Violated:</b> depends on <code>llm</code> and reqwest (cleanup phase 3)</td></tr>
+  <tr><td><code>app</code> only wires</td><td><b>Violated:</b> holds settings, the admin server, the registry and eval (phases 2, 4, 5)</td></tr>
+  <tr><td>No unwrap/expect/panic outside tests</td><td>Denied by lint, except in 12 crates carrying a capped
+    <code>shortcut: lint debt</code> (phase 1)</td></tr>
+</table>
+
+<h2 id="path">5. The path of one message</h2>
+<p>This is a WhatsApp or Telegram message; the web and TCP paths join at the hub. Each step names its owner.</p>
+<figure>
+<svg viewBox="0 0 1000 300" role="img" aria-label="Message path">
+  <rect class="box ext"   x="10"  y="30" width="110" height="64"/><text x="20" y="56" class="title">Platform</text><text x="20" y="76" class="small">POST /hooks/x</text>
+  <rect class="box infra" x="140" y="30" width="150" height="64"/><text x="150" y="52" class="title">PlatformEndpoint</text><text x="150" y="70" class="small">accept(): verify</text><text x="150" y="85" class="small">signature / secret</text>
+  <rect class="box infra" x="310" y="30" width="140" height="64"/><text x="320" y="52" class="title">Inbox.receive</text><text x="320" y="70" class="small">SQLite, dedupe by</text><text x="320" y="85" class="small">message id → 200</text>
+  <rect class="box infra" x="470" y="30" width="120" height="64"/><text x="480" y="52" class="title">Pump</text><text x="480" y="70" class="small">one per bot ×</text><text x="480" y="85" class="small">platform</text>
+  <rect class="box infra" x="610" y="30" width="120" height="64"/><text x="620" y="52" class="title">Hub</text><text x="620" y="70" class="small">queue per bot</text><text x="620" y="85" class="small">window per session</text>
+  <rect class="box core"  x="750" y="30" width="240" height="64"/><text x="760" y="52" class="title">Dispatcher</text><text x="760" y="70" class="small">1 turn per session at a time;</text><text x="760" y="85" class="small">worker_slots, shard cap</text>
+  <path class="edge" d="M120 62 H140"/><path class="edge" d="M290 62 H310"/><path class="edge" d="M450 62 H470"/><path class="edge" d="M590 62 H610"/><path class="edge" d="M730 62 H750"/>
+
+  <rect class="box core" x="560" y="130" width="430" height="92"/>
+  <text x="576" y="152" class="title">Engine.run_turn  (crates/engine/src/turn)</text>
+  <text x="576" y="172" class="small">routing → legal actions → prompt → Emitter (LLM port) → guards →</text>
+  <text x="576" y="189" class="small">builtins / tools → memory (facts, summary) → append events → reply</text>
+  <text x="576" y="208" class="small">loops once per model decision until the turn settles</text>
+  <path class="edge" d="M870 94 V130"/>
+
+  <rect class="box infra" x="310" y="130" width="220" height="92"/>
+  <text x="326" y="152" class="title">Reply</text>
+  <text x="326" y="172" class="small">hub window → endpoint.send →</text>
+  <text x="326" y="189" class="small">Platform.reply (Graph / sendMessage)</text>
+  <text x="326" y="208" class="small">3 attempts, 250 ms × n backoff</text>
+  <path class="edge" d="M560 176 H530"/>
+  <rect class="box ext" x="10" y="130" width="280" height="92"/>
+  <text x="26" y="152" class="title">Customer sees the answer</text>
+  <text x="26" y="172" class="small">the inbox row is "handled" because the</text>
+  <text x="26" y="189" class="small">conversation log has the reply, not because</text>
+  <text x="26" y="208" class="small">anything marked it</text>
+  <path class="edge" d="M310 176 H290"/>
+
+  <text x="10" y="258" class="small">Web / TCP: listener → identity resolver (JWT or shared token) → Hub. No inbox: the caller holds the connection.</text>
+  <text x="10" y="280" class="small">Crash between 200 and reply: on restart, requeue_inbox() puts taken-but-unanswered rows back, and the pumps run them again.</text>
+</svg>
+<figcaption>The durability guarantee is that the message is stored before the platform gets its <code>200</code>. A
+crash after that loses nothing; a redelivery is deduped by message id.</figcaption>
+</figure>
+
+<h2 id="state">6. State and where it lives</h2>
+<table>
+  <tr><th>State</th><th>Store</th><th>Owner / writer</th><th>Notes</th></tr>
+  <tr><td>Conversation event log, per session</td><td><code>ns.sqlite</code></td><td>engine via <code>MemoryStore</code></td>
+    <td>Append-only. Session state is a fold over it, and <code>replay</code> reproduces a turn.</td></tr>
+  <tr><td>Facts per customer</td><td><code>ns.sqlite</code></td><td>engine</td><td>Scoped by platform user id and shared across bots.</td></tr>
+  <tr><td>Inbox (platform messages)</td><td><code>ns.sqlite</code></td><td>channel-http, pumps</td><td>Durable until answered. Gives up after 24 h.</td></tr>
+  <tr><td>Settings</td><td><code>config.toml</code></td><td>admin page or hand edits</td><td>Shared sections plus <code>[[bots]]</code>.</td></tr>
+  <tr><td>Secrets</td><td><code>.env</code> (exported vars win)</td><td>admin page or hand edits</td><td>Never logged or shown back on the page.</td></tr>
+  <tr><td>Flows, personas, modules</td><td><code>flows/</code>, <code>personas/</code></td><td>admin page</td><td>The shared library; each bot picks from it.</td></tr>
+  <tr><td>Learned rules, ledger</td><td><code>learned.toml</code> per bot</td><td>evolution</td><td>Loaded at start. A file that fails to load stops the start.</td></tr>
+  <tr><td>Catalogue</td><td>datastore files</td><td>importer</td><td>Searchable company data, behind the router.</td></tr>
+  <tr><td>Wire traces</td><td><code>NS_TRACE</code> dir, per bot</td><td>llm clients</td><td>Off unless set.</td></tr>
+</table>
+
+<h2 id="reload">7. Configuration and hot reload</h2>
+<div class="grid2">
+<div class="card good"><b>Live today (no restart)</b>
+  <ul>
+    <li>WhatsApp: numbers per bot, the three keys, the Graph version.</li>
+    <li>Telegram (being built, T4): tokens per bot, <code>public_url</code>, <code>api_base</code>. Serve calls
+      <code>setWebhook</code> and <code>deleteWebhook</code> itself.</li>
+  </ul>
+  How it works:
+  <ul>
+    <li>notify watches the folder, filters to the two file names, waits 300 ms for quiet, then reads the files on a
+      blocking thread.</li>
+    <li><code>factory::*_on_reload</code> returns <code>Apply(wanted)</code> or <code>Keep{why}</code>.</li>
+    <li>The endpoint's adapter is swapped atomically (<code>open_with</code> / <code>close</code>). The endpoint, its
+      inbox and its pumps stay up.</li>
+  </ul></div>
+<div class="card risk"><b>Needs a restart</b>
+  <ul>
+    <li>A new or removed bot (until the bot reconciler, §11).</li>
+    <li>Persona, flow, modules, model, prompts.</li>
+    <li>LLM provider and keys, store path, listeners, auth keys.</li>
+    <li>Learned rules after an <code>evolve</code>.</li>
+  </ul>
+  Engines are built once at start, with their config baked in. Nothing rebuilds them, so every change outside the
+  platform adapters waits for a restart. The admin page says which changes take effect at once and which need a
+  restart.</div>
+</div>
+
+<h2 id="concurrency">8. Concurrency model</h2>
+<ul>
+  <li><b>One tokio runtime.</b> Each bot's dispatcher is a task. Turns run on worker tasks: at most one per session
+    and <code>worker_slots</code> per bot, under a process-wide cap.</li>
+  <li><b>Ports are <code>Arc&lt;dyn Trait&gt;</code></b>, shared and immutable after build. Swapping an adapter goes
+    through a <code>std::sync::RwLock</code> door inside <code>PlatformEndpoint</code>
+    (<code>crates/channel-http/src/hooks.rs</code>), never held across <code>.await</code>.</li>
+  <li><b>Blocking work is pushed off the async threads.</b> File reads for reload run in <code>spawn_blocking</code>.
+    SQLite is <i>not</i>: the store is one <code>rusqlite</code> connection behind a
+    <code>tokio::Mutex</code>, so every query runs synchronously on an async worker thread and serializes all store
+    access in the process (<code>crates/memory-sqlite/src/lib.rs:13</code>). It is fine at today's load. Phase 7 of the
+    cleanup moves it behind one blocking choke point.</li>
+  <li><b>Backpressure.</b> Hub queues are per bot. The watcher's wake channel has capacity 1, so a burst of events
+    turns into one reload.</li>
+</ul>
+
+<h2 id="gates">9. Quality gates</h2>
+<p><code>node scripts/verify.mjs</code> runs, in order:</p>
+<ul>
+  <li>per-crate <code>cargo fmt --check</code>;</li>
+  <li><code>check-deps</code> (the layer rules);</li>
+  <li>a lint-debt cap;</li>
+  <li><code>cargo clippy --workspace --all-targets -D warnings</code>;</li>
+  <li><code>cargo test --workspace</code>;</li>
+  <li><code>cargo deny</code> (advisories, bans, sources).</li>
+</ul>
+<p>The whole run takes about 1 minute warm. Plans in <code>docs/plans/</code> gate every change touching more than
+one module. Each step is one commit with a green verify.</p>
+
+<h2 id="assessment">10. Assessment</h2>
+<h3>What is good</h3>
+<div class="card good"><ul>
+  <li><b>The ports-and-adapters boundary is real and enforced.</b> The engine can be tested with scripted doubles, and
+    a new platform (Telegram) only adds one adapter in <code>channel-http</code> with no change to the engine.</li>
+  <li><b>Durable ingestion.</b> Store-then-ack, dedupe by platform message id, and requeue on restart. "Handled" is
+    derived from the log, so there is no second source of truth to drift.</li>
+  <li><b>Event-sourced conversations</b> with replay: debugging and evaluation work from the same log.</li>
+  <li><b>Fail loudly at start, degrade gracefully at runtime.</b> Config errors stop the start by name. A half-set-up
+    platform stays closed and says why, and everything else still serves.</li>
+  <li><b>Discipline:</b> typed errors at crate boundaries, a lint-enforced no-panic rule, and a plan per change.</li>
+</ul></div>
+
+<h3>Risks and problems, most important first</h3>
+<div class="card risk"><b>R1. <code>app</code> is a god-crate (≈30k lines).</b> Large files:
+  <ul>
+    <li><code>admin/mod.rs</code> 3.1k</li>
+    <li><code>config.rs</code> 3.1k</li>
+    <li><code>factory.rs</code> 3k</li>
+    <li><code>recall_eval.rs</code> 5.6k</li>
+  </ul>
+  Settings validation, the admin HTTP server, the bot registry and eval are all business logic in the binary.
+  Everything recompiles together, and none of it can be reused by a second front end. Cleanup phases 2, 4 and 5
+  (<code>ns-eval</code>, <code>ns-settings</code>, <code>ns-registry</code>/<code>ns-admin</code>) address it, and none
+  has started.</div>
+<div class="card risk"><b>R2. Two processes coupled only through the filesystem.</b>
+  <ul>
+    <li>The settings page cannot see live state: whether WhatsApp is open, the webhook status, the inbox backlog,
+      errors.</li>
+    <li>"Did my change apply?" depends on file events. These are unreliable on network drives and some editors.</li>
+    <li>There are two things to install and supervise.</li>
+  </ul>
+  A finding while writing this: <code>admin</code> does <i>not</i> open when <code>config.toml</code> has a TOML syntax
+  error. <code>main</code> parses the config before it dispatches to <code>admin</code>
+  (<code>app/src/main.rs:37</code>). The page's reason for being a separate program (repairing a broken config) only
+  holds for semantic errors.</div>
+<div class="card risk"><b>R3. Hot reload is a per-platform special case.</b> WhatsApp and Telegram each have their
+  own <code>*_wanted</code>, <code>State</code> and <code>apply</code>. Everything else needs a restart, because engines
+  are built once. The design note says: "a third platform is when to add a shared trait".</div>
+<div class="card risk"><b>R4. Single process, single SQLite file.</b> This is fine for one company and low thousands
+  of conversations a day. It is a hard ceiling on horizontal scale and on high availability: two replicas cannot share
+  the inbox. That's acceptable now, but it should be a recorded decision rather than an accident.</div>
+<div class="card risk"><b>R5. The admin page's security model is "loopback plus a per-process link".</b> It is fine on
+  a single box. Once the page moves into the always-on server it needs real auth: a persistent operator credential,
+  CSRF protection, and a guarantee that it is never on the public listener.</div>
+<div class="card"><b>Smaller items:</b>
+  <ul>
+    <li>Lint debt in 12 crates (about 135 call sites).</li>
+    <li><code>memory-sqlite</code> is one 1.8k-line <code>lib.rs</code>, and its queries block an async thread
+      (§8).</li>
+    <li><code>evolution</code> pulls in infrastructure.</li>
+    <li><code>run_turn</code> is long (phase 7).</li>
+  </ul></div>
+
+<h2 id="target">11. Proposal: one process, data plane plus control plane</h2>
+<figure>
+<svg viewBox="0 0 1000 330" role="img" aria-label="Proposed process model">
+  <text x="20" y="22" class="title">Today</text>
+  <rect class="box warnbox" x="20" y="36" width="180" height="50"/><text x="34" y="66">ns-app admin</text>
+  <rect class="box plain" x="230" y="36" width="160" height="50"/><text x="244" y="58">config.toml</text><text x="244" y="76">.env</text>
+  <rect class="box app" x="420" y="36" width="180" height="50"/><text x="434" y="66">ns-app serve</text>
+  <path class="edge" d="M200 61 H230"/><text x="200" y="104" class="small">writes</text>
+  <path class="edge dash" d="M390 61 H420"/><text x="380" y="104" class="small">file events (2 platforms only)</text>
+
+  <text x="20" y="146" class="title">Proposed</text>
+  <rect class="box app" x="20" y="160" width="960" height="160"/>
+  <text x="36" y="184" class="title">ns-app serve</text>
+  <rect class="box infra" x="36" y="198" width="210" height="106"/>
+  <text x="50" y="220" class="title">Control plane</text><text x="50" y="240" class="small">127.0.0.1:7777 only</text><text x="50" y="258" class="small">settings page + /api</text><text x="50" y="276" class="small">operator auth, CSRF</text><text x="50" y="294" class="small">live status</text>
+  <rect class="box core" x="280" y="198" width="250" height="106"/>
+  <text x="294" y="220" class="title">Settings service</text><text x="294" y="240" class="small">validate → write files atomically</text><text x="294" y="258" class="small">→ apply via reconcilers</text><text x="294" y="276" class="small">→ report what applied,</text><text x="294" y="294" class="small">what needs a restart</text>
+  <rect class="box core" x="564" y="198" width="200" height="106"/>
+  <text x="578" y="220" class="title">Reconcilers</text><text x="578" y="240" class="small">WhatsApp · Telegram</text><text x="578" y="258" class="small">later: bot engines</text><text x="578" y="276" class="small">(persona, flow, model)</text><text x="578" y="294" class="small">one per subsystem</text>
+  <rect class="box infra" x="796" y="198" width="168" height="106"/>
+  <text x="810" y="220" class="title">Data plane</text><text x="810" y="240" class="small">public HTTP, TCP</text><text x="810" y="258" class="small">webhooks, engines</text><text x="810" y="276" class="small">unchanged</text>
+  <path class="edge" d="M246 251 H280"/><path class="edge" d="M530 251 H564"/><path class="edge" d="M764 251 H796"/>
+  <text x="440" y="188" class="small">file watcher stays: hand edits go through the same Settings service</text>
+</svg>
+<figcaption>The files remain the source of truth, so a restart always comes back to what was saved. The page
+and the watcher are two triggers for one apply path.</figcaption>
+</figure>
+<ul>
+  <li><b>Boot order.</b>
+    <ol>
+      <li>Open the control plane first.</li>
+      <li>Load the bots. If that fails, keep running with only the control plane, show the error on the page, and
+        retry the bot load on every save.</li>
+    </ol>
+    The fail-loud start stays for unattended runs, behind a flag such as <code>--strict</code> or as the default when
+    there is no TTY. This replaces the reason <code>admin</code> exists as its own process. It also fixes the
+    syntax-error gap in R2.</li>
+  <li><b>Reuse.</b>
+    <ul>
+      <li><code>admin::run</code> becomes a task inside serve, with its routes unchanged.</li>
+      <li><code>factory::*_wanted</code>, <code>*_on_reload</code> and the watcher's apply become the reconcilers.</li>
+      <li><code>ns-app admin</code> remains as a thin fallback that runs only the control plane.</li>
+    </ul></li>
+  <li><b>A bot is restarted on its own, never the server (owner, 9 Dec).</b> Each bot becomes a
+    <i>bot runtime</i>: its hub queue, its engine, its dispatcher task and its pumps. A bot reconciler, beside the
+    platform ones, compares the bots the files want with the bots running:
+    <ul>
+      <li><b>Added:</b> open its hub queue, build its engine, spawn its dispatcher and pumps, then route its numbers
+        and tokens to it.</li>
+      <li><b>Changed</b> (persona, flow, modules, model, learned rules):
+        <ol>
+          <li>Build the new engine first. If that fails, the old one keeps serving and the page shows why.</li>
+          <li>Stop the old dispatcher taking new turns and let the turns in flight finish.</li>
+          <li>Start the new dispatcher on the <i>same</i> queue.</li>
+        </ol>
+        Messages that arrive meanwhile wait in the queue or the inbox, so none is lost and no customer sees a
+        gap.</li>
+      <li><b>Removed:</b> unroute it, drain its turns, then close its queue. Its inbox rows stay, as for a closed
+        platform.</li>
+    </ul>
+    These runtimes are tokio tasks, not OS processes. They share the store connection, the LLM clients and the
+    listeners, which is what makes the swap cheap. OS-process isolation per bot would need the store split first
+    (R4).
+    <br>What still needs a full restart: the shared sections (listen addresses, store path, LLM provider and keys,
+    auth keys).
+    <br>Today's blockers:
+    <ul>
+      <li>the hub refuses messages for a bot whose queue was not opened at start;</li>
+      <li>the "running bots" list is fixed at start, which is why a new bot's numbers are "left out";</li>
+      <li>the engine has no drain signal.</li>
+    </ul>
+    All three are small, contained changes.</li>
+  <li><b>Fits the cleanup roadmap.</b> The Settings service is phase 4's <code>ns-settings</code>, and the control plane
+    is phase 5's <code>ns-admin</code>. Doing the merge on top of those crates, rather than inside <code>app</code>,
+    avoids growing R1.</li>
+</ul>
+
+<h2 id="decisions">12. Decisions for the owner</h2>
+<table>
+  <tr><th>#</th><th>Question</th><th>Recommendation</th></tr>
+  <tr><td>1</td><td>Merge admin into serve as described?</td><td>Yes, after Telegram T4–T5, with its own plan.</td></tr>
+  <tr><td>2</td><td>Do the merge inside <code>app</code> first, or extract <code>ns-settings</code> / <code>ns-admin</code> first (phases 4–5)?</td>
+    <td>Extract first. The merge then lands in the right crates and <code>app</code> shrinks instead of growing.</td></tr>
+  <tr><td>3</td><td>Operator authentication for an always-on page.</td><td>A password hash in <code>.env</code>, a session
+    cookie and CSRF tokens. Still loopback only, reached through an SSH tunnel or the proxy's own auth.</td></tr>
+  <tr><td>4</td><td>Restart one bot, not the server, when a bot is added, changed or removed.</td><td>Yes (asked
+    for 9 Dec). It belongs in the merge plan as its second half: the control plane first, then the bot reconciler.
+    That reconciler can also be triggered by the file watcher, so it is useful even before the page moves.</td></tr>
+  <tr><td>5</td><td>Single-process, single-SQLite ceiling (R4).</td><td>Accept and record it as an ADR. Revisit only when
+    one company needs high availability.</td></tr>
+</table>
+
+</main>
+</body>
+</html>
