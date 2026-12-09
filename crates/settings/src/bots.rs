@@ -727,6 +727,43 @@ fn account_rule(table: &mut toml::Table, shared: &crate::config::LlmConfig, own:
             }
         }
     }
+    if differs {
+        preset_key_rule(llm, own);
+    }
+}
+
+/// A bot that spells out a known preset's endpoint (`llm.base_url` or `llm.emitter.base_url`)
+/// and names neither a provider nor a key is on that preset: the role takes the preset's key,
+/// never Shared's or the default (review M4). Only the key is set, not `provider`, so a
+/// summarizer the endpoint does not reach stays where it was. Applied to Shared's table before
+/// the bot's own `llm` is laid over it.
+fn preset_key_rule(llm: &mut toml::Table, own: &toml::Table) {
+    let names = |path: &str| at_path(own, path).is_some();
+    if names("provider") || names("api_key_env") || names("emitter.api_key_env") {
+        return;
+    }
+    let preset_of = |path: &str| {
+        at_path(own, path)
+            .and_then(toml::Value::as_str)
+            .and_then(|url| nsllm::provider::for_base_url(&endpoint(url)))
+    };
+    if let Some(preset) = preset_of("base_url") {
+        llm.insert(
+            "api_key_env".to_string(),
+            toml::Value::String(preset.api_key_env.to_string()),
+        );
+    }
+    if let Some(preset) = preset_of("emitter.base_url") {
+        let section = llm
+            .entry("emitter")
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+        if let toml::Value::Table(section) = section {
+            section.insert(
+                "api_key_env".to_string(),
+                toml::Value::String(preset.api_key_env.to_string()),
+            );
+        }
+    }
 }
 
 /// The bot's `model` with a `provider:` prefix naming another provider than the emitter it
@@ -877,6 +914,13 @@ fn check_bot_resolves(
         .role(crate::config::Role::Emitter)
         .ok()
         .map(|t| endpoint(t.base_url_or_default()));
+    let shared_endpoints: Vec<String> = shared
+        .llm
+        .roles()
+        .unwrap_or_default()
+        .iter()
+        .map(|t| endpoint(t.base_url_or_default()))
+        .collect();
     for target in app.llm.roles()? {
         let role = target.role.as_str();
         let role_path = format!("{role}.api_key_env");
@@ -907,9 +951,41 @@ fn check_bot_resolves(
                     target.api_key_env
                 ));
             }
+        } else {
+            check_own_endpoint_key(&target, &shared_endpoints)?;
         }
     }
     Ok(())
+}
+
+/// A role the bot put on an endpoint none of Shared's roles use, with no key the bot names:
+/// its key must be the one that endpoint's preset names, or the endpoint must need none (a local
+/// server). Otherwise it would send Shared's key, or the default, to another host (review M4).
+fn check_own_endpoint_key(
+    target: &crate::config::RoleTarget,
+    shared_endpoints: &[String],
+) -> Result<(), String> {
+    let url = endpoint(target.base_url_or_default());
+    if target.local || shared_endpoints.contains(&url) {
+        return Ok(());
+    }
+    let presets_key = nsllm::provider::for_base_url(&url)
+        .is_some_and(|preset| preset.api_key_env == target.api_key_env);
+    if presets_key {
+        return Ok(());
+    }
+    let role = target.role.as_str();
+    let field = match target.role {
+        crate::config::Role::Emitter => "llm.api_key_env".to_string(),
+        crate::config::Role::Summarizer => {
+            format!("llm.api_key_env, or llm.{role}.api_key_env for the {role} alone")
+        }
+    };
+    Err(format!(
+        "its {role} is on {url}, an endpoint none of Shared's roles use, and would send {} \
+         there, a key this bot does not name: set this bot's own key: {field}",
+        target.api_key_env
+    ))
 }
 
 /// Two configs on one endpoint and key variable with different `min_interval_ms`: one throttle
@@ -2731,6 +2807,94 @@ mod tests {
             "https://openrouter.ai/api/"
         );
         assert_eq!(summarizer.api_key_env, "NS_BOT_SALES_LLM_KEY");
+    }
+
+    /// F3 (review M4, case A): a bot on an endpoint of its own with no key of its own would send
+    /// the default key there; refused naming the bot and the key field.
+    #[test]
+    fn a_bot_on_its_own_base_url_without_its_own_key_is_refused() {
+        let err = refused(&[(
+            "sales",
+            "model = \"other/model\"\nllm.base_url = \"https://other.example/v1\"",
+        )]);
+        assert!(err.contains("\"sales\""), "{err}");
+        assert!(err.contains("emitter"), "{err}");
+        assert!(err.contains("OPENROUTER_API_KEY"), "{err}");
+        assert!(err.contains("llm.api_key_env"), "{err}");
+    }
+
+    /// F3 (review M4, case B): a summarizer the bot moves to an endpoint of its own would send
+    /// Shared's key there; refused naming the bot and the summarizer.
+    #[test]
+    fn a_bot_s_own_summarizer_base_url_without_its_own_key_is_refused() {
+        let err = refused(&[(
+            "sales",
+            "llm.summarizer.base_url = \"https://other.example/v1\"",
+        )]);
+        assert!(err.contains("\"sales\""), "{err}");
+        assert!(err.contains("summarizer"), "{err}");
+        assert!(err.contains("llm.summarizer.api_key_env"), "{err}");
+    }
+
+    /// F3: the same endpoint of its own with the bot's own `llm.api_key_env` loads on that key.
+    #[test]
+    fn a_bot_on_its_own_base_url_with_its_own_key_loads() {
+        let bots = overlay_bots(&[(
+            "sales",
+            "model = \"other/model\"\nllm.base_url = \"https://other.example/v1\"\n\
+             llm.api_key_env = \"NS_BOT_SALES_LLM_KEY\"",
+        )])
+        .expect("loads");
+        let emitter = role_of(&bots[0], crate::config::Role::Emitter);
+        assert_eq!(emitter.base_url_or_default(), "https://other.example/v1");
+        assert_eq!(emitter.api_key_env, "NS_BOT_SALES_LLM_KEY");
+    }
+
+    /// F3: a summarizer moved by the bot with the bot's own `llm.api_key_env` loads on that key.
+    #[test]
+    fn a_bot_s_own_summarizer_base_url_with_its_own_key_loads() {
+        let bots = overlay_bots(&[(
+            "sales",
+            "llm.summarizer.base_url = \"https://other.example/v1\"\n\
+             llm.api_key_env = \"NS_BOT_SALES_LLM_KEY\"",
+        )])
+        .expect("loads");
+        let summarizer = role_of(&bots[0], crate::config::Role::Summarizer);
+        assert_eq!(summarizer.base_url_or_default(), "https://other.example/v1");
+        assert_eq!(summarizer.api_key_env, "NS_BOT_SALES_LLM_KEY");
+    }
+
+    /// F3: a bot on a preset of its own with no key named uses that preset's key, and loads.
+    #[test]
+    fn a_bot_on_its_own_preset_without_its_own_key_loads_on_the_preset_s_key() {
+        let bots = overlay_bots(&[(
+            "sales",
+            "model = \"mistral-small-latest\"\nllm.provider = \"mistral\"",
+        )])
+        .expect("loads");
+        let emitter = role_of(&bots[0], crate::config::Role::Emitter);
+        assert_eq!(emitter.api_key_env, "MISTRAL_API_KEY");
+    }
+
+    /// F3: a bot that spells out a known preset's endpoint, with no provider and no key, is on
+    /// that preset and uses its key, never the default.
+    #[test]
+    fn a_bot_on_a_preset_s_base_url_without_its_own_key_uses_the_preset_s_key() {
+        let bots =
+            overlay_bots(&[("sales", "llm.base_url = \"https://api.mistral.ai\"")]).expect("loads");
+        let emitter = role_of(&bots[0], crate::config::Role::Emitter);
+        assert_eq!(emitter.base_url_or_default(), "https://api.mistral.ai");
+        assert_eq!(emitter.api_key_env, "MISTRAL_API_KEY");
+        assert_ne!(emitter.api_key_env, "OPENROUTER_API_KEY");
+    }
+
+    /// F3: a bot on a key-less local preset needs no key of its own.
+    #[test]
+    fn a_bot_on_a_key_less_local_preset_without_its_own_key_loads() {
+        let bots = overlay_bots(&[("sales", "model = \"llama3\"\nllm.provider = \"ollama\"")])
+            .expect("loads");
+        let emitter = role_of(&bots[0], crate::config::Role::Emitter);
+        assert!(emitter.local);
     }
 
     /// O1 (3c): a bot on another provider leaves Shared's model and shape behind, and with no
