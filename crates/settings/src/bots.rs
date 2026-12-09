@@ -258,6 +258,9 @@ pub fn apply_bot_model(llm: &mut crate::config::LlmConfig, model: &str) {
 /// bot that sets either persona field decides its persona, `persona_text` beating `persona`. Each
 /// listed bot gets its own learned and ledger files, `<stem>.<id>.<ext>` of `[evolution]`'s.
 pub fn load_bots(base_text: &str, root: &Path) -> Result<Vec<BotConfig>, BotError> {
+    let table: toml::Table =
+        toml::from_str(base_text).map_err(|e: toml::de::Error| BotError::Base(e.to_string()))?;
+    check_entry_keys(&table)?;
     let mut base = AppConfig::parse(base_text).map_err(BotError::Base)?;
     let bots = std::mem::take(&mut base.bots);
     if bots.is_empty() {
@@ -312,45 +315,13 @@ pub fn load_bots(base_text: &str, root: &Path) -> Result<Vec<BotConfig>, BotErro
     let base_keeps_its_persona = writes_its_own_persona(base_text);
     let mut set = Vec::with_capacity(bots.len());
     for (i, bot) in bots.into_iter().enumerate() {
-        // `AppConfig` is not `Clone`, so each bot parses the file again.
         // Its `bots` stays the full list, so a reader can tell a listed bot from the implicit one.
-        let mut app = AppConfig::parse(base_text).map_err(BotError::Base)?;
-        // A blank `persona_text` is no text, as a blank `[persona] text` is.
-        let own_text = bot.persona_text.filter(|t| !t.trim().is_empty());
-        let keep_inline = if own_text.is_some() || bot.persona.is_some() {
-            if let Some(name) = bot.persona {
-                app.library.persona = Some(name);
-            }
-            match own_text {
-                Some(text) => {
-                    app.persona.text = text;
-                    true
-                }
-                None => false,
-            }
+        let mut app = bot_app(&table, &bot)?;
+        let keep_inline = if own_persona_text(&bot).is_some() || bot.persona.is_some() {
+            own_persona_text(&bot).is_some()
         } else {
             base_keeps_its_persona
         };
-        if let Some(flow) = bot.flow {
-            app.library.flow = Some(flow);
-        }
-        if let Some(rest) = bot.rest_flow {
-            app.library.rest_flow = Some(rest);
-        }
-        if let Some(modules) = bot.modules {
-            app.library.modules = modules;
-        }
-        // S5b: the bot's own model; config.toml's `[llm]` is kept for what every bot shares.
-        if let Some(model) = bot
-            .model
-            .as_deref()
-            .map(str::trim)
-            .filter(|m| !m.is_empty())
-        {
-            let shared = app.llm.clone();
-            apply_bot_model(&mut app.llm, model);
-            app.shared_llm = Some(shared);
-        }
         let (learned, ledger) = bot_paths(&app.evolution, &bot.id);
         app.evolution.learned_path = learned;
         app.evolution.ledger_path = ledger;
@@ -376,7 +347,561 @@ pub fn load_bots(base_text: &str, root: &Path) -> Result<Vec<BotConfig>, BotErro
             web: bot.web,
         });
     }
+    check_intervals(&base.llm, &set)?;
     Ok(set)
+}
+
+/// Every setting a `[[bots]]` entry may set for itself, as the dotted path of Shared's own key
+/// (page plan 3a, the (b) rows): the bot writes `memory.window_turns = 10` in its entry and
+/// [`bot_app`] lays it over Shared's `[memory]`. `templates` stands for every key of that table.
+///
+/// Not here: `llm.emitter.model` (the bot's `model` is that setting), the store-wide `[memory]`
+/// and `[evolution]` knobs and `[engine] shard_worker_slots` (one per process), and every other
+/// section. A key outside this list is refused at load, naming the bot and the key.
+pub const BOT_OVERRIDES: &[&str] = &[
+    "llm.provider",
+    "llm.base_url",
+    "llm.api_key_env",
+    "llm.min_interval_ms",
+    "llm.prompt_cache",
+    "llm.prompt_cache_emitter",
+    "llm.schema_profile",
+    "llm.act_and_answer",
+    "llm.emitter.base_url",
+    "llm.emitter.api_key_env",
+    "llm.emitter.reasoning",
+    "llm.emitter.max_tokens",
+    "llm.emitter.sampling",
+    "llm.emitter.thinking",
+    "llm.summarizer.model",
+    "llm.summarizer.base_url",
+    "llm.summarizer.api_key_env",
+    "llm.summarizer.reasoning",
+    "llm.summarizer.max_tokens",
+    "llm.summarizer.sampling",
+    "llm.summarizer.thinking",
+    "engine.max_iterations",
+    "engine.max_emit_retries",
+    "engine.confirm_irreversible",
+    "engine.worker_slots",
+    "engine.serve_worker_slots",
+    "memory.window_turns",
+    "memory.record_max_chars",
+    "memory.line_max_chars",
+    "memory.facts_in_context",
+    "memory.reply_grounding_check",
+    "memory.max_echo_ratio",
+    "memory.remember_residual",
+    "memory.pinned_max",
+    "memory.relevant_max",
+    "memory.summary_guidelines",
+    "memory.obligations_max",
+    "memory.obligation_check",
+    "memory.guidance_max",
+    "memory.archive_foreign_notes",
+    "memory.trace_verbatim_lines",
+    "memory.tool_result_max_chars",
+    "memory.prompt_budget_tokens",
+    "memory.budget_mode",
+    "memory.show_budget_line",
+    "memory.recall_sessions",
+    "memory.summary_every_turns",
+    "memory.summary_rebuild_every",
+    "memory.summary_max_chars",
+    "memory.summary_input_max_chars",
+    "memory.recall_top_k",
+    "memory.exemplars_max",
+    "evolution.enabled",
+    "evolution.idle_after_secs",
+    "evolution.regression_budget",
+    "evolution.probe_budget_turns",
+    "evolution.max_notes",
+    "evolution.regression_replay_cap",
+    "evolution.reask_jaccard",
+    "router.enabled",
+    "router.recall_cues",
+    "router.task_cues",
+    "router.depth",
+    "router.chat_tools",
+    "chat.elements",
+    "chat.labels.continue",
+    "chat.labels.not_now",
+    "chat.labels.confirm",
+    "chat.labels.cancel",
+    "chat.labels.choose",
+    "chat.labels.please_send",
+    "templates",
+];
+
+/// Keys of the overlay sections that a bot may not set: one per process (page plan 3a).
+const SHARED_ONLY: &[&str] = &[
+    "memory.activation_weight",
+    "memory.activation_half_life_days",
+    "memory.fact_stale_days",
+    "memory.fitness_min_exposures",
+    "memory.fitness_demote",
+    "memory.pinned_prefixes",
+    "engine.shard_worker_slots",
+    "evolution.learned_path",
+    "evolution.ledger_path",
+    "evolution.embed_backfill_batch",
+    "evolution.embed_backfill_batches",
+];
+
+/// The keys a `[[bots]]` entry takes besides its overlay tables (`BotSection`).
+const BOT_KEYS: &[&str] = &[
+    "id",
+    "persona",
+    "persona_text",
+    "flow",
+    "rest_flow",
+    "modules",
+    "whatsapp_numbers",
+    "telegram_token_env",
+    "web",
+    "model",
+    "name",
+];
+
+/// The sections of `config.toml` that are the process's alone, for the refusal's words.
+const PROCESS_SECTIONS: &[&str] = &[
+    "store",
+    "http_component",
+    "library",
+    "groups",
+    "models",
+    "recall",
+    "pointer",
+    "serve",
+    "admin",
+    "auth",
+    "http",
+    "whatsapp",
+    "telegram",
+    "datastore",
+    "bots",
+];
+
+/// The account keys of `[llm]`: a bot that sets one has its own provider account (page plan 3c).
+const ACCOUNT_KEYS: &[&str] = &[
+    "provider",
+    "base_url",
+    "api_key_env",
+    "emitter.base_url",
+    "emitter.api_key_env",
+    "summarizer.base_url",
+    "summarizer.api_key_env",
+];
+
+/// What a role keeps that belongs to the provider it is on: dropped when it moves to another.
+const ROLE_PROVIDER_KEYS: &[&str] = &[
+    "base_url",
+    "api_key_env",
+    "reasoning",
+    "max_tokens",
+    "sampling",
+    "thinking",
+];
+
+/// One bot's config: Shared's table (`config.toml` as parsed), the account rule, the entry's
+/// overlay tables laid over it key by key (a table merges; any other value, a list included,
+/// replaces), parsed as [`AppConfig`] with the same types and defaults, then the entry's own keys
+/// (persona, flow, `rest_flow`, modules, `model`).
+///
+/// **The account rule** (page plan 3c). A bot that sets an account key (`llm.provider`,
+/// `llm.base_url`, `llm.api_key_env`, a role's `base_url` or `api_key_env`) has its own account:
+/// Shared's role-level account keys are dropped, and when its provider or endpoint differs from
+/// Shared's resolved emitter, so are Shared's provider, `[llm]` endpoint and key, and its role
+/// models and shapes, as `NS_PROVIDER` does: the bot then needs its `model` or the preset's
+/// default. A bot that sets only its key keeps Shared's provider, model and shape. A `provider:`
+/// prefix on the bot's `model` naming another provider than its emitter's drops what Shared's
+/// emitter (and a summarizer that follows it) keeps for the old one; the bot's own keys stay.
+///
+/// Shared's `[llm]` is kept in `shared_llm` whenever the bot has its own `model` or `llm` keys.
+/// Learned and ledger paths, the session prefix and the library are the caller's (`load_bots`).
+///
+/// Refused, as [`BotError::Bot`] naming the bot and the key: a key outside [`BOT_OVERRIDES`]; a
+/// value of the wrong type; settings that do not resolve where Shared's do; a named
+/// `llm.api_key_env` that another variable would beat.
+pub fn bot_app(
+    base: &toml::Table,
+    entry: &crate::config::BotSection,
+) -> Result<AppConfig, BotError> {
+    let fail = |detail: String| BotError::Bot {
+        bot: entry.id.clone(),
+        detail,
+    };
+    let overlays = overlays(entry);
+    for (section, over) in &overlays {
+        check_overlay(section, over).map_err(fail)?;
+    }
+    let shared = app_of(base.clone()).map_err(BotError::Base)?;
+    let model = entry
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty());
+    let own_llm = entry.llm.as_ref().filter(|t| !t.is_empty());
+    let mut table = base.clone();
+    if let Some(own) = own_llm {
+        account_rule(&mut table, &shared.llm, own);
+    }
+    if let Some(model) = model {
+        model_rule(&mut table, own_llm, model);
+    }
+    for (section, over) in &overlays {
+        match table.get_mut(*section) {
+            Some(toml::Value::Table(t)) => lay_over(t, over),
+            _ => {
+                table.insert(section.to_string(), toml::Value::Table((*over).clone()));
+            }
+        }
+    }
+    let mut app = app_of(table).map_err(fail)?;
+    if let Some(name) = &entry.persona {
+        app.library.persona = Some(name.clone());
+    }
+    if let Some(text) = own_persona_text(entry) {
+        app.persona.text = text.to_string();
+    }
+    if let Some(flow) = &entry.flow {
+        app.library.flow = Some(flow.clone());
+    }
+    if let Some(rest) = &entry.rest_flow {
+        app.library.rest_flow = Some(rest.clone());
+    }
+    if let Some(modules) = &entry.modules {
+        app.library.modules = modules.clone();
+    }
+    if let Some(model) = model {
+        app.llm.emitter.model = Some(model.to_string());
+    }
+    if model.is_some() || own_llm.is_some() {
+        app.shared_llm = Some(shared.llm.clone());
+    }
+    if model.is_some() || !overlays.is_empty() {
+        check_bot_resolves(&app, &shared, own_llm).map_err(fail)?;
+    }
+    Ok(app)
+}
+
+/// The entry's `persona_text`, when it holds any: a blank one is no text, as a blank
+/// `[persona] text` is.
+fn own_persona_text(entry: &crate::config::BotSection) -> Option<&str> {
+    entry
+        .persona_text
+        .as_deref()
+        .filter(|t| !t.trim().is_empty())
+}
+
+/// The entry's non-empty overlay tables, by the section each lays over.
+fn overlays(entry: &crate::config::BotSection) -> Vec<(&'static str, &toml::Table)> {
+    [
+        ("llm", &entry.llm),
+        ("engine", &entry.engine),
+        ("memory", &entry.memory),
+        ("evolution", &entry.evolution),
+        ("router", &entry.router),
+        ("chat", &entry.chat),
+        ("templates", &entry.templates),
+    ]
+    .into_iter()
+    .filter_map(|(section, over)| {
+        over.as_ref()
+            .filter(|t| !t.is_empty())
+            .map(|t| (section, t))
+    })
+    .collect()
+}
+
+/// A table as `config.toml` would parse, with the parser's message (and the key's path) on error.
+fn app_of(table: toml::Table) -> Result<AppConfig, String> {
+    toml::Value::Table(table)
+        .try_into()
+        .map_err(|e: toml::de::Error| e.to_string().trim().replace('\n', " "))
+}
+
+/// `over` laid over `base`: a table merges key by key, any other value replaces.
+fn lay_over(base: &mut toml::Table, over: &toml::Table) {
+    for (key, value) in over {
+        match (base.get_mut(key), value) {
+            (Some(toml::Value::Table(inner)), toml::Value::Table(more)) => lay_over(inner, more),
+            _ => {
+                base.insert(key.clone(), value.clone());
+            }
+        }
+    }
+}
+
+/// The value at a dotted path of a table.
+fn at_path<'a>(table: &'a toml::Table, path: &str) -> Option<&'a toml::Value> {
+    let mut segments = path.split('.');
+    let mut here = table.get(segments.next()?)?;
+    for segment in segments {
+        here = here.as_table()?.get(segment)?;
+    }
+    Some(here)
+}
+
+/// A base URL as `for_base_url` compares it.
+fn endpoint(url: &str) -> String {
+    url.trim().trim_end_matches('/').to_string()
+}
+
+/// The account rule of [`bot_app`], on Shared's table before the bot's `llm` is laid over it.
+fn account_rule(table: &mut toml::Table, shared: &crate::config::LlmConfig, own: &toml::Table) {
+    if !ACCOUNT_KEYS.iter().any(|k| at_path(own, k).is_some()) {
+        return;
+    }
+    let shared_url = shared
+        .role(crate::config::Role::Emitter)
+        .ok()
+        .map(|t| endpoint(t.base_url_or_default()));
+    let shared_provider = shared_url
+        .as_deref()
+        .and_then(nsllm::provider::for_base_url)
+        .map(|p| p.name);
+    let provider_differs = at_path(own, "provider")
+        .and_then(toml::Value::as_str)
+        .is_some_and(|name| match nsllm::provider::find(name) {
+            Some(p) => Some(p.name) != shared_provider,
+            None => true,
+        });
+    let endpoint_differs = ["base_url", "emitter.base_url"].iter().any(|path| {
+        at_path(own, path)
+            .and_then(toml::Value::as_str)
+            .is_some_and(|url| Some(endpoint(url)) != shared_url)
+    });
+    let Some(toml::Value::Table(llm)) = table.get_mut("llm") else {
+        return;
+    };
+    let differs = provider_differs || endpoint_differs;
+    if differs {
+        for key in ["provider", "base_url", "api_key_env"] {
+            llm.remove(key);
+        }
+    }
+    for role in ["emitter", "summarizer"] {
+        if let Some(toml::Value::Table(section)) = llm.get_mut(role) {
+            section.remove("base_url");
+            section.remove("api_key_env");
+            if differs {
+                for key in ROLE_PROVIDER_KEYS.iter().chain(&["model"]) {
+                    section.remove(*key);
+                }
+            }
+        }
+    }
+}
+
+/// The bot's `model` with a `provider:` prefix naming another provider than the emitter it
+/// would otherwise be on: Shared's emitter, and a summarizer that follows it, lose what belongs to
+/// the provider left behind (S5b). Read on Shared's table with the bot's own `llm` laid over it,
+/// and applied to Shared's keys only, so the bot's own stay.
+fn model_rule(table: &mut toml::Table, own: Option<&toml::Table>, model: &str) {
+    let (Some(wanted), _) = nsllm::provider::split_model(model) else {
+        return;
+    };
+    let mut merged = table
+        .get("llm")
+        .and_then(toml::Value::as_table)
+        .cloned()
+        .unwrap_or_default();
+    if let Some(own) = own {
+        lay_over(&mut merged, own);
+    }
+    // A merged `[llm]` that does not parse is reported by the parse that follows.
+    let llm: crate::config::LlmConfig = toml::Value::Table(merged).try_into().unwrap_or_default();
+    let current = llm
+        .role(crate::config::Role::Emitter)
+        .ok()
+        .and_then(|t| nsllm::provider::for_base_url(t.base_url_or_default()));
+    if matches!(current, Some(c) if c.name == wanted.name) {
+        return;
+    }
+    let follows = llm.summarizer.model.is_none();
+    let Some(toml::Value::Table(shared)) = table.get_mut("llm") else {
+        return;
+    };
+    for role in ["emitter", "summarizer"] {
+        if role == "summarizer" && !follows {
+            continue;
+        }
+        if let Some(toml::Value::Table(section)) = shared.get_mut(role) {
+            for key in ROLE_PROVIDER_KEYS {
+                section.remove(*key);
+            }
+        }
+    }
+}
+
+/// One overlay table's keys against [`BOT_OVERRIDES`], each refused key named with its path.
+fn check_overlay(section: &str, over: &toml::Table) -> Result<(), String> {
+    // Every id of `[templates]` is the bot's; the parse checks each is text.
+    if section == "templates" {
+        return Ok(());
+    }
+    let mut paths = Vec::new();
+    leaves(section, over, &mut paths);
+    for path in paths {
+        if BOT_OVERRIDES.contains(&path.as_str()) {
+            continue;
+        }
+        return Err(if path == "llm.emitter.model" {
+            "`llm.emitter.model` is this bot's `model`: set that".to_string()
+        } else if SHARED_ONLY.contains(&path.as_str()) {
+            shared_only(&path)
+        } else {
+            format!("`{path}` is not a setting a bot can set for itself")
+        });
+    }
+    Ok(())
+}
+
+/// The refusal of a key that is the process's.
+fn shared_only(key: &str) -> String {
+    format!("`{key}` is the process's, one for every bot: set it under Shared")
+}
+
+/// The dotted path of every value under `table` that is not itself a non-empty table.
+fn leaves(prefix: &str, table: &toml::Table, out: &mut Vec<String>) {
+    for (key, value) in table {
+        let path = format!("{prefix}.{key}");
+        match value {
+            toml::Value::Table(inner) if !inner.is_empty() => leaves(&path, inner, out),
+            _ => out.push(path),
+        }
+    }
+}
+
+/// Each `[[bots]]` entry's keys, read off the text before it is parsed, so a key a bot may not
+/// carry is refused naming the bot (`deny_unknown_fields` would name the key alone).
+fn check_entry_keys(table: &toml::Table) -> Result<(), BotError> {
+    let Some(toml::Value::Array(entries)) = table.get("bots") else {
+        return Ok(());
+    };
+    for entry in entries.iter().filter_map(toml::Value::as_table) {
+        let bot = entry
+            .get("id")
+            .and_then(toml::Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        for (key, value) in entry {
+            if BOT_KEYS.contains(&key.as_str()) {
+                continue;
+            }
+            let refused = match (overlay_section(key), value) {
+                (Some(section), toml::Value::Table(over)) => check_overlay(section, over).err(),
+                (Some(section), _) => Some(format!(
+                    "`{section}` is a table of this bot's own settings ({section}.<key> = …)"
+                )),
+                (None, _) if PROCESS_SECTIONS.contains(&key.as_str()) => Some(shared_only(key)),
+                (None, _) => Some(format!("`{key}` is not a key a bot entry takes")),
+            };
+            if let Some(detail) = refused {
+                return Err(BotError::Bot { bot, detail });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `key` as one of the seven overlay sections, if it is one.
+fn overlay_section(key: &str) -> Option<&'static str> {
+    [
+        "llm",
+        "engine",
+        "memory",
+        "evolution",
+        "router",
+        "chat",
+        "templates",
+    ]
+    .into_iter()
+    .find(|s| *s == key)
+}
+
+/// A bot with its own settings: they resolve where Shared's do (a Shared config that does not
+/// resolve is startup's to report, as before), and a key variable it names is the one its roles
+/// use.
+fn check_bot_resolves(
+    app: &AppConfig,
+    shared: &AppConfig,
+    own_llm: Option<&toml::Table>,
+) -> Result<(), String> {
+    if shared.resolves().is_err() {
+        return Ok(());
+    }
+    app.resolves()
+        .map_err(|e| format!("its own settings over Shared's do not resolve: {e}"))?;
+    let Some(own) = own_llm else {
+        return Ok(());
+    };
+    for target in app.llm.roles()? {
+        let role = target.role.as_str();
+        let role_path = format!("{role}.api_key_env");
+        let named = [role_path.as_str(), "api_key_env"]
+            .into_iter()
+            .find_map(|path| {
+                at_path(own, path)
+                    .and_then(toml::Value::as_str)
+                    .map(|name| (path, name))
+            });
+        if let Some((path, name)) = named {
+            if name != target.api_key_env {
+                return Err(format!(
+                    "`llm.{path}` names {name}, but its {role} would use {}: a `provider:` prefix \
+                     on a model picks that provider's key. Set this bot's `model` without the \
+                     prefix",
+                    target.api_key_env
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Two configs on one endpoint and key variable with different `min_interval_ms`: one throttle
+/// serves an endpoint and key, and the first one made would set the pace of both. Shared's own
+/// roles count, as the judge and the store's encoder run on them.
+fn check_intervals(shared: &crate::config::LlmConfig, set: &[BotConfig]) -> Result<(), BotError> {
+    let mut paced: Vec<(String, String, u64, String)> = Vec::new();
+    for target in shared.roles().unwrap_or_default() {
+        paced.push((
+            endpoint(target.base_url_or_default()),
+            target.api_key_env.clone(),
+            target.min_interval_ms,
+            "Shared".to_string(),
+        ));
+    }
+    for bot in set {
+        for target in bot.app.llm.roles().unwrap_or_default() {
+            let url = endpoint(target.base_url_or_default());
+            if let Some((_, _, ms, whose)) = paced.iter().find(|(u, key, ms, _)| {
+                *u == url && *key == target.api_key_env && *ms != target.min_interval_ms
+            }) {
+                return Err(BotError::Bot {
+                    bot: bot.id.clone(),
+                    detail: format!(
+                        "its {} paces requests to {url} on {} every {} ms (min_interval_ms) and \
+                         {whose} every {ms} ms: one throttle serves an endpoint and key, and the \
+                         first one made would set both. Give it its own key (llm.api_key_env) or \
+                         the same min_interval_ms",
+                        target.role.as_str(),
+                        target.api_key_env,
+                        target.min_interval_ms,
+                    ),
+                });
+            }
+            paced.push((
+                url,
+                target.api_key_env.clone(),
+                target.min_interval_ms,
+                format!("bot {:?}", bot.id),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The number of a config without `[[bots]]`: `[whatsapp] phone_number_id`, when it is set.
@@ -1857,5 +2382,366 @@ mod tests {
                 .expect("resolves");
             assert_eq!(shared.model, "ops/override", "{}", bot.id);
         }
+    }
+
+    // ---- page plan O1: a bot's own settings over Shared's ----
+
+    /// Shared for the overlay tests: an `[llm]` on OpenRouter with an emitter key and shape, a
+    /// `[memory]` and a `[router]` list of its own, and `[engine]` with its two required keys.
+    const OVERLAY_BASE: &str = "[store]\npath = \"ns.sqlite\"\n\
+        [engine]\nmax_iterations = 5\nmax_emit_retries = 3\n\
+        [memory]\nwindow_turns = 7\nsummary_every_turns = 3\n\
+        [router]\nrecall_cues = [\"before\", \"earlier\"]\n\
+        [llm]\nprovider = \"openrouter\"\n\
+        [llm.emitter]\nmodel = \"shop/default\"\napi_key_env = \"SHOP_KEY\"\n\
+        reasoning = \"low\"\nmax_tokens = 900\n";
+
+    /// `OVERLAY_BASE` with these bots, loaded; the refusal as its text.
+    fn overlay_bots(bots: &[(&str, &str)]) -> Result<Vec<BotConfig>, String> {
+        let dir = tempfile::tempdir().expect("tempdir");
+        load_bots(&with_bots(OVERLAY_BASE, bots), dir.path()).map_err(|e| e.to_string())
+    }
+
+    fn refused(bots: &[(&str, &str)]) -> String {
+        overlay_bots(bots).err().expect("refused")
+    }
+
+    fn role_of(bot: &BotConfig, role: crate::config::Role) -> crate::config::RoleTarget {
+        bot.app.llm.role(role).expect("resolves")
+    }
+
+    /// O1: each of the seven overlay tables parses into the entry, kept as written.
+    #[test]
+    fn each_overlay_table_parses_into_the_bot_entry() {
+        let text = with_bots(
+            OVERLAY_BASE,
+            &[(
+                "sales",
+                "llm.act_and_answer = true\nengine.max_iterations = 9\nmemory.window_turns = 10\n\
+                 evolution.max_notes = 5\nrouter.enabled = false\nchat.elements = true\n\
+                 templates.greet = \"hi\"",
+            )],
+        );
+        let app = AppConfig::parse(&text).expect("parses");
+        let entry = &app.bots[0];
+        let one = |table: &Option<toml::Table>, key: &str| {
+            let table = table.as_ref().expect("the table is there");
+            assert_eq!(table.len(), 1, "only what was written: {table:?}");
+            table.get(key).cloned().expect("the key")
+        };
+        use toml::Value::{Boolean, Integer, String as Text};
+        assert_eq!(one(&entry.llm, "act_and_answer"), Boolean(true));
+        assert_eq!(one(&entry.engine, "max_iterations"), Integer(9));
+        assert_eq!(one(&entry.memory, "window_turns"), Integer(10));
+        assert_eq!(one(&entry.evolution, "max_notes"), Integer(5));
+        assert_eq!(one(&entry.router, "enabled"), Boolean(false));
+        assert_eq!(one(&entry.chat, "elements"), Boolean(true));
+        assert_eq!(one(&entry.templates, "greet"), Text("hi".into()));
+    }
+
+    /// O1: a key the bot sets is its own, a key it leaves out is Shared's, and another bot keeps
+    /// Shared's.
+    #[test]
+    fn an_overlay_key_left_out_takes_shared_s_and_another_bot_keeps_shared_s() {
+        let bots =
+            overlay_bots(&[("sales", "memory.window_turns = 10"), ("returns", "")]).expect("loads");
+        assert_eq!(bots[0].app.memory.window_turns, 10, "the bot's own");
+        assert_eq!(bots[0].app.memory.summary_every_turns, 3, "Shared's");
+        assert_eq!(
+            bots[1].app.memory.window_turns, 7,
+            "another bot keeps Shared's"
+        );
+    }
+
+    /// O1 (hazard 6): a list in an overlay replaces Shared's whole list.
+    #[test]
+    fn a_list_in_an_overlay_replaces_shared_s_list() {
+        let bots = overlay_bots(&[("sales", "router.recall_cues = [\"again\"]")]).expect("loads");
+        assert_eq!(bots[0].app.router.recall_cues, ["again"]);
+    }
+
+    /// O1 (hazard 1): every path in `BOT_OVERRIDES` changes the bot's parsed config, so no
+    /// listed key is accepted and then ignored.
+    #[test]
+    fn every_bot_override_path_changes_the_bot() {
+        // (path, value, a line both loads carry): the interval needs a key of its own, or it
+        // would be refused for pacing Shared's endpoint and key two ways.
+        let cases: &[(&str, &str, &str)] = &[
+            ("llm.provider", "\"mistral\"", ""),
+            ("llm.base_url", "\"https://api.mistral.ai\"", ""),
+            ("llm.api_key_env", "\"NS_OWN_KEY\"", ""),
+            (
+                "llm.min_interval_ms",
+                "250",
+                "llm.api_key_env = \"NS_OWN_KEY\"",
+            ),
+            ("llm.prompt_cache", "true", ""),
+            ("llm.prompt_cache_emitter", "true", ""),
+            ("llm.schema_profile", "\"slim\"", ""),
+            ("llm.act_and_answer", "true", ""),
+            ("llm.emitter.base_url", "\"https://api.mistral.ai\"", ""),
+            ("llm.emitter.api_key_env", "\"NS_OWN_KEY\"", ""),
+            ("llm.emitter.reasoning", "\"high\"", ""),
+            ("llm.emitter.max_tokens", "123", ""),
+            ("llm.emitter.sampling", "\"none\"", ""),
+            ("llm.emitter.thinking", "false", ""),
+            ("llm.summarizer.model", "\"shop/summary\"", ""),
+            (
+                "llm.summarizer.base_url",
+                "\"https://openrouter.ai/api\"",
+                "",
+            ),
+            ("llm.summarizer.api_key_env", "\"NS_OWN_KEY\"", ""),
+            ("llm.summarizer.reasoning", "\"high\"", ""),
+            ("llm.summarizer.max_tokens", "123", ""),
+            ("llm.summarizer.sampling", "\"none\"", ""),
+            ("llm.summarizer.thinking", "false", ""),
+            ("engine.max_iterations", "9", ""),
+            ("engine.max_emit_retries", "1", ""),
+            ("engine.confirm_irreversible", "false", ""),
+            ("engine.worker_slots", "2", ""),
+            ("engine.serve_worker_slots", "2", ""),
+            ("memory.window_turns", "10", ""),
+            ("memory.record_max_chars", "301", ""),
+            ("memory.line_max_chars", "121", ""),
+            ("memory.facts_in_context", "11", ""),
+            ("memory.reply_grounding_check", "false", ""),
+            ("memory.max_echo_ratio", "0.9", ""),
+            ("memory.remember_residual", "\"never\"", ""),
+            ("memory.pinned_max", "6", ""),
+            ("memory.relevant_max", "6", ""),
+            ("memory.summary_guidelines", "[\"be brief\"]", ""),
+            ("memory.obligations_max", "4", ""),
+            ("memory.obligation_check", "true", ""),
+            ("memory.guidance_max", "7", ""),
+            ("memory.archive_foreign_notes", "true", ""),
+            ("memory.trace_verbatim_lines", "4", ""),
+            ("memory.tool_result_max_chars", "999", ""),
+            ("memory.prompt_budget_tokens", "5000", ""),
+            ("memory.budget_mode", "\"enforce\"", ""),
+            ("memory.show_budget_line", "true", ""),
+            ("memory.recall_sessions", "2", ""),
+            ("memory.summary_every_turns", "5", ""),
+            ("memory.summary_rebuild_every", "4", ""),
+            ("memory.summary_max_chars", "700", ""),
+            ("memory.summary_input_max_chars", "5000", ""),
+            ("memory.recall_top_k", "4", ""),
+            ("memory.exemplars_max", "1", ""),
+            ("evolution.enabled", "false", ""),
+            ("evolution.idle_after_secs", "60", ""),
+            ("evolution.regression_budget", "3", ""),
+            ("evolution.probe_budget_turns", "10", ""),
+            ("evolution.max_notes", "5", ""),
+            ("evolution.regression_replay_cap", "50", ""),
+            ("evolution.reask_jaccard", "0.7", ""),
+            ("router.enabled", "false", ""),
+            ("router.recall_cues", "[\"again\"]", ""),
+            ("router.task_cues", "[\"do\"]", ""),
+            ("router.depth", "\"adaptive\"", ""),
+            ("router.chat_tools", "[]", ""),
+            ("chat.elements", "true", ""),
+            ("chat.labels.continue", "\"Go on\"", ""),
+            ("chat.labels.not_now", "\"Later\"", ""),
+            ("chat.labels.confirm", "\"Yes\"", ""),
+            ("chat.labels.cancel", "\"No\"", ""),
+            ("chat.labels.choose", "\"Pick\"", ""),
+            ("chat.labels.please_send", "\"Send\"", ""),
+            ("templates", "{ greet = \"hi\" }", ""),
+        ];
+        let listed: Vec<&str> = cases.iter().map(|(path, _, _)| *path).collect();
+        assert_eq!(
+            listed, BOT_OVERRIDES,
+            "one case per listed path, in its order"
+        );
+        for (path, value, both) in cases {
+            let plain = overlay_bots(&[("sales", both)]).expect("plain loads");
+            let own = overlay_bots(&[("sales", &format!("{both}\n{path} = {value}"))])
+                .unwrap_or_else(|e| panic!("{path}: {e}"));
+            assert_ne!(plain[0].app, own[0].app, "{path} changed nothing");
+        }
+    }
+
+    /// O1: `[bots.store]` is refused naming the bot and the key, and saying it is Shared's.
+    #[test]
+    fn a_bots_store_table_is_refused_naming_the_bot_and_shared() {
+        let err = refused(&[("sales", "[bots.store]\npath = \"x.sqlite\"")]);
+        assert!(err.contains("\"sales\""), "{err}");
+        assert!(err.contains("`store`") && err.contains("Shared"), "{err}");
+    }
+
+    /// O1: a store-wide `[memory]` knob is Shared's only.
+    #[test]
+    fn a_store_wide_memory_knob_in_a_bot_is_refused() {
+        let err = refused(&[("sales", "memory.activation_weight = 1.0")]);
+        assert!(err.contains("\"sales\""), "{err}");
+        assert!(err.contains("memory.activation_weight"), "{err}");
+        assert!(err.contains("Shared"), "{err}");
+    }
+
+    /// O1 (hazard 1): a misspelt overlay key is refused rather than ignored.
+    #[test]
+    fn an_unknown_overlay_key_is_refused_naming_bot_and_key() {
+        let err = refused(&[("sales", "memory.windw_turns = 10")]);
+        assert!(err.contains("\"sales\""), "{err}");
+        assert!(err.contains("memory.windw_turns"), "{err}");
+    }
+
+    /// O1: a value of the wrong type is refused with the parser's message and the key.
+    #[test]
+    fn an_overlay_value_of_the_wrong_type_is_refused_naming_bot_and_key() {
+        let err = refused(&[("sales", "memory.window_turns = \"ten\"")]);
+        assert!(err.contains("\"sales\""), "{err}");
+        assert!(err.contains("window_turns"), "{err}");
+        assert!(err.contains("invalid type"), "{err}");
+    }
+
+    /// O1 (Q9): a bot that sets only its key keeps Shared's provider, model and shape.
+    #[test]
+    fn a_bot_with_only_its_own_key_keeps_shared_s_provider_model_and_shape() {
+        let bots = overlay_bots(&[("sales", "llm.api_key_env = \"NS_BOT_SALES_LLM_KEY\"")])
+            .expect("loads");
+        let sales = &bots[0];
+        for role in [
+            crate::config::Role::Emitter,
+            crate::config::Role::Summarizer,
+        ] {
+            let target = role_of(sales, role);
+            assert_eq!(target.api_key_env, "NS_BOT_SALES_LLM_KEY", "{role:?}");
+            assert_eq!(target.model, "shop/default", "{role:?}");
+            assert_eq!(target.base_url_or_default(), "https://openrouter.ai/api");
+        }
+        assert_eq!(sales.app.llm.emitter.reasoning.as_deref(), Some("low"));
+        assert_eq!(sales.app.llm.emitter.max_tokens, Some(900));
+    }
+
+    /// O1 (3c): a bot on another provider leaves Shared's model and shape behind, and with no
+    /// model of its own and a provider with no default it is refused.
+    #[test]
+    fn a_bot_on_another_provider_drops_shared_s_model_and_needs_its_own() {
+        let err = refused(&[("sales", "llm.provider = \"openai\"")]);
+        assert!(err.contains("\"sales\"") && err.contains("model"), "{err}");
+
+        let bots = overlay_bots(&[("sales", "model = \"gpt-x\"\nllm.provider = \"openai\"")])
+            .expect("loads with its own model");
+        let emitter = role_of(&bots[0], crate::config::Role::Emitter);
+        assert_eq!(emitter.model, "gpt-x");
+        assert_eq!(emitter.base_url_or_default(), "https://api.openai.com");
+        assert_eq!(
+            emitter.api_key_env, "OPENAI_API_KEY",
+            "not Shared's SHOP_KEY"
+        );
+        assert_eq!(bots[0].app.llm.emitter.reasoning, None);
+        assert_eq!(bots[0].app.llm.emitter.max_tokens, None);
+    }
+
+    /// O1 (hazard 2): a key variable the bot names that a `provider:` prefix would beat is
+    /// refused, naming the key and the variable that would win.
+    #[test]
+    fn a_bot_key_that_a_prefix_model_would_beat_is_refused() {
+        let err = refused(&[(
+            "sales",
+            "model = \"mistral:mistral-small-latest\"\nllm.api_key_env = \"NS_MINE\"",
+        )]);
+        assert!(err.contains("\"sales\""), "{err}");
+        assert!(err.contains("llm.api_key_env"), "{err}");
+        assert!(err.contains("MISTRAL_API_KEY"), "{err}");
+        assert!(err.contains("`model`"), "{err}");
+    }
+
+    /// O1 (hazard 3): a bot pacing Shared's endpoint and key at another interval is refused;
+    /// on a key of its own it has its own throttle and loads.
+    #[test]
+    fn two_intervals_on_one_endpoint_and_key_are_refused() {
+        let err = refused(&[("sales", "llm.min_interval_ms = 500")]);
+        assert!(err.contains("\"sales\""), "{err}");
+        assert!(
+            err.contains("min_interval_ms") && err.contains("Shared"),
+            "{err}"
+        );
+
+        let own = "llm.min_interval_ms = 500\nllm.api_key_env = \"NS_OWN\"";
+        overlay_bots(&[("sales", own)]).expect("its own key, its own throttle");
+    }
+
+    /// O1: Shared's `[llm]` is kept aside only for a bot with its own `model` or `llm` keys.
+    #[test]
+    fn shared_llm_is_kept_only_for_a_bot_with_its_own_model_or_llm() {
+        let bots = overlay_bots(&[
+            ("model", "model = \"shop/sales\""),
+            ("llm", "llm.act_and_answer = true"),
+            ("memory", "memory.window_turns = 3"),
+            ("plain", ""),
+        ])
+        .expect("loads");
+        let kept: Vec<bool> = bots.iter().map(|b| b.app.shared_llm.is_some()).collect();
+        assert_eq!(kept, [true, true, false, false]);
+    }
+
+    /// O1 (Q10): a bot on its own account still gives the store's encoder and the judge Shared's
+    /// account, through `shared_llm()`.
+    #[test]
+    fn the_encoder_and_judge_account_stays_shared_s_for_a_bot_with_its_own() {
+        let bots = overlay_bots(&[
+            (
+                "sales",
+                "llm.provider = \"mistral\"\nllm.api_key_env = \"NS_BOT_SALES_LLM_KEY\"",
+            ),
+            ("plain", ""),
+        ])
+        .expect("loads");
+        let own = role_of(&bots[0], crate::config::Role::Emitter);
+        assert_eq!(own.base_url_or_default(), "https://api.mistral.ai");
+        assert_eq!(own.api_key_env, "NS_BOT_SALES_LLM_KEY");
+        let shared = bots[0]
+            .app
+            .shared_llm()
+            .role(crate::config::Role::Emitter)
+            .expect("resolves");
+        assert_eq!(shared, role_of(&bots[1], crate::config::Role::Emitter));
+        assert_eq!(shared.api_key_env, "SHOP_KEY");
+    }
+
+    /// O1: keys laid over Shared's table give the same config as the same keys written in
+    /// Shared's sections.
+    #[test]
+    fn an_overlay_equals_the_same_keys_written_in_shared() {
+        let bots = overlay_bots(&[(
+            "sales",
+            "memory.window_turns = 10\nrouter.recall_cues = [\"again\"]\nchat.elements = true\n\
+             llm.act_and_answer = true\nengine.max_iterations = 9",
+        )])
+        .expect("loads");
+        let written = OVERLAY_BASE
+            .replace("window_turns = 7", "window_turns = 10")
+            .replace("[\"before\", \"earlier\"]", "[\"again\"]")
+            .replace("[llm]\n", "[llm]\nact_and_answer = true\n")
+            .replace("max_iterations = 5", "max_iterations = 9")
+            + "[chat]\nelements = true\n";
+        let dir = tempfile::tempdir().expect("tempdir");
+        let shared = load_bots(&with_bots(&written, &[("sales", "")]), dir.path()).expect("loads");
+        let (a, b) = (&bots[0].app, &shared[0].app);
+        assert_eq!(a.memory, b.memory);
+        assert_eq!(a.router, b.router);
+        assert_eq!(a.chat, b.chat);
+        assert_eq!(a.llm, b.llm);
+        assert_eq!(a.engine, b.engine);
+    }
+
+    /// O1: a bot's own role shape stays when its `provider:` model leaves Shared's provider: only
+    /// Shared's shape is left behind (the S5b shortcut retired).
+    #[test]
+    fn a_bot_s_own_shape_survives_its_prefixed_model() {
+        let bots = overlay_bots(&[(
+            "sales",
+            "model = \"mistral:mistral-small-latest\"\nllm.emitter.reasoning = \"high\"",
+        )])
+        .expect("loads");
+        let emitter = &bots[0].app.llm.emitter;
+        assert_eq!(emitter.reasoning.as_deref(), Some("high"), "its own");
+        assert_eq!(emitter.max_tokens, None, "Shared's left behind");
+        assert_eq!(
+            role_of(&bots[0], crate::config::Role::Emitter).api_key_env,
+            "MISTRAL_API_KEY"
+        );
     }
 }

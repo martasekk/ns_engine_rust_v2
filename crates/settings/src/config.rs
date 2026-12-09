@@ -80,7 +80,7 @@ pub struct AppConfig {
     #[serde(default)]
     pub telegram: Option<TelegramSection>,
     /// [chat] — buttons, choice lists and forms in replies (chat-elements plan). The switch and the
-    /// words are every bot's.
+    /// words are Shared's, and a `[[bots]]` entry may set its own (`chat.elements = true`).
     #[serde(default)]
     pub chat: ChatSection,
     /// The flow `[library] flow` names, loaded and validated by `bots::resolve_library`. Never read
@@ -110,8 +110,10 @@ pub struct AppConfig {
 /// One `[[bots]]` entry: what one bot sets for itself. A field left out takes this file's value
 /// (`[library]`, `[persona] text`); `modules`, when given, replaces `[library] modules`.
 ///
-/// `deny_unknown_fields`, so a bot cannot carry a shared section (`[store]`, `[llm]`, `[auth]`, …)
-/// that would then be silently ignored.
+/// `deny_unknown_fields`, so a bot cannot carry a section that is the process's (`[store]`,
+/// `[auth]`, …) and would then be silently ignored. The seven overlay tables (`llm`, `engine`,
+/// `memory`, `evolution`, `router`, `chat`, `templates`) hold the bot's own value of a setting
+/// listed in [`crate::bots::BOT_OVERRIDES`], laid over the shared section by `bots::bot_app`.
 #[derive(Debug, Clone, PartialEq, Default, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BotSection {
@@ -154,6 +156,29 @@ pub struct BotSection {
     /// calls itself. The id, which names its files, sessions and tokens, never changes.
     #[serde(default)]
     pub name: Option<String>,
+    /// The bot's own `[llm]` keys (`llm.provider`, `llm.api_key_env`, `llm.emitter.reasoning`, …),
+    /// kept as written so a key left out is told from a default. Setting an account key gives
+    /// the bot its own provider account (`bots::bot_app`).
+    #[serde(default)]
+    pub llm: Option<toml::Table>,
+    /// The bot's own `[engine]` keys, as written.
+    #[serde(default)]
+    pub engine: Option<toml::Table>,
+    /// The bot's own `[memory]` keys, as written; the store-wide ones stay Shared's.
+    #[serde(default)]
+    pub memory: Option<toml::Table>,
+    /// The bot's own `[evolution]` keys, as written.
+    #[serde(default)]
+    pub evolution: Option<toml::Table>,
+    /// The bot's own `[router]` keys, as written. A list replaces Shared's whole list.
+    #[serde(default)]
+    pub router: Option<toml::Table>,
+    /// The bot's own `[chat]` keys, as written.
+    #[serde(default)]
+    pub chat: Option<toml::Table>,
+    /// The bot's own `[templates]`, as written: each id replaces or adds to Shared's.
+    #[serde(default)]
+    pub templates: Option<toml::Table>,
 }
 
 /// The startup line for a catalogue behind the router: the chat tier carries
