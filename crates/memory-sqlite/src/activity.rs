@@ -115,12 +115,17 @@ const ADD_TO_SESSION: &str = "INSERT INTO session_activity
          last_at   = MAX(last_at, excluded.last_at),
          turns     = turns + excluded.turns,
          last_text = CASE WHEN ?10 THEN excluded.last_text ELSE last_text END";
-/// Whether a session has a row yet: 1 or 0, through the key.
+/// Whether a session has a row yet: 1 or 0, through the key. `append` no
+/// longer runs it (S5); only the plan test still names it.
+#[cfg(test)]
 const SESSION_KNOWN: &str = "SELECT COUNT(*) FROM session_activity WHERE session_id = ?1";
 
 /// A customer's sessions, through the contact index.
 const CONTACT_SESSIONS: &str = "SELECT bot, first_at, last_at FROM session_activity
      WHERE channel = ?1 AND subject = ?2";
+/// A customer's stored row. `append` no longer reads it (S5); only the plan
+/// test still names it.
+#[cfg(test)]
 const CONTACT_ROW: &str = "SELECT first_at, last_at, bots, sessions FROM contact_activity
      WHERE channel = ?1 AND subject = ?2";
 const REPLACE_CONTACT: &str = "INSERT OR REPLACE INTO contact_activity
@@ -424,12 +429,6 @@ pub(crate) fn after_append(
         .collect::<BTreeSet<_>>()
         .len();
     let text = new.iter().rev().find_map(|e| line_of(&e.kind));
-    let known: i64 = conn
-        .prepare_cached(SESSION_KNOWN)
-        .map_err(io_err)?
-        .query_row([&session.0], |r| r.get(0))
-        .map_err(io_err)?;
-    let known = known > 0;
     let (bot, channel, subject, conversation) = stored_parts(session);
     conn.prepare_cached(ADD_TO_SESSION)
         .map_err(io_err)?
@@ -446,50 +445,17 @@ pub(crate) fn after_append(
             text.is_some()
         ])
         .map_err(io_err)?;
+    // The customer's row is rebuilt from their sessions' rows, never read
+    // back: a stored `bots` cell that does not parse cannot fail the turn
+    // (S5). shortcut: reads every session row of the customer per append,
+    // no difference measured at 1000 sessions (2.9 ms a turn either way,
+    // release, `measure_an_append_...`); keep a per-bot count table if one
+    // customer's sessions grow far past that.
     if let Some((channel, subject)) = contact_of(session) {
-        add_to_contact(conn, &channel, &subject, &bot, (first, last), !known)?;
+        rebuild_contact(conn, &channel, &subject)?;
     }
     let end: i64 = conn.query_row(END, [], |r| r.get(0)).map_err(io_err)?;
     conn.execute(SET_MARK, [end]).map_err(io_err)?;
-    Ok(())
-}
-
-/// Adds a batch of `bot`'s session spanning `first..=last` to a customer's
-/// row; `new_session` when the session had no row before.
-fn add_to_contact(
-    conn: &Connection,
-    channel: &str,
-    subject: &str,
-    bot: &str,
-    (first, last): (u64, u64),
-    new_session: bool,
-) -> Result<(), StoreError> {
-    let row: Option<(u64, u64, String, i64)> = conn
-        .prepare_cached(CONTACT_ROW)
-        .map_err(io_err)?
-        .query_row([channel, subject], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-        })
-        .optional()
-        .map_err(io_err)?;
-    let (first, last, mut bots, sessions) = match row {
-        Some((f, l, bots, n)) => (
-            f.min(first),
-            l.max(last),
-            serde_json::from_str::<BTreeSet<String>>(&bots).map_err(io_err)?,
-            n,
-        ),
-        None => (first, last, BTreeSet::new(), 0),
-    };
-    bots.insert(bot.to_owned());
-    let bots = serde_json::to_string(&bots).map_err(io_err)?;
-    let sessions = sessions + i64::from(new_session);
-    conn.prepare_cached(REPLACE_CONTACT)
-        .map_err(io_err)?
-        .execute(rusqlite::params![
-            channel, subject, first, last, bots, sessions
-        ])
-        .map_err(io_err)?;
     Ok(())
 }
 
@@ -930,6 +896,79 @@ mod tests {
             contact_keys(&store, &ContactFilter::default(), None, 10).await,
             Vec::<String>::new()
         );
+    }
+
+    /// S5: a customer's stored `bots` cell that does not read back does not
+    /// fail their next turn's save, and that save puts the row right again.
+    #[tokio::test]
+    async fn an_unreadable_contact_bots_cell_does_not_fail_the_next_append() {
+        let (_d, store) = tmp();
+        chat(&store, &sid("sales/web/u1"), 100, "hi").await;
+        store
+            .conn
+            .lock()
+            .await
+            .execute(
+                "UPDATE contact_activity SET bots = 'not json'
+                 WHERE channel = 'web' AND subject = 'u1'",
+                [],
+            )
+            .expect("corrupted");
+        chat(&store, &sid("returns/web/u1"), 200, "hello").await;
+        let contacts = store
+            .contacts(&ContactFilter::default(), None, 10)
+            .await
+            .expect("listed");
+        assert_eq!(
+            contacts,
+            [ContactActivity {
+                channel: "web".into(),
+                subject: "u1".into(),
+                first_at: Timestamp(100),
+                last_at: Timestamp(201),
+                bots: vec!["returns".into(), "sales".into()],
+                sessions: 2,
+            }]
+        );
+    }
+
+    /// S5: the customer's sessions, which `append` now reads for every
+    /// turn, are found through the contact index.
+    #[tokio::test]
+    async fn append_reads_a_customer_s_sessions_through_the_contact_index() {
+        let (_d, store) = tmp();
+        let conn = store.conn.lock().await;
+        let plan: Vec<String> = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {CONTACT_SESSIONS}"))
+            .expect("prepared")
+            .query_map(["web", "u1"], |r| r.get::<_, String>(3))
+            .expect("planned")
+            .collect::<Result<_, _>>()
+            .expect("read");
+        assert_eq!(plan.len(), 1, "{plan:?}");
+        assert!(
+            plan[0].starts_with("SEARCH") && plan[0].contains("session_activity_contact"),
+            "{plan:?}"
+        );
+    }
+
+    /// S5's measurement, run by hand:
+    /// `cargo test -p ns-memory-sqlite --release -- --ignored --nocapture measure`.
+    /// One customer with 1000 sessions: a turn's append, which rebuilds
+    /// the customer's row from all 1000.
+    #[tokio::test]
+    #[ignore = "a measurement, run by hand"]
+    async fn measure_an_append_for_a_customer_with_1000_sessions() {
+        let (_d, store) = tmp();
+        for n in 0..1000u64 {
+            chat(&store, &sid(&format!("bot{n}/web/u1")), n * 10, "hi").await;
+        }
+        let started = std::time::Instant::now();
+        chat(&store, &sid("bot0/web/u1"), 20_000, "again").await;
+        println!("append, 1000 sessions: {:?}", started.elapsed());
+        let started = std::time::Instant::now();
+        chat(&store, &sid("sales/web/u2"), 20_000, "hi").await;
+        println!("append, 1 session: {:?}", started.elapsed());
     }
 
     /// Newest `last_at` first, a tie by session id descending, and each page
