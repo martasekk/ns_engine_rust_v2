@@ -16,8 +16,8 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use nschannel_hub::{Outgoing, TakeInError, TakenIn};
-use nscore::Via;
+use nschannel_hub::{Outgoing, SinkHandle, TakeInError, TakenIn};
+use nscore::{Sent, Via};
 use nsidentity::Hello;
 use tokio::io::BufReader;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
@@ -124,6 +124,12 @@ pub(crate) async fn serve(
             session.0
         );
     }
+    // The replies nobody saw, after the attach and before anything this
+    // window is sent live (one-process plan D6): a reply that starts now
+    // waits in the receiver until they are written.
+    if !write_missed(&held, &bot, &mut w, peer).await {
+        return;
+    }
     let (control, control_rx) = mpsc::channel::<Out>(8);
     let mut writer = tokio::spawn(write_out(w, session.clone(), replies, control_rx));
 
@@ -219,6 +225,44 @@ pub(crate) async fn serve(
     // Releasing the sink is what ends the writer, which is what closes the
     // socket; the session's entry goes only once no window is left.
     drop(held);
+}
+
+/// Writes the replies this session missed, oldest first, each as a plain
+/// reply (text only), and reports each: written, it is marked seen; not
+/// written, it waits for the next window. False when the socket refused a
+/// frame: the window is over. A failed read is logged and writes nothing.
+async fn write_missed(
+    held: &SinkHandle,
+    bot: &str,
+    w: &mut OwnedWriteHalf,
+    peer: SocketAddr,
+) -> bool {
+    let missed = match held.missed_replies(bot).await {
+        Ok(missed) => missed,
+        Err(e) => {
+            eprintln!("http: {peer}: could not read the replies this session missed ({e})");
+            return true;
+        }
+    };
+    for (row, text) in missed {
+        let reply = nscore::chat::Reply::text(text);
+        let written = match crate::wire::Reply::new(&held.session().0, &reply).line() {
+            Some(line) => ws::write_text(w, &line).await.is_ok(),
+            None => false,
+        };
+        let sent = if written {
+            Sent::Delivered
+        } else {
+            Sent::Abandoned
+        };
+        if let Err(e) = held.replayed(row, sent).await {
+            eprintln!("http: {peer}: could not mark a missed reply seen ({e})");
+        }
+        if !written {
+            return false;
+        }
+    }
+    true
 }
 
 /// The one task that writes to this socket: replies from the hub, pongs and

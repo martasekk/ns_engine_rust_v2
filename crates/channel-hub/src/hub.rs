@@ -14,6 +14,7 @@ use nscore::{Inbox, Incoming, SessionId};
 use tokio::sync::futures::Notified;
 use tokio::sync::{mpsc, Notify};
 
+use crate::missed::Claims;
 use crate::outbound::Sink;
 use crate::queues::Queue;
 
@@ -54,6 +55,13 @@ pub struct Hub {
     pub(crate) next_minted: AtomicU64,
     /// Set once the first session pump has started the daily trim.
     pub(crate) trimming: AtomicBool,
+    /// Replies per session between their delivery and their inbox mark
+    /// (`crate::missed`).
+    pub(crate) replying: StdMutex<HashMap<SessionId, usize>>,
+    /// Woken each time one of those replies is marked.
+    pub(crate) replied_wake: Notify,
+    /// Missed replies listed to a window and not yet reported.
+    pub(crate) claims: StdMutex<Claims>,
 }
 
 impl Hub {
@@ -88,6 +96,9 @@ impl Hub {
             session_pumps: StdMutex::new(HashMap::new()),
             next_minted: AtomicU64::new(0),
             trimming: AtomicBool::new(false),
+            replying: StdMutex::new(HashMap::new()),
+            replied_wake: Notify::new(),
+            claims: StdMutex::new(Claims::default()),
         })
     }
 

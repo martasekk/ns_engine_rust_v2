@@ -91,6 +91,10 @@ impl Channel for BotChannel {
             reply: reply.clone(),
             labels: labels.clone(),
         };
+        // Counted from before the delivery until the mark, so a window
+        // attaching in between reads its missed replies after the mark
+        // (`crate::missed`).
+        let _replying = self.hub.inbox.as_ref().map(|_| self.hub.replying(session));
         let windows = deliver(&self.hub, session, Arc::new(out));
         if let Some(inbox) = &self.hub.inbox {
             let sent = match windows {

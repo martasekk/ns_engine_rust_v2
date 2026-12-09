@@ -434,6 +434,9 @@ async fn run(hub: &Hub, inbox: &dyn Inbox, bot: &str, wake: &Arc<Notify>) {
                     // shortcut: the saved reply is its text; its elements are
                     // not drawn again (the log's `Replied` holds text only).
                     // Upgrade with a reply outbox that keeps the reply whole.
+                    // Counted until the mark, as a live reply is
+                    // (`crate::missed`).
+                    let _replying = hub.replying(&session);
                     let sent = match deliver(hub, &session, Arc::new(Outgoing::text(text))) {
                         0 => Sent::Abandoned,
                         _ => Sent::Delivered,

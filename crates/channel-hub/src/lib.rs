@@ -20,7 +20,9 @@
 //!    hands back — that is where replies come out, each an [`Outgoing`]:
 //!    the reply's text and elements, and the bot's words for the text
 //!    fallback, for the ingress to put in whatever shape its own wire calls
-//!    for.
+//!    for. On a hub with an inbox, before draining it, write the replies
+//!    nobody saw ([`SinkHandle::missed_replies`]) and report each
+//!    ([`SinkHandle::replayed`]).
 //! 3. Per message: [`Hub::sender_for`] the bot, then
 //!    [`Hub::hand_over`]. A full queue waits, which is backpressure on that
 //!    bot's own callers and on nobody else's. `None` from `sender_for`
@@ -48,11 +50,13 @@
 //! | [`outbound`] | which sinks hold a session, and delivery             |
 //! | [`bot`]      | one bot's side of the hub                            |
 //! | [`inbox`]    | session messages stored, then pumped to the queues   |
+//! | [`missed`]   | replies nobody saw, given to the next window         |
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // shortcut: lint debt, removed crate by crate in Phase 1
 
 mod bot;
 mod hub;
 mod inbox;
+mod missed;
 mod outbound;
 mod queues;
 

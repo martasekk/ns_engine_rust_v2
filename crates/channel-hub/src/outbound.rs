@@ -58,9 +58,9 @@ pub(crate) struct Sink {
 /// Phase 5, hazard H7) — and it is a guard rather than a method pair so that
 /// a connection task ending on any path, including a panic, still lets go.
 pub struct SinkHandle {
-    hub: Arc<Hub>,
-    session: SessionId,
-    id: u64,
+    pub(crate) hub: Arc<Hub>,
+    pub(crate) session: SessionId,
+    pub(crate) id: u64,
 }
 
 impl SinkHandle {
@@ -77,6 +77,9 @@ impl SinkHandle {
 
 impl Drop for SinkHandle {
     fn drop(&mut self) {
+        // The missed replies this window was given and did not report wait
+        // for the next one.
+        self.hub.release_claims(self.id);
         let mut map = self.hub.sinks();
         if let Some(holders) = map.get_mut(&self.session) {
             holders.retain(|s| s.id != self.id);

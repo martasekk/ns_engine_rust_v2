@@ -1787,6 +1787,11 @@ struct SessionInbox {
     rows: std::sync::Mutex<Vec<(InboxRow, Row, Option<String>)>>,
     /// How many times `outcome` was asked.
     outcomes: std::sync::atomic::AtomicUsize,
+    /// How many `replied` calls have started.
+    replying: std::sync::atomic::AtomicUsize,
+    /// When set, each `replied` waits for a permit before it marks: a
+    /// reply held between its delivery and its mark.
+    held: Option<tokio::sync::Semaphore>,
 }
 
 /// The conversation a stored message is in, as the store keys it.
@@ -1898,6 +1903,10 @@ impl Inbox for SessionInbox {
         text: &str,
         sent: Sent,
     ) -> Result<(), StoreError> {
+        self.replying.fetch_add(1, Ordering::SeqCst);
+        if let Some(held) = &self.held {
+            held.acquire().await.expect("open").forget();
+        }
         let mut rows = self.rows.lock().unwrap();
         let oldest = rows.iter_mut().find(|(r, state, reply)| {
             *state == Row::Queued
@@ -2381,4 +2390,205 @@ async fn the_33rd_unfinished_socket_message_gets_the_busy_line_and_nothing_is_st
         .expect("read");
     let reply: serde_json::Value = serde_json::from_str(&line).expect("a reply object");
     assert_eq!(reply["text"], "still here");
+}
+
+// ------------------------------------------------- missed replies on attach
+
+/// Runs one turn per `(said, reply)` on acme/web/u1 with no window holding
+/// the session: each reply marks its row as not delivered. Starts acme's
+/// session pump.
+async fn replies_nobody_saw(hub: &Hub, acme: &BotChannel, turns: &[(&str, &str)]) {
+    assert!(hub.start_session_pump("acme"));
+    for (said, reply) in turns {
+        hub.take_in(
+            "acme",
+            nscore::Via::Web,
+            Incoming::text(acme_u1(), said.to_string()),
+            None,
+        )
+        .await
+        .expect("stored");
+        let incoming = bot_recv(acme).await;
+        assert_eq!(incoming.text, *said);
+        answer_turn(acme, &incoming.session, reply).await;
+    }
+}
+
+/// Waits until `windows` ways in hold acme/web/u1, counted by attaching a
+/// probe that reads no missed replies and lets go at once.
+async fn attached(hub: &Hub, windows: usize) {
+    until("the window to attach", || {
+        hub.attach(&acme_u1()).0.holders() == windows + 1
+    })
+    .await;
+}
+
+/// True when the window is sent nothing within `QUIET`.
+async fn window_quiet(window: &mut WebClient) -> bool {
+    timeout(QUIET, window.frame()).await.is_err()
+}
+
+/// D6: a window that attaches after a reply nobody saw is sent it, once, as
+/// a plain reply, and its row is done.
+#[tokio::test]
+async fn a_window_that_attaches_after_a_reply_nobody_saw_gets_it_once() {
+    let inbox = SessionInbox::new();
+    let (http, _tcp, hub, acme) = bound_with_inbox(config(), inbox.clone()).await;
+    replies_nobody_saw(&hub, &acme, &[("hi", "nobody saw this")]).await;
+    assert_eq!(
+        inbox.rows(),
+        [(
+            nscore::Via::Web,
+            Row::GaveUp(nscore::GaveUp::ReplyNotDelivered)
+        )]
+    );
+
+    let mut window = WebClient::open(http.local_addr(), None).await;
+    window.hello(&token(ACME, "acme", "u1")).await;
+    let line = window.raw_reply().await.expect("the missed reply");
+    let reply: serde_json::Value = serde_json::from_str(&line).expect("a reply object");
+    assert_eq!(reply["text"], "nobody saw this");
+    assert_eq!(reply["session"], acme_u1().0);
+    assert!(window_quiet(&mut window).await, "sent once");
+    assert_eq!(inbox.rows(), [(nscore::Via::Web, Row::Done)]);
+}
+
+/// D6: a second window, attaching after the first was given the missed
+/// reply, is not given it again: the first thing it hears is a later live
+/// reply.
+#[tokio::test]
+async fn a_second_window_gets_no_missed_reply_the_first_was_given() {
+    let inbox = SessionInbox::new();
+    let (http, _tcp, hub, acme) = bound_with_inbox(config(), inbox.clone()).await;
+    replies_nobody_saw(&hub, &acme, &[("hi", "nobody saw this")]).await;
+    let mut first = WebClient::open(http.local_addr(), None).await;
+    first.hello(&token(ACME, "acme", "u1")).await;
+    assert_eq!(first.reply().await.as_deref(), Some("nobody saw this"));
+
+    let mut second = WebClient::open(http.local_addr(), None).await;
+    second.hello(&token(ACME, "acme", "u1")).await;
+    attached(&hub, 2).await;
+    answer_turn(&acme, &acme_u1(), "later").await;
+    assert_eq!(second.reply().await.as_deref(), Some("later"));
+    assert_eq!(first.reply().await.as_deref(), Some("later"));
+}
+
+/// Hazard 13: a reply that found no window and is being marked while a
+/// window attaches reaches that window once: not lost because the window
+/// read the inbox before the mark, and not twice.
+#[tokio::test]
+async fn a_reply_delivered_while_the_window_attaches_arrives_once() {
+    let inbox = Arc::new(SessionInbox {
+        held: Some(tokio::sync::Semaphore::new(0)),
+        ..SessionInbox::default()
+    });
+    let (http, _tcp, hub, acme) = bound_with_inbox(config(), inbox.clone()).await;
+    assert!(hub.start_session_pump("acme"));
+    hub.take_in(
+        "acme",
+        nscore::Via::Web,
+        Incoming::text(acme_u1(), "hi".into()),
+        None,
+    )
+    .await
+    .expect("stored");
+    let session = bot_recv(&acme).await.session;
+    let replying = tokio::spawn({
+        let acme = acme.clone();
+        async move { answer_turn(&acme, &session, "in flight").await }
+    });
+    until("the reply to be marked", || {
+        inbox.replying.load(Ordering::SeqCst) == 1
+    })
+    .await;
+
+    let mut window = WebClient::open(http.local_addr(), None).await;
+    window.hello(&token(ACME, "acme", "u1")).await;
+    attached(&hub, 1).await;
+    inbox.held.as_ref().expect("held").add_permits(1);
+    timeout(T, replying)
+        .await
+        .expect("in time")
+        .expect("joined");
+
+    assert_eq!(window.reply().await.as_deref(), Some("in flight"));
+    assert!(window_quiet(&mut window).await, "sent once");
+    assert_eq!(inbox.rows(), [(nscore::Via::Web, Row::Done)]);
+}
+
+/// D6: a socket that attaches after a reply nobody saw is sent it as a plain
+/// reply line, once, and its row is done.
+#[tokio::test]
+async fn a_socket_gets_its_missed_reply_the_same_way() {
+    let inbox = SessionInbox::new();
+    let (_http, tcp, hub, acme) = bound_with_inbox(config(), inbox.clone()).await;
+    replies_nobody_saw(&hub, &acme, &[("hi", "nobody saw this")]).await;
+
+    let (mut desktop, _w) = socket_u1(&tcp).await;
+    let mut line = String::new();
+    timeout(T, desktop.read_line(&mut line))
+        .await
+        .expect("a line in time")
+        .expect("read");
+    let reply: serde_json::Value = serde_json::from_str(&line).expect("a reply object");
+    assert_eq!(reply["text"], "nobody saw this");
+    assert_eq!(reply["session"], acme_u1().0);
+    assert!(reply.get("elements").is_none(), "text only");
+    line.clear();
+    assert!(
+        timeout(QUIET, desktop.read_line(&mut line)).await.is_err(),
+        "sent once: {line}"
+    );
+    assert_eq!(inbox.rows(), [(nscore::Via::Web, Row::Done)]);
+}
+
+/// D6: two missed replies arrive in the order their turns ran, and both
+/// before the reply of a turn that starts after the attach.
+#[tokio::test]
+async fn two_missed_replies_arrive_in_order_before_a_later_turns_reply() {
+    let inbox = SessionInbox::new();
+    let (http, _tcp, hub, acme) = bound_with_inbox(config(), inbox.clone()).await;
+    replies_nobody_saw(&hub, &acme, &[("one", "first"), ("two", "second")]).await;
+
+    let mut window = WebClient::open(http.local_addr(), None).await;
+    window.hello(&token(ACME, "acme", "u1")).await;
+    attached(&hub, 1).await;
+    hub.take_in(
+        "acme",
+        nscore::Via::Web,
+        Incoming::text(acme_u1(), "three".into()),
+        None,
+    )
+    .await
+    .expect("stored");
+    assert_eq!(bot_recv(&acme).await.text, "three");
+    answer_turn(&acme, &acme_u1(), "third").await;
+
+    for expected in ["first", "second", "third"] {
+        assert_eq!(window.reply().await.as_deref(), Some(expected));
+    }
+    assert_eq!(
+        inbox.rows(),
+        [
+            (nscore::Via::Web, Row::Done),
+            (nscore::Via::Web, Row::Done),
+            (nscore::Via::Web, Row::Done)
+        ]
+    );
+}
+
+/// D6: a hub without an inbox keeps no missed replies, so a window
+/// attaching after a reply nobody saw is sent nothing on attach: the first
+/// thing it hears is a later live reply.
+#[tokio::test]
+async fn a_hub_without_an_inbox_sends_nothing_on_attach() {
+    let (http, hub, opened) = bound(Vec::new()).await;
+    let acme = opened.acme;
+    answer_turn(&acme, &acme_u1(), "nobody saw this").await;
+
+    let mut window = WebClient::open(http.local_addr(), None).await;
+    window.hello(&token(ACME, "acme", "u1")).await;
+    attached(&hub, 1).await;
+    answer_turn(&acme, &acme_u1(), "later").await;
+    assert_eq!(window.reply().await.as_deref(), Some("later"));
 }

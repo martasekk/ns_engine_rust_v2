@@ -5,10 +5,11 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use nschannel_hub::{Hub, Ingress, TakeInError, TakenIn};
-use nscore::Via;
+use nschannel_hub::{Hub, Ingress, SinkHandle, TakeInError, TakenIn};
+use nscore::{Sent, Via};
 use nsidentity::{Hello, IdentityResolver, SharedTokenResolver};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::tcp::OwnedWriteHalf;
 use tokio::net::{TcpListener, TcpStream};
 
 use crate::wire::{write_replies, Text, HELLO_MAX, HELLO_TIMEOUT};
@@ -247,7 +248,7 @@ async fn accept_loop(listener: TcpListener, listen: Arc<Listen>) {
 /// the socket stops taking replies — and another connection joining the
 /// same session touches neither.
 async fn connection(listen: &Listen, stream: TcpStream, peer: SocketAddr) {
-    let (r, w) = stream.into_split();
+    let (r, mut w) = stream.into_split();
     let mut reader = BufReader::new(r);
     let mut line = String::new();
     // The hello, under a deadline and a length bound: a peer that says
@@ -305,6 +306,12 @@ async fn connection(listen: &Listen, stream: TcpStream, peer: SocketAddr) {
             "tcp: {peer} joins session {} ({holders} windows)",
             session.0
         );
+    }
+    // The replies nobody saw, after the attach and before anything this
+    // connection is sent live (one-process plan D6): a reply that starts now
+    // waits in the receiver until they are written.
+    if !write_missed(&held, &bot, &mut w, peer).await {
+        return;
     }
     // Writing is its own task, so a reply never waits behind a read.
     // This connection's refusals, for it alone. Small: a client is told of
@@ -382,4 +389,45 @@ async fn connection(listen: &Listen, stream: TcpStream, peer: SocketAddr) {
     // Dropping the handle releases this connection's own sink, and the
     // session itself only once no window is left holding it.
     drop(held);
+}
+
+/// Writes the replies this session missed, oldest first, each as a plain
+/// reply line (text only), and reports each: written, it is marked seen; not
+/// written, it waits for the next window. False when the socket refused a
+/// line: the connection is over. A failed read is logged and writes nothing.
+async fn write_missed(
+    held: &SinkHandle,
+    bot: &str,
+    w: &mut OwnedWriteHalf,
+    peer: SocketAddr,
+) -> bool {
+    let missed = match held.missed_replies(bot).await {
+        Ok(missed) => missed,
+        Err(e) => {
+            eprintln!("tcp: {peer}: could not read the replies this session missed ({e})");
+            return true;
+        }
+    };
+    for (row, text) in missed {
+        let reply = nscore::chat::Reply::text(text);
+        let written = match crate::wire::Reply::new(&held.session().0, &reply).line() {
+            Some(mut line) => {
+                line.push('\n');
+                w.write_all(line.as_bytes()).await.is_ok() && w.flush().await.is_ok()
+            }
+            None => false,
+        };
+        let sent = if written {
+            Sent::Delivered
+        } else {
+            Sent::Abandoned
+        };
+        if let Err(e) = held.replayed(row, sent).await {
+            eprintln!("tcp: {peer}: could not mark a missed reply seen ({e})");
+        }
+        if !written {
+            return false;
+        }
+    }
+    true
 }
