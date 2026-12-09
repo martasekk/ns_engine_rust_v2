@@ -511,6 +511,79 @@ async fn the_33rd_unfinished_message_is_refused_and_nothing_is_stored() {
     assert_eq!(inbox.states().len(), UNFINISHED_CAP);
 }
 
+/// `{bot}/web/{sub}` and its conversation `c`.
+fn in_conversation(owner: &SessionId, c: &str) -> SessionId {
+    let c = nscore::ConversationId::parse(c).expect("a conversation id");
+    owner.in_conversation(&c).expect("a default web id")
+}
+
+/// Fills `session` with `n` unfinished messages.
+async fn fill(hub: &Hub, session: &SessionId, n: usize) {
+    for i in 0..n {
+        stored(hub, Via::Web, session, &format!("m{i}")).await;
+    }
+}
+
+/// S1: the default conversation and c1 at 32 each hold the customer's 64,
+/// so the first message in c2, a session with room, is refused for the
+/// customer, and nothing of it is stored.
+#[tokio::test]
+async fn the_65th_unfinished_message_over_three_conversations_is_customer_busy() {
+    let inbox = MemInbox::new();
+    let (hub, _ingress, _acme) = hub_with(&inbox);
+    fill(&hub, &u1(), UNFINISHED_CAP).await;
+    fill(&hub, &in_conversation(&u1(), "c1"), UNFINISHED_CAP).await;
+    let refused = hub
+        .take_in(
+            "acme",
+            Via::Http,
+            hi(&in_conversation(&u1(), "c2"), "one too many"),
+            Some("x"),
+        )
+        .await;
+    assert!(
+        matches!(refused, Err(TakeInError::CustomerBusy)),
+        "{refused:?}"
+    );
+    assert_eq!(inbox.states().len(), OWNER_UNFINISHED_CAP);
+}
+
+/// The 33rd message in one conversation is still refused as the session's
+/// busy, even when the customer is at their cap too: the session is counted
+/// first.
+#[tokio::test]
+async fn the_33rd_in_one_conversation_is_still_busy_when_the_customer_is_full() {
+    let inbox = MemInbox::new();
+    let (hub, _ingress, _acme) = hub_with(&inbox);
+    let c1 = in_conversation(&u1(), "c1");
+    fill(&hub, &u1(), UNFINISHED_CAP).await;
+    fill(&hub, &c1, UNFINISHED_CAP).await;
+    let refused = hub
+        .take_in("acme", Via::Web, hi(&c1, "one too many"), None)
+        .await;
+    assert!(matches!(refused, Err(TakeInError::Busy)), "{refused:?}");
+    assert_eq!(inbox.states().len(), OWNER_UNFINISHED_CAP);
+}
+
+/// A shared session's id is client-named and may hold `/`, so it has no
+/// owner: sessions under one shared prefix are never counted together, and
+/// the 65th message under `acme/shared/a` is stored.
+#[tokio::test]
+async fn a_shared_session_is_never_counted_by_prefix() {
+    let inbox = MemInbox::new();
+    let (hub, _ingress, _acme) = hub_with(&inbox);
+    fill(&hub, &SessionId("acme/shared/a".into()), UNFINISHED_CAP).await;
+    fill(&hub, &SessionId("acme/shared/a/b".into()), UNFINISHED_CAP).await;
+    stored(
+        &hub,
+        Via::Web,
+        &SessionId("acme/shared/a/c".into()),
+        "the 65th",
+    )
+    .await;
+    assert_eq!(inbox.states().len(), 2 * UNFINISHED_CAP + 1);
+}
+
 /// A client id sent twice is stored once, under the session's id for it, and
 /// the second try is reported as a retry with what became of the first.
 #[tokio::test]

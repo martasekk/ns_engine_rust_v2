@@ -208,6 +208,13 @@ pub(crate) async fn serve(
                 );
                 crate::wire::Refusal::busy(&session.0).line()
             }
+            Err(TakeInError::CustomerBusy) => {
+                eprintln!(
+                    "http: {peer}: refused a message on session {} (customer busy)",
+                    session.masked()
+                );
+                crate::wire::Refusal::customer_busy(&session.0).line()
+            }
             Err(TakeInError::Store(e)) => {
                 eprintln!("http: {peer}: could not take a message in ({e})");
                 crate::wire::Refusal::not_stored(&session.0).line()

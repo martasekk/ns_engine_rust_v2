@@ -28,8 +28,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use nscore::{
-    Claim, Inbox, InboxFrom, InboxMessage, Incoming, Outcome, Sent, StoreError, Timestamp, Via,
-    SESSION_PLATFORM,
+    Claim, Inbox, InboxFrom, InboxMessage, Incoming, Outcome, Received, Sent, SessionCaps,
+    StoreError, Timestamp, Via, SESSION_PLATFORM,
 };
 use tokio::sync::{mpsc, Notify};
 
@@ -41,6 +41,11 @@ use crate::outbound::{deliver, Outgoing};
 /// stored: with the inbox between, this is what stops one client filling the
 /// disk.
 pub(crate) const UNFINISHED_CAP: usize = 32;
+/// At most this many unfinished messages over every session of one web
+/// customer with a bot: the default conversation and each of its others
+/// (conversations plan 3f, Q4). Only a session with a web owner
+/// ([`nscore::SessionId::web_owner`]) is counted this way.
+pub(crate) const OWNER_UNFINISHED_CAP: usize = 64;
 /// How many rows a pump reads at a time. Small: a row read is a row the pump
 /// holds while the queue it waits on may be full.
 const BATCH: usize = 32;
@@ -86,6 +91,9 @@ pub enum TakeInError {
     /// The session already has [`UNFINISHED_CAP`] unfinished messages: the
     /// bot is busy with this client.
     Busy,
+    /// The session's web customer already has [`OWNER_UNFINISHED_CAP`]
+    /// unfinished messages over all their conversations with the bot.
+    CustomerBusy,
     /// The inbox failed to read or store.
     Store(StoreError),
 }
@@ -97,6 +105,11 @@ impl std::fmt::Display for TakeInError {
             TakeInError::Busy => write!(
                 f,
                 "the session has {UNFINISHED_CAP} unanswered messages already"
+            ),
+            TakeInError::CustomerBusy => write!(
+                f,
+                "the customer has {OWNER_UNFINISHED_CAP} unanswered messages over their \
+                 conversations already"
             ),
             TakeInError::Store(e) => write!(f, "the inbox failed: {e}"),
         }
@@ -175,9 +188,12 @@ impl Hub {
     /// window, `POST /v1/messages` or a socket, by `via`.
     ///
     /// With an inbox: refuses a bot with no queue, then answers a retried
-    /// `client_id` from what became of the first try, then refuses a session
-    /// at its cap, storing nothing in each case; else stores the message and
-    /// wakes the bot's session pump. Its id is `{session id}:c:{client id}`
+    /// `client_id` from what became of the first try, then stores the message
+    /// unless its session is at [`UNFINISHED_CAP`] (`Busy`) or its web
+    /// customer at [`OWNER_UNFINISHED_CAP`] (`CustomerBusy`), both counted in
+    /// the store's one transaction with the insert
+    /// ([`Inbox::receive_capped`]), storing nothing when refused; then wakes
+    /// the bot's session pump. Its id is `{session id}:c:{client id}`
     /// when the client sent one, else `{session id}:h:{receive time}-{n}`,
     /// escaped when either part holds a `:` or a `%` (`session_message_id`),
     /// so one client's id can never drop another client's message nor
@@ -230,13 +246,6 @@ impl Hub {
                 });
             }
         }
-        // shortcut: the count and the store are two calls, so callers taking
-        // in on one session at the same moment can pass the cap by as many
-        // as they are (one person's few windows); make the cap part of the
-        // store's insert if that ever matters.
-        if inbox.unfinished(SESSION_PLATFORM, bot, &session.0).await? >= UNFINISHED_CAP {
-            return Err(TakeInError::Busy);
-        }
         let message = InboxMessage {
             bot: bot.to_string(),
             message_id: message_id.clone(),
@@ -245,18 +254,24 @@ impl Hub {
             answer,
             at: now / 1000,
         };
-        let stored = inbox
-            .receive(std::slice::from_ref(&message), Timestamp(now))
-            .await?;
-        if stored == 0 {
-            // The same client id stored by a try that raced this one.
-            return match inbox.outcome(SESSION_PLATFORM, &message_id).await? {
-                Some(outcome) => Ok(TakenIn::Retry {
-                    message_id,
-                    outcome,
-                }),
-                None => Err(TakeInError::Store(StoreError::NotFound)),
-            };
+        let caps = SessionCaps {
+            session: UNFINISHED_CAP,
+            owner: OWNER_UNFINISHED_CAP,
+        };
+        match inbox.receive_capped(&message, Timestamp(now), caps).await? {
+            Received::Stored => {}
+            Received::SessionFull => return Err(TakeInError::Busy),
+            Received::OwnerFull => return Err(TakeInError::CustomerBusy),
+            Received::Duplicate => {
+                // The same client id stored by a try that raced this one.
+                return match inbox.outcome(SESSION_PLATFORM, &message_id).await? {
+                    Some(outcome) => Ok(TakenIn::Retry {
+                        message_id,
+                        outcome,
+                    }),
+                    None => Err(TakeInError::Store(StoreError::NotFound)),
+                };
+            }
         }
         self.wake_session_pump(bot);
         Ok(TakenIn::Stored { message_id })

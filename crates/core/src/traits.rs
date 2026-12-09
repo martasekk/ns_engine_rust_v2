@@ -872,8 +872,12 @@ pub trait Inbox: Send + Sync {
         customer: &str,
     ) -> Result<Vec<(InboxRowId, String)>, StoreError>;
     /// How many rows of a conversation are unfinished: waiting, or handed to
-    /// their bot and not yet answered. The hub caps a session's unfinished
-    /// messages with it (one-process plan S11, Q22).
+    /// their bot and not yet answered. The hub no longer calls it: it caps a
+    /// session's (and a web customer's) unfinished messages with
+    /// [`Inbox::receive_capped`], which counts as this does in the same
+    /// transaction as its insert (conversations plan 3f). Nothing outside
+    /// the store's own tests calls it now; it stays a port method for a
+    /// reader that only needs the count.
     async fn unfinished(
         &self,
         platform: &str,

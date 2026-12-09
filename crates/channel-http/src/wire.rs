@@ -96,9 +96,9 @@ impl<'a> Reply<'a> {
 /// A message refused before it was taken in, out on a window or a socket:
 /// `{"session", "code", "error"}`, with the status a request would have
 /// been answered with as its `code` (429 when the bot is busy with this
-/// session, 500 when the message could not be stored). It has no `text`, so
-/// a client never draws it as a reply; the message it refuses was not
-/// stored and will not be answered.
+/// session or its customer, 500 when the message could not be stored).
+/// It has no `text`, so a client never draws it as a reply; the message it
+/// refuses was not stored and will not be answered.
 #[derive(serde::Serialize)]
 pub(crate) struct Refusal<'a> {
     session: &'a str,
@@ -110,6 +110,11 @@ pub(crate) struct Refusal<'a> {
 /// has as many unanswered messages as the inbox keeps for it.
 pub(crate) const BUSY: &str =
     "the bot is busy with this session's earlier messages; wait for a reply, then send it again";
+/// What a window, a socket and a request are told when the session's web
+/// customer already has as many unanswered messages, over all their
+/// conversations with the bot, as the inbox keeps for one customer.
+pub(crate) const CUSTOMER_BUSY: &str =
+    "the bot is busy with this customer's earlier messages across their conversations; wait for a reply, then send it again";
 /// What a window and a socket are told when the inbox could not store the
 /// message.
 pub(crate) const NOT_STORED: &str = "the message could not be stored; send it again";
@@ -121,6 +126,16 @@ impl<'a> Refusal<'a> {
             session,
             code: 429,
             error: BUSY,
+        }
+    }
+
+    /// The bot is busy with this session's customer: [`CUSTOMER_BUSY`], as
+    /// `429`.
+    pub(crate) fn customer_busy(session: &'a str) -> Self {
+        Self {
+            session,
+            code: 429,
+            error: CUSTOMER_BUSY,
         }
     }
 

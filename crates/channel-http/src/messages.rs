@@ -116,6 +116,19 @@ pub(crate) async fn one_message(
                 &serde_json::json!({ "session": session.0, "error": crate::wire::BUSY }),
             );
         }
+        Err(TakeInError::CustomerBusy) => {
+            eprintln!(
+                "http: {peer}: refused a message on session {} (customer busy)",
+                session.masked()
+            );
+            return Response::json(
+                429,
+                &serde_json::json!({
+                    "session": session.0,
+                    "error": crate::wire::CUSTOMER_BUSY,
+                }),
+            );
+        }
         Err(TakeInError::Store(e)) => {
             eprintln!("http: {peer}: could not take a message in ({e})");
             return Response::refused(500);
