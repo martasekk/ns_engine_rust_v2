@@ -1,10 +1,10 @@
 # One process: the settings page inside serve, and one bot restarted instead of the server
 
 Drafted 9 Dec 2026 from `docs/architecture.html` sections 10-12. **Approved 9 Dec: the owner took every recommended
-answer, Q1-Q8.** Part D (every way in through the inbox) added the same day at the owner's word; its questions Q9-Q13
-are open. Not yet reviewed by a second agent. Branch `one-process` (from `main` at `c54a0ee`, Telegram merged). This
-plan also carries the file-level plan for the architecture-cleanup plan's Phase 4 (`ns-settings`) and the `ns-admin`
-half of its Phase 5; that plan's rows point here, so there is one plan for each.
+answer, Q1-Q8.** Part D (every way in through the inbox) added the same day at the owner's word; Q9-Q13 also answered
+with every recommendation. Not yet reviewed by a second agent. Branch `one-process` (from `main` at `c54a0ee`,
+Telegram merged). This plan also carries the file-level plan for the architecture-cleanup plan's Phase 4
+(`ns-settings`) and the `ns-admin` half of its Phase 5; that plan's rows point here, so there is one plan for each.
 
 ## 1. What the owner gets
 
@@ -304,6 +304,10 @@ two `ns-admin` ports; the public items; `ns-settings` in a configuration layer b
   config types, and only `ns-app` and `ns-admin` may depend on it; `check-deps` enforces both. The cleanup plan
   placed it in the application layer; that holds only after a rewrite of `config.rs` into plain data, which is not in
   this plan. Alternative: that rewrite first, as its own plan.
+Q9-Q13 answered 9 Dec: every recommendation taken (the two inbox columns; test setup of `InboxMessage` changed with
+no assertion changed; an optional client `message_id`; missed replies on reconnect in this plan; the `InboxFrom`
+enum).
+
 - **Q9. The inbox table gains two columns** (`session`, `answer`), added at open when missing, as `phone` was. No
   row is rewritten; old rows read as platform rows. **Recommended: yes.**
 - **Q10. Existing tests that build an `InboxMessage`** change how they build it (the new `from` and `answer`
@@ -332,4 +336,5 @@ two `ns-admin` ports; the public items; `ns-settings` in a configuration layer b
 |---|---|---|---|
 | Plan | drafted 9 Dec | `2f8e048` | |
 | Owner's answers | done 9 Dec | | Q1-Q8: every recommendation taken |
-| Part D drafted | done 9 Dec | | every way in through the inbox, added at the owner's word; Q9-Q13 open |
+| Part D drafted | done 9 Dec | `d40065f` | every way in through the inbox, added at the owner's word |
+| Owner's answers, Part D | done 9 Dec | | Q9-Q13: every recommendation taken |
