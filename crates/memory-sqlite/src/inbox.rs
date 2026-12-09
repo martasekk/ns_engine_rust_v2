@@ -21,9 +21,9 @@
 use async_trait::async_trait;
 use nscore::{
     chat::Answer, Claim, EventKind, GaveUp, Inbox, InboxFrom, InboxMessage, InboxRow, InboxRowId,
-    Outcome, Sent, SessionId, StoreError, Timestamp, Via, SESSION_PLATFORM,
+    Outcome, Received, Sent, SessionCaps, SessionId, StoreError, Timestamp, Via, SESSION_PLATFORM,
 };
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 
 use crate::{io_err, SqliteStore};
 
@@ -183,6 +183,20 @@ const UNDELIVERED: &str = "SELECT id, turn_event FROM inbox
 /// How many rows of a conversation are waiting or handed over.
 const UNFINISHED: &str = "SELECT COUNT(*) FROM inbox
      WHERE platform = ?1 AND bot = ?2 AND customer = ?3 AND state IN (?4, ?5)";
+
+/// How many rows of one web customer's sessions with a bot are waiting or
+/// handed over: the owner `?3` itself and every `{owner}/…` (conversations
+/// plan 3f, S6). One range of the conversation index, `/` (0x2F) to `0`
+/// (0x30) past the owner, so `{owner}.x`, `{owner}-x` and `{owner}x` fall
+/// outside it; the exact filter then keeps the owner and `{owner}/…` only.
+/// No `LIKE`, so a `_` in the owner is never a wildcard.
+const UNFINISHED_UNDER: &str = "SELECT COUNT(*) FROM inbox
+     WHERE platform = ?1 AND bot = ?2 AND customer >= ?3 AND customer < ?3 || '0'
+       AND (customer = ?3 OR substr(customer, length(?3) + 1, 1) = '/')
+       AND state IN (?4, ?5)";
+
+/// Whether a message is stored, through the unique key.
+const STORED: &str = "SELECT EXISTS (SELECT 1 FROM inbox WHERE platform = ?1 AND message_id = ?2)";
 
 /// The reply of the turn whose `UserSaid` is event `?2` of session `?1`.
 const REPLY: &str = "SELECT kind_json FROM events
@@ -1020,6 +1034,83 @@ impl Inbox for SqliteStore {
             )
             .map_err(io_err)?;
         usize::try_from(n).map_err(io_err)
+    }
+
+    async fn receive_capped(
+        &self,
+        message: &InboxMessage,
+        now: Timestamp,
+        caps: SessionCaps,
+    ) -> Result<Received, StoreError> {
+        let (platform, customer, phone, business, via) = columns_of(message);
+        let owner = match &message.from {
+            InboxFrom::Session { session, .. } => session.web_owner(),
+            InboxFrom::Platform { .. } => None,
+        };
+        let answer = message
+            .answer
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(io_err)?;
+        let mut conn = self.conn.lock().await;
+        // Immediate: the counts and the insert are one write, also against
+        // another process holding the same file.
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(io_err)?;
+        let stored: bool = tx
+            .query_row(
+                STORED,
+                rusqlite::params![platform, message.message_id],
+                |r| r.get(0),
+            )
+            .map_err(io_err)?;
+        if stored {
+            return Ok(Received::Duplicate);
+        }
+        let unfinished = [State::Waiting.as_str(), State::Queued.as_str()];
+        let count = |sql: &str, of: &str| -> Result<usize, StoreError> {
+            let n: i64 = tx
+                .prepare_cached(sql)
+                .map_err(io_err)?
+                .query_row(
+                    rusqlite::params![platform, message.bot, of, unfinished[0], unfinished[1]],
+                    |r| r.get(0),
+                )
+                .map_err(io_err)?;
+            usize::try_from(n).map_err(io_err)
+        };
+        if count(UNFINISHED, customer)? >= caps.session {
+            return Ok(Received::SessionFull);
+        }
+        if let Some(owner) = owner {
+            if count(UNFINISHED_UNDER, &owner.0)? >= caps.owner {
+                return Ok(Received::OwnerFull);
+            }
+        }
+        let mark: i64 = tx.query_row(LOG_MARK, [], |r| r.get(0)).map_err(io_err)?;
+        tx.execute(
+            INSERT,
+            rusqlite::params![
+                platform,
+                message.bot,
+                message.message_id,
+                customer,
+                business,
+                message.text,
+                message.at,
+                now.0,
+                mark,
+                State::Waiting.as_str(),
+                phone,
+                via,
+                answer
+            ],
+        )
+        .map_err(io_err)?;
+        tx.commit().map_err(io_err)?;
+        Ok(Received::Stored)
     }
 }
 
@@ -2353,6 +2444,229 @@ mod tests {
                     !line.starts_with("SCAN inbox") && !line.starts_with("SCAN events"),
                     "{name}: {plan:?}"
                 );
+            }
+        }
+    }
+
+    // Conversations plan K3a: both caps counted and the row stored in one
+    // transaction (3f, S5, S6, Q18).
+
+    /// A message of `session` to sales, with its own id.
+    fn to(session: &str, id: &str) -> InboxMessage {
+        InboxMessage {
+            from: InboxFrom::Session {
+                via: Via::Http,
+                session: SessionId(session.into()),
+            },
+            ..msg(id, "hi")
+        }
+    }
+
+    fn caps(session: usize, owner: usize) -> SessionCaps {
+        SessionCaps { session, owner }
+    }
+
+    async fn all_ids(store: &SqliteStore) -> Vec<String> {
+        store
+            .waiting(SESSION_PLATFORM, "sales", None, 1000)
+            .await
+            .expect("read")
+            .into_iter()
+            .map(|r| r.message.message_id)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn receive_capped_refuses_a_full_session_and_stores_nothing() {
+        let dir = tempfile::tempdir().expect("a dir");
+        let store = open(&dir.path().join("t.sqlite"));
+        for n in 0..2 {
+            let m = to(SESSION, &format!("s{n}"));
+            assert_eq!(
+                store.receive_capped(&m, NOW, caps(2, 100)).await.unwrap(),
+                Received::Stored
+            );
+        }
+        let third = to(SESSION, "s2");
+        assert_eq!(
+            store
+                .receive_capped(&third, NOW, caps(2, 100))
+                .await
+                .unwrap(),
+            Received::SessionFull
+        );
+        assert_eq!(all_ids(&store).await, ["s0", "s1"]);
+    }
+
+    #[tokio::test]
+    async fn receive_capped_refuses_a_full_owner_and_stores_nothing() {
+        let dir = tempfile::tempdir().expect("a dir");
+        let store = open(&dir.path().join("t.sqlite"));
+        for (session, id) in [("sales/web/u1", "a"), ("sales/web/u1/c1", "b")] {
+            assert_eq!(
+                store
+                    .receive_capped(&to(session, id), NOW, caps(10, 2))
+                    .await
+                    .unwrap(),
+                Received::Stored
+            );
+        }
+        let third = to("sales/web/u1/c2", "c");
+        assert_eq!(
+            store
+                .receive_capped(&third, NOW, caps(10, 2))
+                .await
+                .unwrap(),
+            Received::OwnerFull
+        );
+        assert_eq!(all_ids(&store).await, ["a", "b"]);
+    }
+
+    /// The owner's count is its default conversation and its others, and no
+    /// session whose id only starts the same, nor another bot's customer.
+    #[tokio::test]
+    async fn the_owner_count_takes_the_default_and_its_conversations_and_no_lookalike() {
+        let dir = tempfile::tempdir().expect("a dir");
+        let store = open(&dir.path().join("t.sqlite"));
+        let mut batch: Vec<InboxMessage> = [
+            "sales/web/u1",
+            "sales/web/u1/c1",
+            "sales/web/u1/c2",
+            "sales/web/u1x",
+            "sales/web/u1.x",
+            "sales/web/u1-x",
+            "sales/web/u1_",
+            "sales/web/u10",
+            "sales/web/u",
+        ]
+        .iter()
+        .enumerate()
+        .map(|(n, session)| to(session, &format!("r{n}")))
+        .collect();
+        batch.push(InboxMessage {
+            bot: "support".into(),
+            ..to("support/web/u1", "other-bot")
+        });
+        assert_eq!(store.receive(&batch, NOW).await.unwrap(), batch.len());
+
+        let next = to("sales/web/u1/c3", "next");
+        assert_eq!(
+            store.receive_capped(&next, NOW, caps(10, 3)).await.unwrap(),
+            Received::OwnerFull,
+            "the default, c1 and c2 are three"
+        );
+        assert_eq!(
+            store.receive_capped(&next, NOW, caps(10, 4)).await.unwrap(),
+            Received::Stored,
+            "nothing else is counted"
+        );
+    }
+
+    /// A message already stored is a duplicate, even with its session full.
+    #[tokio::test]
+    async fn receive_capped_of_a_stored_id_is_a_duplicate() {
+        let dir = tempfile::tempdir().expect("a dir");
+        let store = open(&dir.path().join("t.sqlite"));
+        let first = to(SESSION, "same");
+        assert_eq!(
+            store.receive_capped(&first, NOW, caps(1, 1)).await.unwrap(),
+            Received::Stored
+        );
+        let retry = InboxMessage {
+            text: "hi again".into(),
+            ..to(SESSION, "same")
+        };
+        assert_eq!(
+            store.receive_capped(&retry, NOW, caps(1, 1)).await.unwrap(),
+            Received::Duplicate
+        );
+        let rows = store
+            .waiting(SESSION_PLATFORM, "sales", None, 10)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].message, first);
+    }
+
+    /// Two tasks storing at once into `sessions`, `each` messages apiece,
+    /// started together; how many each stored.
+    async fn race(
+        store: &std::sync::Arc<SqliteStore>,
+        sessions: [&str; 2],
+        each: usize,
+        caps: SessionCaps,
+    ) -> Vec<usize> {
+        let start = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+        let tasks: Vec<_> = sessions
+            .into_iter()
+            .enumerate()
+            .map(|(t, session)| {
+                let (store, start) = (store.clone(), start.clone());
+                let session = session.to_string();
+                tokio::spawn(async move {
+                    start.wait().await;
+                    let mut stored = 0;
+                    for n in 0..each {
+                        let m = to(&session, &format!("t{t}-{n}"));
+                        if store.receive_capped(&m, NOW, caps).await.unwrap() == Received::Stored {
+                            stored += 1;
+                        }
+                    }
+                    stored
+                })
+            })
+            .collect();
+        let mut stored = Vec::new();
+        for task in tasks {
+            stored.push(task.await.expect("a task"));
+        }
+        stored
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn two_tasks_racing_past_the_session_cap_store_exactly_the_cap() {
+        let dir = tempfile::tempdir().expect("a dir");
+        let store = std::sync::Arc::new(open(&dir.path().join("t.sqlite")));
+        let stored = race(&store, [SESSION, SESSION], 32, caps(32, 1000)).await;
+        assert_eq!(stored.iter().sum::<usize>(), 32, "{stored:?}");
+        assert_eq!(all_ids(&store).await.len(), 32);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn two_tasks_racing_past_the_owner_cap_store_exactly_the_cap() {
+        let dir = tempfile::tempdir().expect("a dir");
+        let store = std::sync::Arc::new(open(&dir.path().join("t.sqlite")));
+        let sessions = ["sales/web/u1/c1", "sales/web/u1/c2"];
+        let stored = race(&store, sessions, 32, caps(32, 48)).await;
+        assert_eq!(stored.iter().sum::<usize>(), 48, "{stored:?}");
+        assert_eq!(all_ids(&store).await.len(), 48);
+    }
+
+    /// S6: the owner's count reads one range of one customer's rows, not
+    /// every session row of the bot; the duplicate check reads the key.
+    #[tokio::test]
+    async fn the_owner_count_searches_one_customer_range() {
+        let dir = tempfile::tempdir().expect("a dir");
+        let store = open(&dir.path().join("t.sqlite"));
+        let conn = store.conn.lock().await;
+        let plan_of = |sql: &str| -> Vec<String> {
+            let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let nulls = vec![rusqlite::types::Null; stmt.parameter_count()];
+            stmt.query_map(rusqlite::params_from_iter(nulls), |r| r.get::<_, String>(3))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+        let owner = plan_of(UNFINISHED_UNDER);
+        assert!(
+            owner
+                .iter()
+                .any(|line| line.contains("customer>? AND customer<?")),
+            "{owner:?}"
+        );
+        for (name, plan) in [("the owner count", owner), ("stored", plan_of(STORED))] {
+            for line in &plan {
+                assert!(!line.starts_with("SCAN inbox"), "{name}: {plan:?}");
             }
         }
     }

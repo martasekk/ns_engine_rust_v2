@@ -288,6 +288,67 @@ impl Inbox for MemInbox {
             })
             .count())
     }
+
+    /// As the store does: the duplicate, then the conversation's count,
+    /// then a web owner's count over its sessions, and the row stored, all
+    /// under the one lock.
+    async fn receive_capped(
+        &self,
+        message: &InboxMessage,
+        now: Timestamp,
+        caps: nscore::SessionCaps,
+    ) -> Result<nscore::Received, StoreError> {
+        if self.broken.load(Ordering::SeqCst) {
+            return Err(StoreError::Io("the disk is full".into()));
+        }
+        let mut rows = self.rows.lock().unwrap();
+        let (platform, customer) = conversation(message);
+        let known = rows.iter().any(|k| {
+            conversation(&k.row.message).0 == platform
+                && k.row.message.message_id == message.message_id
+        });
+        if known {
+            return Ok(nscore::Received::Duplicate);
+        }
+        let unfinished = |of: &dyn Fn(&str) -> bool| {
+            rows.iter()
+                .filter(|k| {
+                    let (p, c) = conversation(&k.row.message);
+                    matches!(k.state, St::Waiting | St::Queued)
+                        && k.row.message.bot == message.bot
+                        && p == platform
+                        && of(&c)
+                })
+                .count()
+        };
+        if unfinished(&|c| c == customer) >= caps.session {
+            return Ok(nscore::Received::SessionFull);
+        }
+        let owner = match &message.from {
+            InboxFrom::Session { session, .. } => session.web_owner(),
+            InboxFrom::Platform { .. } => None,
+        };
+        if let Some(owner) = owner {
+            let under = |c: &str| {
+                c.strip_prefix(owner.0.as_str())
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            };
+            if unfinished(&under) >= caps.owner {
+                return Ok(nscore::Received::OwnerFull);
+            }
+        }
+        let id = InboxRowId(rows.len() as i64 + 1);
+        rows.push(Kept {
+            row: InboxRow {
+                id,
+                message: message.clone(),
+                received: now,
+            },
+            state: St::Waiting,
+            reply: None,
+        });
+        Ok(nscore::Received::Stored)
+    }
 }
 
 fn u1() -> SessionId {

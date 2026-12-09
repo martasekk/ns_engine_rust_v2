@@ -121,6 +121,15 @@ impl Inbox for Missed {
     async fn unfinished(&self, _: &str, _: &str, _: &str) -> Result<usize, StoreError> {
         Ok(0)
     }
+    /// Stores nothing, as `receive` here.
+    async fn receive_capped(
+        &self,
+        _: &InboxMessage,
+        _: Timestamp,
+        _: nscore::SessionCaps,
+    ) -> Result<nscore::Received, StoreError> {
+        Ok(nscore::Received::Duplicate)
+    }
 }
 
 fn u1() -> SessionId {

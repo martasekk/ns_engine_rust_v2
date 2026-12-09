@@ -774,6 +774,38 @@ pub enum Sent {
     Abandoned,
 }
 
+/// The bounds [`Inbox::receive_capped`] checks in the same transaction as
+/// its insert (conversations plan 3f, Q18). Unfinished is as
+/// [`Inbox::unfinished`] counts it: waiting, or handed over and not answered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionCaps {
+    /// At most this many unfinished messages in the message's own
+    /// conversation.
+    pub session: usize,
+    /// At most this many unfinished messages over every session of one web
+    /// customer with the bot: the default conversation
+    /// ([`SessionId::web_owner`]) and each of its other conversations.
+    /// Counted only for a session message whose session has a web owner.
+    pub owner: usize,
+}
+
+/// What [`Inbox::receive_capped`] did with a message. Only `Stored` stored
+/// anything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Received {
+    /// Stored, waiting for its bot.
+    Stored,
+    /// A message with its `(platform, message_id)` was already stored: a
+    /// retry, whatever the caps say now.
+    Duplicate,
+    /// Its conversation already has `SessionCaps::session` unfinished
+    /// messages.
+    SessionFull,
+    /// Its web customer already has `SessionCaps::owner` unfinished messages
+    /// over all their sessions with the bot.
+    OwnerFull,
+}
+
 /// Where a platform's messages wait from the moment they arrive until their
 /// reply is sent, so a crash or a restart loses none of them. The webhook
 /// stores, one pump per bot takes rows to the bot's queue, and whether a
@@ -848,6 +880,18 @@ pub trait Inbox: Send + Sync {
         bot: &str,
         customer: &str,
     ) -> Result<usize, StoreError>;
+    /// Stores one message unless it is already stored or a cap of `caps`
+    /// refuses it: the duplicate first (a retry is answered whatever the caps
+    /// say), then its conversation's count, then, for a session message
+    /// whose session has a web owner, the owner's count. The counts and the
+    /// insert are one transaction under one lock, so callers storing at the
+    /// same moment cannot pass either cap.
+    async fn receive_capped(
+        &self,
+        message: &InboxMessage,
+        now: Timestamp,
+        caps: SessionCaps,
+    ) -> Result<Received, StoreError>;
 }
 
 /// The registry of a verified web customer's conversations with one bot

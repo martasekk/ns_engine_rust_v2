@@ -761,6 +761,32 @@ impl Inbox for MemoryInbox {
     ) -> Result<usize, StoreError> {
         Ok(self.rows.lock().unwrap().len())
     }
+
+    /// `receive` of the one message, with the session cap over every stored
+    /// row (each is unfinished here); this double keeps no owners.
+    async fn receive_capped(
+        &self,
+        message: &InboxMessage,
+        now: Timestamp,
+        caps: nscore::SessionCaps,
+    ) -> Result<nscore::Received, StoreError> {
+        let known = self.rows.lock().unwrap().iter().any(|(r, _)| {
+            platform_of(&r.message) == platform_of(message)
+                && r.message.message_id == message.message_id
+        });
+        if known {
+            return Ok(nscore::Received::Duplicate);
+        }
+        if self.rows.lock().unwrap().len() >= caps.session {
+            return Ok(nscore::Received::SessionFull);
+        }
+        Ok(
+            match self.receive(std::slice::from_ref(message), now).await? {
+                0 => nscore::Received::Duplicate,
+                _ => nscore::Received::Stored,
+            },
+        )
+    }
 }
 
 fn whatsapp() -> (Arc<PlatformEndpoint>, Arc<MockReplyTransport>) {
@@ -2004,6 +2030,60 @@ impl Inbox for SessionInbox {
                     && conversation_of(&r.message) == (platform.to_string(), customer.to_string())
             })
             .count())
+    }
+
+    /// As the store does: the duplicate, then the conversation's count,
+    /// then a web owner's count over its sessions, and the row stored, all
+    /// under the one lock.
+    async fn receive_capped(
+        &self,
+        message: &InboxMessage,
+        now: Timestamp,
+        caps: nscore::SessionCaps,
+    ) -> Result<nscore::Received, StoreError> {
+        let mut rows = self.rows.lock().unwrap();
+        let (platform, customer) = conversation_of(message);
+        let known = rows.iter().any(|(r, _, _)| {
+            conversation_of(&r.message).0 == platform && r.message.message_id == message.message_id
+        });
+        if known {
+            return Ok(nscore::Received::Duplicate);
+        }
+        let unfinished = |of: &dyn Fn(&str) -> bool| {
+            rows.iter()
+                .filter(|(r, state, _)| {
+                    let (p, c) = conversation_of(&r.message);
+                    matches!(state, Row::Waiting | Row::Queued)
+                        && r.message.bot == message.bot
+                        && p == platform
+                        && of(&c)
+                })
+                .count()
+        };
+        if unfinished(&|c| c == customer) >= caps.session {
+            return Ok(nscore::Received::SessionFull);
+        }
+        let owner = match &message.from {
+            InboxFrom::Session { session, .. } => session.web_owner(),
+            InboxFrom::Platform { .. } => None,
+        };
+        if let Some(owner) = owner {
+            let under = |c: &str| {
+                c.strip_prefix(owner.0.as_str())
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            };
+            if unfinished(&under) >= caps.owner {
+                return Ok(nscore::Received::OwnerFull);
+            }
+        }
+        let id = InboxRowId(rows.len() as i64 + 1);
+        let row = InboxRow {
+            id,
+            message: message.clone(),
+            received: now,
+        };
+        rows.push((row, Row::Waiting, None));
+        Ok(nscore::Received::Stored)
     }
 }
 
