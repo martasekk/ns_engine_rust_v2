@@ -19,7 +19,8 @@ use crate::hub::Hub;
 const T: Duration = Duration::from_secs(5);
 
 /// Replies nobody saw, by row; a `replied` that waits for a permit when
-/// `held` is set, then lists an abandoned reply as a new row.
+/// `held` is set, then lists an abandoned reply as a new row; an
+/// `undelivered` that waits for a permit when `read_held` is set.
 #[derive(Default)]
 struct Missed {
     /// Each row's reply and whether it is done.
@@ -27,6 +28,9 @@ struct Missed {
     /// How many `replied` calls have started.
     replying: AtomicUsize,
     held: Option<Semaphore>,
+    /// How many `undelivered` reads have started.
+    reads: AtomicUsize,
+    read_held: Option<Semaphore>,
 }
 
 impl Missed {
@@ -103,12 +107,22 @@ impl Inbox for Missed {
     async fn outcome(&self, _: &str, _: &str) -> Result<Option<Outcome>, StoreError> {
         Ok(None)
     }
+    async fn unseen_row(&self, _: &str, _: &str) -> Result<Option<InboxRowId>, StoreError> {
+        Ok(None)
+    }
     async fn undelivered(
         &self,
         _: &str,
         _: &str,
         _: &str,
     ) -> Result<Vec<(InboxRowId, String)>, StoreError> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        if let Some(held) = &self.read_held {
+            held.acquire()
+                .await
+                .map_err(|e| StoreError::Io(e.to_string()))?
+                .forget();
+        }
         Ok(self
             .rows
             .lock()
@@ -222,4 +236,66 @@ async fn a_window_attaching_while_a_reply_is_marked_reads_after_the_mark() {
         .expect("in time")
         .expect("joined");
     assert!(sent.is_err(), "no window took it live");
+}
+
+/// u1's window reads its missed replies while a window on `reporter`
+/// reports a reply sent before each read of the inbox is let through, more
+/// times than a read starts again. What u1's window was listed, and how many
+/// times the inbox was read.
+async fn read_while_reported(reporter: SessionId) -> (Vec<(InboxRowId, String)>, usize) {
+    let inbox = Arc::new(Missed {
+        rows: Mutex::new(vec![(InboxRowId(1), "for u1".to_string(), false)]),
+        read_held: Some(Semaphore::new(0)),
+        ..Missed::default()
+    });
+    let hub = Hub::with_inbox(inbox.clone());
+    let (other, _o) = hub.attach(&reporter);
+    let (window, _live) = hub.attach(&u1());
+    let mut reading = tokio::spawn(async move { window.missed_replies("acme").await });
+    for n in 1..=super::READ_AGAIN + 1 {
+        // Each read waits for its permit: report while it is held.
+        tokio::time::timeout(T, async {
+            while inbox.reads.load(Ordering::SeqCst) < n && !reading.is_finished() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("a read started or the reading ended");
+        if reading.is_finished() {
+            break;
+        }
+        // A row the double does not hold: the report changes no row u1's
+        // window could be listed, as a report on another session never does.
+        other
+            .replayed(InboxRowId(99), Sent::Delivered)
+            .await
+            .expect("reported");
+        if let Some(held) = &inbox.read_held {
+            held.add_permits(1);
+        }
+    }
+    let listed = tokio::time::timeout(T, &mut reading)
+        .await
+        .expect("in time")
+        .expect("joined")
+        .expect("read");
+    (listed, inbox.reads.load(Ordering::SeqCst))
+}
+
+/// S10: reports on another session during a read neither make u1's read
+/// start again nor leave it empty: they cannot change u1's rows.
+#[tokio::test]
+async fn reports_on_another_session_do_not_make_a_read_start_again() {
+    let (listed, reads) = read_while_reported(SessionId("acme/web/u2".into())).await;
+    assert_eq!(listed, [(InboxRowId(1), "for u1".to_string())]);
+    assert_eq!(reads, 1, "read once");
+}
+
+/// A report on the same session during each read still makes the read
+/// start again, and after `READ_AGAIN` reads it lists none.
+#[tokio::test]
+async fn reports_on_the_same_session_make_a_read_start_again() {
+    let (listed, reads) = read_while_reported(u1()).await;
+    assert!(listed.is_empty(), "{listed:?}");
+    assert_eq!(reads, super::READ_AGAIN);
 }

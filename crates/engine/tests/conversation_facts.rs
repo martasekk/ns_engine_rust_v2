@@ -579,3 +579,154 @@ async fn a_scope_a_shared_login_also_has_is_never_split_again() {
     );
     assert_eq!(bot.stored(CUSTOMER, "customer.email").await, None);
 }
+
+/// Review M2: the idle pass's fact merging, cut down to its duplicate rule (evolution's
+/// `consolidate_facts` step 3): in every scope, a current fact whose key equals another's once
+/// `.` and `_` are dropped, and whose value agrees, is forgotten in favour of the first by key.
+struct MergeSquashed {
+    ran: Arc<tokio::sync::Notify>,
+    runs: Arc<std::sync::atomic::AtomicU32>,
+}
+
+#[async_trait::async_trait]
+impl Consolidator for MergeSquashed {
+    async fn run(&self, store: &dyn MemoryStore) -> Result<(), StoreError> {
+        for scope in store.scopes().await? {
+            let mut live = store.facts(&scope, "").await?;
+            live.sort_by(|a, b| a.key.cmp(&b.key));
+            let mut kept: Vec<(String, serde_json::Value)> = Vec::new();
+            for f in live {
+                let squashed = f.key.replace(['.', '_'], "");
+                if kept.iter().any(|(k, v)| *k == squashed && *v == f.value) {
+                    store.forget_fact(&scope, &f.key, Timestamp(42)).await?;
+                } else {
+                    kept.push((squashed, f.value));
+                }
+            }
+        }
+        self.runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.ran.notify_one();
+        Ok(())
+    }
+}
+
+/// Hands out one message, then closes once the consolidator has run (or the deadline passed).
+struct OneThenAfterPass {
+    message: Mutex<Option<Incoming>>,
+    ran: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait::async_trait]
+impl Channel for OneThenAfterPass {
+    async fn recv(&self) -> Result<Incoming, ChannelError> {
+        if let Some(m) = self.message.lock().unwrap().take() {
+            return Ok(m);
+        }
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(10), self.ran.notified()).await;
+        Err(ChannelError::Closed)
+    }
+    async fn send(&self, _s: &SessionId, _t: &str) -> Result<(), ChannelError> {
+        Ok(())
+    }
+}
+
+/// Review M2: the dispatcher's idle pass consolidates the store itself, not the per-turn view
+/// that mixes a conversation's facts with its customer's. c2's `order.number` and the customer's
+/// `order_number` are equal once squashed and hold the same value; through the view, merging them
+/// forgets one in the wrong scope.
+#[tokio::test]
+async fn the_idle_pass_keeps_a_conversations_and_its_customers_squash_equal_facts() {
+    let store = Arc::new(Recording {
+        inner: InMemoryStore::new(),
+        calls: Mutex::default(),
+    });
+    let steps = Arc::new(Mutex::new(VecDeque::new()));
+    let ran = Arc::new(tokio::sync::Notify::new());
+    let runs = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let mut b = HarnessBuilder::new();
+    b.set_emitter(Box::new(Script {
+        steps: steps.clone(),
+        shown: Shown::default(),
+    }));
+    b.set_memory(store.clone());
+    b.set_channel(Box::new(OneThenAfterPass {
+        message: Mutex::new(Some(Incoming::text(SessionId(C2.into()), "thanks".into()))),
+        ran: ran.clone(),
+    }));
+    b.set_consolidator(Box::new(MergeSquashed {
+        ran: ran.clone(),
+        runs: runs.clone(),
+    }));
+    for name in ["request_return", "book_pickup", "cancel_pickup"] {
+        b.add_tool(tool(name));
+    }
+    let cfg = EngineConfig {
+        flows: Some(Arc::new(FlowSet::new(vec![returns(), pickup()]).unwrap())),
+        flow_classifier: Some(Arc::new(Sure(Arc::new(Mutex::new("returns".into()))))),
+        chat_elements: true,
+        scope_for: Arc::new(scope_as_3b),
+        idle_after: Some(std::time::Duration::from_millis(20)),
+        ..EngineConfig::default()
+    };
+    let engine = Engine::with_clock(b.build().unwrap(), cfg, Box::new(|| Timestamp(42)));
+    // A turn in c2 teaches the engine its route to the customer.
+    steps.lock().unwrap().push_back((
+        "remember_fact".into(),
+        json!({"key": "order.number", "value": "A-1"}),
+    ));
+    engine
+        .run_turn_full(Incoming::text(SessionId(C2.into()), "order A-1".into()))
+        .await
+        .unwrap();
+    // Then the customer's, under the underscore spelling: written after c2's, as `remember_fact`
+    // would otherwise have matched it to the existing spelling.
+    store
+        .inner
+        .put_fact(Fact {
+            key: "order_number".into(),
+            value: json!("A-1"),
+            confidence: 1.0,
+            last_validated: Timestamp(42),
+            prov: Provenance::Constant,
+            scope: CUSTOMER.into(),
+            valid_from: Timestamp(42),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let stored = |scope: &'static str, key: &'static str| {
+        let store = store.clone();
+        async move {
+            store
+                .inner
+                .facts(scope, "")
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|f| f.key == key)
+                .map(|f| f.value)
+        }
+    };
+    assert_eq!(stored(CUSTOMER, "order_number").await, Some(json!("A-1")));
+    assert_eq!(stored(C2, "order.number").await, Some(json!("A-1")));
+    let forgets_before = forget_calls(&store);
+    engine.run().await.unwrap();
+    assert_eq!(
+        runs.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the idle pass ran"
+    );
+    assert_eq!(stored(CUSTOMER, "order_number").await, Some(json!("A-1")));
+    assert_eq!(stored(C2, "order.number").await, Some(json!("A-1")));
+    assert_eq!(forget_calls(&store), forgets_before, "nothing was merged");
+}
+
+fn forget_calls(store: &Recording) -> usize {
+    store
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|c| c.starts_with("forget_fact"))
+        .count()
+}

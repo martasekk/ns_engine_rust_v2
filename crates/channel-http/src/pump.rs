@@ -485,6 +485,11 @@ mod tests {
                 }))
         }
 
+        /// This double gives no row up, so no reply is unseen.
+        async fn unseen_row(&self, _: &str, _: &str) -> Result<Option<InboxRowId>, StoreError> {
+            Ok(None)
+        }
+
         /// This double gives no row up, so no reply is undelivered.
         async fn undelivered(
             &self,

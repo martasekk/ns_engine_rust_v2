@@ -174,6 +174,12 @@ const TRIM_SESSIONS: &str = "DELETE FROM inbox
 const OUTCOME: &str = "SELECT state, why, turn_event, customer FROM inbox
      WHERE platform = ?1 AND message_id = ?2";
 
+/// One stored message's row when its reply nobody saw, for `unseen_row`,
+/// through the unique key.
+const UNSEEN: &str = "SELECT id, customer, turn_event FROM inbox
+     WHERE platform = ?1 AND message_id = ?2 AND state = ?3 AND why = ?4
+       AND turn_event IS NOT NULL";
+
 /// A conversation's rows whose reply nobody saw, oldest first.
 const UNDELIVERED: &str = "SELECT id, turn_event FROM inbox
      WHERE platform = ?1 AND bot = ?2 AND customer = ?3 AND state = ?4 AND why = ?5
@@ -974,6 +980,36 @@ impl Inbox for SqliteStore {
             }
         };
         Ok(Some(outcome))
+    }
+
+    async fn unseen_row(
+        &self,
+        platform: &str,
+        message_id: &str,
+    ) -> Result<Option<InboxRowId>, StoreError> {
+        // Only a session row names the log its reply is in.
+        if platform != SESSION_PLATFORM {
+            return Ok(None);
+        }
+        let conn = self.conn.lock().await;
+        let found: Option<(i64, String, i64)> = conn
+            .query_row(
+                UNSEEN,
+                rusqlite::params![
+                    platform,
+                    message_id,
+                    State::GaveUp.as_str(),
+                    GaveUp::ReplyNotDelivered.as_str()
+                ],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(io_err)?;
+        let Some((id, customer, user_said)) = found else {
+            return Ok(None);
+        };
+        // As `undelivered`: a reply the log no longer holds is not listed.
+        Ok(reply_of(&conn, &SessionId(customer), user_said)?.map(|_| InboxRowId(id)))
     }
 
     async fn undelivered(
@@ -2244,6 +2280,57 @@ mod tests {
         assert_eq!(
             store.outcome(SESSION_PLATFORM, "h1").await.unwrap(),
             Some(Outcome::GaveUp(GaveUp::TooOld))
+        );
+    }
+
+    /// S8. A message whose reply nobody saw names its row, so the retry
+    /// answered with it can settle it; once settled, it names none.
+    #[tokio::test]
+    async fn unseen_row_names_a_reply_nobody_saw_until_it_is_settled() {
+        let dir = tempfile::tempdir().expect("a dir");
+        let store = open(&dir.path().join("t.sqlite"));
+        let mut log = Log::of(session());
+        store
+            .receive(&[said(Via::Http, "h1", "hi")], NOW)
+            .await
+            .unwrap();
+        let id = session_ids(&store).await[0];
+        store.claim(id, &log.sid, NOW).await.unwrap();
+        log.answered(&store, "hi", "hello").await;
+        session_replied(&store, "hello", Sent::Abandoned).await;
+        assert_eq!(
+            store.unseen_row(SESSION_PLATFORM, "h1").await.unwrap(),
+            Some(id)
+        );
+        store.settle(id, Sent::Delivered).await.unwrap();
+        assert_eq!(
+            store.unseen_row(SESSION_PLATFORM, "h1").await.unwrap(),
+            None
+        );
+    }
+
+    /// S8. A message whose reply was delivered, or that is unknown, names no
+    /// row.
+    #[tokio::test]
+    async fn unseen_row_of_a_delivered_reply_is_none() {
+        let dir = tempfile::tempdir().expect("a dir");
+        let store = open(&dir.path().join("t.sqlite"));
+        let mut log = Log::of(session());
+        store
+            .receive(&[said(Via::Http, "h1", "hi")], NOW)
+            .await
+            .unwrap();
+        let id = session_ids(&store).await[0];
+        store.claim(id, &log.sid, NOW).await.unwrap();
+        log.answered(&store, "hi", "hello").await;
+        session_replied(&store, "hello", Sent::Delivered).await;
+        assert_eq!(
+            store.unseen_row(SESSION_PLATFORM, "h1").await.unwrap(),
+            None
+        );
+        assert_eq!(
+            store.unseen_row(SESSION_PLATFORM, "h2").await.unwrap(),
+            None
         );
     }
 

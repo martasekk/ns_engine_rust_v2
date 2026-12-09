@@ -39,7 +39,9 @@ use crate::outbound::{deliver, Outgoing};
 /// At most this many unfinished messages (waiting, or handed over and not
 /// answered) per session (S11, Q22). The next one is refused and nothing is
 /// stored: with the inbox between, this is what stops one client filling the
-/// disk.
+/// disk. The engine's `MAILBOX_DEPTH` (`engine/src/dispatch.rs`) must stay at
+/// least this, or one session at the cap stalls every session of its bot:
+/// raise both together.
 pub(crate) const UNFINISHED_CAP: usize = 32;
 /// At most this many unfinished messages over every session of one web
 /// customer with a bot: the default conversation and each of its others
