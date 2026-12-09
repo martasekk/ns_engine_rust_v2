@@ -304,4 +304,132 @@ export function keyChoices(path, bot, row, vault) {
     .map((s) => ({ name: s.name, set: !!s.set }));
   if (own && !saved.some((s) => s.name === own.name)) saved.unshift(own);
   return { current, shared, saved };
+// ---- Conversations (page plan P7, 3g, 3k): the list, its filters and pages, a transcript ----
+
+// The channels the list's filter offers, besides "any": the customers' three, the shared web
+// window, and the command line.
+export const LIST_CHANNELS = ["web", "whatsapp", "telegram", "shared", "cli"];
+// The rows asked for at a time; the server gives at most 100, 50 when left out.
+export const LIST_PAGE = 50;
+
+// The filters a list place's address holds, each "" for none: `{ bot, channel, active, customer }`.
+// A bot's own conversations (#/bots/<id>/conversations) are always that bot's. `active` is a
+// positive whole number of minutes, or "" (any time) for anything else.
+export function listFilters(route) {
+  const query = (route && route.query) || {};
+  const text = (key) => (typeof query[key] === "string" ? query[key] : "");
+  const active = /^[1-9][0-9]*$/.test(text("active")) ? text("active") : "";
+  return {
+    bot: route && route.place === "bot" ? String(route.bot || "") : text("bot"),
+    channel: text("channel"),
+    active,
+    customer: text("customer"),
+  };
+}
+
+// The read of one page of the list: `/api/conversations?…` with the filters that are set, the
+// page's size, and `before` (the last answer's `next`, { before_at, before_session }) for an
+// older page.
+export function conversationsUrl(filters, before, limit) {
+  const params = new URLSearchParams();
+  for (const key of ["bot", "channel", "customer", "active"]) {
+    const value = filters && filters[key];
+    if (value !== undefined && value !== null && value !== "") params.set(key, String(value));
+  }
+  if (before && before.before_at !== undefined && before.before_session !== undefined) {
+    params.set("before_at", String(before.before_at));
+    params.set("before_session", String(before.before_session));
+  }
+  params.set("limit", String(limit || LIST_PAGE));
+  return "/api/conversations?" + params.toString();
+}
+
+// The read of one page of a transcript: `/api/conversation?session=…`, the messages before the
+// event `before` (the last answer's `next.before`) when there is one.
+export function transcriptUrl(session, before, limit) {
+  const params = new URLSearchParams();
+  params.set("session", String(session));
+  if (typeof before === "number") params.set("before", String(before));
+  params.set("limit", String(limit || LIST_PAGE));
+  return "/api/conversation?" + params.toString();
+}
+
+// The list after a refresh. `shown` is what is on the page, `fresh` the first page read again,
+// both { rows, next }. The rows shown past the fresh page (read with Older) stay, and so does the
+// way on to older ones, only when the fresh page ends on a row the page shows unchanged: then
+// nothing can be missing between them. Otherwise the fresh page alone is the list. `since` (Unix
+// ms, or null) is the "active" filter's start now: a row kept from before that has gone quiet
+// since goes.
+export function mergeRefresh(shown, fresh, since) {
+  const freshRows = Array.isArray(fresh && fresh.rows) ? fresh.rows : [];
+  const freshNext = (fresh && fresh.next) || null;
+  const shownRows = Array.isArray(shown && shown.rows) ? shown.rows : [];
+  const last = freshRows[freshRows.length - 1];
+  if (!freshNext || !last) return { rows: freshRows, next: freshNext };
+  const at = shownRows.findIndex((r) => r.session === last.session && r.last_at === last.last_at);
+  if (at < 0) return { rows: freshRows, next: freshNext };
+  const seen = new Set(freshRows.map((r) => r.session));
+  const quiet = (r) => typeof since === "number" && r.last_at < since;
+  const older = shownRows.slice(at + 1).filter((r) => !seen.has(r.session) && !quiet(r));
+  if (!older.length) return { rows: freshRows, next: freshNext };
+  return { rows: freshRows.concat(older), next: (shown && shown.next) || null };
+}
+
+// A transcript after a refresh, as mergeRefresh: `shown` and `fresh` are { messages, next }, the
+// messages oldest first. The older messages shown stay only when the fresh page starts on one the
+// page shows; the result is in id order, each message once.
+export function mergeTranscript(shown, fresh) {
+  const freshMessages = Array.isArray(fresh && fresh.messages) ? fresh.messages : [];
+  const freshNext = (fresh && fresh.next) || null;
+  const shownMessages = Array.isArray(shown && shown.messages) ? shown.messages : [];
+  const first = freshMessages[0];
+  if (!freshNext || !first || !shownMessages.some((m) => m.id === first.id)) {
+    return { messages: freshMessages, next: freshNext };
+  }
+  const byId = new Map();
+  for (const m of shownMessages) byId.set(m.id, m);
+  for (const m of freshMessages) byId.set(m.id, m);
+  const messages = [...byId.values()].sort((a, b) => a.id - b.id);
+  const reachesOlder = shownMessages.some((m) => m.id < first.id);
+  return { messages, next: reachesOlder ? (shown && shown.next) || null : freshNext };
+}
+
+// A conversation's badges (3k), each { text, tone } with tone "", "ok", "warn" or "bad": closed,
+// a window open (web and shared only; null windows means the process cannot tell), answering,
+// messages waiting, messages not answered.
+export function rowBadges(row) {
+  const out = [];
+  if (!row) return out;
+  const n = (v) => (typeof v === "number" && v > 0 ? v : 0);
+  if (row.state === "closed") out.push({ text: "closed", tone: "" });
+  if ((row.channel === "web" || row.channel === "shared") && n(row.windows)) {
+    out.push({ text: n(row.windows) === 1 ? "window open" : n(row.windows) + " windows open", tone: "ok" });
+  }
+  if (n(row.answering)) out.push({ text: "answering", tone: "ok" });
+  if (n(row.waiting)) out.push({ text: n(row.waiting) + " waiting", tone: "warn" });
+  if (n(row.not_answered)) out.push({ text: n(row.not_answered) + " not answered", tone: "bad" });
+  return out;
+}
+
+// Whose a conversation is, in words (hazard 7): the bot's id; "other" for an id of an odd shape
+// (no bot); "sales (removed)" for a bot config.toml no longer lists. `known` is the listed bots'
+// ids, or null when they are not known, and then every bot is taken as listed.
+export function botLabel(bot, known) {
+  if (!bot) return "other";
+  if (Array.isArray(known) && !known.includes(bot)) return bot + " (removed)";
+  return bot;
+}
+
+// What a conversation is called in the list: its title, else who it is with, else its id.
+export function conversationName(row) {
+  if (!row) return "";
+  if (typeof row.title === "string" && row.title) return row.title;
+  if (typeof row.customer === "string" && row.customer) return row.customer;
+  if (row.channel && row.subject) return row.channel + " " + row.subject;
+  return String(row.session || "");
+}
+
+// Who said a message of a transcript, in words: "Customer", "Bot", or "Note" (a reply failed).
+export function whoLabel(who) {
+  return who === "customer" ? "Customer" : who === "bot" ? "Bot" : "Note";
 }

@@ -42,6 +42,31 @@
     color: #d7dae0; font: 15px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif; }
   #activity-app main { max-width: 860px; margin: 0 auto; }
   #activity-app .dim { color: #8a90a0; }
+  /* The conversations (conversations.js, page plan P7): the filters, the list, a transcript. */
+  #activity-app a { color: #5b9dd9; }
+  #activity-app .bad { color: #d95b5b; }
+  #activity-app .mono { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 13px; }
+  #activity-app select, #activity-app button { font: inherit; color: #d7dae0; background: #1c1f26;
+    border: 1px solid #2a2e38; border-radius: 6px; padding: 3px 8px; }
+  #activity-app button { cursor: pointer; }
+  #activity-app button:disabled { opacity: .5; cursor: default; }
+  .conv-filters { display: flex; flex-wrap: wrap; gap: 14px; align-items: center; margin: 0 0 12px; }
+  .conv-list, .conv-messages { list-style: none; margin: 0; padding: 0; }
+  .conv-row { padding: 10px 0; border-bottom: 1px solid #2a2e38; }
+  .conv-top { display: flex; flex-wrap: wrap; gap: 8px; align-items: baseline; }
+  .conv-name { font-weight: 600; }
+  .conv-meta { font-size: 13px; }
+  .conv-last { color: #b5bac5; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #activity-app .badge { font-size: 12px; border: 1px solid #2a2e38; border-radius: 99px; padding: 0 8px;
+    color: #8a90a0; }
+  #activity-app .badge.ok { color: #4caf7d; border-color: #4caf7d; }
+  #activity-app .badge.warn { color: #d9a441; border-color: #d9a441; }
+  #activity-app .badge.bad { color: #d95b5b; border-color: #d95b5b; }
+  .conv-msg { margin: 10px 0; padding: 8px 12px; border-radius: 10px; background: #1c1f26; max-width: 80%; }
+  .conv-msg.from-bot { margin-left: auto; background: #1f2a36; }
+  .conv-msg.note { max-width: none; background: none; border: 1px dashed #d95b5b; }
+  .conv-who { font-size: 12px; color: #8a90a0; }
+  .conv-text { white-space: pre-wrap; overflow-wrap: anywhere; }
   #shell-notice { margin: 0; padding: calc(var(--top) + 24px) 24px 0;
     font: 15px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif; }
   /* What runs behind the page (GET /api/live): a short line at the bar's right end, and the whole of
@@ -334,6 +359,11 @@ import {
       script.async = false;
       document.body.append(script);
     }
+    // The conversations (page plan P7): a module, which imports view.mjs itself.
+    const activity = document.createElement("script");
+    activity.type = "module";
+    activity.src = "/ui/conversations.js";
+    document.body.append(activity);
   }
 
   // ---- what runs behind the page (one-process plan C4) ----

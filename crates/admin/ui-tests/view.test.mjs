@@ -234,4 +234,96 @@ test("isAccountPath knows the provider account keys and nothing else", () => {
   for (const path of ["llm.emitter.model", "memory.window_turns", "chat.elements"]) {
     assert.equal(isAccountPath(path), false, path);
   }
+// ---- Conversations (page plan P7) ----
+import {
+  listFilters, conversationsUrl, transcriptUrl, mergeRefresh, mergeTranscript, rowBadges, botLabel,
+  conversationName, whoLabel,
+} from "../src/ui/view.mjs";
+
+test("listFilters reads the list's filters, and a bot's own list is always that bot's", () => {
+  assert.deepEqual(listFilters(parseRoute("#/conversations?active=30&channel=web&customer=web/u1")),
+    { bot: "", channel: "web", active: "30", customer: "web/u1" });
+  assert.deepEqual(listFilters(parseRoute("#/bots/sales/conversations?bot=returns")),
+    { bot: "sales", channel: "", active: "", customer: "" });
+  assert.equal(listFilters(parseRoute("#/conversations?active=0")).active, "", "0 is any time");
+  assert.equal(listFilters(parseRoute("#/conversations?active=soon")).active, "");
+});
+
+test("conversationsUrl sends the filters that are set, the page size, and the older page's key", () => {
+  assert.equal(conversationsUrl({ bot: "", channel: "web", active: "30", customer: "" }, null),
+    "/api/conversations?channel=web&active=30&limit=50");
+  assert.equal(conversationsUrl({ bot: "sales" }, { before_at: 1700, before_session: "sales/web/u1" }, 10),
+    "/api/conversations?bot=sales&before_at=1700&before_session=sales%2Fweb%2Fu1&limit=10");
+  assert.equal(conversationsUrl({ customer: "web/u1" }, null),
+    "/api/conversations?customer=web%2Fu1&limit=50");
+});
+
+test("transcriptUrl names the session whole and pages back from an event id", () => {
+  assert.equal(transcriptUrl("sales/web/u1/c2", null),
+    "/api/conversation?session=sales%2Fweb%2Fu1%2Fc2&limit=50");
+  assert.equal(transcriptUrl("sales/web/u1", 41, 20),
+    "/api/conversation?session=sales%2Fweb%2Fu1&before=41&limit=20");
+});
+
+const row = (session, last_at) => ({ session, last_at });
+
+test("mergeRefresh keeps the older rows shown when the fresh page meets them", () => {
+  const shown = { rows: [row("c", 30), row("b", 20), row("a", 10)], next: { before_at: 10, before_session: "a" } };
+  const fresh = { rows: [row("b", 40), row("c", 30)], next: { before_at: 30, before_session: "c" } };
+  assert.deepEqual(mergeRefresh(shown, fresh, null), {
+    rows: [row("b", 40), row("c", 30), row("a", 10)],
+    next: { before_at: 10, before_session: "a" },
+  });
+});
+
+test("mergeRefresh takes the fresh page alone when it is the whole list or does not meet the rows shown", () => {
+  const shown = { rows: [row("c", 30), row("b", 20), row("a", 10)], next: { before_at: 10, before_session: "a" } };
+  const whole = { rows: [row("d", 50), row("c", 30)], next: null };
+  assert.deepEqual(mergeRefresh(shown, whole, null), whole);
+  const gap = { rows: [row("f", 70), row("e", 60)], next: { before_at: 60, before_session: "e" } };
+  assert.deepEqual(mergeRefresh(shown, gap, null), gap, "rows may be missing between them");
+});
+
+test("mergeRefresh drops a kept row that has gone quiet under the active filter", () => {
+  const shown = { rows: [row("c", 30), row("b", 20), row("a", 10)], next: null };
+  const fresh = { rows: [row("c", 30)], next: { before_at: 30, before_session: "c" } };
+  assert.deepEqual(mergeRefresh(shown, fresh, 15).rows, [row("c", 30), row("b", 20)]);
+});
+
+test("mergeTranscript adds new messages after the older ones shown, each once", () => {
+  const m = (id) => ({ id, text: "t" + id });
+  const shown = { messages: [m(1), m(2), m(3)], next: null };
+  const fresh = { messages: [m(2), m(3), m(4)], next: 2 };
+  assert.deepEqual(mergeTranscript(shown, fresh), { messages: [m(1), m(2), m(3), m(4)], next: null });
+  const gap = { messages: [m(8), m(9)], next: 8 };
+  assert.deepEqual(mergeTranscript(shown, gap), gap, "messages may be missing between them");
+});
+
+test("rowBadges says closed, a window open on the web, answering, waiting and not answered", () => {
+  assert.deepEqual(rowBadges({ channel: "web", state: "closed", windows: 1, answering: 1, waiting: 2,
+    not_answered: 3 }).map((b) => b.text),
+  ["closed", "window open", "answering", "2 waiting", "3 not answered"]);
+  assert.deepEqual(rowBadges({ channel: "telegram", windows: 1 }), [], "no window off the web");
+  assert.deepEqual(rowBadges({ channel: "web", windows: null, waiting: 0 }), []);
+  assert.equal(rowBadges({ channel: "shared", windows: 2 })[0].text, "2 windows open");
+});
+
+test("botLabel marks a bot config.toml no longer lists, and an odd id as other", () => {
+  assert.equal(botLabel("sales", ["sales", "returns"]), "sales");
+  assert.equal(botLabel("old", ["sales"]), "old (removed)");
+  assert.equal(botLabel("old", null), "old", "unknown list: taken as listed");
+  assert.equal(botLabel("", ["sales"]), "other");
+});
+
+test("conversationName prefers the title, then the customer, then the id", () => {
+  assert.equal(conversationName({ title: "Order 7", customer: "web/u1", session: "s" }), "Order 7");
+  assert.equal(conversationName({ title: null, customer: "web/u1", session: "s" }), "web/u1");
+  assert.equal(conversationName({ channel: "cli", subject: "cli", session: "sales/cli/cli" }), "cli cli");
+  assert.equal(conversationName({ session: "odd" }), "odd");
+});
+
+test("whoLabel names the customer, the bot, and a failed reply's note", () => {
+  assert.equal(whoLabel("customer"), "Customer");
+  assert.equal(whoLabel("bot"), "Bot");
+  assert.equal(whoLabel("note"), "Note");
 });
