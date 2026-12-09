@@ -28,7 +28,7 @@ tokio = { workspace = true }
 serde_json = { workspace = true }
 serde = { workspace = true }
 toml = { workspace = true }
-toml_edit = "0.22"
+toml_edit = { workspace = true }
 # WhatsApp plan W4 (N11): serve watches config.toml and .env and applies WhatsApp changes live.
 notify = "9.0.0"
 thiserror = { workspace = true }

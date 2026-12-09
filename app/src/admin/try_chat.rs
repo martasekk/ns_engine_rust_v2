@@ -65,10 +65,8 @@ type ModelFactory = Arc<dyn Fn(AppConfig) -> Result<Model, TryError> + Send + Sy
 /// The classifier a chat's turns are switched by, or `None` to keep a set of several flows general.
 type ClassifierFactory = Arc<dyn Fn() -> Option<Arc<dyn TurnClassifier>> + Send + Sync>;
 
-/// The variable the test chat's classifier key is read from; the Keys tab lists it (U-D4).
-// shortcut: the key variable is fixed to OPENROUTER_API_KEY, not configurable; make it a setting when
-// a bot needs Jev on another key.
-pub(crate) const JEV_KEY_ENV: &str = "OPENROUTER_API_KEY";
+// The variable the test chat's classifier key is read from moved with the schema (one-process plan, A3).
+use nssettings::schema::JEV_KEY_ENV;
 
 /// Jev on OpenRouter's Decisions API, when `OPENROUTER_API_KEY` is set (FS-2 measured it). Read per
 /// turn, so a key set in the vault while the editor is open takes effect on the next message.

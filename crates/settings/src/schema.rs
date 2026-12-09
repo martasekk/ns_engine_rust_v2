@@ -7,16 +7,16 @@
 //! config does not read, which is how a settings page ends up with settings
 //! that quietly do nothing.
 //!
-//! A field is a dotted path into the document ([`super::document`]), so
+//! A field is a dotted path into the document ([`crate::document`]), so
 //! adding one is a line here and nothing else.
 
-use super::secrets::Reference;
 use crate::config::AppConfig;
+use crate::secrets::Reference;
 
 /// Which control the page draws, and what the value must parse as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
-pub(crate) enum Kind {
+pub enum Kind {
     Text,
     /// A longer text: the persona is paragraphs, not a line.
     Paragraph,
@@ -43,7 +43,7 @@ pub(crate) enum Kind {
 /// tables, or one `[[bots]]` entry. The allowlist is keyed by (owner, path).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
-pub(crate) enum Owner {
+pub enum Owner {
     /// config.toml's own tables; the path is dotted from the top (`llm.provider`).
     Config,
     /// One `[[bots]]` entry; the path is a key of that entry (`model`).
@@ -53,7 +53,7 @@ pub(crate) enum Owner {
 /// The shell's tab a section is drawn on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
-pub(crate) enum Tab {
+pub enum Tab {
     Flows,
     Bot,
     Connectors,
@@ -65,7 +65,7 @@ pub(crate) enum Tab {
 /// none (the one bot's persona, modules and flow, written straight into config.toml).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
-pub(crate) enum Shown {
+pub enum Shown {
     Always,
     /// Only while config.toml lists `[[bots]]`.
     Bots,
@@ -74,31 +74,31 @@ pub(crate) enum Shown {
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
-pub(crate) struct Field {
+pub struct Field {
     /// Which file this writes; with `path`, the allowlist's key.
-    pub(crate) owner: Owner,
+    pub owner: Owner,
     /// The dotted path this writes, e.g. `llm.emitter.model`.
-    pub(crate) path: &'static str,
-    pub(crate) label: &'static str,
-    pub(crate) kind: Kind,
+    pub path: &'static str,
+    pub label: &'static str,
+    pub kind: Kind,
     /// Shown under the control. Says what the setting *does*, not what it
     /// is called.
-    pub(crate) help: &'static str,
+    pub help: &'static str,
     /// For [`Kind::Choice`].
-    pub(crate) choices: &'static [&'static str],
+    pub choices: &'static [&'static str],
     /// What the config does when this is left empty.
-    pub(crate) default: &'static str,
+    pub default: &'static str,
 }
 
 /// One block of a tab. A field's tab is its section's; every field of a
 /// section has one owner, so one Save writes one file.
 #[derive(Debug, Clone, serde::Serialize)]
-pub(crate) struct Section {
-    pub(crate) tab: Tab,
-    pub(crate) shown: Shown,
-    pub(crate) title: &'static str,
-    pub(crate) note: &'static str,
-    pub(crate) fields: &'static [Field],
+pub struct Section {
+    pub tab: Tab,
+    pub shown: Shown,
+    pub title: &'static str,
+    pub note: &'static str,
+    pub fields: &'static [Field],
 }
 
 /// A field of config.toml's own tables.
@@ -202,7 +202,7 @@ const ENV_OVERRIDE: &str = "config.toml's model; a bot may name its own. The key
      every bot.";
 
 /// Every field the page may write, by tab. The order is the order drawn.
-pub(crate) const SECTIONS: &[Section] = &[
+pub const SECTIONS: &[Section] = &[
     // ---- Bot ----
     Section {
         tab: Tab::Bot,
@@ -1034,7 +1034,7 @@ pub(crate) const SECTIONS: &[Section] = &[
 /// The field this owner may write at this path, or nothing: the server's
 /// allowlist as well as its lookup. A path no section drew a control for is
 /// a caller writing keys of its own choosing, and is refused.
-pub(crate) fn field_of(owner: Owner, path: &str) -> Option<&'static Field> {
+pub fn field_of(owner: Owner, path: &str) -> Option<&'static Field> {
     SECTIONS
         .iter()
         .flat_map(|s| s.fields.iter())
@@ -1042,7 +1042,7 @@ pub(crate) fn field_of(owner: Owner, path: &str) -> Option<&'static Field> {
 }
 
 /// Every field, in drawing order.
-pub(crate) fn fields() -> impl Iterator<Item = &'static Field> {
+pub fn fields() -> impl Iterator<Item = &'static Field> {
     SECTIONS.iter().flat_map(|s| s.fields.iter())
 }
 
@@ -1052,7 +1052,7 @@ pub(crate) fn fields() -> impl Iterator<Item = &'static Field> {
 /// Built by reading the config rather than by listing the environment: a
 /// page that showed every variable on the machine would be a way to learn
 /// what else is running on it.
-pub(crate) fn variables_named(base: &AppConfig) -> Vec<Reference> {
+pub fn variables_named(base: &AppConfig) -> Vec<Reference> {
     let mut named: Vec<Reference> = Vec::new();
     let mut note = |name: Option<&str>, what: &str, path: &str| {
         if let Some(name) = name.map(str::trim).filter(|n| !n.is_empty()) {
@@ -1218,16 +1218,21 @@ fn datastore_keys(
     keys
 }
 
+/// The variable the test chat's classifier key is read from; the Keys tab lists it (U-D4).
+// shortcut: the key variable is fixed to OPENROUTER_API_KEY, not configurable; make it a setting when
+// a bot needs Jev on another key.
+pub const JEV_KEY_ENV: &str = "OPENROUTER_API_KEY";
+
 /// The variables the admin's own test chat reads, which no config names: the Keys tab lists them
 /// anyway, so the one key the test chat needs is not a name to know by heart (U-D4).
 ///
 /// Kept out of [`variables_named`], which is what the config names: a config on a local provider
 /// names no key, and that stays true.
-pub(crate) fn test_chat_variables() -> Vec<Reference> {
+pub fn test_chat_variables() -> Vec<Reference> {
     vec![Reference {
-        name: super::try_chat::JEV_KEY_ENV.to_string(),
+        name: JEV_KEY_ENV.to_string(),
         used_for: "test chat classifier (Jev)".to_string(),
-        path: super::secrets::TEST_CHAT_PATH.to_string(),
+        path: crate::secrets::TEST_CHAT_PATH.to_string(),
     }]
 }
 

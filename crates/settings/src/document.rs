@@ -23,7 +23,7 @@ use toml_edit::{Array, ArrayOfTables, DocumentMut, Item, Table, Value};
 /// A value as it arrives from the page: JSON, because that is what a form
 /// sends, and the schema says which of these each field may be.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) enum Setting {
+pub enum Setting {
     Text(String),
     Number(i64),
     Flag(bool),
@@ -35,7 +35,7 @@ pub(crate) enum Setting {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum EditError {
+pub enum EditError {
     #[error("{path}: {detail}")]
     Malformed { path: String, detail: String },
     #[error("{0} is not a key this page may set")]
@@ -60,7 +60,7 @@ pub(crate) enum EditError {
 /// an empty document: a config.toml that has never been written is
 /// configured entirely by its defaults, and saving one field is how the
 /// file comes to exist.
-pub(crate) fn read(path: &Path) -> Result<DocumentMut, EditError> {
+pub fn read(path: &Path) -> Result<DocumentMut, EditError> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -84,7 +84,7 @@ pub(crate) fn read(path: &Path) -> Result<DocumentMut, EditError> {
 /// marked implicit, so writing `llm.emitter.model` into a file with no
 /// `[llm]` section produces `[llm.emitter]` alone rather than an empty
 /// `[llm]` header above it.
-pub(crate) fn set(doc: &mut DocumentMut, path: &str, value: Setting) -> Result<(), EditError> {
+pub fn set(doc: &mut DocumentMut, path: &str, value: Setting) -> Result<(), EditError> {
     let mut segments: Vec<&str> = path.split('.').collect();
     let key = segments
         .pop()
@@ -148,7 +148,7 @@ fn bot_mut<'a>(doc: &'a mut DocumentMut, id: &str) -> Result<&'a mut Table, Edit
 
 /// Sets (or removes) one key of one `[[bots]]` entry (S5l). Only that key of that entry
 /// changes: the other bots, the other keys and every comment stay as written.
-pub(crate) fn set_bot(
+pub fn set_bot(
     doc: &mut DocumentMut,
     id: &str,
     key: &str,
@@ -171,7 +171,7 @@ pub(crate) fn set_bot(
 }
 
 /// Appends a `[[bots]]` entry holding only its id (S5l). The id is checked by the caller.
-pub(crate) fn add_bot(doc: &mut DocumentMut, id: &str) -> Result<(), EditError> {
+pub fn add_bot(doc: &mut DocumentMut, id: &str) -> Result<(), EditError> {
     let mut table = Table::new();
     table["id"] = Item::Value(Value::from(id));
     match bots_mut(doc)? {
@@ -187,7 +187,7 @@ pub(crate) fn add_bot(doc: &mut DocumentMut, id: &str) -> Result<(), EditError> 
 
 /// Removes one `[[bots]]` entry (S5m), and the `bots` key with the last one. The others and every
 /// comment stay as written. Returns the entry removed.
-pub(crate) fn remove_bot(doc: &mut DocumentMut, id: &str) -> Result<Table, EditError> {
+pub fn remove_bot(doc: &mut DocumentMut, id: &str) -> Result<Table, EditError> {
     let bots = bots_mut(doc)?.ok_or_else(|| EditError::UnknownBot(id.to_string()))?;
     let at = bots
         .iter()
@@ -205,7 +205,7 @@ pub(crate) fn remove_bot(doc: &mut DocumentMut, id: &str) -> Result<Table, EditE
 }
 
 /// The ids of config.toml's `[[bots]]`, in order; none for an inline array.
-pub(crate) fn bot_ids(doc: &DocumentMut) -> Vec<String> {
+pub fn bot_ids(doc: &DocumentMut) -> Vec<String> {
     doc.get("bots")
         .and_then(Item::as_array_of_tables)
         .map(|bots| {
@@ -241,7 +241,7 @@ fn unset(table: &mut dyn toml_edit::TableLike, parents: &[&str], key: &str) -> b
 }
 
 /// Reads one dotted path back, for the page's own rendering.
-pub(crate) fn get(doc: &DocumentMut, path: &str) -> Option<Setting> {
+pub fn get(doc: &DocumentMut, path: &str) -> Option<Setting> {
     let mut item: &Item = doc.as_item();
     for segment in path.split('.') {
         item = item.as_table_like()?.get(segment)?;
@@ -251,7 +251,7 @@ pub(crate) fn get(doc: &DocumentMut, path: &str) -> Option<Setting> {
 
 /// One key of one `[[bots]]` entry, as written (S5n); nothing when the bot or the key is not
 /// there.
-pub(crate) fn bot_get(doc: &DocumentMut, id: &str, key: &str) -> Option<Setting> {
+pub fn bot_get(doc: &DocumentMut, id: &str, key: &str) -> Option<Setting> {
     let entry = doc
         .get("bots")?
         .as_array_of_tables()?
@@ -302,7 +302,7 @@ fn into_value(setting: Setting) -> Value {
 /// Writes a document that has already been checked, through a temporary
 /// file in the same directory and a rename. The rename is what makes a
 /// reader see either the old file or the new one and never half of either.
-pub(crate) fn write(path: &Path, doc: &DocumentMut) -> Result<(), EditError> {
+pub fn write(path: &Path, doc: &DocumentMut) -> Result<(), EditError> {
     let failed = |e: std::io::Error| EditError::Io {
         path: path.display().to_string(),
         detail: e.to_string(),
@@ -323,7 +323,7 @@ pub(crate) fn write(path: &Path, doc: &DocumentMut) -> Result<(), EditError> {
 /// The same parse startup does, so a save that would make `ns-app` refuse to
 /// start is refused here instead, while the running process still has the
 /// config it started with.
-pub(crate) fn loads_as_config(doc: &DocumentMut) -> Result<(), EditError> {
+pub fn loads_as_config(doc: &DocumentMut) -> Result<(), EditError> {
     crate::config::AppConfig::parse(&doc.to_string())
         .map(|_| ())
         .map_err(|e| EditError::WouldNotLoad(e.to_string()))

@@ -41,10 +41,10 @@
 //! | [`secrets`]  | the values the config only names                    |
 //! | this file    | the socket, the routes, and who may call them       |
 
-mod document;
 mod flows;
 mod library;
-mod schema;
+// The schema and the TOML editing moved to ns-settings (one-process plan, A3); the paths here stay.
+pub(crate) use nssettings::{document, schema};
 pub(crate) mod secrets;
 mod try_chat;
 

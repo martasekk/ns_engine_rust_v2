@@ -2,7 +2,10 @@
 //! A configuration layer beside the binary; it decides, and `ns-app` does (one-process plan, 3a).
 pub mod bots;
 pub mod config;
+pub mod document;
 pub mod flowlib;
+pub mod schema;
+pub mod secrets;
 
 /// The one bot a process with no bot set is: `ns-app` on its own is
 /// the bot called `local` (plan §2).
