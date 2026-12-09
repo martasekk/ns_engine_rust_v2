@@ -63,3 +63,16 @@ at the end. One commit per must-fix, after `verify`; a should-fix group may shar
 Lane B (F6-F10) merged into `one-process` 9 Dec (`26b4910`); `verify` there: all steps passed, 2219 Rust tests and 43 `node --test` cases, 0 failed.
 
 F11 merged 9 Dec (`bbe9462`); `verify` on `one-process`: all steps passed, 2220 Rust tests and 43 `node --test` cases, 0 failed.
+
+## The fixes reviewed (9 Dec)
+
+An independent review of F1-F11 (full text kept out of git, summarized here) found 1 must-fix, 4 should-fixes and 5 nice-to-haves.
+
+| Step | Findings | Commit | Notes |
+|---|---|---|---|
+| G1 | 1 (must: M4 still open when Shared's summarizer is on a host of its own: a bot sent `OPENROUTER_API_KEY` there, and F2 could send Shared's summarizer key to OpenRouter), 2, 10 | `86941de` | A role passes the key check on one of Shared's hosts only with the key Shared sends there (`(endpoint, key)` pairs); F2 keeps Shared's role key only for a role the bot does not move, so a bot's own key and summarizer host load again; `preset_key_rule` doc corrected. 4 tests. Left: in one corner (Shared's summarizer model with a `provider:` prefix) the refusal's advice names the wrong field |
+| G2 | 3, 4, 8 | `88a9b26` (merged `0c72536`) | Each bot's key on the page is resolved from its own entry with `bot_app`, so one broken bot no longer blanks the others; a local provider shows "no key needed"; a test pins F1's early return in `reload_into_environment`; the page token is refused in any letter case (server and both JS filters). 4 Rust, 2 `node --test` |
+| Owner | 5 | | `every_page_read_searches_an_index` checks two queries `append` no longer runs; swapping them for `CONTACT_SESSIONS` edits an existing test |
+| Later | 6, 7, 9 | | F11's extra try after a failed page save; a hand edit during the start missed by both watches; one bad `bots` cell fails the Customers list |
+
+`verify` on `one-process` after G1 and G2: all steps passed, 2228 Rust tests and 45 `node --test` cases, 0 failed.
